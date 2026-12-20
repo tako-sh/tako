@@ -37,7 +37,7 @@ main = "src/index.ts"
 
 </CodeGroup>
 
-Commit your [package manager lockfile](/tako-toml/#build). Both [generated images](/deployment/#generated-images) run your handler from source by default. Each server installs production dependencies before rollout. To bundle a standalone Bun executable, add `compile = true` beside `runtime = "bun"`.
+Commit your [package manager lockfile](/tako-toml/#build). Both [generated images](/deployment/#generated-images) run your handler from source by default. Each server installs production dependencies before rollout. To deploy a compiled Bun app, add `compile = true` beside `runtime = "bun"`.
 
 Use Node.js 24 locally for the Node.js example. Node can strip erasable TypeScript syntax. Compile JSX, TSX or other unsupported syntax to JavaScript and point `main` at the emitted module.
 

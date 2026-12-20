@@ -14,9 +14,9 @@ impl BuildAdapter {
         Some(match self {
             Self::Bun => Distribution {
                 name: "oven/bun",
-                stable: "1.4.5",
+                stable: "1.5.0",
                 variant: "",
-                digest: "3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18",
+                digest: "01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8",
             },
             Self::Node => Distribution {
                 name: "node",
@@ -57,6 +57,7 @@ impl BuildAdapter {
         Ok(Toolchain {
             adapter: self,
             pinned: pin.is_some(),
+            version: version.to_owned(),
             image,
         })
     }
@@ -65,10 +66,30 @@ impl BuildAdapter {
 pub(super) struct Toolchain {
     adapter: BuildAdapter,
     pinned: bool,
+    version: String,
     image: String,
 }
 
 impl Toolchain {
+    /// Bun 1.5 introduced program files. A major-only pin selects the latest
+    /// release of that major, just as it does in the provider image tag.
+    pub fn bun_program_compiler(&self, base: Option<&str>) -> Option<&'static str> {
+        let mut parts = self.version.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
+        if self.adapter != BuildAdapter::Bun
+            || major == 0
+            || (major == 1 && minor.is_some_and(|v| v < 5))
+        {
+            return None;
+        }
+        Some(if base.is_some_and(|base| base != self.image) {
+            "/opt/tako/bun/bin/bun"
+        } else {
+            "/usr/local/bin/bun"
+        })
+    }
+
     pub fn stage(&self, file: &mut Dockerfile, stage: &str, base: Option<&str>) {
         // Reuse a ready-made stage when no override is requested. Avoid
         // shipping a second runtime underneath the selected version.
@@ -103,7 +124,7 @@ impl Toolchain {
         let source = &self.image;
         match self.adapter {
             BuildAdapter::Bun => {
-                self.install_js(file, "cp /usr/local/bin/bun /tools/bin/ && ln -s bun /tools/bin/bunx && mkdir /tools/fallback && ln -s ../bin/bun /tools/fallback/node");
+                self.install_js(file, "cp -p /usr/local/bin/bun /tools/bin/ && ln -s bun /tools/bin/bunx && mkdir /tools/fallback && ln -s ../bin/bun /tools/fallback/node");
                 file.line("ENV PATH=/opt/tako/bun/bin:$PATH:/opt/tako/bun/fallback BUN_INSTALL_BIN=/opt/tako/bun/bin");
             }
             BuildAdapter::Node => {

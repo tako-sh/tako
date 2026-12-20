@@ -87,7 +87,7 @@ For the Docker fallback, check both API versions with `docker version` and the a
 | Project                                     | How Tako builds the release                                                                                                |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `runtime = "bun"` or `"node"`               | Runs [JavaScript or TypeScript](/fetch-handler/) from source. Each server installs production dependencies before rollout. |
-| `runtime = "bun"` with `compile = true`     | Compiles the app and SDK into a standalone executable during the build.                                                    |
+| `runtime = "bun"` with `compile = true`     | Compiles the app and SDK during the build.                                                                                 |
 | `runtime = "node"` with `preset = "nextjs"` | Packages the [Next.js](/nextjs/) standalone server, traced dependencies, SDK and assets.                                   |
 | `runtime = "go"`                            | Compiles the app in a Linux build stage. Put a worker in `cmd/worker` when needed.                                         |
 | `runtime = "rust"`                          | Builds a Cargo binary with the committed `Cargo.lock`. Set `main` to the binary name when needed.                          |
@@ -111,7 +111,7 @@ Each retained release keeps its own image index and hard links to its layers. Ro
 
 ### Generated images
 
-For a reproducible runtime version, commit the value that `tako init` writes, such as `runtime = "bun@1.4.5"`. The builder uses the selected Linux toolchain for each target architecture. Bun and Node.js source images and Next.js standalone images also include that runtime in production. Compiled Bun, Go and Rust use the toolchain only during the build. You can change the [base images](/tako-toml/#build) independently.
+For a reproducible runtime version, commit the value that `tako init` writes, such as `runtime = "bun@1.5.0"`. The builder uses the selected Linux toolchain for each target architecture. Bun and Node.js source images and Next.js standalone images also include that runtime in production. Go and Rust use the toolchain only during the build. You can change the [base images](/tako-toml/#build) independently.
 
 For JavaScript SDK apps, commit the lockfile for your package manager and put `tako.sh` in `dependencies`. A Bun or Node.js source image contains the filtered workspace, including build output, without the workspace’s `node_modules` directories. When the lockfile is above the app, Tako keeps workspace package manifests, package manager files, patches, and source for the app and its local runtime dependencies.
 
@@ -121,7 +121,11 @@ Use `assets` for public files, which Tako collects under `/tako-public`.
 
 By default, a source app installs build dependencies only if it has a build to run. Compiled Bun and Next.js standalone apps install dependencies during the build. See the [build settings](/tako-toml/#build) for package managers, install commands, and custom base images.
 
-For compiled Bun, `bun build --compile --bytecode` bundles the app and SDK in `/usr/local/bin/tako-app`. The final image omits the Bun CLI, source tree and `node_modules`. Use `[build].include` for files the app opens at runtime. For example, `include = ["migrations/**"]` preserves files under `/app/migrations`. Tako sets `TAKO_RELEASE_ROLE` to `http`, `worker` or `hook` to select the code to run.
+With Bun 1.5 or later, Tako uses `bun compile --no-compile-runtime` to write an AOT program file. The image carries the exact Bun binary that compiled it for the target platform. A later deployment of the same app and environment can reuse that runtime layer when only the program changes. Bun pins earlier than 1.5 keep the standalone bytecode executable.
+
+Bun’s experimental AOT compiler checks application types and resolves bundled imports at build time. The default launcher runs `/tako-bun --aot-program-file /usr/local/bin/tako-app.aot`. Inside the app, `process.execPath` points to that private Bun binary. See [Bun’s AOT compatibility notes](https://bun.com/docs/compiler/compatibility).
+
+Custom runtime base images need `/bin/sh` for the launcher and libraries compatible with the selected Bun binary. The final image omits the source tree and `node_modules`. Use `[build].include` for files the app opens at runtime. For example, `include = ["migrations/**"]` preserves files under `/app/migrations`. Tako sets `TAKO_RELEASE_ROLE` to `http`, `worker` or `hook` to select the code to run.
 
 The default final image for compiled Bun, Go and Rust uses `debian:bookworm-slim` and the CA certificate bundle from the build stage. Tako installs `libssl3` when a Go or Rust executable links to `libssl.so.3` or `libcrypto.so.3`. BuildKit caches Cargo registry and Git downloads on the builder, excluding the compiled `target/` directory.
 
@@ -164,7 +168,7 @@ For a fresh host, plan a maintenance window for stateful services.
 3. Redeploy from source or an immutable registry reference. Restore data, verify ownership and exercise an application read and write on the new server. Check the new routes and logs before directing users to the server.
 4. Switch traffic after verification. Run `tako status --json` and check requests, workflow processing and persistence. New rollback history starts with releases deployed to the new runtime.
 
-**Existing Bun apps** now run from source by default. To keep the previous executable and dependency behavior, add `compile = true` beside `runtime = "bun"` before rebuilding. To switch an existing [Node.js](/fetch-handler/) or [Next.js](/nextjs/) Dockerfile project to a generated image, replace `container` and the custom `dev` command with the settings in its guide. Test either change with `tako preview`.
+**Existing Bun apps** now run from source by default. To compile the app and install its dependencies during the build, add `compile = true` beside `runtime = "bun"` before rebuilding. To switch an existing [Node.js](/fetch-handler/) or [Next.js](/nextjs/) Dockerfile project to a generated image, replace `container` and the custom `dev` command with the settings in its guide. Test either change with `tako preview`.
 
 ### Deploy an image built in CI
 
@@ -207,7 +211,7 @@ release = 'migrations/run.ts "release argument"'
 release = ""
 ```
 
-For a generated Bun or Node.js source image, point `release` directly at a JavaScript or TypeScript module that default-exports a function. With `compile = true`, Bun compiles it into the app executable. At release time, the SDK initializes bindings before loading the module and passes the arguments to the function. For other commands, specify the program and arguments available inside the image. Use a shell explicitly if the command needs shell syntax.
+For a generated Bun or Node.js source image, point `release` directly at a JavaScript or TypeScript module that default-exports a function. With `compile = true`, Bun compiles it into the app. At release time, the SDK initializes bindings before loading the module and passes the arguments to the function. For other commands, specify the program and arguments available inside the image. Use a shell explicitly if the command needs shell syntax.
 
 The leader runs the hook once in the release image after every server prepares its images and completes any install step. A failure or timeout aborts activation. The hook can use temporary [database](/databases/) and [KV](/kv/) bindings with an updated SDK. Tako revokes temporary bindings when it finishes.
 

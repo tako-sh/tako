@@ -116,7 +116,7 @@ pub(super) fn generate() -> Value {
         "compile": {
             "type": "boolean",
             "default": false,
-            "description": "Compile a Bun app to a standalone executable. By default Bun images ship source.",
+            "description": "Compile the Bun app during the image build. Bun 1.5+ ships the matching runtime in a separate layer. By default Bun images ship source.",
         },
         "preset": {
             "type": "string",

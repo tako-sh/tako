@@ -207,7 +207,7 @@ run = "finish"
     assert_eq!(file.lines().filter(|l| l.starts_with("FROM ")).count(), 2);
     assert!(file.find("prepare").unwrap() < file.find("echo hello").unwrap());
     assert!(file.find("echo hello").unwrap() < file.find("finish").unwrap());
-    assert!(file.contains(r#""--outfile=/tako-bin/tako-app","./entry file.ts""#));
+    assert!(file.contains(r#""--outfile=/tako-bin/tako-app.aot","./entry file.ts""#));
     assert!(file.ends_with("CMD [\"/usr/local/bin/tako-app\",\"$VAR\"]\n"));
     config.build_stages[0].cwd = Some("../../..".into());
     assert!(render(&config).unwrap_err().contains("workspace"));
@@ -242,7 +242,7 @@ fn go_prefetch_requires_a_self_contained_module() {
 }
 
 #[test]
-fn bun_uses_builder_only_for_dependencies_and_compilation() {
+fn compiled_bun_ships_the_matching_runtime_before_the_app_layer() {
     let root = TempDir::new().unwrap();
     let app = root.path().join("apps/web");
     fs::create_dir_all(&app).unwrap();
@@ -273,8 +273,18 @@ fn bun_uses_builder_only_for_dependencies_and_compilation() {
     assert!(build.contains("migrations/run.ts"));
     assert!(build.contains("migrations/input.txt"));
     assert!(build.contains("/out/worker"));
-    assert!(build.contains(r#""--compile","--bytecode","--format=esm","--target=bun""#));
-    assert_eq!(build.matches("--compile\"").count(), 1);
+    assert_eq!(
+        build
+            .matches(r#"["/usr/local/bin/bun","compile","--no-compile-runtime""#)
+            .count(),
+        1
+    );
+    let runtime_copy = "COPY --from=build /usr/local/bin/bun /tako-bun";
+    assert!(
+        runtime.find(runtime_copy).unwrap()
+            < runtime.find("COPY --from=build /tako-public/").unwrap()
+    );
+    assert!(runtime.find(runtime_copy).unwrap() < runtime.find("COPY --from=build /out/").unwrap());
     assert!(runtime.contains("COPY --from=build /out/ /app/"));
     assert!(runtime.contains("COPY --from=build /tako-bin/ /usr/local/bin/"));
     assert!(runtime.contains("COPY --from=build /tako-public/ /tako-public/"));
@@ -282,6 +292,38 @@ fn bun_uses_builder_only_for_dependencies_and_compilation() {
     assert!(!runtime.contains("COPY --from=build /app/"));
     assert!(runtime.contains("TAKO_RELEASE_ROLE=http"));
     assert!(runtime.ends_with("CMD [\"/usr/local/bin/tako-app\"]\n"));
+}
+
+#[test]
+fn compiled_bun_custom_bases_copy_the_selected_compiler() {
+    let root = TempDir::new().unwrap();
+    for pin in ["1", "1.5", "1.5.0"] {
+        let config = TakoToml::parse(&format!(
+            "runtime='bun@{pin}'\ncompile=true\n[build]\ninstall=false\nbuilder_image='custom:build'\nruntime_image='custom:run'"
+        )).unwrap();
+        let file = recipe(BuildAdapter::Bun, "index.ts")
+            .render(root.path(), Path::new(""), &config)
+            .unwrap();
+        let (build, release) = file.split_once("FROM custom:run AS runtime").unwrap();
+        assert!(build.contains(r#"["/opt/tako/bun/bin/bun","compile","--no-compile-runtime""#));
+        assert!(
+            release.contains("COPY --from=build /opt/tako/bun/bin/bun /tako-bun")
+        );
+    }
+}
+
+#[test]
+fn custom_native_start_without_bun_roles_omits_the_bun_runtime() {
+    let root = TempDir::new().unwrap();
+    let config =
+        TakoToml::parse("runtime='bun'\ncompile=true\nstart=['./native']\n[build]\ninstall=false")
+            .unwrap();
+    let file = recipe(BuildAdapter::Bun, "")
+        .render(root.path(), Path::new(""), &config)
+        .unwrap();
+    assert!(file.contains(r#"["cp","--parents","--","native","/out/"]"#));
+    assert!(!file.contains("--no-compile-runtime"));
+    assert!(!file.contains("/tako-bun"));
 }
 
 #[test]
@@ -320,7 +362,7 @@ fn custom_bun_http_scripts_keep_their_main_and_separate_sdk_hook() {
     };
     let file = render("['bun','run','http.ts','two words']").unwrap();
     assert!(file.contains("--outfile=/tako-bin/tako-app"));
-    assert!(file.contains(r#""--outfile=/tako-bin/tako-http","./http.ts""#));
+    assert!(file.contains(r#""--outfile=/tako-bin/tako-http.aot","./http.ts""#));
     assert!(file.ends_with("CMD [\"/usr/local/bin/tako-http\",\"two words\"]\n"));
     for start in [
         "['bun','run','start']",
@@ -962,6 +1004,11 @@ runtime_image = "run-base:1"
         assert!(build.contains(provider));
         assert!(!release.contains(provider));
         assert!(!release.contains("/opt/tako/"));
+        if runtime == BuildAdapter::Bun {
+            assert!(build.contains(r#""--compile","--bytecode""#));
+            assert!(!file.contains("--no-compile-runtime"));
+            assert!(!release.contains("/tako-bun"));
+        }
     }
 }
 
@@ -978,7 +1025,7 @@ fn node_version_is_independent_of_bun_lockfile_and_base_image() {
     let (_, release) = file.split_once("FROM company/app:3 AS runtime").unwrap();
     assert!(file.contains("FROM node:22-bookworm-slim AS tako-node-tools"));
     assert!(release.contains("COPY --from=tako-node-tools "));
-    assert!(file.contains("FROM oven/bun:1.4.5@sha256:"));
+    assert!(file.contains("FROM oven/bun:1.5.0@sha256:"));
     assert!(release.contains("COPY --from=tako-bun-tools "));
     assert_eq!(image_install(&file)[0], "bun");
 }

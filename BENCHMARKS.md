@@ -74,6 +74,12 @@ The large Go case adds 192 MiB of random bytes to model compressed assets.
 Compose copies that much data into a common layer in two distinct images.
 The bytes stay fixed across all three phases of each case.
 
+To compare the two compiled Bun image layouts, run the same command with
+`TAKO_BENCH_CASES=bun-program,bun-embedded`. Both compile a dependency-free
+TypeScript entrypoint. The first pins Bun 1.5.0 and puts the runtime in its own
+layer. The second pins Bun 1.4.5 and embeds it in the executable. The edit phase
+checks that the shared-runtime image sends fewer bytes than its runtime layer.
+
 ### Measurements
 
 Linux amd64, four CPUs, Docker 28.4.0 with the VFS image store, Buildx 0.31.0,
@@ -131,6 +137,22 @@ even though exporting and compressing the full local images took seconds.
   `edited`, `/tako-public/marker` contained `runtime asset`, the file at
   `$SSL_CERT_FILE` contained PEM certificates, and `ldd` reported no missing
   libraries.
+
+### Compiled Bun release uploads
+
+The two dependency-free Bun cases above ran on Linux amd64 with four CPUs,
+Docker 28.4.0 (VFS), Buildx 0.31.0 and BuildKit 0.35.2 (native snapshotter).
+Each case had an empty server inventory on its first build.
+
+| Layout | Compressed image bytes | First upload bytes | Unchanged upload bytes | Edited upload bytes | Edited build + package |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bun 1.5.0, separate runtime | 102,534,656 | 102,535,531 | 314,839 | 188,514 | 82.23 s |
+| Bun 1.4.5, embedded bytecode | 74,149,376 | 74,150,250 | 50,112,275 | 50,112,275 | 56.72 s |
+
+The one-line edit transferred 99.6% fewer bytes with the separate runtime.
+The first upload was larger, and the local build and packaging step took longer
+in this run. The benchmark streams the upload to a local sink and excludes
+server activation and network time.
 
 ## Hosted database protocol
 

@@ -1,9 +1,33 @@
 use super::{BUN_APP, Dockerfile, ImageRecipe, TakoToml, validate_executable};
 use std::path::Path;
 
-// Buildx runs the compiler inside the target-platform stage. --target=bun
-// uses that Bun executable and ABI. ESM preserves top-level await in hooks.
-fn compile(file: &mut Dockerfile, entry: &str, executable: &str) {
+// At the image root the runtime COPY has no directory timestamps in its
+// layer. Independent builders can produce the same layer for the same Bun.
+pub(super) const PROGRAM_RUNTIME: &str = "/tako-bun";
+
+fn compile(file: &mut Dockerfile, entry: &str, executable: &str, program_compiler: Option<&str>) {
+    if let Some(compiler) = program_compiler {
+        file.run(&[
+            compiler,
+            "compile",
+            "--no-compile-runtime",
+            "--no-compile-autoload-dotenv",
+            "--no-compile-autoload-bunfig",
+            &format!("--outfile=/tako-bin/{executable}.aot"),
+            entry,
+        ]);
+        // Keep the command used by saved manifests, custom starts, and release
+        // hooks. exec preserves PID 1, signals, inherited descriptors and argv.
+        file.run(&[
+            "sh",
+            "-ec",
+            r#"printf '#!/bin/sh\nexec %s --aot-program-file /usr/local/bin/%s.aot "$@"\n' "$1" "$2" > "/tako-bin/$2" && chmod 755 "/tako-bin/$2" && chmod 644 "/tako-bin/$2.aot""#,
+            "launcher",
+            PROGRAM_RUNTIME,
+            executable,
+        ]);
+        return;
+    }
     file.run(&[
         "bun",
         "build",
@@ -67,7 +91,8 @@ pub(super) fn finish(
     app: &Path,
     command: &mut Vec<String>,
     config: &TakoToml,
-) -> Result<(), String> {
+    tools: &super::toolchain::Toolchain,
+) -> Result<Option<&'static str>, String> {
     file.run(&["mkdir", "-p", "/tako-bin"]);
     let sdk_http = command.is_empty() && config.container_options.sdk;
     let sdk = sdk_http
@@ -78,10 +103,15 @@ pub(super) fn finish(
     } else {
         direct_script(command)?
     };
+    let program_compiler = if sdk || direct.is_some() {
+        tools.bun_program_compiler(config.build.builder_image.as_deref())
+    } else {
+        None
+    };
     if sdk {
         super::javascript::entry(file, recipe, config, sdk_http);
         let entry = super::JS_ENTRY;
-        compile(file, entry, "tako-app");
+        compile(file, entry, "tako-app", program_compiler);
         file.run(&["rm", "--", entry]);
     }
     if sdk_http {
@@ -90,7 +120,7 @@ pub(super) fn finish(
         // A user-supplied HTTP script is its own main module. Keep the SDK
         // dispatcher available for hooks or workers when both are needed.
         let binary = if sdk { "tako-http" } else { "tako-app" };
-        compile(file, &format!("./{script}"), binary);
+        compile(file, &format!("./{script}"), binary, program_compiler);
         command.splice(..consumed, [format!("/usr/local/bin/{binary}")]);
     }
     for program in recipe.programs.iter().chain(command.first()) {
@@ -102,5 +132,5 @@ pub(super) fn finish(
         file.run(&["cp", "--parents", "--", path, "/out/"]);
         file.run(&["test", "-x", &format!("/out/{path}")]);
     }
-    Ok(())
+    Ok(program_compiler)
 }

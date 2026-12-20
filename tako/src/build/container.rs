@@ -252,10 +252,12 @@ impl ImageRecipe {
         let default_build = config.build_stages.is_empty() && config.build.run.is_none();
         let mut command = config.start.clone();
         file.run(&["mkdir", "-p", "/out", "/tako-public"]);
+        let mut program_compiler = None;
         if let Some(js) = &js {
             js.build(&mut file, self.runtime);
             if config.compile {
-                bun::finish(&mut file, self, &app, &mut command, config)?;
+                program_compiler =
+                    bun::finish(&mut file, self, &app, &mut command, config, &tools)?;
             }
         } else {
             self.compiled(
@@ -330,6 +332,14 @@ impl ImageRecipe {
             file.line(&format!("FROM {runtime} AS runtime"));
         } else {
             runtime::finish(&mut file, self.runtime);
+        }
+        if let Some(compiler) = program_compiler {
+            // The AOT build ID must match exactly. Copy the compiler that produced
+            // the app, in its own layer before any project files.
+            file.line(&format!(
+                "COPY --from=build {compiler} {}",
+                bun::PROGRAM_RUNTIME
+            ));
         }
         // Single-quoted Dockerfile labels suppress variable expansion; JSON
         // escapes apostrophes and line breaks without shell interpretation.

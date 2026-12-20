@@ -1,5 +1,11 @@
 import { tako } from "tako.sh";
 
+declare module "tako.sh" {
+  interface TakoSecrets {
+    readonly FIXTURE_BINDING: string;
+  }
+}
+
 const fixtureBinding = tako.secrets.FIXTURE_BINDING;
 
 async function fetch(request: Request) {

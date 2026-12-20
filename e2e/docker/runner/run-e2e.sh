@@ -920,7 +920,9 @@ run_bun_image_lifecycle_checks() {
     . /etc/os-release
     test "$ID" = debian
     test "$VERSION_CODENAME" = bookworm
-    test "$(readlink /proc/1/exe)" = /usr/local/bin/tako-app
+    test "$(readlink /proc/1/exe)" = /tako-bun
+    test -s /usr/local/bin/tako-app.aot
+    tr '\000' '\n' < /proc/1/cmdline | grep -Fx -- /usr/local/bin/tako-app.aot
     test -x /usr/local/bin/tako-app
     test -f /app/migrations/input.txt
     test ! -e /app/migrations/run.ts

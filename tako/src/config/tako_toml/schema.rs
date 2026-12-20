@@ -28,7 +28,7 @@ pub struct TakoToml {
     #[serde(skip)]
     pub runtime_version_pin: Option<String>,
 
-    /// Compile a Bun app to a standalone executable instead of shipping source.
+    /// Compile a Bun app during the image build.
     #[serde(default)]
     pub compile: bool,
 
