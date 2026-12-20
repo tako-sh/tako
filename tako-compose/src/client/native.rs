@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::Value;
+use tako_builder::BuildError;
 
 use super::inputs;
 
@@ -38,7 +39,7 @@ fn prepare_native_plan(
     build: &Value,
     platforms: &[String],
     vars: &BTreeMap<String, String>,
-) -> Result<NativePlan, String> {
+) -> tako_builder::Result<NativePlan> {
     let mut interpolation_vars = vars.clone();
     for key in [
         "PATH",
@@ -78,6 +79,11 @@ fn prepare_native_plan(
         let build_value = service
             .get("build")
             .ok_or_else(|| format!("Compose service '{name}' has no build configuration"))?;
+        if build_value.get("shm_size").is_some() {
+            return Err(BuildError::unsupported(format!(
+                "Compose service '{name}' requires Docker for build.shm_size"
+            )));
+        }
         let spec = normalize_build(
             name,
             build_value,
@@ -94,14 +100,14 @@ fn prepare_native_plan(
     for (name, spec) in &specs {
         for target in spec.service_contexts.values() {
             if target == name {
-                return Err(format!(
+                return Err(BuildError::new(format!(
                     "Compose service '{name}' cannot use itself as a build context"
-                ));
+                )));
             }
             if !specs.contains_key(target) {
-                return Err(format!(
+                return Err(BuildError::new(format!(
                     "Compose service '{name}' references service '{target}' as a build context, but '{target}' has no build configuration"
-                ));
+                )));
             }
             dependent.insert(name.clone());
             dependent.insert(target.clone());
@@ -200,13 +206,12 @@ pub(super) async fn package_native_compose(
     project_dir: &Path,
     source_root: &Path,
     attempt: &tempfile::TempDir,
-    build: &mut Value,
+    build: &Value,
     runtime: &mut Value,
-    _tags: &BTreeMap<String, String>,
     platform: &str,
     vars: &BTreeMap<String, String>,
     staging: &Path,
-) -> Result<(), String> {
+) -> tako_builder::Result<()> {
     let platforms = [platform.to_string()];
     let plan = prepare_native_plan(project_dir, source_root, attempt, build, &platforms, vars)?;
     let target_platform =
@@ -228,28 +233,27 @@ pub(super) async fn package_native_compose(
             tasks.spawn(async move {
                 let image = tako_builder::build(options)
                     .await
-                    .map_err(|e| format!("Build Compose service '{representative}': {e}"))?;
-                Ok::<_, String>((index, image))
+                    .map_err(|e| e.context(format!("Build Compose service '{representative}'")))?;
+                Ok::<_, BuildError>((index, image))
             });
         }
         let mut built = Vec::new();
-        let mut first_error = None;
+        let mut failure = None;
         while let Some(joined) = tasks.join_next().await {
-            match joined {
-                Ok(Ok(result)) => built.push(result),
-                Ok(Err(error)) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
+            let error = match joined {
+                Ok(Ok(result)) => {
+                    built.push(result);
+                    continue;
                 }
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(format!("Build Compose services: {error}"));
-                    }
-                }
+                Ok(Err(error)) => error,
+                Err(error) => BuildError::new(format!("Build Compose services: {error}")),
+            };
+            // An unsupported feature in one service must never mask a real failure in another.
+            if failure.as_ref().is_none_or(BuildError::is_unsupported) {
+                failure = Some(error);
             }
         }
-        if let Some(error) = first_error {
+        if let Some(error) = failure {
             return Err(error);
         }
         let mut by_index: BTreeMap<usize, tako_builder::BuiltImage> = built.into_iter().collect();
@@ -261,7 +265,7 @@ pub(super) async fn package_native_compose(
             let representative = names.first().cloned().unwrap_or_default();
             let hex = image
                 .config_hex()
-                .map_err(|e| format!("Build Compose service '{representative}': {e}"))?
+                .map_err(|e| e.context(format!("Build Compose service '{representative}'")))?
                 .to_string();
             tako_builder::export_tako_bundle(&image, staging)
                 .map_err(|e| format!("Package Compose service '{representative}': {e}"))?;
@@ -299,10 +303,10 @@ pub(super) async fn package_native_compose(
             .map_err(|e| format!("Compose service '{representative}': {e}"))?;
         let image = tako_builder::build(options)
             .await
-            .map_err(|e| format!("Build Compose service '{representative}': {e}"))?;
+            .map_err(|e| e.context(format!("Build Compose service '{representative}'")))?;
         let hex = image
             .config_hex()
-            .map_err(|e| format!("Build Compose service '{representative}': {e}"))?
+            .map_err(|e| e.context(format!("Build Compose service '{representative}'")))?
             .to_string();
         tako_builder::export_tako_bundle(&image, staging)
             .map_err(|e| format!("Package Compose service '{representative}': {e}"))?;
@@ -342,16 +346,16 @@ pub(super) async fn push_native_compose(
     vars: &BTreeMap<String, String>,
     platforms: &[String],
     repository: &str,
-) -> Result<BTreeMap<String, String>, String> {
+) -> tako_builder::Result<BTreeMap<String, String>> {
     let (base, tag) = repository
         .rsplit_once(':')
         .filter(|(name, tag)| !name.is_empty() && !tag.is_empty() && !tag.contains('/'))
         .ok_or("Specify a tagged repository for --push")?;
     for service in services.keys() {
         if service != &service.to_ascii_lowercase() {
-            return Err(format!(
+            return Err(BuildError::new(format!(
                 "Compose service '{service}' must be lowercase to publish an image"
-            ));
+            )));
         }
     }
     if platforms.is_empty() {
@@ -392,7 +396,7 @@ pub(super) async fn push_native_compose(
                 .map_err(|e| format!("Compose service '{representative}': {e}"))?;
             let image = tako_builder::build(options)
                 .await
-                .map_err(|e| format!("Build Compose service '{representative}': {e}"))?;
+                .map_err(|e| e.context(format!("Build Compose service '{representative}'")))?;
             if names
                 .iter()
                 .any(|name| plan.referenced_targets.contains(name))
@@ -418,20 +422,29 @@ pub(super) async fn push_native_compose(
             }
         }
     }
-    let mut published = BTreeMap::new();
+    // All native builds have finished. Publication failures are terminal, even
+    // if a registry response describes an unsupported feature.
+    let mut published = BTreeMap::<String, String>::new();
     for service in services.keys() {
         let images = images_by_service.remove(service).unwrap_or_default();
         if images.is_empty() {
-            return Err(format!(
+            return Err(BuildError::new(format!(
                 "No images were built for Compose service '{service}'"
-            ));
+            )));
         }
         let name = format!("{base}-{service}");
-        let reference = tako_builder::ImageRef::parse(&format!("{name}:{tag}"))
-            .map_err(|e| format!("Publish {name}:{tag}: {e}"))?;
+        let publish_failed = |error: BuildError| {
+            let mut message = format!("Publish {name}:{tag}: {error}");
+            for (service, reference) in &published {
+                message.push_str(&format!("\nAlready published {service}: {reference}"));
+            }
+            BuildError::new(message)
+        };
+        let reference =
+            tako_builder::ImageRef::parse(&format!("{name}:{tag}")).map_err(publish_failed)?;
         let digest = tako_builder::push_images(&images, &reference)
             .await
-            .map_err(|e| format!("Publish {name}:{tag}: {e}"))?;
+            .map_err(publish_failed)?;
         published.insert(service.clone(), format!("{name}@{digest}"));
     }
     Ok(published)
@@ -566,9 +579,9 @@ fn normalize_build(
             (None, Some(path))
         }
     };
-    let args = parse_key_values(raw_map.get("args"), vars, false)
+    let args = parse_key_values(raw_map.get("args"), vars)
         .map_err(|e| format!("Compose service '{service}' build.args: {e}"))?;
-    let labels = parse_key_values(raw_map.get("labels"), vars, false)
+    let labels = parse_key_values(raw_map.get("labels"), vars)
         .map_err(|e| format!("Compose service '{service}' build.labels: {e}"))?;
     let target = match raw_map.get("target") {
         None | Some(Value::Null) => None,
@@ -616,7 +629,6 @@ fn optional_bool(
 fn parse_key_values(
     raw: Option<&Value>,
     vars: &BTreeMap<String, String>,
-    allow_missing_values: bool,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
     let Some(raw) = raw else {
@@ -633,8 +645,6 @@ fn parse_key_values(
                     Value::Null => {
                         if let Some(value) = vars.get(key) {
                             value.clone()
-                        } else if allow_missing_values {
-                            continue;
                         } else {
                             // Compose treats a null build arg as unset; skip it.
                             continue;
@@ -999,6 +1009,55 @@ fn expand_braced(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn parallel_service_failure_takes_priority_over_an_unsupported_feature() {
+        let project = tempfile::tempdir().unwrap();
+        let attempt = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let build = serde_json::json!({"services": {
+            "web": {"build": {"dockerfile_inline": "FROM scratch\nCOPY --link marker /marker\n"}},
+            "api": {"build": {"dockerfile_inline": "FROM scratch\nONBUILD FROM scratch\n"}},
+        }});
+        let error = package_native_compose(
+            project.path(),
+            project.path(),
+            &attempt,
+            &build,
+            &mut Value::Null,
+            "linux/amd64",
+            &BTreeMap::new(),
+            staging.path(),
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.is_unsupported(), "{error}");
+        assert!(error.to_string().contains("service 'api'"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn publish_preserves_unsupported_features_before_any_push() {
+        let project = tempfile::tempdir().unwrap();
+        for spec in [
+            serde_json::json!({"dockerfile_inline": "FROM scratch\nCOPY --link marker /marker\n"}),
+            serde_json::json!({"dockerfile_inline": "FROM scratch\n", "shm_size": "1gb"}),
+        ] {
+            let build = serde_json::json!({"services": {"web": {"build": spec}}});
+            let error = push_native_compose(
+                project.path(),
+                project.path(),
+                &build,
+                &BTreeMap::from([("web".to_string(), "unused".to_string())]),
+                &BTreeMap::new(),
+                &["linux/amd64".to_string()],
+                "localhost:1/org/app:ci",
+            )
+            .await
+            .unwrap_err();
+            assert!(error.is_unsupported(), "{error}");
+            assert!(error.to_string().contains("service 'web'"), "{error}");
+        }
+    }
+
     #[test]
     fn compose_interpolation_matches_defaults_errors_and_escapes() {
         let vars = BTreeMap::from([
@@ -1065,7 +1124,6 @@ mod tests {
                 "UNSET": null
             })),
             &vars,
-            false,
         )
         .unwrap();
         assert_eq!(args["HTTP_PROXY"], "http://proxy");
@@ -1076,7 +1134,6 @@ mod tests {
         let list = parse_key_values(
             Some(&serde_json::json!(["A=$$literal", "PROXY", "B=${PROXY}"])),
             &vars,
-            false,
         )
         .unwrap();
         assert_eq!(list["A"], "$literal");

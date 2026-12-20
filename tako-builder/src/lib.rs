@@ -22,7 +22,7 @@ mod tarwrite;
 mod unpack;
 
 pub use builder::{BuildOptions, BuiltImage, NamedBaseImage, NetworkMode, build, helper_main};
-pub use error::{BuildError, Result, is_unsupported_feature_error};
+pub use error::{BuildError, Result};
 pub use output::{export_docker_archive, export_oci_layout, export_tako_bundle};
 pub use platform::Platform;
 pub use reference::ImageRef;

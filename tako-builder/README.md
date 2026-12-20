@@ -4,10 +4,11 @@ A native, daemonless Linux OCI image builder for Tako. It replaces Docker/Buildx
 on deploy clients for single-image and production Compose builds without a
 daemon, Docker, containerd, or BuildKit.
 
-> Status: native builder is the default production build path on Linux. Other
-> hosts automatically fall back to Docker/Buildx; `TAKO_BUILDER=docker` forces
-> the fallback and `TAKO_BUILDER=native` forces the native path. The macOS
-> Linux-VM execution layer is not wired in this tree yet.
+Leave `TAKO_BUILDER` unset to use the native builder on capable Linux hosts
+and Docker/Buildx elsewhere. Automatic mode retries unsupported features with
+Docker before publishing. Build failures and registry errors stop the build.
+Set `TAKO_BUILDER=native` to require native support or `TAKO_BUILDER=docker`
+to skip the native builder entirely. Other values are rejected.
 
 ## What works
 
@@ -96,7 +97,7 @@ TAKO_BUILDER=docker tako deploy
 
 Library entry point: `tako_builder::{BuildOptions, build}` and
 `export_tako_bundle`. Relevant store env: `TAKO_BUILDER_STORE` (default
-`$XDG_CACHE_HOME/tako/builder`). Diagnostic trace: `TAKO_BUILDER_TRACE=1`.
+`$XDG_CACHE_HOME/tako/builder`). Set `TAKO_BUILDER_TRACE=1` to enable diagnostic tracing. Leave it unset or set it to `0` to disable tracing.
 
 ## Layout
 

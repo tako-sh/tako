@@ -41,15 +41,15 @@ async fn build_native_image(
     file: &str,
     platform: &str,
     staging: &Path,
-) -> Result<String, String> {
+) -> tako_builder::Result<String> {
     let mut options = tako_builder::BuildOptions::new(context);
     options.dockerfile = Some(PathBuf::from(file));
     options.capture_output = true;
     options.platform = tako_builder::Platform::parse(platform)
-        .map_err(|e| format!("Build image for {platform}: {e}"))?;
+        .map_err(|e| e.context(format!("Build image for {platform}")))?;
     let image = tako_builder::build(options)
         .await
-        .map_err(|e| format!("Build image for {platform}: {e}"))?;
+        .map_err(|e| e.context(format!("Build image for {platform}")))?;
     let id = image.config_id.clone();
     tako_builder::export_tako_bundle(&image, staging)
         .map_err(|e| format!("Stage image for {platform}: {e}"))?;
@@ -141,11 +141,11 @@ pub(super) async fn build_images(
                     .map_err(|e| e.to_string())?;
                 compose_digest = Some(hex::encode(Sha256::digest(runtime)));
             } else if let Some(file) = &file {
-                let native = tako_compose::native_builder_supports_platform(platform);
-                let image = if native {
+                let builder = tako_compose::BuilderChoice::select([platform])?;
+                let image = if builder.uses_native() {
                     match build_native_image(&context, file, platform, stage.path()).await {
                         Ok(id) => Ok(id),
-                        Err(error) if tako_builder::is_unsupported_feature_error(&error) => {
+                        Err(error) if builder.can_fallback(&error) => {
                             output::warning(&format!(
                                 "Native image builder does not support this Dockerfile; falling back to Docker: {error}"
                             ));
@@ -157,7 +157,7 @@ pub(super) async fn build_images(
                                     )
                                 })
                         }
-                        Err(error) => Err(error),
+                        Err(error) => Err(error.to_string()),
                     }
                 } else {
                     build_dockerfile_image(&context, file, platform, stage.path()).await

@@ -75,6 +75,50 @@ fn read_bundle(
     (manifest, files, layer_entries)
 }
 
+#[test]
+fn helper_preserves_feature_errors_and_honors_trace_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("project");
+    fs::create_dir_all(&context).unwrap();
+    let request = dir.path().join("request.json");
+    let opts = options(&context, &dir.path().join("store"));
+    fs::write(&request, serde_json::to_vec(&opts).unwrap()).unwrap();
+
+    for (instruction, trace, unsupported) in [
+        ("COPY --link marker /marker", "0", true),
+        ("RUN --mount=type=ssh true", "0", true),
+        ("ONBUILD FROM scratch", "1", false),
+        ("RUN --network=typo true", "1", false),
+        ("TYPO abc", "1", false),
+        (r#"RUN ["unsupported COPY flag"]"#, "1", false),
+    ] {
+        fs::write(
+            context.join("Dockerfile"),
+            format!("FROM scratch\n{instruction}\n"),
+        )
+        .unwrap();
+        let response = dir.path().join(format!("response-{trace}.json"));
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_tako-builder"))
+            .arg("__tako-builder-helper")
+            .arg(&request)
+            .arg(&response)
+            .env("TAKO_BUILDER_TRACE", trace)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("[trace]"), trace == "1", "{stderr}");
+        let result: tako_builder::Result<tako_builder::BuiltImage> =
+            serde_json::from_slice(&fs::read(response).unwrap()).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.is_unsupported(), unsupported, "{error}");
+        assert!(
+            error.to_string().starts_with("Dockerfile line 2:"),
+            "{error}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn scratch_multistage_copy_semantics_and_bundle_layout() {
     let dir = tempfile::tempdir().unwrap();

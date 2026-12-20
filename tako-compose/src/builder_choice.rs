@@ -1,27 +1,66 @@
-//! Select the image builder implementation for this host.
-//!
-//! Native `tako-builder` is the main path on Linux. Unsupported hosts (or an
-//! explicit override) fall back to the existing Docker/Buildx path.
+//! Select the image builder for all target platforms before starting a build.
+use std::ffi::OsStr;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 
-fn forced() -> Option<bool> {
-    if let Ok(value) = std::env::var("TAKO_BUILDER") {
-        match value.to_ascii_lowercase().as_str() {
-            "docker" | "buildx" | "0" | "false" | "off" => return Some(false),
-            "native" | "1" | "true" | "on" => return Some(true),
-            _ => {}
-        }
-    }
-    None
+use tako_builder::{BuildError, Platform};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuilderChoice {
+    Docker,
+    Native,
+    AutoNative,
 }
 
-/// Whether the native builder replaces Docker/Buildx for production builds.
-pub fn native_builder_selected() -> bool {
-    if let Some(forced) = forced() {
-        return forced;
+impl BuilderChoice {
+    pub fn select<'a>(platforms: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
+        Self::resolve(std::env::var_os("TAKO_BUILDER").as_deref(), || {
+            if !linux_native_ready() {
+                return Err(
+                    "requires Linux with working user and mount namespaces (unshare)".into(),
+                );
+            }
+            for target in platforms {
+                let platform = Platform::parse(target).map_err(|e| e.to_string())?;
+                if platform.arch != Platform::host().arch && !binfmt_registered(&platform.arch) {
+                    return Err(format!(
+                        "requires registered binfmt_misc emulation for {target}"
+                    ));
+                }
+            }
+            Ok(())
+        })
     }
-    cfg!(target_os = "linux") && linux_native_ready()
+
+    fn resolve(
+        setting: Option<&OsStr>,
+        check_native: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Self, String> {
+        match setting {
+            None => Ok(if check_native().is_ok() {
+                Self::AutoNative
+            } else {
+                Self::Docker
+            }),
+            Some(value) if value == "docker" => Ok(Self::Docker),
+            Some(value) if value == "native" => {
+                check_native().map_err(|e| format!("TAKO_BUILDER=native: {e}"))?;
+                Ok(Self::Native)
+            }
+            Some(_) => Err(
+                "Set TAKO_BUILDER to 'native' or 'docker', or unset it for automatic selection"
+                    .into(),
+            ),
+        }
+    }
+
+    pub fn uses_native(self) -> bool {
+        self != Self::Docker
+    }
+
+    pub fn can_fallback(self, error: &BuildError) -> bool {
+        self == Self::AutoNative && error.is_unsupported()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -68,27 +107,11 @@ fn linux_native_ready() -> bool {
     false
 }
 
-fn host_arch() -> &'static str {
-    #[cfg(target_arch = "x86_64")]
-    {
-        return "amd64";
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        return "arm64";
-    }
-    #[allow(unreachable_code)]
-    "unknown"
-}
-
 #[cfg(target_os = "linux")]
 fn binfmt_registered(arch: &str) -> bool {
     let names: &[&str] = match arch {
-        "amd64" | "x86_64" => &["qemu-x86_64", "qemu-x86_64-static"],
-        "arm64" | "aarch64" => &["qemu-aarch64", "qemu-aarch64-static"],
-        "arm" | "arm/v7" => &["qemu-arm", "qemu-arm-static"],
-        "386" | "i386" => &["qemu-i386", "qemu-i386-static"],
-        "riscv64" => &["qemu-riscv64", "qemu-riscv64-static"],
+        "amd64" => &["qemu-x86_64", "qemu-x86_64-static"],
+        "arm64" => &["qemu-aarch64", "qemu-aarch64-static"],
         _ => return false,
     };
     names.iter().any(|name| {
@@ -102,26 +125,47 @@ fn binfmt_registered(_arch: &str) -> bool {
     false
 }
 
-/// Whether the selected native builder can execute RUN steps for this
-/// platform. Foreign architectures require registered binfmt_misc emulation.
-pub fn native_builder_supports_platform(platform: &str) -> bool {
-    if !native_builder_selected() {
-        return false;
-    }
-    let Some(arch) = platform.split('/').nth(1) else {
-        return false;
-    };
-    if arch.is_empty() || arch == host_arch() {
-        return true;
-    }
-    binfmt_registered(arch)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(target_os = "linux"))]
-    use std::process::{Command, Stdio};
+
+    #[test]
+    fn only_auto_selection_can_retry_unsupported_builds() {
+        let auto = BuilderChoice::resolve(None, || Ok(())).unwrap();
+        let native = BuilderChoice::resolve(Some("native".as_ref()), || Ok(())).unwrap();
+        let docker =
+            BuilderChoice::resolve(Some("docker".as_ref()), || panic!("probed native")).unwrap();
+        assert!(auto.uses_native());
+        assert!(native.uses_native());
+        assert!(!docker.uses_native());
+        let unsupported = BuildError::unsupported("requires BuildKit");
+        assert!(auto.can_fallback(&unsupported));
+        assert!(!native.can_fallback(&unsupported));
+        assert!(!docker.can_fallback(&unsupported));
+        assert!(!auto.can_fallback(&BuildError::new("unsupported RUN flag")));
+    }
+
+    #[test]
+    fn forced_native_reports_failed_capability_check() {
+        let unavailable = || Err("requires emulation for linux/arm64".into());
+        assert_eq!(
+            BuilderChoice::resolve(None, unavailable).unwrap(),
+            BuilderChoice::Docker
+        );
+        let error = BuilderChoice::resolve(Some("native".as_ref()), unavailable).unwrap_err();
+        assert!(error.contains("TAKO_BUILDER=native") && error.contains("linux/arm64"));
+    }
+
+    #[test]
+    fn rejects_aliases_and_typos() {
+        for value in [
+            "", "auto", "buildx", "true", "false", "1", "0", "on", "off", "Native", "dockre",
+        ] {
+            let error = BuilderChoice::resolve(Some(value.as_ref()), || panic!("probed native"))
+                .unwrap_err();
+            assert!(error.contains("native") && error.contains("docker"));
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

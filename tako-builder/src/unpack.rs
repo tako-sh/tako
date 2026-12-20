@@ -1425,7 +1425,7 @@ mod tests {
         assert!(
             unpack_blob(&store, &bad, &root, IdMap2::detect(), true)
                 .unwrap_err()
-                .0
+                .to_string()
                 .contains("digest mismatch")
         );
 

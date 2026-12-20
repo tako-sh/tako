@@ -26,10 +26,8 @@ pub async fn push_compose_images(
     if let Some(key) = vars.keys().find(|key| crate::reserved_client_variable(key)) {
         return Err(format!("'{key}' is reserved for the Compose client"));
     }
-    if platforms
-        .iter()
-        .all(|platform| crate::native_builder_supports_platform(platform))
-    {
+    let builder = crate::BuilderChoice::select(platforms.iter().map(String::as_str))?;
+    if builder.uses_native() {
         match native::push_native_compose(
             project_dir,
             source_root,
@@ -42,12 +40,12 @@ pub async fn push_compose_images(
         .await
         {
             Ok(images) => return Ok(images),
-            Err(error) if tako_builder::is_unsupported_feature_error(&error) => {
+            Err(error) if builder.can_fallback(&error) => {
                 eprintln!(
                     "warning: native Compose builder does not support this stack; falling back to Buildx: {error}"
                 );
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.to_string()),
         }
     }
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -190,7 +188,9 @@ mod tests {
         plan["target"].as_object_mut().unwrap().remove("web");
         assert!(publication_targets(&mut plan, &services, repo, &platforms).is_err());
     }
-    fn spawn_push_registry() -> (
+    fn spawn_push_registry(
+        reject_manifest: Option<&'static str>,
+    ) -> (
         u16,
         std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
     ) {
@@ -268,6 +268,14 @@ mod tests {
                             .replace("%3a", ":");
                         state.lock().unwrap().insert(format!("blob:{digest}"), body);
                         ("201 Created", String::new())
+                    } else if method == "PUT" && Some(path) == reject_manifest {
+                        state
+                            .lock()
+                            .unwrap()
+                            .entry("rejected".into())
+                            .or_default()
+                            .push(1);
+                        ("403 Forbidden", String::new())
                     } else if method == "PUT" && path.contains("/manifests/") {
                         state
                             .lock()
@@ -285,6 +293,45 @@ mod tests {
             }
         });
         (port, stored)
+    }
+
+    #[tokio::test]
+    async fn failed_second_push_reports_first_digest_and_prevents_retry() {
+        use sha2::{Digest, Sha256};
+        let project = tempfile::tempdir().unwrap();
+        let service = json!({"build": {"dockerfile_inline": "FROM scratch\n"}});
+        let build = json!({"services": {"api": service, "web": service}});
+        let services = BTreeMap::from([
+            ("api".to_string(), String::new()),
+            ("web".to_string(), String::new()),
+        ]);
+        let (port, stored) = spawn_push_registry(Some("/v2/org/app-web/manifests/ci"));
+        let error = super::native::push_native_compose(
+            project.path(),
+            project.path(),
+            &build,
+            &services,
+            &BTreeMap::new(),
+            &["linux/amd64".into()],
+            &format!("localhost:{port}/org/app:ci"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !crate::BuilderChoice::AutoNative.can_fallback(&error),
+            "{error}"
+        );
+        let stored = stored.lock().unwrap();
+        assert_eq!(stored["rejected"].len(), 1);
+        let digest = hex::encode(Sha256::digest(
+            &stored["manifest:/v2/org/app-api/manifests/ci"],
+        ));
+        let message = error.to_string();
+        assert!(message.contains("app-web:ci"), "{message}");
+        assert!(
+            message.contains(&format!("localhost:{port}/org/app-api@sha256:{digest}")),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -313,7 +360,7 @@ mod tests {
         } else {
             "linux/amd64"
         };
-        let (port, stored) = spawn_push_registry();
+        let (port, stored) = spawn_push_registry(None);
         let repository = format!("localhost:{port}/org/app:ci");
         let published = super::native::push_native_compose(
             &root,

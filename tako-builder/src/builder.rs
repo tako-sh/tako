@@ -150,12 +150,6 @@ fn should_wrap_in_unshare() -> bool {
     cfg!(target_os = "linux") && unsafe { libc::geteuid() } != 0
 }
 
-#[derive(Serialize, Deserialize)]
-struct HelperResponse {
-    image: Option<BuiltImage>,
-    error: Option<String>,
-}
-
 fn helper_executable_candidates() -> Vec<PathBuf> {
     let current = std::env::current_exe().ok();
     let mut candidates = Vec::new();
@@ -232,15 +226,13 @@ async fn build_via_unshare_helper(opts: &BuildOptions) -> Option<Result<BuiltIma
         if !response_path.is_file() {
             continue;
         }
-        let bytes = std::fs::read(&response_path).ok()?;
-        let response: HelperResponse = serde_json::from_slice(&bytes).ok()?;
-        if let Some(error) = response.error {
-            return Some(Err(BuildError::new(error)));
-        }
-        return response
-            .image
-            .map(Ok)
-            .or_else(|| Some(Err(BuildError::new("image build helper returned no image"))));
+        let response = std::fs::read(&response_path)
+            .map_err(BuildError::from)
+            .and_then(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| BuildError::new(format!("parse helper response: {e}")))
+            });
+        return Some(response.flatten());
     }
     None
 }
@@ -257,34 +249,20 @@ pub fn helper_main() -> ! {
         None => std::process::exit(2),
     };
     let response_path = match args.next() {
-        Some(path) => Some(PathBuf::from(path)),
+        Some(path) => PathBuf::from(path),
         None => std::process::exit(2),
     };
-    let response = (|| -> std::result::Result<BuiltImage, String> {
+    let response = (|| -> Result<BuiltImage> {
         let bytes =
             std::fs::read(&request_path).map_err(|e| format!("read helper request: {e}"))?;
         let opts: BuildOptions =
             serde_json::from_slice(&bytes).map_err(|e| format!("parse helper request: {e}"))?;
         let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("start runtime: {e}"))?;
-        runtime
-            .block_on(build_core(opts))
-            .map_err(|e| e.to_string())
+        runtime.block_on(build_core(opts))
     })();
-    let payload = match &response {
-        Ok(image) => HelperResponse {
-            image: Some(image.clone()),
-            error: None,
-        },
-        Err(error) => HelperResponse {
-            image: None,
-            error: Some(error.clone()),
-        },
-    };
     let exit = if response.is_ok() { 0 } else { 1 };
-    if let Some(path) = response_path {
-        if let Ok(bytes) = serde_json::to_vec(&payload) {
-            let _ = std::fs::write(path, bytes);
-        }
+    if let Ok(bytes) = serde_json::to_vec(&response) {
+        let _ = std::fs::write(response_path, bytes);
     }
     std::process::exit(exit);
 }
@@ -374,7 +352,7 @@ async fn build_core(mut opts: BuildOptions) -> Result<BuiltImage> {
 }
 
 fn trace_enabled() -> bool {
-    std::env::var_os("TAKO_BUILDER_TRACE").is_some()
+    std::env::var("TAKO_BUILDER_TRACE").as_deref() == Ok("1")
 }
 
 fn trace(message: impl AsRef<str>) {
@@ -572,13 +550,13 @@ fn run_build(
             }
             result.map_err(|e| {
                 if instruction.line == 0 {
-                    BuildError::new(format!(
-                        "ONBUILD {}: {e}",
+                    e.context(format!(
+                        "ONBUILD {}",
                         instruction.keyword.to_ascii_uppercase()
                     ))
                 } else {
-                    BuildError::new(format!(
-                        "Dockerfile line {}: {}: {e}",
+                    e.context(format!(
+                        "Dockerfile line {}: {}",
                         instruction.line,
                         instruction.keyword.to_ascii_uppercase()
                     ))
@@ -652,7 +630,9 @@ fn take_onbuild(config: &mut Map<String, Value>) -> Result<Vec<Instruction>> {
             )));
         }
         if !trigger.heredocs.is_empty() {
-            return Err(BuildError::new("ONBUILD triggers cannot contain heredocs"));
+            return Err(BuildError::unsupported(
+                "ONBUILD triggers cannot contain heredocs",
+            ));
         }
         triggers.push(Instruction {
             line: 0,
@@ -812,7 +792,7 @@ impl<'a> Engine<'a> {
             }
             BaseSpec::NamedContext(name) => {
                 let base = self.opts.named_context_bases.get(name).ok_or_else(|| {
-                    BuildError::new(format!(
+                    BuildError::unsupported(format!(
                         "unsupported FROM named build context '{name}': image metadata is unavailable"
                     ))
                 })?;
@@ -1095,7 +1075,7 @@ impl<'a> Engine<'a> {
                 Ok(())
             }
             other => Err(BuildError::new(format!(
-                "unsupported Dockerfile instruction '{}'",
+                "unknown Dockerfile instruction '{}'",
                 other.to_ascii_uppercase()
             ))),
         }
@@ -1109,7 +1089,9 @@ impl<'a> Engine<'a> {
         }
         let trigger_instruction = &parsed[0];
         if !trigger_instruction.heredocs.is_empty() {
-            return Err(BuildError::new("ONBUILD triggers cannot contain heredocs"));
+            return Err(BuildError::unsupported(
+                "ONBUILD triggers cannot contain heredocs",
+            ));
         }
         if matches!(
             trigger_instruction.keyword.as_str(),
@@ -1158,7 +1140,7 @@ impl<'a> Engine<'a> {
                 "--retries" => "Retries",
                 other => {
                     return Err(BuildError::new(format!(
-                        "unsupported HEALTHCHECK option '{other}'"
+                        "unknown HEALTHCHECK option '{other}'"
                     )));
                 }
             };
@@ -1434,7 +1416,9 @@ impl<'a> Engine<'a> {
         if is_add {
             for source in sources {
                 if source.contains("://") || source.starts_with("git@") {
-                    return Err(BuildError::new("remote ADD sources are not supported"));
+                    return Err(BuildError::unsupported(
+                        "remote ADD sources are not supported",
+                    ));
                 }
             }
         }
@@ -2132,7 +2116,7 @@ impl<'a> Engine<'a> {
         trace(format!("run command {:?}", run_started.elapsed()));
         drop(keeps);
         if let Err(error) = result {
-            let mut message = error.0;
+            let mut message = error.to_string();
             if let Some(capture) = &capture
                 && let Ok(bytes) = fs::read(capture.path())
             {
@@ -2382,7 +2366,7 @@ impl<'a> Engine<'a> {
                         | "env"
                 ) {
                     return Err(BuildError::new(format!(
-                        "unsupported RUN --mount option '{key}'"
+                        "unknown RUN --mount option '{key}'"
                     )));
                 }
                 if canonical_key == "rw" {
@@ -2394,6 +2378,11 @@ impl<'a> Engine<'a> {
                 }
             }
             let kind = options.get("type").map(String::as_str).unwrap_or("bind");
+            if kind == "ssh" {
+                return Err(BuildError::unsupported(
+                    "RUN --mount=type=ssh requires BuildKit",
+                ));
+            }
             let secret_id = if kind == "secret" {
                 let id = options
                     .get("id")
@@ -2441,7 +2430,7 @@ impl<'a> Engine<'a> {
             let mount = match kind {
                 "cache" => {
                     if options.contains_key("from") || options.contains_key("source") {
-                        return Err(BuildError::new(
+                        return Err(BuildError::unsupported(
                             "cache mounts cannot specify from or source",
                         ));
                     }
@@ -2456,7 +2445,7 @@ impl<'a> Engine<'a> {
                         Some("private") => Sharing::Private,
                         Some(other) => {
                             return Err(BuildError::new(format!(
-                                "unsupported cache sharing mode '{other}'"
+                                "unknown cache sharing mode '{other}'"
                             )));
                         }
                     };
@@ -2540,7 +2529,7 @@ impl<'a> Engine<'a> {
                         || options.contains_key("source")
                         || options.contains_key("env")
                     {
-                        return Err(BuildError::new(
+                        return Err(BuildError::unsupported(
                             "secret mounts support only id, target, required, and mode",
                         ));
                     }
@@ -2558,7 +2547,7 @@ impl<'a> Engine<'a> {
                 "tmpfs" => {
                     for key in options.keys() {
                         if !matches!(key.as_str(), "type" | "target") {
-                            return Err(BuildError::new(format!(
+                            return Err(BuildError::unsupported(format!(
                                 "unsupported tmpfs mount option '{key}'"
                             )));
                         }
@@ -2570,7 +2559,7 @@ impl<'a> Engine<'a> {
                 }
                 other => {
                     return Err(BuildError::new(format!(
-                        "unsupported RUN --mount type '{other}'"
+                        "unknown RUN --mount type '{other}'"
                     )));
                 }
             };
@@ -2957,7 +2946,7 @@ fn parse_run_prefix(args: &str, vars: &BTreeMap<String, String>) -> Result<Parse
                     "default" | "host" => false,
                     other => {
                         return Err(BuildError::new(format!(
-                            "unsupported RUN --network value '{other}'"
+                            "unknown RUN --network value '{other}'"
                         )));
                     }
                 });
@@ -2977,14 +2966,22 @@ fn parse_run_prefix(args: &str, vars: &BTreeMap<String, String>) -> Result<Parse
                         value
                     }
                 };
+                if value == "insecure" {
+                    return Err(BuildError::unsupported(
+                        "unsupported RUN --security mode 'insecure'",
+                    ));
+                }
                 if value != "sandbox" {
                     return Err(BuildError::new(format!(
-                        "unsupported RUN --security mode '{value}'"
+                        "unknown RUN --security mode '{value}'"
                     )));
                 }
             }
+            "--device" => {
+                return Err(BuildError::unsupported("RUN --device requires BuildKit"));
+            }
             other => {
-                return Err(BuildError::new(format!("unsupported RUN flag '{other}'")));
+                return Err(BuildError::new(format!("unknown RUN flag '{other}'")));
             }
         }
     }
@@ -3022,7 +3019,7 @@ fn parse_copy_flags(
             .strip_prefix("--")
             .ok_or_else(|| BuildError::new("invalid COPY flag"))?;
         if matches!(body, "link" | "parents" | "exclude" | "keep-git-dir") {
-            return Err(BuildError::new(format!(
+            return Err(BuildError::unsupported(format!(
                 "COPY flag --{body} is not supported"
             )));
         }
@@ -3049,13 +3046,13 @@ fn parse_copy_flags(
             "chmod" => {
                 flags.chmod = Some(parse_octal_mode(&value)?);
             }
-            "link" | "parents" | "exclude" | "keep-git-dir" => {
-                return Err(BuildError::new(format!(
+            "link" | "parents" | "exclude" | "keep-git-dir" | "checksum" | "unpack" => {
+                return Err(BuildError::unsupported(format!(
                     "COPY flag --{name} is not supported"
                 )));
             }
             other => {
-                return Err(BuildError::new(format!("unsupported COPY flag --{other}")));
+                return Err(BuildError::new(format!("unknown COPY flag --{other}")));
             }
         }
         rest = rest[end..].trim_start();
