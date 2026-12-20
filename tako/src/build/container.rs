@@ -252,12 +252,10 @@ impl ImageRecipe {
         let default_build = config.build_stages.is_empty() && config.build.run.is_none();
         let mut command = config.start.clone();
         file.run(&["mkdir", "-p", "/out", "/tako-public"]);
-        let mut program_compiler = None;
         if let Some(js) = &js {
             js.build(&mut file, self.runtime);
             if config.compile {
-                program_compiler =
-                    bun::finish(&mut file, self, &app, &mut command, config, &tools)?;
+                bun::finish(&mut file, self, &app, &mut command, config)?;
             }
         } else {
             self.compiled(
@@ -326,20 +324,12 @@ impl ImageRecipe {
             vec![]
         };
 
-        if source.is_some() {
+        if js.is_some() {
             tools.stage(&mut file, "runtime", config.build.runtime_image.as_deref());
         } else if let Some(runtime) = &config.build.runtime_image {
             file.line(&format!("FROM {runtime} AS runtime"));
         } else {
-            runtime::finish(&mut file, self.runtime);
-        }
-        if let Some(compiler) = program_compiler {
-            // The AOT build ID must match exactly. Copy the compiler that produced
-            // the app, in its own layer before any project files.
-            file.line(&format!(
-                "COPY --from=build {compiler} {}",
-                bun::PROGRAM_RUNTIME
-            ));
+            runtime::finish(&mut file);
         }
         // Single-quoted Dockerfile labels suppress variable expansion; JSON
         // escapes apostrophes and line breaks without shell interpretation.
@@ -365,11 +355,11 @@ impl ImageRecipe {
         if !self.assets.is_empty() {
             file.line("COPY --from=build /tako-public/ /tako-public/");
         }
+        if js.is_some() && config.build.runtime_image.is_some() {
+            // Fail the build if the base lacks libraries for this target.
+            file.run(&[self.runtime.id(), "--version"]);
+        }
         if let Some(js) = source {
-            if config.build.runtime_image.is_some() {
-                // Fail the build if the base lacks libraries for this target.
-                file.run(&[self.runtime.id(), "--version"]);
-            }
             js.copy_source(&mut file, config, &directory, !activation.is_empty());
         } else {
             file.line("COPY --from=build /out/ /app/");

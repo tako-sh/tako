@@ -45,22 +45,11 @@ func main() { fmt.Println(http.StatusOK, "original") }
                 r#"fn main() { println!("original"); }"#,
             )
         }
-        "bun-program" | "bun-embedded" => {
-            // No native dependencies in this fixture. Use the provider image
-            // directly so an OS package update cannot affect the comparison.
-            let (version, builder) = if case == "bun-program" {
-                (
-                    "1.5.0",
-                    "oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8",
-                )
-            } else {
-                ("1.4.5", "oven/bun:1.4.5")
-            };
+        "bun-program" => {
+            // A dependency-free fixture needs no OS build tools.
             write(
                 "tako.toml",
-                &format!(
-                    "runtime = 'bun@{version}'\ncompile = true\nstart = ['bun', 'index.ts']\n[build]\ninstall = false\nbuilder_image = '{builder}'"
-                ),
+                "runtime = 'bun@1.5.0'\ncompile = true\nstart = ['bun', 'index.ts']\n[build]\ninstall = false\nbuilder_image = 'oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8'",
             );
             (BuildAdapter::Bun, "index.ts", "console.log('original');")
         }

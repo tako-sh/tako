@@ -20,7 +20,7 @@
       "type": "framework",
       "description": "tako.sh SDK: fetch handler interface, tako runtime object, generated tako.d.ts type augmentation, defineChannel/definePresence/defineStore/defineWorkflow, replay recovery, live data and offline reads, Vite and Next.js adapters.",
       "url": "https://tako.sh/.well-known/agent-skills/tako-sdk-js/SKILL.md",
-      "sha256": "c483c43e1a21bd554410bb0c9b61cdf0453a9820fa9afacaee660d6910489ea2"
+      "sha256": "03c0deb53177b7dca319bd84821ed6ea6b19bf73f1a89b6ae7153cfa203f7960"
     },
     {
       "name": "tako-sdk-rust",

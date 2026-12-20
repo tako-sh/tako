@@ -111,12 +111,12 @@ pub(super) fn generate() -> Value {
             "type": "string",
             "pattern": "^\\s*(bun|node|go|rust)\\s*(@\\s*[0-9]{1,10}(\\.[0-9]{1,10}){0,2}\\s*)?$",
             "description": "Runtime for local development and generated images. An optional numeric @version selects the toolchain for generated images independently of custom base images.",
-            "examples": ["bun@1.4.5", "node@24", "go", "rust"],
+            "examples": ["bun@1.5.0", "node@24", "go", "rust"],
         },
         "compile": {
             "type": "boolean",
             "default": false,
-            "description": "Compile the Bun app during the image build. Bun 1.5+ ships the matching runtime in a separate layer. By default Bun images ship source.",
+            "description": "Compile the app with Bun 1.5 or later. Both stages default to the matching oven/bun image. By default Bun images ship source.",
         },
         "preset": {
             "type": "string",

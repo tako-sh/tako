@@ -57,7 +57,6 @@ impl BuildAdapter {
         Ok(Toolchain {
             adapter: self,
             pinned: pin.is_some(),
-            version: version.to_owned(),
             image,
         })
     }
@@ -66,30 +65,10 @@ impl BuildAdapter {
 pub(super) struct Toolchain {
     adapter: BuildAdapter,
     pinned: bool,
-    version: String,
     image: String,
 }
 
 impl Toolchain {
-    /// Bun 1.5 introduced program files. A major-only pin selects the latest
-    /// release of that major, just as it does in the provider image tag.
-    pub fn bun_program_compiler(&self, base: Option<&str>) -> Option<&'static str> {
-        let mut parts = self.version.split('.');
-        let major = parts.next()?.parse::<u64>().ok()?;
-        let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
-        if self.adapter != BuildAdapter::Bun
-            || major == 0
-            || (major == 1 && minor.is_some_and(|v| v < 5))
-        {
-            return None;
-        }
-        Some(if base.is_some_and(|base| base != self.image) {
-            "/opt/tako/bun/bin/bun"
-        } else {
-            "/usr/local/bin/bun"
-        })
-    }
-
     pub fn stage(&self, file: &mut Dockerfile, stage: &str, base: Option<&str>) {
         // Reuse a ready-made stage when no override is requested. Avoid
         // shipping a second runtime underneath the selected version.

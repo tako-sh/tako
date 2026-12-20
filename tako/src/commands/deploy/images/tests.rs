@@ -216,7 +216,7 @@ run = ["./worker"]
 }
 
 #[test]
-fn generated_bun_rejects_commands_requiring_an_interpreter_in_the_image() {
+fn compiled_bun_rejects_interpreter_commands_for_hooks_and_workers() {
     let app = TempDir::new().unwrap();
     for source in [
         "release='bun run migrate'",

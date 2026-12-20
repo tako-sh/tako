@@ -121,13 +121,13 @@ Use `assets` for public files, which Tako collects under `/tako-public`.
 
 By default, a source app installs build dependencies only if it has a build to run. Compiled Bun and Next.js standalone apps install dependencies during the build. See the [build settings](/tako-toml/#build) for package managers, install commands, and custom base images.
 
-With Bun 1.5 or later, Tako uses `bun compile --no-compile-runtime` to write an AOT program file. The image carries the exact Bun binary that compiled it for the target platform. A later deployment of the same app and environment can reuse that runtime layer when only the program changes. Bun pins earlier than 1.5 keep the standalone bytecode executable.
+Compiling requires Bun 1.5 or later. Both stages default to the same version of `oven/bun`. Tako runs `bun compile --no-compile-runtime` in the builder and copies the AOT program into the final image. A later deployment of the same app and environment can reuse the Bun base layers when only the program changes.
 
-Bun’s experimental AOT compiler checks application types and resolves bundled imports at build time. The default launcher runs `/tako-bun --aot-program-file /usr/local/bin/tako-app.aot`. Inside the app, `process.execPath` points to that private Bun binary. See [Bun’s AOT compatibility notes](https://bun.com/docs/compiler/compatibility).
+Bun’s experimental AOT compiler checks application types and resolves bundled imports at build time. The default launcher runs `bun --aot-program-file /usr/local/bin/tako-app.aot` using the Bun installed in the image. See [Bun’s AOT compatibility notes](https://bun.com/docs/compiler/compatibility).
 
 Custom runtime base images need `/bin/sh` for the launcher and libraries compatible with the selected Bun binary. The final image omits the source tree and `node_modules`. Use `[build].include` for files the app opens at runtime. For example, `include = ["migrations/**"]` preserves files under `/app/migrations`. Tako sets `TAKO_RELEASE_ROLE` to `http`, `worker` or `hook` to select the code to run.
 
-The default final image for compiled Bun, Go and Rust uses `debian:bookworm-slim` and the CA certificate bundle from the build stage. Tako installs `libssl3` when a Go or Rust executable links to `libssl.so.3` or `libcrypto.so.3`. BuildKit caches Cargo registry and Git downloads on the builder, excluding the compiled `target/` directory.
+The default final image for Go and Rust uses `debian:bookworm-slim` and the CA certificate bundle from the build stage. Tako installs `libssl3` when a Go or Rust executable links to `libssl.so.3` or `libcrypto.so.3`. BuildKit caches Cargo registry and Git downloads on the builder, excluding the compiled `target/` directory.
 
 ### Installing production dependencies
 

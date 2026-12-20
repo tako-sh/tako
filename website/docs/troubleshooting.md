@@ -100,7 +100,7 @@ Check the framework build output. TanStack Start should emit `dist/server/tako-e
 
 For source images, check that `tako.sh` and all runtime imports are production dependencies. Confirm the lockfile matches `package.json` and the target can reach the package registry. Check both [install settings](/tako-toml/#production-install) if you override the defaults.
 
-A compiled Bun image omits the dependency tree. Bun 1.5+ runs the compiled app with a private copy of Bun. Check `[build].include` and the paths your app reads under `/app`. Remove `compile = true` if startup requires a package script or runtime flag.
+A compiled Bun image omits the dependency tree. The final image runs the compiled program with Bun 1.5 or later. Check `[build].include` and the paths your app reads under `/app`. Remove `compile = true` if startup requires a package script or runtime flag.
 
 ## Container Release Does Not Start
 

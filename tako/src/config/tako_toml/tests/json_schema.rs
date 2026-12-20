@@ -111,7 +111,7 @@ fn tako_toml_json_schema_accepts_reference_examples_the_parser_accepts() {
 #[test]
 fn runtime_pins_preserve_adapter_and_preset_selection() {
     for (runtime, version, extra) in [
-        ("bun", "1.4.5", "compile = true"),
+        ("bun", "1.5.0", "compile = true"),
         ("node", "24", "preset = 'nextjs'"),
         ("go", "1.27", ""),
         ("rust", "1.100.0", ""),

@@ -242,7 +242,7 @@ fn go_prefetch_requires_a_self_contained_module() {
 }
 
 #[test]
-fn compiled_bun_ships_the_matching_runtime_before_the_app_layer() {
+fn compiled_bun_reuses_the_builder_image_for_the_runtime() {
     let root = TempDir::new().unwrap();
     let app = root.path().join("apps/web");
     fs::create_dir_all(&app).unwrap();
@@ -261,10 +261,15 @@ fn compiled_bun_ships_the_matching_runtime_before_the_app_layer() {
     assert!(render().unwrap_err().contains("lockfile"));
     fs::write(root.path().join("bun.lock"), "").unwrap();
     let file = render().unwrap();
-    let (build, runtime) = file
-        .split_once("FROM debian:bookworm-slim@sha256:")
+    let (build, runtime) = file.split_once(" AS runtime\n").unwrap();
+    let base = build
+        .lines()
+        .next()
+        .unwrap()
+        .strip_suffix(" AS build")
         .unwrap();
-    assert!(build.starts_with("FROM oven/bun:"));
+    assert!(base.starts_with("FROM oven/bun:1.5.0@sha256:"));
+    assert_eq!(build.lines().last(), Some(base));
     assert_eq!(build.matches("bun install --frozen-lockfile").count(), 1);
     assert!(
         build.find(r#"["bun","run","build"]"#).unwrap() < build.find("startBunRelease").unwrap()
@@ -275,16 +280,12 @@ fn compiled_bun_ships_the_matching_runtime_before_the_app_layer() {
     assert!(build.contains("/out/worker"));
     assert_eq!(
         build
-            .matches(r#"["/usr/local/bin/bun","compile","--no-compile-runtime""#)
+            .matches(r#"["bun","compile","--no-compile-runtime""#)
             .count(),
         1
     );
-    let runtime_copy = "COPY --from=build /usr/local/bin/bun /tako-bun";
-    assert!(
-        runtime.find(runtime_copy).unwrap()
-            < runtime.find("COPY --from=build /tako-public/").unwrap()
-    );
-    assert!(runtime.find(runtime_copy).unwrap() < runtime.find("COPY --from=build /out/").unwrap());
+    assert!(!runtime.contains("COPY --from=build /usr/local/bin/bun"));
+    assert!(build.contains("exec bun --aot-program-file"));
     assert!(runtime.contains("COPY --from=build /out/ /app/"));
     assert!(runtime.contains("COPY --from=build /tako-bin/ /usr/local/bin/"));
     assert!(runtime.contains("COPY --from=build /tako-public/ /tako-public/"));
@@ -295,7 +296,7 @@ fn compiled_bun_ships_the_matching_runtime_before_the_app_layer() {
 }
 
 #[test]
-fn compiled_bun_custom_bases_copy_the_selected_compiler() {
+fn compiled_bun_custom_bases_use_the_same_toolchain() {
     let root = TempDir::new().unwrap();
     for pin in ["1", "1.5", "1.5.0"] {
         let config = TakoToml::parse(&format!(
@@ -305,13 +306,18 @@ fn compiled_bun_custom_bases_copy_the_selected_compiler() {
             .render(root.path(), Path::new(""), &config)
             .unwrap();
         let (build, release) = file.split_once("FROM custom:run AS runtime").unwrap();
-        assert!(build.contains(r#"["/opt/tako/bun/bin/bun","compile","--no-compile-runtime""#));
-        assert!(release.contains("COPY --from=build /opt/tako/bun/bin/bun /tako-bun"));
+        assert!(build.contains(r#"["bun","compile","--no-compile-runtime""#));
+        assert_eq!(file.matches(" AS tako-bun-tools\n").count(), 1);
+        assert!(release.contains(r#"["bun","--version"]"#));
+        for stage in [build, release] {
+            assert!(stage.contains("COPY --from=tako-bun-tools /tools/ /opt/tako/bun/"));
+            assert!(stage.contains("ENV PATH=/opt/tako/bun/bin:"));
+        }
     }
 }
 
 #[test]
-fn custom_native_start_without_bun_roles_omits_the_bun_runtime() {
+fn custom_native_start_without_bun_roles_skips_compilation() {
     let root = TempDir::new().unwrap();
     let config =
         TakoToml::parse("runtime='bun'\ncompile=true\nstart=['./native']\n[build]\ninstall=false")
@@ -321,7 +327,6 @@ fn custom_native_start_without_bun_roles_omits_the_bun_runtime() {
         .unwrap();
     assert!(file.contains(r#"["cp","--parents","--","native","/out/"]"#));
     assert!(!file.contains("--no-compile-runtime"));
-    assert!(!file.contains("/tako-bun"));
 }
 
 #[test]
@@ -977,15 +982,13 @@ runtime_setup = "echo release"
 #[test]
 fn compiler_pins_do_not_install_tools_in_final_images() {
     let root = TempDir::new().unwrap();
-    for (runtime, pin, provider, extra) in [
-        (BuildAdapter::Bun, "1.3.9", "oven/bun:1.3.9", "compile=true"),
-        (BuildAdapter::Go, "1.25", "golang:1.25-bookworm", ""),
-        (BuildAdapter::Rust, "1.92", "rust:1.92-bookworm", ""),
+    for (runtime, pin, provider) in [
+        (BuildAdapter::Go, "1.25", "golang:1.25-bookworm"),
+        (BuildAdapter::Rust, "1.92", "rust:1.92-bookworm"),
     ] {
         let config = TakoToml::parse(&format!(
             r#"
 runtime = "{}@{pin}"
-{extra}
 [build]
 install = false
 run = "echo compiling"
@@ -1002,11 +1005,6 @@ runtime_image = "run-base:1"
         assert!(build.contains(provider));
         assert!(!release.contains(provider));
         assert!(!release.contains("/opt/tako/"));
-        if runtime == BuildAdapter::Bun {
-            assert!(build.contains(r#""--compile","--bytecode""#));
-            assert!(!file.contains("--no-compile-runtime"));
-            assert!(!release.contains("/tako-bun"));
-        }
     }
 }
 
