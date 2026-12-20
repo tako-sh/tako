@@ -454,6 +454,38 @@ impl TakoProxy {
         };
 
         ctx.start_request_metrics(&app_name, self.metrics_enabled());
+        // Resolve the live release first so hits respect deployment cutovers,
+        // app stops and the same routing and admission checks as misses.
+        if let Some(cache) = &self.config.response_cache
+            && !ctx.private_request
+            && session.is_body_empty()
+            && let Some(key) = CacheKey::for_request(
+                session.req_header(),
+                &backend.app_name,
+                backend.instance().build_version(),
+                ctx.compose_service.as_deref(),
+                ctx.is_https,
+            )
+        {
+            let head = session.req_header().method == http::Method::HEAD;
+            if let Some((mut header, bytes)) = cache.get(&key) {
+                ctx.observation.set_cache_result("hit");
+                ctx.observation.set_handler("proxy", "cache");
+                header.insert_header("X-Request-ID", ctx.observation.request_id())?;
+                ctx.compression.prepare(session.req_header(), &mut header)?;
+                let mut body = (!head).then_some(bytes);
+                ctx.compression.filter_body(&mut body, true)?;
+                session
+                    .write_response_header(Box::new(header), false)
+                    .await?;
+                session.write_response_body(body, true).await?;
+                return Ok(true);
+            }
+            ctx.observation.set_cache_result("miss");
+            if !head {
+                ctx.cache_key = Some(key);
+            }
+        }
         ctx.backend = Some(backend);
 
         Ok(false)

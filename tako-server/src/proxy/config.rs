@@ -1,11 +1,9 @@
+use super::ResponseCache;
 use ipnet::IpNet;
-use pingora_cache::MemCache;
-use pingora_cache::eviction::simple_lru;
-use pingora_cache::lock::{CacheKeyLockImpl, CacheLock};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::time::Duration;
+use std::sync::Arc;
 
 /// Proxy configuration
 #[derive(Debug, Clone)]
@@ -16,17 +14,9 @@ pub struct ProxyConfig {
     pub dev_mode: bool,
     pub cert_dir: PathBuf,
     pub redirect_http_to_https: bool,
-    pub response_cache: Option<ResponseCacheConfig>,
+    pub(crate) response_cache: Option<Arc<ResponseCache>>,
     pub metrics_port: Option<u16>,
     pub trusted_proxy: TrustedProxyConfig,
-}
-
-/// Upstream response cache configuration
-#[derive(Debug, Clone)]
-pub struct ResponseCacheConfig {
-    pub max_size_bytes: usize,
-    pub max_file_size_bytes: usize,
-    pub lock_timeout: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -99,39 +89,6 @@ impl TrustedProxyConfig {
 
     pub fn trusts_proxy_ip(&self, ip: &IpAddr) -> bool {
         self.trusted_cidrs.iter().any(|cidr| cidr.contains(ip))
-    }
-}
-
-impl Default for ResponseCacheConfig {
-    fn default() -> Self {
-        Self {
-            max_size_bytes: 256 * 1024 * 1024,
-            max_file_size_bytes: 8 * 1024 * 1024,
-            lock_timeout: Duration::from_secs(5),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct ResponseCacheRuntime {
-    pub(super) storage: &'static MemCache,
-    pub(super) eviction: &'static simple_lru::Manager,
-    pub(super) cache_lock: &'static CacheKeyLockImpl,
-    pub(super) max_file_size_bytes: usize,
-}
-
-impl ResponseCacheRuntime {
-    pub(super) fn new(config: &ResponseCacheConfig) -> Self {
-        let storage = Box::leak(Box::new(MemCache::new()));
-        let eviction = Box::leak(Box::new(simple_lru::Manager::new(config.max_size_bytes)));
-        let cache_lock = Box::leak(Box::new(CacheLock::new(config.lock_timeout)));
-        let cache_lock: &'static CacheKeyLockImpl = cache_lock;
-        Self {
-            storage,
-            eviction,
-            cache_lock,
-            max_file_size_bytes: config.max_file_size_bytes,
-        }
     }
 }
 

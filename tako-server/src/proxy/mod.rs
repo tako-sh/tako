@@ -12,6 +12,7 @@ mod observe;
 mod proxy_protocol;
 mod proxy_protocol_service;
 mod request;
+mod response_cache;
 mod server;
 mod service;
 #[cfg(target_os = "linux")]
@@ -34,9 +35,9 @@ use crate::native_channel_client::ProxyChannelStore;
 use crate::routing::RouteTable;
 use crate::scaling::ColdStartManager;
 use crate::tls::{ChallengeHandler, ChallengeTokens};
-use config::ResponseCacheRuntime;
 use limits::IpRequestTracker;
 use parking_lot::RwLock as SyncRwLock;
+pub(crate) use response_cache::ResponseCache;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -46,8 +47,7 @@ use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_proxy::ProxyHttp;
 #[cfg(test)]
 use request::{
-    build_proxy_cache_key, insert_body_headers, path_looks_like_static_asset,
-    production_error_body, request_is_proxy_cacheable, response_cacheability,
+    insert_body_headers, path_looks_like_static_asset, production_error_body,
     should_assume_forwarded_private_request_https, should_redirect_http_request,
     static_lookup_paths,
 };
@@ -74,8 +74,6 @@ pub struct TakoProxy {
 
     /// Cold start coordinator for on-demand apps
     cold_start: Arc<ColdStartManager>,
-    /// Shared upstream response cache runtime (optional)
-    response_cache: Option<ResponseCacheRuntime>,
     /// Reused per-app static file server state for hot path requests
     static_servers: SyncRwLock<HashMap<String, Arc<AppStaticServer>>>,
     /// Reused per-app channel stores. Keyed by deployed app id; opened
@@ -110,10 +108,6 @@ impl TakoProxy {
         cold_start: Arc<ColdStartManager>,
         cloudflare_ips: CloudflareIpRanges,
     ) -> Self {
-        let response_cache = config
-            .response_cache
-            .as_ref()
-            .map(ResponseCacheRuntime::new);
         Self {
             #[cfg(all(test, target_os = "linux"))]
             runtime_benchmark: false,
@@ -127,7 +121,6 @@ impl TakoProxy {
             config,
             challenge_handler: None,
             cold_start,
-            response_cache,
             static_servers: SyncRwLock::new(HashMap::new()),
             channel_stores: SyncRwLock::new(HashMap::new()),
             native_channels: SyncRwLock::new(None),
@@ -150,10 +143,6 @@ impl TakoProxy {
         cold_start: Arc<ColdStartManager>,
         cloudflare_ips: CloudflareIpRanges,
     ) -> Self {
-        let response_cache = config
-            .response_cache
-            .as_ref()
-            .map(ResponseCacheRuntime::new);
         Self {
             #[cfg(all(test, target_os = "linux"))]
             runtime_benchmark: false,
@@ -167,7 +156,6 @@ impl TakoProxy {
             config,
             challenge_handler: Some(ChallengeHandler::new(tokens)),
             cold_start,
-            response_cache,
             static_servers: SyncRwLock::new(HashMap::new()),
             channel_stores: SyncRwLock::new(HashMap::new()),
             native_channels: SyncRwLock::new(None),

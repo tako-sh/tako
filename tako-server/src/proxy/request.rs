@@ -1,14 +1,10 @@
 use bytes::Bytes;
-use pingora_cache::cache_control::CacheControl;
-use pingora_cache::filters::{request_cacheable, resp_cacheable};
-use pingora_cache::{CacheKey, CacheMetaDefaults, RespCacheable};
 use pingora_core::prelude::*;
 use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_proxy::Session;
 use std::fmt::{self, Write as _};
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::OnceLock;
 use tokio::io::AsyncReadExt;
 
 use super::{CloudflareIpRanges, TrustedClientIpHeader, TrustedProxyConfig};
@@ -181,38 +177,6 @@ pub(super) async fn create_production_error_response(
         .write_error_response(header, Bytes::from_static(body.as_bytes()))
         .await?;
     Ok(true)
-}
-
-pub(super) fn request_is_proxy_cacheable(request: &RequestHeader) -> bool {
-    request_cacheable(request) && !request.headers.contains_key("upgrade")
-}
-
-pub(super) fn build_proxy_cache_key(host: &str, uri: &str) -> CacheKey {
-    let host = host.trim().to_ascii_lowercase();
-    let mut primary = Vec::with_capacity(size_of::<u64>() + host.len() + uri.len());
-    primary.extend_from_slice(&(host.len() as u64).to_be_bytes());
-    primary.extend_from_slice(host.as_bytes());
-    primary.extend_from_slice(uri.as_bytes());
-    CacheKey::new(primary, "")
-}
-
-fn response_cache_defaults() -> &'static CacheMetaDefaults {
-    static DEFAULTS: OnceLock<CacheMetaDefaults> = OnceLock::new();
-    DEFAULTS.get_or_init(|| CacheMetaDefaults::new(|_| None, 0, 0))
-}
-
-pub(super) fn response_cacheability(
-    resp: &ResponseHeader,
-    authorization_present: bool,
-) -> RespCacheable {
-    let response_for_cache = resp.clone();
-    let cache_control = CacheControl::from_resp_headers(&response_for_cache);
-    resp_cacheable(
-        cache_control.as_ref(),
-        response_for_cache,
-        authorization_present,
-        response_cache_defaults(),
-    )
 }
 
 pub(super) async fn stream_static_file(
