@@ -2,7 +2,7 @@ use crate::lb::LoadBalancer;
 use crate::proxy::proxy_protocol_service::{ProxyProtocolService, ProxyProtocolTlsAcceptor};
 use crate::proxy::{ChannelTargetResolver, CloudflareIpRanges, ProxyConfig, RouteTable, TakoProxy};
 use crate::scaling::ColdStartManager;
-use crate::tls::{CertManager, ChallengeTokens, SelfSignedGenerator, create_sni_callbacks};
+use crate::tls::{CertManager, ChallengeTokens, create_sni_callbacks};
 use parking_lot::RwLock;
 use pingora_core::listeners::TcpSocketOptions;
 use pingora_core::listeners::tls::TlsSettings;
@@ -276,33 +276,7 @@ pub(crate) fn create_proxy_protocol_tls_acceptor(
         )
     })?;
 
-    if config.dev_mode {
-        let generator = SelfSignedGenerator::new(&config.cert_dir);
-        let cert = generator.get_or_create_localhost().map_err(|e| {
-            Error::explain(
-                ErrorType::InternalError,
-                format!("Failed to generate self-signed cert: {}", e),
-            )
-        })?;
-
-        let cert_path_str = cert.cert_path.to_string_lossy().to_string();
-        let key_path_str = cert.key_path.to_string_lossy().to_string();
-
-        let acceptor = ProxyProtocolTlsAcceptor::with_cert_files(&cert_path_str, &key_path_str)
-            .map_err(|e| {
-                Error::explain(
-                    ErrorType::InternalError,
-                    format!("Failed to create TLS acceptor: {}", e),
-                )
-            })?;
-
-        tracing::info!(
-            cert_path = %cert.cert_path.display(),
-            "Loaded self-signed TLS certificate (dev mode)"
-        );
-
-        Ok(Some(acceptor))
-    } else if let Some(cm) = cert_manager {
+    if let Some(cm) = cert_manager {
         let callbacks = create_sni_callbacks(cm);
 
         let acceptor = ProxyProtocolTlsAcceptor::with_callbacks(callbacks).map_err(|e| {
@@ -354,36 +328,7 @@ pub(crate) fn create_tls_settings(
         )
     })?;
 
-    if config.dev_mode {
-        let generator = SelfSignedGenerator::new(&config.cert_dir);
-        let cert = generator.get_or_create_localhost().map_err(|e| {
-            Error::explain(
-                ErrorType::InternalError,
-                format!("Failed to generate self-signed cert: {}", e),
-            )
-        })?;
-
-        let cert_path_str = cert.cert_path.to_string_lossy().to_string();
-        let key_path_str = cert.key_path.to_string_lossy().to_string();
-
-        let mut tls_settings =
-            TlsSettings::intermediate(&cert_path_str, &key_path_str).map_err(|e| {
-                Error::explain(
-                    ErrorType::InternalError,
-                    format!("Failed to create TLS settings: {}", e),
-                )
-            })?;
-
-        crate::tls::native::configure(&mut tls_settings);
-        tls_settings.enable_h2();
-
-        tracing::info!(
-            cert_path = %cert.cert_path.display(),
-            "Loaded self-signed TLS certificate (dev mode)"
-        );
-
-        Ok(Some(tls_settings))
-    } else if let Some(cm) = cert_manager {
+    if let Some(cm) = cert_manager {
         let callbacks = create_sni_callbacks(cm);
 
         let mut tls_settings = TlsSettings::with_callbacks(callbacks).map_err(|e| {

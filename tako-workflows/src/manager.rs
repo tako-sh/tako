@@ -995,42 +995,6 @@ impl WorkflowManager {
     }
 }
 
-/// Build a Bun worker spec. The shared socket path comes from the manager
-/// (`socket_path()`); we pass it via env var so the SDK's `WorkflowsClient`
-/// can connect.
-#[allow(clippy::too_many_arguments)]
-pub fn worker_spec_for_bun(
-    app: &str,
-    workers: u32,
-    concurrency: u32,
-    idle_timeout_ms: u64,
-    internal_socket: &Path,
-    bun_path: &Path,
-    worker_entry: &Path,
-    app_cwd: &Path,
-    mut env: std::collections::HashMap<String, String>,
-    secrets: std::collections::HashMap<String, String>,
-    storages: std::collections::HashMap<String, tako_core::StorageBinding>,
-    isolation: Option<tako_spawn::ProcessIsolation>,
-) -> WorkerSpec {
-    env.entry("NODE_ENV".to_string())
-        .or_insert_with(|| "production".to_string());
-
-    worker_spec_for_command(
-        app,
-        workers,
-        concurrency,
-        idle_timeout_ms,
-        internal_socket,
-        vec![bun_path.into(), worker_entry.into()],
-        app_cwd,
-        env,
-        secrets,
-        storages,
-        isolation,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn worker_spec_for_command(
     app: &str,

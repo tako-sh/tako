@@ -4,7 +4,10 @@ use super::request::{
     https_redirect_host, ip_header_value, is_effective_request_https, is_request_forwarded_https,
     path_uses_tako_handler, strip_route_prefix_for_static_lookup, x_forwarded_proto_is_https,
 };
-use super::server::{create_tls_settings, listener_socket_options, public_listener_endpoints};
+use super::server::{
+    create_proxy_protocol_tls_acceptor, create_tls_settings, listener_socket_options,
+    public_listener_endpoints,
+};
 use super::*;
 use crate::instances::{AppConfig, AppManager};
 use crate::scaling::ColdStartConfig;

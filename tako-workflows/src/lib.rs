@@ -41,11 +41,11 @@ pub use in_flight::InFlightLimiter;
 #[allow(unused_imports)]
 pub use manager::{
     ClosedStore, StoreResolver, WorkflowManager, WorkflowManagerError, internal_socket_path,
-    worker_spec_for_bun, worker_spec_for_command,
+    worker_spec_for_command,
 };
 #[allow(unused_imports)]
 pub use supervisor::{
     WorkerCommand, WorkerLane, WorkerLogSink, WorkerSpec, WorkerSupervisor,
-    has_js_workflow_sources, is_js_definition_source, workflow_lanes_from_dir,
+    is_js_definition_source, workflow_lanes_from_dir,
 };
 pub mod network;

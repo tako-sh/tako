@@ -841,7 +841,7 @@ fn collect_worker_group_names(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !is_workflow_source(&path) {
+        if !is_js_definition_source(&path) {
             continue;
         }
         let Ok(source) = std::fs::read_to_string(&path) else {
@@ -872,19 +872,6 @@ pub fn is_js_definition_source(path: &std::path::Path) -> bool {
         path.extension().and_then(|ext| ext.to_str()),
         Some("ts" | "tsx" | "js" | "mjs" | "mts")
     )
-}
-
-/// Whether a JS release's `workflows/` directory defines any workflow.
-pub fn has_js_workflow_sources(workflows_dir: &std::path::Path) -> bool {
-    std::fs::read_dir(workflows_dir).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|entry| is_js_definition_source(&entry.path()))
-    })
-}
-
-fn is_workflow_source(path: &std::path::Path) -> bool {
-    is_js_definition_source(path)
 }
 
 fn collect_worker_names_from_source(source: &str, names: &mut std::collections::BTreeSet<String>) {
