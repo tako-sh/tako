@@ -324,6 +324,12 @@ jobs:
       - name: Test
         run: bun test --cwd sdk/javascript
 
+      - name: Setup Bun for linting
+        run: bash scripts/install-bun.sh 1.5.0
+
+      - name: Lint JavaScript and TypeScript
+        run: bun lint
+
   cli-linux:
     name: CLI Tests (Linux)
     needs: [build-x86_64-glibc]

@@ -37,15 +37,11 @@
   "scripts": {
     "errors": "errkit generate && bun scripts/socket-errors.ts",
     "fmt": "bun fmt --no-script",
-    "fmt:check": "bun fmt --no-script --check",
-    "lint": "oxlint",
-    "lint:fix": "oxlint --fix"
+    "fmt:check": "bun fmt --no-script --check"
   },
   "devDependencies": {
     "@types/bun": "^1.4.0",
-    "errkit": "0.5.0",
-    "oxlint": "^1.79.0",
-    "oxlint-tsgolint": "^7.0.2001"
+    "errkit": "0.5.0"
   },
   "overrides": {
     "astro": "7.4.13"

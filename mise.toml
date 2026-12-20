@@ -1,6 +1,6 @@
 [tools]
 rust = "1.100"
-bun = "1.4.5"
+bun = "1.5.0"
 go = "1.27.4"
 hk = "2.14.0"
 zig = "0.16.0"
@@ -30,7 +30,7 @@ run = ["cargo fmt", "bun run fmt", "gofmt -w sdk/go examples/go/"]
 description = "Fix and lint Rust, JavaScript, and Go code"
 run = [
   "cargo clippy --fix --allow-dirty --workspace --all-targets",
-  "bun run lint",
+  "bun lint",
   "bun run --filter '*' typecheck",
   "(cd sdk/go && go vet ./...)",
   'for dir in examples/go/*/; do (cd "$dir" && go vet ./...); done',

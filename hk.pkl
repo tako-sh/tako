@@ -38,10 +38,10 @@ hooks {
                         check = "cargo clippy --workspace --all-targets"
                         fix = "cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets"
                     }
-                    ["oxlint"] = new Step {
+                    ["bun-lint"] = new Step {
                         glob = List("*.ts", "*.tsx", "*.js", "*.jsx", "*.mjs", "*.cjs")
-                        check = "bun run lint"
-                        fix = "bun run lint:fix"
+                        check = "bun lint"
+                        fix = "bun lint --fix"
                     }
                     ["typecheck"] = new Step {
                         glob = List("*.ts", "*.tsx")
