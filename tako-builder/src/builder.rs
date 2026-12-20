@@ -2333,50 +2333,7 @@ impl<'a> Engine<'a> {
         let mut out: Vec<RunMount> = Vec::new();
         let mut seen_targets: BTreeSet<String> = BTreeSet::new();
         for raw in raws {
-            let mut options: BTreeMap<String, String> = BTreeMap::new();
-            for part in raw.split(',') {
-                let (key, value) = match part.split_once('=') {
-                    Some((key, value)) => (key.trim(), value.trim()),
-                    None => (part.trim(), "true"),
-                };
-                if key.is_empty() {
-                    return Err(BuildError::new("empty RUN --mount option"));
-                }
-                let canonical_key = match key {
-                    "dst" => "target",
-                    "src" => "source",
-                    "ro" => "readonly",
-                    other => other,
-                };
-                if !matches!(
-                    canonical_key,
-                    "type"
-                        | "target"
-                        | "source"
-                        | "from"
-                        | "id"
-                        | "sharing"
-                        | "readonly"
-                        | "rw"
-                        | "mode"
-                        | "size"
-                        | "uid"
-                        | "gid"
-                        | "required"
-                        | "env"
-                ) {
-                    return Err(BuildError::new(format!(
-                        "unknown RUN --mount option '{key}'"
-                    )));
-                }
-                if canonical_key == "rw" {
-                    options.insert("readonly".into(), "false".into());
-                } else if canonical_key == "readonly" && value == "ro" {
-                    options.insert(canonical_key.into(), "true".into());
-                } else {
-                    options.insert(canonical_key.into(), value.to_string());
-                }
-            }
+            let options = parse_mount_options(raw)?;
             let kind = options.get("type").map(String::as_str).unwrap_or("bind");
             if kind == "ssh" {
                 return Err(BuildError::unsupported(
@@ -2449,7 +2406,9 @@ impl<'a> Engine<'a> {
                             )));
                         }
                     };
-                    let read_only = parse_bool(options.get("readonly"))?.unwrap_or(false);
+                    let read_only = options
+                        .get("readonly")
+                        .map_or(Ok(false), |v| parse_bool(v))?;
                     let mode = match options.get("mode") {
                         Some(value) => parse_octal_mode(value)?,
                         None => 0o755,
@@ -2481,7 +2440,9 @@ impl<'a> Engine<'a> {
                     }
                 }
                 "bind" => {
-                    let read_only = parse_bool(options.get("readonly"))?.unwrap_or(true);
+                    let read_only = options
+                        .get("readonly")
+                        .map_or(Ok(true), |v| parse_bool(v))?;
                     let source = options.get("source").cloned().unwrap_or_default();
                     match options.get("from") {
                         Some(from) if from != "context" => match plan.find_stage(from) {
@@ -2534,7 +2495,9 @@ impl<'a> Engine<'a> {
                         ));
                     }
                     let id = secret_id.expect("secret id");
-                    let required = parse_bool(options.get("required"))?.unwrap_or(false);
+                    let required = options
+                        .get("required")
+                        .map_or(Ok(false), |v| parse_bool(v))?;
                     let mode = match options.get("mode") {
                         Some(value) => parse_octal_mode(value)?,
                         None => 0o400,
@@ -2889,6 +2852,35 @@ struct ParsedRun {
     network: Option<bool>,
 }
 
+fn parse_mount_options(raw: &str) -> Result<BTreeMap<String, String>> {
+    let mut options = BTreeMap::new();
+    for part in raw.split(',') {
+        let (key, value) = match part.split_once('=') {
+            Some((key, value)) => (key.trim(), value.trim()),
+            None => (part.trim(), "true"),
+        };
+        let (key, value) = match key {
+            "" => return Err(BuildError::new("empty RUN --mount option")),
+            "target" | "dst" | "destination" => ("target", value),
+            "source" | "src" => ("source", value),
+            "readonly" | "ro" => ("readonly", if value == "ro" { "true" } else { value }),
+            "readwrite" | "rw" => (
+                "readonly",
+                if parse_bool(value)? { "false" } else { "true" },
+            ),
+            "type" | "from" | "id" | "sharing" | "mode" | "size" | "uid" | "gid" | "required"
+            | "env" => (key, value),
+            _ => {
+                return Err(BuildError::new(format!(
+                    "unknown RUN --mount option '{key}'"
+                )));
+            }
+        };
+        options.insert(key.to_string(), value.to_string());
+    }
+    Ok(options)
+}
+
 fn parse_run_prefix(args: &str, vars: &BTreeMap<String, String>) -> Result<ParsedRun> {
     let mut rest = args.trim_start();
     let mut mounts = Vec::new();
@@ -3151,12 +3143,11 @@ fn parse_octal_mode(raw: &str) -> Result<u32> {
     Ok(value)
 }
 
-fn parse_bool(value: Option<&String>) -> Result<Option<bool>> {
-    match value.map(String::as_str) {
-        None => Ok(None),
-        Some("true" | "1" | "yes") => Ok(Some(true)),
-        Some("false" | "0" | "no") => Ok(Some(false)),
-        Some(other) => Err(BuildError::new(format!("invalid boolean value '{other}'"))),
+fn parse_bool(value: &str) -> Result<bool> {
+    match value {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(BuildError::new(format!("invalid boolean value '{other}'"))),
     }
 }
 
@@ -3467,6 +3458,34 @@ mod tests {
     }
 
     #[test]
+    fn run_mount_aliases_match_docker_and_typos_are_terminal() {
+        let cache = parse_mount_options("type=cache,target=/cache").unwrap();
+        for alias in ["dst", "destination"] {
+            assert_eq!(
+                parse_mount_options(&format!("type=cache,{alias}=/cache")).unwrap(),
+                cache
+            );
+        }
+        let bind = parse_mount_options("type=bind,source=src,target=/work,readonly=false").unwrap();
+        for alias in ["rw", "readwrite", "readwrite=true"] {
+            assert_eq!(
+                parse_mount_options(&format!("type=bind,src=src,dst=/work,{alias}")).unwrap(),
+                bind
+            );
+        }
+        assert_eq!(
+            parse_mount_options("type=bind,target=/work,readwrite=false").unwrap()["readonly"],
+            "true"
+        );
+        for invalid in [
+            "type=cache,destnation=/cache",
+            "type=bind,dst=/work,readwrite=maybe",
+        ] {
+            assert!(!parse_mount_options(invalid).unwrap_err().is_unsupported());
+        }
+    }
+
+    #[test]
     fn parses_env_legacy_and_modern_forms() {
         let vars = BTreeMap::from([("BASE".into(), "value".into())]);
         let legacy = parse_key_values("MESSAGE hello world", &vars, true).unwrap();
@@ -3489,7 +3508,7 @@ mod tests {
         assert_eq!(parse_octal_mode("644").unwrap(), 0o644);
         assert!(parse_octal_mode("0888").is_err());
         assert!(parse_octal_mode("17555").is_err());
-        assert_eq!(parse_bool(Some(&"true".into())).unwrap(), Some(true));
-        assert!(parse_bool(Some(&"maybe".into())).is_err());
+        assert!(parse_bool("true").unwrap());
+        assert!(parse_bool("maybe").is_err());
     }
 }
