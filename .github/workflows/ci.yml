@@ -328,7 +328,7 @@ jobs:
         run: bash scripts/install-bun.sh 1.5.0
 
       - name: Lint JavaScript and TypeScript
-        run: bun run lint
+        run: bun lint
 
   cli-linux:
     name: CLI Tests (Linux)

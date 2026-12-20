@@ -30,7 +30,7 @@ run = ["cargo fmt", "bun run fmt", "gofmt -w sdk/go examples/go/"]
 description = "Fix and lint Rust, JavaScript, and Go code"
 run = [
   "cargo clippy --fix --allow-dirty --workspace --all-targets",
-  "bun run lint",
+  "bun lint",
   "bun run --filter '*' typecheck",
   "(cd sdk/go && go vet ./...)",
   'for dir in examples/go/*/; do (cd "$dir" && go vet ./...); done',

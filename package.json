@@ -37,9 +37,7 @@
   "scripts": {
     "errors": "errkit generate && bun scripts/socket-errors.ts",
     "fmt": "bun fmt --no-script",
-    "fmt:check": "bun fmt --no-script --check",
-    "lint": "bun lint --no-script",
-    "lint:fix": "bun lint --no-script --fix"
+    "fmt:check": "bun fmt --no-script --check"
   },
   "devDependencies": {
     "@types/bun": "^1.4.0",
