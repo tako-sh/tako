@@ -1,4 +1,4 @@
-/// Verify the SDK bootstraps from a compiled executable in an empty release directory.
+/// Verify the SDK bootstraps from a Bun program file in an empty release directory.
 import {
   closeSync,
   createReadStream,
@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { arch, machine, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -141,7 +141,9 @@ function spawnChild(
       "proof",
       bootstrapPath,
       readyPath,
-      "./app",
+      process.execPath,
+      "--aot-program-file",
+      "./app.aot",
       ...args,
     ],
     {
@@ -245,6 +247,7 @@ export default (input: string) => seen + ":" + input;
     join(src, "entry.ts"),
     `
 import { startBunRelease } from "tako.sh/bun-release";
+declare module "tako.sh" { interface TakoSecrets { readonly PROOF: string } }
 await startBunRelease({
   app: () => import("./http.ts"),
   modules: {channels: [], presence: [], stores: []},
@@ -258,17 +261,14 @@ await startBunRelease({
   writeFileSync(join(src, "assets/proof.txt"), "asset");
 
   const started = performance.now();
-  const target =
-    machine() === "aarch64" || arch() === "arm64" ? "bun-linux-arm64" : "bun-linux-x64-baseline";
   const compile = Bun.spawn(
     [
-      "bun",
-      "build",
-      "--compile",
+      process.execPath,
+      "compile",
+      "--no-compile-runtime",
       "--no-compile-autoload-dotenv",
       "--no-compile-autoload-bunfig",
-      `--target=${target}`,
-      "--outfile=app",
+      "--outfile=app.aot",
       "entry.ts",
     ],
     {
@@ -280,7 +280,7 @@ await startBunRelease({
   );
   if ((await compile.exited) !== 0) fail("bun compile failed");
   console.log("compile_seconds", ((performance.now() - started) / 1000).toFixed(2));
-  renameSync(join(src, "app"), join(release, "app"));
+  renameSync(join(src, "app.aot"), join(release, "app.aot"));
   renameSync(join(src, "assets"), join(release, "assets"));
   rmSync(src, { recursive: true, force: true });
 
@@ -329,7 +329,12 @@ await startBunRelease({
   const connectionPromise = new Promise<import("node:net").Socket>((resolvePromise) => {
     connectionResolver = resolvePromise;
   });
-  const listener = createNetServer((socket) => connectionResolver(socket));
+  const listener = createNetServer((socket) => {
+    // A worker can reconnect after completing the run. Only the first socket
+    // is part of the fixture, and server.close() waits for every connection.
+    listener.close();
+    connectionResolver(socket);
+  });
   await new Promise<void>((resolvePromise, reject) => {
     listener.once("error", reject);
     listener.listen(sockPath, () => resolvePromise());
@@ -395,7 +400,7 @@ await startBunRelease({
       });
       socket.on("error", reject);
       socket.on("end", () => {
-        if (!ended) resolvePromise();
+        if (!ended) reject(new Error("worker closed before complete_run"));
       });
     });
     socket.destroy();
@@ -407,7 +412,7 @@ await startBunRelease({
         await worker!.exited;
       });
     }
-    await new Promise<void>((resolvePromise) => listener.close(() => resolvePromise()));
+    if (listener.listening) listener.close();
     if (existsSync(sockPath)) rmSync(sockPath, { force: true });
   }
 

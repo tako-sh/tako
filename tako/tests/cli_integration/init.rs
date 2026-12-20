@@ -228,7 +228,7 @@ fn test_init_with_bun_detection() {
         );
         let config = project_dir.join("tako.toml");
         let content = fs::read_to_string(&config).unwrap();
-        let version = if installed { "1.2.3" } else { "1.4.5" };
+        let version = if installed { "1.2.3" } else { "1.5.0" };
         assert!(
             content
                 .lines()

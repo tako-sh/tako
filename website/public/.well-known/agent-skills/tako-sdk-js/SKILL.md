@@ -20,9 +20,7 @@ images omit `node_modules`. Each server installs production dependencies once
 per rollout. Check registry access and the [install settings](https://tako.sh/docs/tako-toml/#production-install)
 when a deploy or rollback fails during installation.
 
-For a standalone Bun executable, set `compile = true`. The image build
-compiles the handler, workflows and selected release hook into
-`/usr/local/bin/tako-app`. Use `[build].include` for files read from disk.
+Set `compile = true` to compile the handler, workflows and selected release hook during the build. This requires Bun 1.5 or later. The final image uses the matching `oven/bun` base by default. Use `[build].include` for files read from disk.
 The SDK initializes bindings before loading each role. Hook modules must
 default-export a function.
 

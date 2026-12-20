@@ -74,6 +74,11 @@ The large Go case adds 192 MiB of random bytes to model compressed assets.
 Compose copies that much data into a common layer in two distinct images.
 The bytes stay fixed across all three phases of each case.
 
+Run the same command with `TAKO_BENCH_CASES=bun-program` for a compiled Bun
+1.5.0 app with a dependency-free TypeScript entrypoint. Both stages use the
+same official `oven/bun` image. The edit phase checks that the upload is
+smaller than the cached runtime layer.
+
 ### Measurements
 
 Linux amd64, four CPUs, Docker 28.4.0 with the VFS image store, Buildx 0.31.0,
@@ -106,6 +111,21 @@ Go, Bun and Rust started with empty builder caches. The two stress cases used
 an existing builder cache. The Bun install used the environment's proxy CA
 through a BuildKit secret. Other checks shared the machine, so the elapsed
 times from these single runs are estimates.
+
+### Compiled Bun with the official runtime image
+
+| Layout | Phase | Build + package (s) | Image archive (bytes) | Upload (bytes) |
+| --- | --- | ---: | ---: | ---: |
+| Bun 1.5.0 official image + AOT | first | 152.85 | 124,681,216 | 124,682,091 |
+| Bun 1.5.0 official image + AOT | unchanged | 64.55 | 124,681,216 | 195,894 |
+| Bun 1.5.0 official image + AOT | edit | 100.26 | 124,681,216 | 195,894 |
+| Bun 1.4.5 embedded baseline | first | 99.61 | 74,149,376 | 74,150,250 |
+| Bun 1.4.5 embedded baseline | unchanged | 37.41 | 74,149,376 | 50,112,275 |
+| Bun 1.4.5 embedded baseline | edit | 56.72 | 74,149,376 | 50,112,275 |
+
+The one-line edit sent 99.6% fewer bytes. The first upload grew from 74.2 MB to 124.7 MB. Both measurements used the same fixture on Linux amd64 with Docker 28.4.0, Buildx 0.31.0 and the native snapshotter in BuildKit 0.35.2. The runs were separate and other checks shared the machine. Wall times are single observations.
+
+Run the official image case with `TAKO_BUILDER=docker TAKO_BENCH_CASES=bun-program cargo test --locked -p tako-cli --bin tako benchmark_release_images -- --ignored --nocapture`. For the historical baseline, use `bun-embedded` at [0b0f3b49](https://github.com/tako-sh/tako/commit/0b0f3b49e725d4f8667b04856889e4584e176263).
 
 ### Changes measured
 

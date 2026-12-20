@@ -68,7 +68,7 @@ pub(super) fn resolve(
             args.splice(..1, dispatcher());
         } else if compiled && ImageRecipe::requires_js_runtime(program) {
             return Err(format!(
-                "Compiled Bun images do not include `{program}`. Set `release` to the hook file directly (e.g. `migrate.ts`) or use a Dockerfile."
+                "Compiled Bun hooks cannot launch source via `{program}`. Set `release` to the hook file directly (e.g. `migrate.ts`) or use a Dockerfile."
             ));
         }
     }
@@ -135,7 +135,7 @@ pub(super) fn resolve(
                     && let Some(program) = command.first()
                     && ImageRecipe::requires_js_runtime(program)
                 {
-                    return Err(format!("Compiled Bun images do not include `{program}`. Remove the `run` override for workflow group '{group}' to use the compiled SDK worker or use a Dockerfile."));
+                    return Err(format!("Compiled Bun workers cannot launch source via `{program}`. Remove the `run` override for workflow group '{group}' to use the compiled SDK worker or use a Dockerfile."));
                 }
                 Ok((
                     group,

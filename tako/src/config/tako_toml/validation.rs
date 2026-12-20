@@ -116,6 +116,20 @@ impl TakoToml {
                     "compile = true requires the Bun runtime".into(),
                 ));
             }
+            if self.compile
+                && let Some(pin) = &self.runtime_version_pin
+            {
+                // Numeric pins select the latest matching tag; bun@1 includes 1.5.
+                let mut parts = pin.split('.').filter_map(|part| part.parse::<u64>().ok());
+                if matches!(
+                    (parts.next(), parts.next()),
+                    (Some(0), _) | (Some(1), Some(0..=4))
+                ) {
+                    return Err(ConfigError::Validation(format!(
+                        "compile = true requires Bun 1.5 or later. The configured runtime is bun@{pin}."
+                    )));
+                }
+            }
         }
         if let Some(Install::Command(argv)) = &self.install
             && (argv.first().is_none_or(|arg| arg.trim().is_empty())

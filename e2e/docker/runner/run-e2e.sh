@@ -919,8 +919,10 @@ run_bun_image_lifecycle_checks() {
   ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl exec --stdin '$container' sh -eu" <<'SH'
     . /etc/os-release
     test "$ID" = debian
-    test "$VERSION_CODENAME" = bookworm
-    test "$(readlink /proc/1/exe)" = /usr/local/bin/tako-app
+    test "$(bun --version)" = 1.5.0
+    test "$(readlink /proc/1/exe)" = "$(command -v bun)"
+    test -s /usr/local/bin/tako-app.aot
+    tr '\000' '\n' < /proc/1/cmdline | grep -Fx -- /usr/local/bin/tako-app.aot
     test -x /usr/local/bin/tako-app
     test -f /app/migrations/input.txt
     test ! -e /app/migrations/run.ts
@@ -928,9 +930,6 @@ run_bun_image_lifecycle_checks() {
     test ! -e /app/package.json
     test ! -e /app/node_modules
     test ! -e /app/tako-sdk.tgz
-    for tool in bun node npm; do
-      if command -v "$tool" >/dev/null; then exit 1; fi
-    done
 SH
   local logs="$TMP_ROOT/native-instance-logs.json"
   for _ in $(seq 1 20); do

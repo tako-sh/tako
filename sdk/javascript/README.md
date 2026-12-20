@@ -23,7 +23,7 @@ The `tako.sh` package's named exports include the `tako` runtime object, definit
 
 Set `runtime = "bun"` or `runtime = "node"` and point `main` at your [fetch handler](../../website/docs/fetch-handler.mdx). Install `tako.sh` as a production dependency and commit the package manager lockfile. Generated source images omit `node_modules`. Each server installs production dependencies once per rollout inside the image.
 
-To keep a standalone Bun executable, add `compile = true` beside `runtime = "bun"`. This bundles the SDK, handler, workflow definitions and selected release hook in `/usr/local/bin/tako-app` and skips installation on the server. Use `[build].include` for files read from disk at runtime.
+To compile the app before deployment, add `compile = true` beside `runtime = "bun"`. This requires Bun 1.5 or later. Tako packages the SDK, handler, workflows and release hook in an AOT program file. The final image uses the same `oven/bun` base as the builder by default. Compiled deployments skip dependency installation on the server. Use `[build].include` for files read from disk at runtime.
 
 ## Install
 

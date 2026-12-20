@@ -1,5 +1,5 @@
 name = "bun-e2e"
-runtime = "bun@1.4.5"
+runtime = "bun@1.5.0"
 compile = true
 release = 'migrations/run.ts "argument with spaces"'
 

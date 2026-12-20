@@ -324,12 +324,12 @@ impl ImageRecipe {
             vec![]
         };
 
-        if source.is_some() {
+        if js.is_some() {
             tools.stage(&mut file, "runtime", config.build.runtime_image.as_deref());
         } else if let Some(runtime) = &config.build.runtime_image {
             file.line(&format!("FROM {runtime} AS runtime"));
         } else {
-            runtime::finish(&mut file, self.runtime);
+            runtime::finish(&mut file);
         }
         // Single-quoted Dockerfile labels suppress variable expansion; JSON
         // escapes apostrophes and line breaks without shell interpretation.
@@ -355,11 +355,11 @@ impl ImageRecipe {
         if !self.assets.is_empty() {
             file.line("COPY --from=build /tako-public/ /tako-public/");
         }
+        if js.is_some() && config.build.runtime_image.is_some() {
+            // Fail the build if the base lacks libraries for this target.
+            file.run(&[self.runtime.id(), "--version"]);
+        }
         if let Some(js) = source {
-            if config.build.runtime_image.is_some() {
-                // Fail the build if the base lacks libraries for this target.
-                file.run(&[self.runtime.id(), "--version"]);
-            }
             js.copy_source(&mut file, config, &directory, !activation.is_empty());
         } else {
             file.line("COPY --from=build /out/ /app/");

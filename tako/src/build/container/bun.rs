@@ -1,21 +1,24 @@
 use super::{BUN_APP, Dockerfile, ImageRecipe, TakoToml, validate_executable};
 use std::path::Path;
 
-// Buildx runs the compiler inside the target-platform stage. --target=bun
-// uses that Bun executable and ABI. ESM preserves top-level await in hooks.
 fn compile(file: &mut Dockerfile, entry: &str, executable: &str) {
     file.run(&[
         "bun",
-        "build",
-        "--compile",
-        "--bytecode",
-        "--format=esm",
-        "--target=bun",
-        "--no-install",
+        "compile",
+        "--no-compile-runtime",
         "--no-compile-autoload-dotenv",
         "--no-compile-autoload-bunfig",
-        &format!("--outfile=/tako-bin/{executable}"),
+        &format!("--outfile=/tako-bin/{executable}.aot"),
         entry,
+    ]);
+    // HTTP, hooks and workers launch the same commands as the release manifest.
+    // exec forwards arguments, signals and inherited file descriptors to Bun.
+    file.run(&[
+        "sh",
+        "-ec",
+        r#"printf '#!/bin/sh\nexec bun --aot-program-file /usr/local/bin/%s.aot "$@"\n' "$1" > "/tako-bin/$1" && chmod 755 "/tako-bin/$1" && chmod 644 "/tako-bin/$1.aot""#,
+        "launcher",
+        executable,
     ]);
 }
 
@@ -37,7 +40,7 @@ fn direct_script(command: &[String]) -> Result<Option<(String, usize)>, String> 
     if program != "bun" {
         if ImageRecipe::requires_js_runtime(program) {
             return Err(format!(
-                "The compiled Bun image does not include {program}. Use a Dockerfile for this start command."
+                "A compiled Bun start must name a script file or a packaged executable. Use a Dockerfile to start with {program}."
             ));
         }
         return Ok(None);

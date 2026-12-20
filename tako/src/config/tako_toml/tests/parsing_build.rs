@@ -422,6 +422,19 @@ preset = "bun"
 }
 
 #[test]
+fn compiled_bun_requires_a_program_file_capable_version() {
+    for pin in ["0", "0.9.0", "1.0", "1.4.5"] {
+        let runtime = format!("runtime = 'bun@{pin}'");
+        assert!(TakoToml::parse(&runtime).is_ok());
+        let err = TakoToml::parse(&format!("{runtime}\ncompile = true")).unwrap_err();
+        assert!(err.to_string().contains("requires Bun 1.5 or later"));
+    }
+    for pin in ["1", "1.5", "1.5.0", "1.10", "2"] {
+        assert!(TakoToml::parse(&format!("runtime = 'bun@{pin}'\ncompile = true")).is_ok());
+    }
+}
+
+#[test]
 fn image_and_install_settings_distinguish_defaults_from_false() {
     let defaults = TakoToml::parse("runtime = 'bun'").unwrap();
     assert!(!defaults.compile);

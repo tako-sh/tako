@@ -57,7 +57,7 @@ Each fixture uses an isolated Docker builder with `overlay2` storage in a projec
 
 Both server fixtures run release images with the installed rootless tako-run runtime, including Compose services. The Node.js and Next.js fixtures build explicit Dockerfiles using the checked-out SDK and their own npm lockfiles. `E2E_PROXY_CA` optionally supplies a CA bundle for build and runtime downloads; in managed cloud sessions it defaults to `CODEX_PROXY_CERT`. Build trust is mounted through BuildKit secrets, with certificate verification enabled.
 
-The runner uses its proxy and CA settings to install JavaScript build dependencies. The Bun fixture publishes a secret while one network agent is stopped. It restarts the agent, deploys to both hosts, and checks that each app sees the secret at startup. The fixture blocks external egress on both target hosts before deploying and also checks that the deployed PID 1 is the compiled `/usr/local/bin/tako-app` on Debian Bookworm with no Bun command, JS source or installed dependencies. It exercises restart, scale-from-zero, failed hook and readiness rollouts, a missing helper, rollback, and a single hook invocation across both hosts.
+The runner uses its proxy and CA settings to install JavaScript build dependencies. The Bun fixture publishes a secret while one network agent is stopped. It restarts the agent, deploys to both hosts, and checks that each app sees the secret at startup. The fixture blocks external egress on both target hosts before deploying and also checks that the deployed PID 1 is the `oven/bun` image’s Bun binary running `tako-app.aot` with no app source or installed app dependencies. It exercises restart, scale-from-zero, failed hook and readiness rollouts, a missing helper, rollback, and a single hook invocation across both hosts.
 
 The AlmaLinux image freezes DNF metadata after installing system dependencies. Enrollment runs the real installer against those packages. Container fixtures still use the network to obtain their images and in-container dependencies.
 
@@ -118,14 +118,14 @@ docker run --rm --privileged --cgroupns=private \
 
 The additional ignored `tako-spawn` test `service_child_joins_cgroup_before_dropping_all_authority` requires root and `TAKO_TEST_CGROUP` pointing at a writable test cgroup in a private namespace. It checks migration from a non-root service identity with only SETUID/SETGID capabilities, followed by execution as the app identity without capabilities.
 
-Verify the standalone Bun SDK bootstraps using Bun 1.4.4 on Linux:
+Verify the compiled SDK roles on Linux with Bun 1.5.0 or later:
 
 ```sh
 bun run --filter tako.sh build
 bun e2e/verify-bun-executable.ts
 ```
 
-The Bun deploy fixture checks the compiled executable inside the deployed image.
+The Bun deploy fixture checks the compiled program and matching runtime inside the deployed image.
 
 Cargo registry and Git caches use the Docker volumes `tako-e2e-cargo-registry` and `tako-e2e-cargo-git`. The builder writes Cargo output under `.e2e-bin/build-target` and copies runnable binaries to `.e2e-bin/glibc`. Set `E2E_BIN_DIR` to move both.
 

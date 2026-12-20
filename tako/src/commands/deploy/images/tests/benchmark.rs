@@ -45,6 +45,14 @@ func main() { fmt.Println(http.StatusOK, "original") }
                 r#"fn main() { println!("original"); }"#,
             )
         }
+        "bun-program" => {
+            // A dependency-free fixture needs no OS build tools.
+            write(
+                "tako.toml",
+                "runtime = 'bun@1.5.0'\ncompile = true\nstart = ['bun', 'index.ts']\n[build]\ninstall = false\nbuilder_image = 'oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8'",
+            );
+            (BuildAdapter::Bun, "index.ts", "console.log('original');")
+        }
         "bun" => {
             write("tako.toml", "runtime = 'bun'\nstart = ['bun', 'index.ts']");
             write(
@@ -150,6 +158,10 @@ async fn benchmark_release_images() {
             assert_eq!(sent, upload.size);
             if matches!(case, "large" | "compose") && phase != "first" {
                 assert!(sent < 192 * 1024 * 1024, "unchanged asset was sent again");
+            }
+            if case == "bun-program" && phase == "edit" {
+                // Bun is the largest layer in this dependency-free image.
+                assert!(sent < *cache.values().max().unwrap(), "Bun was sent again");
             }
             cache = transfer::cached_layers(stage).unwrap();
             println!(

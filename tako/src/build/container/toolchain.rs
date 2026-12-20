@@ -14,9 +14,9 @@ impl BuildAdapter {
         Some(match self {
             Self::Bun => Distribution {
                 name: "oven/bun",
-                stable: "1.4.5",
+                stable: "1.5.0",
                 variant: "",
-                digest: "3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18",
+                digest: "01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8",
             },
             Self::Node => Distribution {
                 name: "node",
@@ -103,7 +103,7 @@ impl Toolchain {
         let source = &self.image;
         match self.adapter {
             BuildAdapter::Bun => {
-                self.install_js(file, "cp /usr/local/bin/bun /tools/bin/ && ln -s bun /tools/bin/bunx && mkdir /tools/fallback && ln -s ../bin/bun /tools/fallback/node");
+                self.install_js(file, "cp -p /usr/local/bin/bun /tools/bin/ && ln -s bun /tools/bin/bunx && mkdir /tools/fallback && ln -s ../bin/bun /tools/fallback/node");
                 file.line("ENV PATH=/opt/tako/bun/bin:$PATH:/opt/tako/bun/fallback BUN_INSTALL_BIN=/opt/tako/bun/bin");
             }
             BuildAdapter::Node => {
