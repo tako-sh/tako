@@ -6,8 +6,8 @@ set -euo pipefail
 artifacts_dir="dist"
 mkdir -p "$artifacts_dir"
 rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu 2>/dev/null || true
-cargo zigbuild -p tako --bin tako --bin tako-dev-server --release --target x86_64-unknown-linux-gnu
-cargo zigbuild -p tako --bin tako --bin tako-dev-server --release --target aarch64-unknown-linux-gnu
+cargo zigbuild -p tako-cli --bin tako --bin tako-dev-server --release --target x86_64-unknown-linux-gnu
+cargo zigbuild -p tako-cli --bin tako --bin tako-dev-server --release --target aarch64-unknown-linux-gnu
 cp target/x86_64-unknown-linux-gnu/release/tako "$artifacts_dir/tako-linux-x86_64"
 cp target/x86_64-unknown-linux-gnu/release/tako-dev-server "$artifacts_dir/tako-dev-server-linux-x86_64"
 cp target/aarch64-unknown-linux-gnu/release/tako "$artifacts_dir/tako-linux-aarch64"
