@@ -50,7 +50,7 @@ fn select_delete_target_prompt_without_flags_uses_env_from_server_labels() {
         deployment("web", "staging", "ord"),
     ];
 
-    let options = delete_target_selection_options(&targets, true, None, None);
+    let options = delete_target_selection_options(targets, true, None, None);
     assert_eq!(options.title, "Select deployment to delete");
     assert_eq!(
         options
@@ -73,7 +73,7 @@ fn select_delete_target_prompt_for_env_uses_server_labels() {
         deployment("web", "production", "lax"),
     ];
 
-    let options = delete_target_selection_options(&targets, true, Some("production"), None);
+    let options = delete_target_selection_options(targets, true, Some("production"), None);
     assert_eq!(options.title, "Select server to delete from");
     assert_eq!(
         options
@@ -92,7 +92,7 @@ fn select_delete_target_prompt_for_server_uses_environment_labels() {
         deployment("web", "staging", "lax"),
     ];
 
-    let options = delete_target_selection_options(&targets, true, None, Some("lax"));
+    let options = delete_target_selection_options(targets, true, None, Some("lax"));
     assert_eq!(options.title, "Select environment to delete");
     assert_eq!(
         options
@@ -140,6 +140,7 @@ fn resolve_delete_target_from_candidates_errors_when_non_interactive_selection_i
     .unwrap_err();
     assert!(err.contains("Multiple deployments match"));
     assert!(err.contains("--server"));
+    assert!(err.contains("Choices: hkg, lax."));
 }
 
 #[test]

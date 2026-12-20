@@ -28,6 +28,7 @@ pub mod releases;
 pub mod run;
 pub mod scale;
 pub mod secret;
+mod selection;
 pub mod server;
 pub(crate) mod server_target;
 pub mod status;

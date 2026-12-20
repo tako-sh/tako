@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use crate::app::require_app_name_from_config_path;
 use crate::commands::project_context;
+use crate::commands::selection::TargetSelection;
 use crate::config::{ServerEntry, ServerInventory, TakoToml};
 use crate::context::Ctx;
 use crate::management_http::ManagementClient;
@@ -15,13 +16,6 @@ struct RemoteDeployment {
     app: String,
     env: String,
     server_name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DeleteSelectionOptions {
-    title: String,
-    description: String,
-    choices: Vec<(String, RemoteDeployment)>,
 }
 
 pub fn run(
@@ -340,79 +334,58 @@ fn delete_targets(
 }
 
 fn delete_target_selection_options(
-    targets: &[RemoteDeployment],
+    targets: Vec<RemoteDeployment>,
     app_known: bool,
     requested_env: Option<&str>,
     requested_server: Option<&str>,
-) -> DeleteSelectionOptions {
-    let include_app = !app_known && unique_values(targets, |target| target.app.as_str()).len() > 1;
-
-    match (requested_env, requested_server) {
-        (None, None) => DeleteSelectionOptions {
-            title: "Select deployment to delete".to_string(),
-            description: "Choose a deployment target and press Enter.".to_string(),
-            choices: targets
-                .iter()
-                .cloned()
-                .map(|target| {
-                    let label = if include_app {
-                        format!("{} {} from {}", target.app, target.env, target.server_name)
-                    } else {
-                        format!("{} from {}", target.env, target.server_name)
-                    };
-                    (label, target)
-                })
-                .collect(),
-        },
-        (Some(_), None) => DeleteSelectionOptions {
-            title: if include_app {
-                "Select deployment to delete".to_string()
+) -> TargetSelection<RemoteDeployment> {
+    let include_app = !app_known && unique_values(&targets, |target| target.app.as_str()).len() > 1;
+    let (title, description) = match (requested_env, requested_server) {
+        (None, None) => (
+            "Select deployment to delete",
+            "Choose a deployment target and press Enter.",
+        ),
+        (Some(_), None) => (
+            if include_app {
+                "Select deployment to delete"
             } else {
-                "Select server to delete from".to_string()
+                "Select server to delete from"
             },
-            description: "Choose a server and press Enter.".to_string(),
-            choices: targets
-                .iter()
-                .cloned()
-                .map(|target| {
-                    let label = if include_app {
-                        format!("{} from {}", target.app, target.server_name)
-                    } else {
-                        target.server_name.clone()
-                    };
-                    (label, target)
-                })
-                .collect(),
-        },
-        (None, Some(_)) => DeleteSelectionOptions {
-            title: if include_app {
-                "Select deployment to delete".to_string()
+            "Choose a server and press Enter.",
+        ),
+        (None, Some(_)) => (
+            if include_app {
+                "Select deployment to delete"
             } else {
-                "Select environment to delete".to_string()
+                "Select environment to delete"
             },
-            description: "Choose an environment and press Enter.".to_string(),
-            choices: targets
-                .iter()
-                .cloned()
-                .map(|target| {
-                    let label = if include_app {
-                        format!("{} in {}", target.app, target.env)
-                    } else {
-                        target.env.clone()
-                    };
-                    (label, target)
-                })
-                .collect(),
-        },
-        (Some(_), Some(_)) => DeleteSelectionOptions {
-            title: "Select app to delete".to_string(),
-            description: "Choose an app and press Enter.".to_string(),
-            choices: targets
-                .iter()
-                .cloned()
-                .map(|target| (target.app.clone(), target))
-                .collect(),
-        },
+            "Choose an environment and press Enter.",
+        ),
+        (Some(_), Some(_)) => ("Select app to delete", "Choose an app and press Enter."),
+    };
+    let choices = targets
+        .into_iter()
+        .map(|target| {
+            let label = match (requested_env, requested_server) {
+                (None, None) if include_app => {
+                    format!("{} {} from {}", target.app, target.env, target.server_name)
+                }
+                (None, None) => format!("{} from {}", target.env, target.server_name),
+                (Some(_), None) if include_app => {
+                    format!("{} from {}", target.app, target.server_name)
+                }
+                (Some(_), None) => target.server_name.clone(),
+                (None, Some(_)) if include_app => format!("{} in {}", target.app, target.env),
+                (None, Some(_)) => target.env.clone(),
+                (Some(_), Some(_)) => target.app.clone(),
+            };
+            (label, target)
+        })
+        .collect();
+    TargetSelection {
+        title,
+        description: Some(description),
+        choices,
     }
 }
 
@@ -425,33 +398,17 @@ fn resolve_delete_target_from_candidates(
 ) -> Result<RemoteDeployment, String> {
     let targets = delete_targets(deployments, app_filter, requested_env, requested_server);
 
-    match targets.as_slice() {
-        [] => Err(format_no_delete_targets_error(
-            app_filter,
-            requested_env,
-            requested_server,
-        )),
-        [target] => Ok(target.clone()),
-        _ if !interactive => Err(format_ambiguous_delete_targets_error(
-            app_filter,
-            requested_env,
-            requested_server,
-        )),
-        _ => {
-            let selection = delete_target_selection_options(
-                &targets,
-                app_filter.is_some(),
-                requested_env,
-                requested_server,
-            );
-            output::select(
-                &selection.title,
-                Some(selection.description.as_str()),
-                selection.choices,
-            )
-            .map_err(|e| format!("Failed to read selection: {e}"))
-        }
-    }
+    delete_target_selection_options(
+        targets,
+        app_filter.is_some(),
+        requested_env,
+        requested_server,
+    )
+    .select_one(
+        interactive,
+        || format_no_delete_targets_error(app_filter, requested_env, requested_server),
+        || format_ambiguous_delete_targets_error(app_filter, requested_env, requested_server),
+    )
 }
 
 fn validate_project_delete_env(env: &str, tako_config: &TakoToml) -> Result<String, String> {

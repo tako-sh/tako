@@ -369,7 +369,7 @@ pub(super) fn password_display_value(buf: &[char]) -> String {
     }
 }
 
-fn format_password_display(buf: &[char], error: bool) -> String {
+pub(super) fn format_password_display(buf: &[char], error: bool) -> String {
     let display = password_display_value(buf);
     if buf.len() <= PASSWORD_MASK_LIMIT {
         return if error {
@@ -387,7 +387,7 @@ fn format_password_display(buf: &[char], error: bool) -> String {
     } else {
         mask.to_string()
     };
-    format!("{mask} {}", theme_dim(summary))
+    format!("{mask} {}", theme_muted(summary))
 }
 
 #[cfg(test)]

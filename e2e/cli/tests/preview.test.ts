@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { TakoTerminal } from "../helpers/terminal";
 
 const tako = process.env.TAKO_BIN ?? resolve(import.meta.dirname, "../../../target/debug/tako");
 
@@ -276,14 +277,14 @@ fi`,
   );
 }
 
-test("Compose preview isolates build tags, host ports and project state", () => {
+test("Compose preview isolates build tags, host ports and project state", async () => {
   const f = fixture(
     '[compose]\nfile = "compose.yaml"\n',
     `
 test "$1" = compose
 while test "$1" != --file; do shift; done
 case "$3" in
-  config) cat >/dev/null; echo '{"services":{"web":{"expose":["8080"]},"db":{}}}' ;;
+  config) cat >/dev/null; echo '{"services":{"api":{"expose":["8081"]},"web":{"expose":["8080"]},"db":{}}}' ;;
   up) cp "$2" "$HOME/applied.json" ;;
   down) test -f "$2" ;;
   *) exit 3 ;;
@@ -294,6 +295,10 @@ esac`,
     writeFileSync(
       join(f.cwd, "compose.yaml"),
       `services:
+  api:
+    image: example.test/api:1
+    expose: ["8081"]
+    x-tako: {http: true}
   web:
     build: .
     image: example.test/app:other
@@ -304,12 +309,26 @@ esac`,
     ports: ["5432:5432"]
 `,
     );
-    const result = Bun.spawnSync([tako, "preview", "--service", "web"], f.options);
-    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    const ambiguous = Bun.spawnSync([tako, "preview", "--json"], f.options);
+    expect(ambiguous.exitCode).not.toBe(0);
+    expect(JSON.parse(ambiguous.stdout.toString()).error.message).toContain(
+      "Pass --service <name>. Choices: api, web.",
+    );
+    expect(existsSync(join(f.home, "calls"))).toBe(false);
+
+    const term = TakoTerminal.spawn({ args: ["preview"], ...f.options });
+    try {
+      await term.waitForText("Select HTTP service to preview");
+      term.write("j\r");
+      expect(await term.waitForExit()).toBe(0);
+    } finally {
+      await term.close();
+    }
     const model = JSON.parse(readFileSync(join(f.home, "applied.json"), "utf8"));
     expect(model.services.web.image).toBeUndefined();
     expect(model.services.web.build).toBe(".");
     expect(model.services.web.ports).toEqual(["127.0.0.1:3000:8080/tcp"]);
+    expect(model.services.api.ports).toBeUndefined();
     expect(model.services.db.image).toBe("example.test/db:1");
     expect(model.services.db.ports).toBeUndefined();
     const calls = f.calls();
