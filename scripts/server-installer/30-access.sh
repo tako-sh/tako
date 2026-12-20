@@ -4,15 +4,6 @@ if is_enabled "$TAKO_RESTART_SERVICE" && [ "$SERVICE_MANAGER" = "none" ]; then
   exit 1
 fi
 
-if [ -z "$TAKO_VPN" ] && [ -r /usr/local/libexec/tako/vpn-provider ]; then
-  IFS= read -r TAKO_VPN < /usr/local/libexec/tako/vpn-provider
-fi
-TAKO_VPN="${TAKO_VPN:-native}"
-if [ "$TAKO_VPN" != native ]; then
-  echo "error: only native Tako networking is supported; re-enroll with tako network server add --network <network>" >&2
-  exit 1
-fi
-
 # A package postinstall can create OS host keys while building a stopped
 # image. Remember only missing default key pairs, so deployment keeps every
 # pre-existing administrator key and each cloned host generates its own.

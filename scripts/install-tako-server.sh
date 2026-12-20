@@ -17,7 +17,6 @@ set -eu
 #   TAKO_SOCKET             socket in /run/tako or /var/run/tako, default: /var/run/tako/tako.sock
 #   TAKO_HTTP_PORT          public HTTP port for tako-server (default: 80)
 #   TAKO_HTTPS_PORT         public HTTPS port for tako-server (default: 443)
-#   TAKO_VPN_PROVIDER       native only (alias: TAKO_VPN; default: native)
 #   TAKO_SSH_PUBKEY         public key line to authorize for TAKO_USER (optional)
 #   TAKO_PAIRING_ENDPOINT   reachable pairing host:port (default: local route address and HTTPS port)
 #   TAKO_WIREGUARD_ENDPOINT advertised peer IP:UDP port (default: local route address on 51820)
@@ -53,7 +52,6 @@ TAKO_HOME="${TAKO_HOME:-/opt/tako}"
 TAKO_SOCKET="${TAKO_SOCKET:-/var/run/tako/tako.sock}"
 TAKO_HTTP_PORT="${TAKO_HTTP_PORT:-}"
 TAKO_HTTPS_PORT="${TAKO_HTTPS_PORT:-}"
-TAKO_VPN="${TAKO_VPN_PROVIDER:-${TAKO_VPN:-}}"
 TAKO_DOWNLOAD_BASE_URL="${TAKO_DOWNLOAD_BASE_URL:-}"
 TAKO_ALLOW_INSECURE_DOWNLOAD_BASE="${TAKO_ALLOW_INSECURE_DOWNLOAD_BASE:-}"
 TAKO_REPO_OWNER="${TAKO_REPO_OWNER:-tako-sh}"
@@ -118,6 +116,20 @@ if [ "$TAKO_USER" != tako ] || [ "$TAKO_HOME" != /opt/tako ]; then
   echo 'error: native networking requires TAKO_USER=tako and TAKO_HOME=/opt/tako' >&2
   exit 1
 fi
+
+# Refuse to migrate a legacy installation, even if the environment says native.
+legacy_provider=/usr/local/libexec/tako/vpn-provider
+if [ -e "$legacy_provider" ] && { [ ! -f "$legacy_provider" ] || [ "$(cat "$legacy_provider")" != native ]; }; then
+  echo "error: only native Tako networking is supported. Found a legacy setting in $legacy_provider." >&2
+  echo 'Re-enroll with tako network server add --network <network>. See https://tako.sh/docs/servers/#re-enroll-after-using-an-external-vpn' >&2
+  exit 1
+fi
+# Older refresh helpers export TAKO_VPN=native.
+if [ "${TAKO_VPN:-native}" != native ] || [ "${TAKO_VPN_PROVIDER:-native}" != native ]; then
+  echo 'error: only native Tako networking is supported. Unset TAKO_VPN and TAKO_VPN_PROVIDER and re-enroll with tako network server add --network <network>.' >&2
+  exit 1
+fi
+
 # Installation changes the parent to tako:tako 0700. Only the directory
 # provisioned by the units' RuntimeDirectory=tako is dedicated to this socket.
 socket_dir="${TAKO_SOCKET%/*}"
@@ -448,7 +460,7 @@ while systemctl is-active --quiet tako-pairing.service || ! /usr/local/libexec/t
   fi
   sleep 1
 done
-/usr/local/bin/tako-server-service configure "$1" "$2" native
+/usr/local/bin/tako-server-service configure "$1" "$2"
 systemctl disable tako-pairing.service tako-pairing-complete.path
 EOF
   chmod 0755 /usr/local/libexec/tako/complete-pairing
@@ -491,7 +503,7 @@ can_handoff_pairing_token() {
 can_rotate_installed_token() {
   [ "$SERVICE_MANAGER" = systemd ] && is_enabled "$TAKO_RESTART_SERVICE" &&
     [ "$TAKO_USER:$TAKO_HOME" = tako:/opt/tako ] && can_handoff_pairing_token &&
-    [ -z "${TAKO_SERVER_URL:-}$TAKO_DOWNLOAD_BASE_URL$TAKO_HTTP_PORT$TAKO_HTTPS_PORT${TAKO_SSH_PUBKEY:-}$TAKO_VPN${TAKO_SERVER_NAME:-}" ] &&
+    [ -z "${TAKO_SERVER_URL:-}$TAKO_DOWNLOAD_BASE_URL$TAKO_HTTP_PORT$TAKO_HTTPS_PORT${TAKO_SSH_PUBKEY:-}${TAKO_SERVER_NAME:-}" ] &&
     [ "$TAKO_RELEASE_TAG:$TAKO_REPO_OWNER/$TAKO_REPO_NAME" = latest:tako-sh/tako ] &&
     [ -f "$TAKO_HOME/pairing-state.json" ] &&
     systemctl is-active --quiet tako-pairing.service &&
@@ -533,9 +545,8 @@ EOF
   chown root:root "$helper_dir/install-settings"
   chmod 0644 "$helper_dir/install-settings"
   printf '%s\n' "$TAKO_REGISTRY_PULLS" > "$helper_dir/registry-pulls"
-  printf '%s\n' "$TAKO_VPN" > "$helper_dir/vpn-provider"
-  chown root:root "$helper_dir/vpn-provider" "$helper_dir/registry-pulls"
-  chmod 0644 "$helper_dir/vpn-provider" "$helper_dir/registry-pulls"
+  chown root:root "$helper_dir/registry-pulls"
+  chmod 0644 "$helper_dir/registry-pulls"
   cat > "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new" <<'EOF'
 #!/bin/sh
 set -eu
@@ -562,11 +573,7 @@ esac
   IFS= read -r TAKO_HOME
   IFS= read -r TAKO_SOCKET
 } < /usr/local/libexec/tako/install-settings
-TAKO_VPN=native
-if [ -r /usr/local/libexec/tako/vpn-provider ]; then
-  IFS= read -r TAKO_VPN < /usr/local/libexec/tako/vpn-provider
-fi
-export TAKO_USER TAKO_HOME TAKO_SOCKET TAKO_VPN
+export TAKO_USER TAKO_HOME TAKO_SOCKET
 
 temporary_dir="$(mktemp -d)"
 installer="$temporary_dir/install-server.sh"
@@ -618,11 +625,7 @@ case "$action" in
     [ "$#" -eq 1 ] || { echo "error: expected one maintenance action" >&2; exit 1; }
     ;;
   configure)
-    [ "$#" -eq 4 ] || { echo "error: configure requires HTTP and HTTPS ports and a VPN provider" >&2; exit 1; }
-    case "$4" in
-      native) ;;
-      *) echo "error: only native Tako networking is supported" >&2; exit 1 ;;
-    esac
+    [ "$#" -eq 3 ] || { echo "error: configure requires HTTP and HTTPS ports" >&2; exit 1; }
     for port in "$2" "$3"; do
       case "$port" in
         ''|*[!0-9]*) echo "error: ports must be between 1 and 65535" >&2; exit 1 ;;
@@ -638,11 +641,6 @@ case "$action" in
     exit 1
     ;;
 esac
-
-saved_vpn=native
-if [ -r /usr/local/libexec/tako/vpn-provider ]; then
-  IFS= read -r saved_vpn < /usr/local/libexec/tako/vpn-provider
-fi
 
 backup=/usr/local/libexec/tako/upgrade.prev.tar
 was_active() {
@@ -725,7 +723,6 @@ case "$action" in
     exit 0
     ;;
   configure)
-    [ "$saved_vpn" = native ] && [ "$saved_vpn" = "$4" ] || { echo "error: server uses $saved_vpn; reinstall as administrator to change its VPN provider" >&2; exit 1; }
     for service_file in /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service; do
       [ -f "$service_file" ] || continue
       sed -i "s/--http-port [0-9][0-9]*/--http-port $2/g; s/--https-port [0-9][0-9]*/--https-port $3/g" "$service_file"
@@ -862,15 +859,6 @@ if is_enabled "$TAKO_RESTART_SERVICE" && [ "$SERVICE_MANAGER" = "none" ]; then
   exit 1
 fi
 
-if [ -z "$TAKO_VPN" ] && [ -r /usr/local/libexec/tako/vpn-provider ]; then
-  IFS= read -r TAKO_VPN < /usr/local/libexec/tako/vpn-provider
-fi
-TAKO_VPN="${TAKO_VPN:-native}"
-if [ "$TAKO_VPN" != native ]; then
-  echo "error: only native Tako networking is supported; re-enroll with tako network server add --network <network>" >&2
-  exit 1
-fi
-
 # A package postinstall can create OS host keys while building a stopped
 # image. Remember only missing default key pairs, so deployment keeps every
 # pre-existing administrator key and each cloned host generates its own.
@@ -930,7 +918,6 @@ validate_ssh_pubkey() {
 }
 
 install_native_network() {
-  [ "$TAKO_VPN" = native ] || { echo "error: only native Tako networking is supported" >&2; return 1; }
   # The verified server archive supplies both binaries. Use rename so an
   # active socket service can finish with its current executable.
   helper=/usr/local/libexec/tako/tako-network-helper

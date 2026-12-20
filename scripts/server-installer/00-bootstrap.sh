@@ -17,7 +17,6 @@ set -eu
 #   TAKO_SOCKET             socket in /run/tako or /var/run/tako, default: /var/run/tako/tako.sock
 #   TAKO_HTTP_PORT          public HTTP port for tako-server (default: 80)
 #   TAKO_HTTPS_PORT         public HTTPS port for tako-server (default: 443)
-#   TAKO_VPN_PROVIDER       native only (alias: TAKO_VPN; default: native)
 #   TAKO_SSH_PUBKEY         public key line to authorize for TAKO_USER (optional)
 #   TAKO_PAIRING_ENDPOINT   reachable pairing host:port (default: local route address and HTTPS port)
 #   TAKO_WIREGUARD_ENDPOINT advertised peer IP:UDP port (default: local route address on 51820)
@@ -53,7 +52,6 @@ TAKO_HOME="${TAKO_HOME:-/opt/tako}"
 TAKO_SOCKET="${TAKO_SOCKET:-/var/run/tako/tako.sock}"
 TAKO_HTTP_PORT="${TAKO_HTTP_PORT:-}"
 TAKO_HTTPS_PORT="${TAKO_HTTPS_PORT:-}"
-TAKO_VPN="${TAKO_VPN_PROVIDER:-${TAKO_VPN:-}}"
 TAKO_DOWNLOAD_BASE_URL="${TAKO_DOWNLOAD_BASE_URL:-}"
 TAKO_ALLOW_INSECURE_DOWNLOAD_BASE="${TAKO_ALLOW_INSECURE_DOWNLOAD_BASE:-}"
 TAKO_REPO_OWNER="${TAKO_REPO_OWNER:-tako-sh}"
@@ -118,6 +116,20 @@ if [ "$TAKO_USER" != tako ] || [ "$TAKO_HOME" != /opt/tako ]; then
   echo 'error: native networking requires TAKO_USER=tako and TAKO_HOME=/opt/tako' >&2
   exit 1
 fi
+
+# Refuse to migrate a legacy installation, even if the environment says native.
+legacy_provider=/usr/local/libexec/tako/vpn-provider
+if [ -e "$legacy_provider" ] && { [ ! -f "$legacy_provider" ] || [ "$(cat "$legacy_provider")" != native ]; }; then
+  echo "error: only native Tako networking is supported. Found a legacy setting in $legacy_provider." >&2
+  echo 'Re-enroll with tako network server add --network <network>. See https://tako.sh/docs/servers/#re-enroll-after-using-an-external-vpn' >&2
+  exit 1
+fi
+# Older refresh helpers export TAKO_VPN=native.
+if [ "${TAKO_VPN:-native}" != native ] || [ "${TAKO_VPN_PROVIDER:-native}" != native ]; then
+  echo 'error: only native Tako networking is supported. Unset TAKO_VPN and TAKO_VPN_PROVIDER and re-enroll with tako network server add --network <network>.' >&2
+  exit 1
+fi
+
 # Installation changes the parent to tako:tako 0700. Only the directory
 # provisioned by the units' RuntimeDirectory=tako is dedicated to this socket.
 socket_dir="${TAKO_SOCKET%/*}"

@@ -73,7 +73,7 @@ tako status --network production --json
 
 Allow inbound HTTPS (TCP 443 by default) and WireGuard (UDP 51820 by default) on your server and provider firewall. If the server is behind NAT, configure the reachable endpoints when running the installer. See [Server setup](/servers/#server-setup).
 
-For an existing external VPN setup, follow the [native re-enrollment steps](/servers/#choose-the-vpn-provider).
+For an existing external VPN setup, follow the [native re-enrollment steps](/servers/#re-enroll-after-using-an-external-vpn).
 
 ## First deployment
 

@@ -75,7 +75,7 @@ servers = ["shop-vps"]
 route = "shop.example.com"
 ```
 
-After enrollment, remove the old `[[servers]]` entry for `shop-vps` from `~/.tako/config.toml`. Keep the native network profile and alias. Current CLI versions reject saved `vpn` fields, so the old entry must be removed before listing servers or reading status. Editing this local inventory does not stop the old VPN daemon or close your recovery session. [Removed provider settings](/docs/servers/#choose-the-vpn-provider)
+After enrollment, remove the old `[[servers]]` entry for `shop-vps` from `~/.tako/config.toml`. Keep the native network profile and alias. Current CLI versions reject saved `vpn` fields, so the old entry must be removed before listing servers or reading status. Editing this local inventory does not stop the old VPN daemon or close your recovery session. [Removed provider settings](/docs/servers/#re-enroll-after-using-an-external-vpn)
 
 Run `tako status --json` from the project and inspect the **native** server entry, normally named `shop/shop-vps`. Compare the running release with your earlier capture and read a finite log window using `tako logs --env production --days 1 --json`. An unchanged release lets you test the management change without deploying new app code. Request the same public URL again and compare its response. [CLI reference](/docs/cli/)
 

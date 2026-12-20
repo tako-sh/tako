@@ -107,7 +107,7 @@ while systemctl is-active --quiet tako-pairing.service || ! /usr/local/libexec/t
   fi
   sleep 1
 done
-/usr/local/bin/tako-server-service configure "$1" "$2" native
+/usr/local/bin/tako-server-service configure "$1" "$2"
 systemctl disable tako-pairing.service tako-pairing-complete.path
 EOF
   chmod 0755 /usr/local/libexec/tako/complete-pairing
@@ -150,7 +150,7 @@ can_handoff_pairing_token() {
 can_rotate_installed_token() {
   [ "$SERVICE_MANAGER" = systemd ] && is_enabled "$TAKO_RESTART_SERVICE" &&
     [ "$TAKO_USER:$TAKO_HOME" = tako:/opt/tako ] && can_handoff_pairing_token &&
-    [ -z "${TAKO_SERVER_URL:-}$TAKO_DOWNLOAD_BASE_URL$TAKO_HTTP_PORT$TAKO_HTTPS_PORT${TAKO_SSH_PUBKEY:-}$TAKO_VPN${TAKO_SERVER_NAME:-}" ] &&
+    [ -z "${TAKO_SERVER_URL:-}$TAKO_DOWNLOAD_BASE_URL$TAKO_HTTP_PORT$TAKO_HTTPS_PORT${TAKO_SSH_PUBKEY:-}${TAKO_SERVER_NAME:-}" ] &&
     [ "$TAKO_RELEASE_TAG:$TAKO_REPO_OWNER/$TAKO_REPO_NAME" = latest:tako-sh/tako ] &&
     [ -f "$TAKO_HOME/pairing-state.json" ] &&
     systemctl is-active --quiet tako-pairing.service &&
