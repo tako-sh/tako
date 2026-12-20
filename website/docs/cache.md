@@ -1,6 +1,6 @@
 ---
 title: Cache
-description: "Cache JSON on your Tako server with per-key TTLs, bounded disk and memory use, and keys scoped to the reader."
+description: "Cache JSON per app, environment, and server with per-key TTLs. Learn how to separate entries by tenant and user."
 ---
 
 `tako.cache` is the JavaScript and TypeScript client for Tako's server-owned JSON cache. Use it for values that can be recomputed, such as an expensive query result or an external API response. App code calls the runtime over its internal socket; it needs no database driver.
@@ -9,17 +9,27 @@ Go and Rust currently have no equivalent SDK cache API. Use an application-owned
 
 ## Read and populate a cache entry
 
+By default, every request to the same app in the same environment on one server uses the same cache. Tako does not add a tenant or user ID to your key. For personalized results, authorize each request **before** looking in the cache, even on a hit.
+
+Here, `requireProductAccess` and `loadProduct` are your app's helpers. The first checks the signed-in user's access to the product and returns trusted IDs or throws. The second loads the product for that reader, including their price.
+
 ```ts
 import { tako } from "tako.sh";
 
-type Product = { id: string; title: string };
+type Reader = { tenantId: string; userId: string };
+type Product = { id: string; title: string; priceCents: number };
 
-async function readProduct(id: string): Promise<Product> {
-  const key = `product:${id}`;
+function productKey(reader: Reader, id: string): string {
+  return JSON.stringify(["product", reader.tenantId, reader.userId, id]);
+}
+
+async function readProduct(request: Request, id: string): Promise<Product> {
+  const reader = await requireProductAccess(request, id);
+  const key = productKey(reader, id);
   const cached = await tako.cache.get<Product>(key);
   if (cached !== undefined) return cached;
 
-  const product = await loadProduct(id); // Your database or API helper.
+  const product = await loadProduct(reader, id);
   await tako.cache.put(key, product, { ttl: 60_000 });
   return product;
 }
@@ -27,23 +37,25 @@ async function readProduct(id: string): Promise<Product> {
 
 `get<T>` returns `undefined` for a missing or expired key. `put` overwrites an existing entry and requires a finite positive TTL in milliseconds. Values use JSON serialization; use plain JSON data rather than class instances or values that cannot serialize. Keys must be non-empty.
 
-After a write, explicitly delete stale cached data:
+Encoding the key as a JSON array keeps the IDs separate even if they contain punctuation. Include any other input that changes the result, such as currency or a pricing plan version.
+
+Use the same `productKey` helper to invalidate a reader's price after an update.
 
 ```ts
-await tako.cache.delete(`product:${id}`);
+await tako.cache.delete(productKey(reader, id));
 ```
 
-There is no automatic connection between your database writes and this cache. Concurrent cache misses can run the loader more than once; the read-then-populate example does not provide a distributed lock.
+This leaves other readers' entries intact. For changes that affect many readers, invalidate all affected keys or include a data version in the key and bump it on writes. Database writes do not invalidate entries automatically. Concurrent cache misses can run the loader more than once.
 
 ## Share a value between apps
 
-Use `{ shared: true }` on every operation that addresses a shared key. For example, a worker can fill a product catalog entry and an API can read it:
+A worker and an API can share a public catalog title by setting `{ shared: true }` on every operation.
 
 ```ts
 // Catalog worker
-await tako.cache.put("catalog:42", product, { ttl: 60_000, shared: true });
+await tako.cache.put("catalog:42", "Canvas backpack", { ttl: 60_000, shared: true });
 // API app on the same server, in the same environment
-const cached = await tako.cache.get<Product>("catalog:42", { shared: true });
+const cached = await tako.cache.get<string>("catalog:42", { shared: true });
 await tako.cache.delete("catalog:42", { shared: true });
 ```
 
@@ -57,8 +69,6 @@ Each store has a 64 MiB budget for JSON, keys, and per-entry overhead. Keys are 
 
 The server keeps up to eight write handles (512 KiB page cache each) and 64 read handles (64 KiB each), for 8 MiB of configured page cache across apps. Read handles are kept per store, so a round-robin read workload across up to 64 apps does not reopen a database per request; less active stores give up their handle first. Other memory, such as requests in flight and filesystem caching, is additional. A write to a store outside the eight most recent reopens its existing file on demand.
 
-Include the tenant, user, data version, and other authorization-relevant inputs in keys when results differ by reader. Authorize the request before returning private cached data. Do not treat a cache key as an access check.
-
 SDK-enabled HTTP and worker containers access the cache over the app’s internal socket. For Compose, set `x-tako: { sdk: true }` on each service that needs the cache. An app data mount alone does not grant access. Browser code cannot use this cache.
 
 ## Choose the right cache
@@ -71,4 +81,6 @@ SDK-enabled HTTP and worker containers access the cache over the app’s interna
 
 ## Verify
 
-Run through `tako dev` or `tako run`, read a missing key, populate it, confirm a second read returns the value, and confirm deletion and expiry return `undefined`. For private data, verify that different reader scopes cannot reuse each other's cached values.
+Run through `tako dev` or `tako run`, read a missing key, populate it, confirm a second read returns the value, and confirm deletion and expiry return `undefined`.
+
+For the product example, request the same product ID as two users with different prices and repeat across tenants. Check that each reader sees their own price. Revoke one user's access while their entry is still cached and confirm that the next request is denied.
