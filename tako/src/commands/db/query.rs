@@ -1,17 +1,16 @@
 //! `tako db query`: run SQL against a hosted database.
 
-use std::io::Write;
-
 use tako_core::{Command, DatabaseQueryResult};
 use unicode_width::UnicodeWidthStr;
 
 use super::send;
 use super::target::Home;
-use crate::output;
+use crate::context::Ui;
 
 const MAX_CELL_CHARS: usize = 60;
 
 pub(super) async fn run(
+    ui: Ui,
     home: &Home,
     name: &str,
     sql: &str,
@@ -24,14 +23,20 @@ pub(super) async fn run(
         },
     )
     .await?;
-    if output::is_json() {
-        println!("{}", serde_json::to_string(&result)?);
-        return Ok(());
+    write_result(&mut ui.stdout(), ui.mode.json, &result)?;
+    Ok(())
+}
+
+fn write_result(
+    out: &mut tako_ui::Printer<impl std::io::Write>,
+    json: bool,
+    result: &DatabaseQueryResult,
+) -> std::io::Result<()> {
+    if json {
+        return out.json(result);
     }
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
     if result.columns.is_empty() {
-        writeln!(out, "{} row(s) changed", result.affected_row_count)?;
+        out.line(&format!("{} row(s) changed", result.affected_row_count))?;
         return Ok(());
     }
     let cells: Vec<Vec<String>> = result
@@ -61,25 +66,22 @@ pub(super) async fn run(
             .collect::<Vec<_>>()
             .join(" │ ")
     };
-    writeln!(out, "{}", line(&columns))?;
-    writeln!(
-        out,
-        "{}",
-        widths
+    out.line(&line(&columns))?;
+    out.line(
+        &widths
             .iter()
             .map(|w| "─".repeat(*w))
             .collect::<Vec<_>>()
-            .join("─┼─")
+            .join("─┼─"),
     )?;
     for row in &cells {
-        writeln!(out, "{}", line(row))?;
+        out.line(&line(row))?;
     }
     if result.truncated {
-        writeln!(
-            out,
+        out.line(&format!(
             "(showing the first {} rows)",
             tako_core::DATABASE_QUERY_MAX_ROWS
-        )?;
+        ))?;
     }
     Ok(())
 }
@@ -127,6 +129,28 @@ fn display_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_table_formats_cells_and_json_preserves_original_data() {
+        let result = DatabaseQueryResult {
+            columns: vec!["id".into(), "value".into()],
+            rows: vec![vec![1.into(), "a\nb".into()]],
+            affected_row_count: 0,
+            truncated: false,
+        };
+        let mut text = Vec::new();
+        write_result(&mut tako_ui::Printer::new(&mut text), false, &result).unwrap();
+        assert_eq!(
+            String::from_utf8(text).unwrap(),
+            "id │ value\n───┼──────\n1  │ a⏎b  \n"
+        );
+        let mut json = Vec::new();
+        write_result(&mut tako_ui::Printer::new(&mut json), true, &result).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<DatabaseQueryResult>(&json).unwrap(),
+            result
+        );
+    }
 
     #[test]
     fn cells_are_readable_and_bounded() {

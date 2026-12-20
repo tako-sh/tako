@@ -22,7 +22,7 @@ use super::{
 // Spinner helpers
 // ---------------------------------------------------------------------------
 
-pub const SPINNER_TICKS: &[&str] = &["◧", "◨", "◩", "◪"];
+pub use tako_ui::SPINNER_TICKS;
 
 fn teal_spinner_token() -> String {
     if should_colorize() {

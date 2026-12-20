@@ -1,12 +1,9 @@
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use tako_ui::{Outcome, TaskUpdate};
 
-use crate::output;
-use crate::ui::{TaskIcon, TaskItemState, TaskState, TaskTreeSession, TreeNode, TreeTextTone};
-
-pub(super) fn should_use_upgrade_task_tree() -> bool {
-    output::is_pretty() && output::is_interactive()
-}
+use crate::context::Ctx;
+use crate::task_events::TaskDisplay;
+use crate::ui::{TaskIcon, TaskItemState, TreeNode, TreeTextTone};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
@@ -39,11 +36,22 @@ pub(super) struct UpgradeTaskTreeState {
 #[derive(Clone)]
 pub(super) struct UpgradeTaskTreeController {
     state: Arc<Mutex<UpgradeTaskTreeState>>,
-    session: Option<TaskTreeSession>,
+    display: TaskDisplay,
 }
 
 impl UpgradeTaskTreeController {
-    pub(super) fn new(server_names: &[String]) -> Self {
+    pub(super) fn is_live(&self) -> bool {
+        self.display.is_live()
+    }
+
+    pub(super) fn for_ctx(ctx: &Ctx, server_names: &[String]) -> Self {
+        Self::build(server_names, |state| ctx.ui.tasks(|| build_tree(state)))
+    }
+
+    fn build(
+        server_names: &[String],
+        display: impl FnOnce(&UpgradeTaskTreeState) -> TaskDisplay,
+    ) -> Self {
         let servers = server_names
             .iter()
             .map(|name| {
@@ -60,77 +68,68 @@ impl UpgradeTaskTreeController {
             servers,
             error_summary: None,
         };
-        let tree = build_tree(&state);
-        let session = should_use_upgrade_task_tree().then(|| TaskTreeSession::new(tree));
         Self {
+            display: display(&state),
             state: Arc::new(Mutex::new(state)),
-            session,
         }
+    }
+
+    fn update(&self, name: &str, step: Option<Step>, update: TaskUpdate) {
+        let mut state = self.state.lock().unwrap();
+        let server = find_server_mut(&mut state, name).expect("known upgrade target");
+        if let Some(step) = step {
+            let failed = matches!(
+                update,
+                TaskUpdate::Finish {
+                    outcome: Outcome::Failed,
+                    ..
+                }
+            );
+            let child = find_step_mut(server, step).expect("known upgrade step");
+            self.display.send(child, Some(name), update);
+            if failed {
+                self.display.cancel_children(server, name, true);
+            }
+        } else {
+            self.display.send(server, None, update);
+        }
+        self.refresh_locked(&state);
     }
 
     pub(super) fn mark_server_running(&self, name: &str) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(server) = find_server_mut(&mut state, name) {
-            set_running(server);
-        }
-        self.refresh_locked(&state);
+        self.update(name, None, TaskUpdate::Start);
     }
 
     pub(super) fn mark_step_running(&self, name: &str, step: Step) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(server) = find_server_mut(&mut state, name)
-            && let Some(child) = find_step_mut(server, step)
-        {
-            set_running(child);
-        }
-        self.refresh_locked(&state);
+        self.update(name, Some(step), TaskUpdate::Start);
     }
 
     pub(super) fn rename_step(&self, name: &str, step: Step, new_label: impl Into<String>) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(server) = find_server_mut(&mut state, name)
-            && let Some(child) = find_step_mut(server, step)
-        {
-            child.label = new_label.into();
-        }
-        self.refresh_locked(&state);
+        self.update(name, Some(step), TaskUpdate::Rename(new_label.into()));
     }
 
     pub(super) fn succeed_step(&self, name: &str, step: Step, detail: Option<String>) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(server) = find_server_mut(&mut state, name)
-            && let Some(child) = find_step_mut(server, step)
-        {
-            set_succeeded(child, detail);
-        }
-        self.refresh_locked(&state);
+        self.update(
+            name,
+            Some(step),
+            TaskUpdate::finish(Outcome::Succeeded, detail),
+        );
     }
 
     pub(super) fn fail_step(&self, name: &str, step: Step, detail: impl Into<String>) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(server) = find_server_mut(&mut state, name) {
-            if let Some(child) = find_step_mut(server, step) {
-                set_failed(child, Some(detail.into()));
-            }
-            cancel_pending_children(server);
-        }
-        self.refresh_locked(&state);
+        self.update(
+            name,
+            Some(step),
+            TaskUpdate::finish(Outcome::Failed, Some(detail.into())),
+        );
     }
 
     pub(super) fn succeed_server(&self, name: &str, detail: Option<String>) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(server) = find_server_mut(&mut state, name) {
-            set_succeeded(server, detail);
-        }
-        self.refresh_locked(&state);
+        self.update(name, None, TaskUpdate::finish(Outcome::Succeeded, detail));
     }
 
     pub(super) fn fail_server(&self, name: &str) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(server) = find_server_mut(&mut state, name) {
-            set_failed(server, None);
-        }
-        self.refresh_locked(&state);
+        self.update(name, None, TaskUpdate::finish(Outcome::Failed, None));
     }
 
     pub(super) fn set_error_summary(&self, summary: String) {
@@ -140,15 +139,11 @@ impl UpgradeTaskTreeController {
     }
 
     pub(super) fn finalize(&self) {
-        if let Some(session) = &self.session {
-            session.finalize();
-        }
+        self.display.finalize();
     }
 
     fn refresh_locked(&self, state: &UpgradeTaskTreeState) {
-        if let Some(session) = &self.session {
-            session.set_tree(build_tree(state));
-        }
+        self.display.redraw(|| build_tree(state));
     }
 
     #[cfg(test)]
@@ -176,41 +171,6 @@ fn find_server_mut<'a>(
 fn find_step_mut(server: &mut TaskItemState, step: Step) -> Option<&mut TaskItemState> {
     let suffix = format!(":{}", step.suffix());
     server.children.iter_mut().find(|c| c.id.ends_with(&suffix))
-}
-
-fn set_running(task: &mut TaskItemState) {
-    if matches!(task.state, TaskState::Pending) {
-        task.state = TaskState::Running {
-            started_at: Instant::now(),
-        };
-        task.detail = None;
-    }
-}
-
-fn set_succeeded(task: &mut TaskItemState, detail: Option<String>) {
-    let elapsed = match task.state {
-        TaskState::Running { started_at } => Some(started_at.elapsed()),
-        _ => None,
-    };
-    task.state = TaskState::Succeeded { elapsed };
-    task.detail = detail;
-}
-
-fn set_failed(task: &mut TaskItemState, detail: Option<String>) {
-    let elapsed = match task.state {
-        TaskState::Running { started_at } => Some(started_at.elapsed()),
-        _ => None,
-    };
-    task.state = TaskState::Failed { elapsed };
-    task.detail = detail;
-}
-
-fn cancel_pending_children(parent: &mut TaskItemState) {
-    for child in &mut parent.children {
-        if matches!(child.state, TaskState::Pending) {
-            child.state = TaskState::Cancelled { elapsed: None };
-        }
-    }
 }
 
 fn boxed_task(id: impl Into<String>, label: impl Into<String>) -> TaskItemState {
@@ -242,10 +202,11 @@ pub(super) fn build_tree(state: &UpgradeTaskTreeState) -> Vec<TreeNode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::TaskState;
 
     fn controller_for(names: &[&str]) -> UpgradeTaskTreeController {
         let owned: Vec<String> = names.iter().map(|s| s.to_string()).collect();
-        UpgradeTaskTreeController::new(&owned)
+        UpgradeTaskTreeController::build(&owned, |_| TaskDisplay::Silent)
     }
 
     fn task_node(tree: &[TreeNode], idx: usize) -> &TaskItemState {
@@ -365,5 +326,30 @@ mod tests {
             parent.children[1].state,
             TaskState::Succeeded { .. }
         ));
+    }
+
+    #[test]
+    fn reports_failure_once_without_unstarted_steps_or_other_servers() {
+        use crate::task_events::test_support::RecordingReporter;
+        let recorder = Arc::new(RecordingReporter::default());
+        let controller =
+            UpgradeTaskTreeController::build(&["prod-a".to_string(), "prod-b".to_string()], |_| {
+                TaskDisplay::reporting(recorder.clone())
+            });
+        controller.mark_server_running("prod-a");
+        controller.mark_step_running("prod-a", Step::VersionCheck);
+        controller.rename_step("prod-a", Step::VersionCheck, "Current version");
+        controller.fail_step("prod-a", Step::VersionCheck, "ssh error");
+        controller.fail_server("prod-a");
+        controller.set_error_summary("0/2 servers upgraded".into());
+        controller.finalize();
+
+        let events = recorder.take();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[2].label, "Current version");
+        assert_eq!(events[3].detail.as_deref(), Some("ssh error"));
+        assert!(matches!(events[3].state, TaskState::Failed { .. }));
+        assert_eq!(events[4].id, "server:prod-a");
+        assert!(matches!(events[4].state, TaskState::Failed { .. }));
     }
 }

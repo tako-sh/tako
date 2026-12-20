@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use tako_core::{Command, DATABASE_TRANSFER_CHUNK_BYTES, DatabaseEngine, DatabaseExport, Response};
 
 use super::target::Home;
+use crate::context::Ui;
 use crate::management_http::ManagementClient;
 use crate::output;
 
@@ -40,6 +41,7 @@ fn sha256_file(path: &Path) -> std::io::Result<(String, u64)> {
 }
 
 pub(crate) async fn import(
+    ui: Ui,
     home: &Home,
     name: &str,
     file: &Path,
@@ -109,18 +111,19 @@ pub(crate) async fn import(
         },
     )
     .await?;
-    super::print_warnings(&response);
-    if output::is_json() {
+    super::print_warnings(ui, &response);
+    if ui.mode.json {
         let result = serde_json::json!({
             "ok": true, "command": super::command_name(engine),
             "imported": {"database": name, "size_bytes": size, "sha256": sha256}
         });
-        return output::json_result(super::replacement_result(result, &response));
+        return ui.json_result(super::replacement_result(result, &response));
     }
     Ok(())
 }
 
 pub(crate) async fn export(
+    ui: Ui,
     home: &Home,
     name: &str,
     file: &Path,
@@ -214,14 +217,14 @@ pub(crate) async fn export(
     .await?;
     if engine.is_sql() {
         let message = "Keep this file private. The exported Turso database is unencrypted.";
-        if output::is_pretty() {
+        if ui.mode.is_pretty() {
             output::warning(message);
         } else {
             tracing::warn!("{message}");
         }
     }
-    if output::is_json() {
-        return output::json_result(serde_json::json!({
+    if ui.mode.json {
+        return ui.json_result(serde_json::json!({
             "ok": true, "command": super::command_name(engine),
             "exported": {"database": name, "path": file, "size_bytes": export.size_bytes, "sha256": export.sha256},
         }));

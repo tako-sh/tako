@@ -12,6 +12,7 @@ use time::UtcOffset;
 use unicode_width::UnicodeWidthStr;
 
 use super::{Answer, ServerError};
+use crate::context::Ui;
 use crate::output;
 
 const ERROR_COLUMN_MAX_CHARS: usize = 60;
@@ -24,12 +25,12 @@ pub(super) enum Line {
     Muted(String),
 }
 
-pub(super) fn emit(lines: &[Line]) {
+pub(super) fn emit(ui: Ui, lines: &[Line]) {
     for line in lines {
         match line {
             Line::Section(title) => output::section(title),
-            Line::Text(text) if output::is_pretty() => output::info(text),
-            Line::Muted(text) if output::is_pretty() => output::muted(text),
+            Line::Text(text) if ui.mode.is_pretty() => output::info(text),
+            Line::Muted(text) if ui.mode.is_pretty() => output::muted(text),
             Line::Text(text) | Line::Muted(text) => tracing::info!("{text}"),
         }
     }
@@ -137,20 +138,10 @@ pub(super) fn list_lines(
             ]
         })
         .collect();
-    let widths: Vec<usize> = (0..header.len())
-        .map(|column| {
-            rows.iter()
-                .map(|cells| cells[column].width())
-                .chain(std::iter::once(header[column].width()))
-                .max()
-                .unwrap_or_default()
-        })
-        .collect();
-    let header: Vec<String> = header.into_iter().map(str::to_string).collect();
-    lines.push(Line::Text(table_row(&header, &widths)));
     lines.extend(
-        rows.iter()
-            .map(|cells| Line::Text(table_row(cells, &widths))),
+        tako_ui::table::render_table(&header, &rows)
+            .into_iter()
+            .map(Line::Text),
     );
 
     if list.has_more {
@@ -161,27 +152,6 @@ pub(super) fn list_lines(
         )));
     }
     lines
-}
-
-fn table_row(cells: &[String], widths: &[usize]) -> String {
-    let last = cells.len() - 1;
-    cells
-        .iter()
-        .enumerate()
-        .map(|(index, cell)| {
-            if index == last {
-                cell.clone()
-            } else {
-                format!(
-                    "{cell}{}",
-                    " ".repeat(widths[index].saturating_sub(cell.width()))
-                )
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("  ")
-        .trim_end()
-        .to_string()
 }
 
 /// When a run is next due, or when it finished.

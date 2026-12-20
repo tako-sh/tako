@@ -78,6 +78,17 @@ describe("application lifecycle", () => {
       expect(exitCode).toBe(0);
       expect(term.fullText()).toContain("dry-run-app/production / api");
       expect(term.fullText()).toContain("prod");
+
+      const preview = Bun.spawnSync(
+        [TAKO_BIN, "--json", "--dry-run", action, "--service", "api", "--env", "production"],
+        { cwd: tempDir, env: { ...process.env, HOME: tempDir, TAKO_HOME: takoHome } },
+      );
+      expect(preview.exitCode).toBe(0);
+      const result = JSON.parse(preview.stdout.toString());
+      expect(result).toMatchObject({ command: action, dry_run: true, ok: true });
+      expect(result.actions).toHaveLength(1);
+      expect(result.actions[0]).toContain("dry-run-app/production / api");
+      expect(result.actions[0]).toContain("prod");
     });
   }
 
@@ -94,6 +105,23 @@ describe("application lifecycle", () => {
 });
 
 describe("deploy --dry-run", () => {
+  test("returns a structured validation error when the production route is missing", async () => {
+    await setupProject({ servers: { solo: { host: "10.0.0.1" } } });
+    const path = join(tempDir, "tako.toml");
+    await writeFile(path, (await readFile(path, "utf8")).replace(/^route = .*$/m, ""));
+    const child = Bun.spawnSync([TAKO_BIN, "--json", "--dry-run", "deploy"], {
+      cwd: tempDir,
+      env: { ...process.env, HOME: tempDir, TAKO_HOME: takoHome },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(child.exitCode).not.toBe(0);
+    const result = JSON.parse(child.stdout.toString());
+    expect(result.ok).toBe(false);
+    expect(result.error.message).toContain("Environment 'production' must define");
+    expect(result.error.message).toContain("route");
+  });
+
   test("previews channel, workflow, and SQL databases without editing the config", async () => {
     await setupProject({ servers: { solo: { host: "10.0.0.1" } } });
     const configPath = join(tempDir, "tako.toml");

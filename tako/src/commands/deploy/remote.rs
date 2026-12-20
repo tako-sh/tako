@@ -76,28 +76,6 @@ pub(super) fn parse_existing_routes_response(
     }
 }
 
-pub(super) async fn run_deploy_step<T, E, Fut>(
-    loading: &str,
-    success: &str,
-    use_spinner: bool,
-    work: Fut,
-) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
-where
-    Fut: Future<Output = Result<T, E>> + Send,
-    T: Send,
-    E: Send + std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    if use_spinner {
-        let error_label = format!("{} failed", loading.trim_end_matches('…'));
-        output::with_spinner_async_err(loading, success, &error_label, work)
-            .await
-            .map_err(Into::into)
-    } else {
-        tracing::debug!("{}", loading);
-        work.await.map_err(Into::into)
-    }
-}
-
 pub(super) async fn run_task_tree_deploy_step<T, E, Fut>(
     task_tree: &DeployTaskTreeController,
     server_name: &str,
@@ -174,7 +152,6 @@ where
         Err(error) => {
             let message = error.to_string();
             cleanup_on_error().await;
-            task_tree.fail_deploy_step(server_name, step, message.clone());
             let failed_label = match step {
                 "connecting" => "Preflight failed",
                 "uploading" => "Upload failed",
@@ -184,6 +161,7 @@ where
                 _ => step,
             };
             task_tree.rename_deploy_step(server_name, step, failed_label);
+            task_tree.fail_deploy_step(server_name, step, message);
             task_tree.fail_deploy_target_without_detail(server_name);
             task_tree.cancel_pending_deploy_children(server_name);
             Err(error.into())
@@ -260,14 +238,11 @@ async fn upload_release_images(
     server_name: &str,
     staging_dir: &Path,
     upload_plan: ReleaseUploadPlan,
-    use_spinner: bool,
-    task_tree: Option<&DeployTaskTreeController>,
+    task_tree: &DeployTaskTreeController,
 ) -> Result<ReleaseUploadPlan, Box<dyn std::error::Error + Send + Sync>> {
     if !upload_plan.upload_required {
         tracing::debug!("Release already exists, skipping image upload");
-        if let Some(task_tree) = task_tree {
-            task_tree.skip_deploy_step(server_name, "uploading", "cached");
-        }
+        task_tree.skip_deploy_step(server_name, "uploading", "cached");
         return Ok(upload_plan);
     }
 
@@ -295,18 +270,14 @@ async fn upload_release_images(
         }
         management_http::parse_ok_data::<ReleaseUploadPlan>(response, "release image upload")
     };
-    let result = if let Some(task_tree) = task_tree {
-        run_task_tree_deploy_step_with_detail(
-            task_tree,
-            server_name,
-            "uploading",
-            Some(upload_detail),
-            transfer,
-        )
-        .await
-    } else {
-        run_deploy_step("Uploading…", "Uploaded", use_spinner, transfer).await
-    };
+    let result = run_task_tree_deploy_step_with_detail(
+        task_tree,
+        server_name,
+        "uploading",
+        Some(upload_detail),
+        transfer,
+    )
+    .await;
     drop(upload_timer);
 
     result.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
@@ -337,35 +308,22 @@ pub(super) fn ssl_binding_for_start_command(ssl: &tako_core::SslBinding) -> tako
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn prepare_uploaded_release(
     config: &DeployConfig,
     client: &mut ManagementClient,
     server_name: &str,
     release_dir: &str,
     preparation_required: bool,
-    use_spinner: bool,
-    task_tree: Option<&DeployTaskTreeController>,
+    task_tree: &DeployTaskTreeController,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let result = if let Some(task_tree) = task_tree {
-        run_task_tree_deploy_step(task_tree, server_name, "preparing", async {
-            prepare_deploy_metadata(config, client, release_dir).await?;
-            if preparation_required {
-                prepare_release(config, client, release_dir).await?;
-            }
-            Ok::<_, management_http::ManagementError>(())
-        })
-        .await
-    } else {
-        run_deploy_step("Preparing…", "Prepared", use_spinner, async {
-            prepare_deploy_metadata(config, client, release_dir).await?;
-            if preparation_required {
-                prepare_release(config, client, release_dir).await?;
-            }
-            Ok::<_, management_http::ManagementError>(())
-        })
-        .await
-    };
+    let result = run_task_tree_deploy_step(task_tree, server_name, "preparing", async {
+        prepare_deploy_metadata(config, client, release_dir).await?;
+        if preparation_required {
+            prepare_release(config, client, release_dir).await?;
+        }
+        Ok::<_, management_http::ManagementError>(())
+    })
+    .await;
 
     result.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
         format_deploy_step_failure("Preparing", &e.to_string()).into()
@@ -384,6 +342,9 @@ async fn finish_preparation(
     let task_tree = task_tree.filter(|_| config.release_command.is_some());
     if let Some(tree) = task_tree {
         tree.add_release_step(server_name, is_leader);
+        if !is_leader {
+            tree.mark_release_step_running(server_name);
+        }
     }
     let release = async {
         let Some(command) = config.release_command_payload(release_dir) else {
@@ -400,7 +361,7 @@ async fn finish_preparation(
     let result = preparation.synchronize(config.server_count, release).await;
     if let Some(tree) = task_tree {
         match &result {
-            Ok(()) => tree.succeed_release_step(server_name, None),
+            Ok(()) => tree.succeed_release_step(server_name, is_leader),
             Err(message) if is_leader => tree.fail_release_step(server_name, message.clone()),
             Err(_) => tree.cancel_release_step(server_name, "release cancelled"),
         }
@@ -468,8 +429,7 @@ async fn finish_deploy_housekeeping(
     config: &DeployConfig,
     client: &mut ManagementClient,
     server_name: &str,
-    use_spinner: bool,
-    task_tree: Option<&DeployTaskTreeController>,
+    task_tree: &DeployTaskTreeController,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let finalize = async {
         let response = client
@@ -482,16 +442,8 @@ async fn finish_deploy_housekeeping(
         Ok::<(), management_http::ManagementError>(())
     };
 
-    if let Some(task_tree) = task_tree {
-        run_task_tree_deploy_step(task_tree, server_name, "finalizing", finalize).await?;
-    } else {
-        run_deploy_step("Finalizing…", "Finalized", use_spinner, finalize).await?;
-    }
-
-    if let Some(task_tree) = task_tree {
-        task_tree.succeed_deploy_target(server_name, None);
-    }
-
+    run_task_tree_deploy_step(task_tree, server_name, "finalizing", finalize).await?;
+    task_tree.succeed_deploy_target(server_name, None);
     Ok(())
 }
 
@@ -509,15 +461,13 @@ fn should_cleanup_prepared_deploy_after_error(release_start_attempted: bool) -> 
 }
 
 /// Deploy to a single server over signed HTTP management.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn deploy_to_server(
     config: &DeployConfig,
     server_name: &str,
     server: &crate::config::ServerEntry,
     staging_dir: &Path,
     target_label: &str,
-    use_spinner: bool,
-    task_tree: Option<DeployTaskTreeController>,
+    task_tree: DeployTaskTreeController,
     preparation: ReleasePreparation,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _server_deploy_timer =
@@ -539,8 +489,7 @@ pub(super) async fn deploy_to_server(
             server_name,
             staging_dir,
             upload_plan,
-            use_spinner,
-            task_tree.as_ref(),
+            &task_tree,
         )
         .await?;
         let release_dir = uploaded_plan.path;
@@ -551,8 +500,7 @@ pub(super) async fn deploy_to_server(
             server_name,
             &release_dir,
             uploaded_plan.preparation_required,
-            use_spinner,
-            task_tree.as_ref(),
+            &task_tree,
         )
         .await?;
 
@@ -561,7 +509,7 @@ pub(super) async fn deploy_to_server(
             &mut client,
             server_name,
             &release_dir,
-            task_tree.as_ref(),
+            Some(&task_tree),
             preparation,
         )
         .await?;
@@ -573,34 +521,18 @@ pub(super) async fn deploy_to_server(
 
         release_start_attempted = true;
 
-        let start_result = if let Some(task_tree) = &task_tree {
-            run_task_tree_deploy_step_with_detail_and_error_cleanup(
-                task_tree,
-                server_name,
-                "starting",
-                None,
-                async { send_deploy_command(config, &mut client, &release_dir).await },
-                || async {},
-            )
-            .await
-        } else {
-            run_deploy_step("Starting…", "Started", use_spinner, async {
-                send_deploy_command(config, &mut client, &release_dir).await
-            })
-            .await
-        };
+        let start_result = run_task_tree_deploy_step(
+            &task_tree,
+            server_name,
+            "starting",
+            send_deploy_command(config, &mut client, &release_dir),
+        )
+        .await;
         start_result.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
             format_deploy_step_failure("Starting", &e.to_string()).into()
         })?;
 
-        finish_deploy_housekeeping(
-            config,
-            &mut client,
-            server_name,
-            use_spinner,
-            task_tree.as_ref(),
-        )
-        .await?;
+        finish_deploy_housekeeping(config, &mut client, server_name, &task_tree).await?;
 
         Ok(())
     }

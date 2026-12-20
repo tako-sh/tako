@@ -352,135 +352,20 @@ pub enum Commands {
     },
 }
 
-/// Whether `command` talks to a Tako network, and so may act as the client in
-/// `TAKO_CLIENT_IDENTITY`. The others never activate an identity: several run
-/// project code (`run`, `dev`, `generate`, `init`), which must not find its keys
-/// on disk. `mcp` runs each tool as a child `tako` process that decides for
-/// itself.
-fn uses_network_identity(command: &Commands) -> bool {
-    !matches!(
-        command,
-        Commands::Version
-            | Commands::Init
-            | Commands::Agents { .. }
-            | Commands::Mcp
-            | Commands::Dev { .. }
-            | Commands::Run { .. }
-            | Commands::Preview(_)
-            | Commands::Build(_)
-            | Commands::Generate { .. }
-            | Commands::Upgrade
-            | Commands::Completions { .. }
-            | Commands::Uninstall { .. }
-    )
-}
-
-fn telemetry_command(command: &Commands) -> &'static str {
-    match command {
-        Commands::Init => "init",
-        Commands::Agents { .. } => "agents",
-        Commands::Mcp => "mcp",
-        Commands::Logs { .. } => "logs",
-        Commands::Dev {
-            command: Some(DevSubcommands::Stop { .. }),
-            ..
-        } => "dev stop",
-        Commands::Dev {
-            command: Some(DevSubcommands::List),
-            ..
-        } => "dev list",
-        Commands::Dev { .. } => "dev",
-        Commands::Doctor => "doctor",
-        Commands::Status => "status",
-        Commands::Network(_) => "network",
-        Commands::Connect { .. } => "connect",
-        Commands::Disconnect { .. } => "disconnect",
-        Commands::Ssh { .. } => "ssh",
-        Commands::Secret(_) => "secret",
-        Commands::Storage(_) => "storage",
-        Commands::Db(_) => "db",
-        Commands::Kv(_) => "kv",
-        Commands::Credential { .. } => "credential",
-        Commands::Release(_) => "release",
-        Commands::Workflow(_) => "workflow",
-        Commands::Upgrade => "upgrade",
-        Commands::Completions { .. } => "completions",
-        Commands::Uninstall { .. } => "uninstall",
-        Commands::Generate { .. } => "generate",
-        Commands::Run { .. } => "run",
-        Commands::Preview(_) => "preview",
-        Commands::Build(_) => "build",
-        Commands::Deploy { .. } => "deploy",
-        Commands::Delete { .. } => "delete",
-        Commands::Scale { .. } => "scale",
-        Commands::Start { .. } => "start",
-        Commands::Stop { .. } => "stop",
-        Commands::Version => "version",
-    }
-}
-
-pub(crate) fn supports_dry_run(path: &[&str]) -> bool {
-    matches!(
-        path,
-        ["agents"
-            | "deploy"
-            | "delete"
-            | "scale"
-            | "start"
-            | "stop"
-            | "connect"
-            | "disconnect"
-            | "ssh"]
-            | [
-                "network",
-                "sync" | "join" | "create" | "status" | "export" | "list" | "rename"
-            ]
-            | [
-                "network",
-                "server",
-                "drain" | "resume" | "add" | "revoke" | "remove" | "list"
-            ]
-            | ["network", "client", "add" | "revoke" | "list"]
-            | ["secret", "sync" | "clear"]
-            | [
-                "db",
-                "create" | "backup" | "restore" | "import" | "export" | "delete"
-            ]
-            | ["kv", "create" | "delete"]
-            | ["workflow", "retry" | "cancel"]
-    )
-}
-
-pub(crate) fn is_read_only(path: &[&str]) -> bool {
-    matches!(
-        path,
-        ["version" | "status" | "doctor" | "logs" | "completions" | "credential"]
-            | [
-                "dev" | "secret" | "credential" | "release" | "workflow",
-                "list"
-            ]
-            | ["workflow", "show"]
-            | ["network", "list" | "status"]
-            | ["db", "list" | "status" | "backups"]
-            | ["kv", "list" | "status"]
-            | ["network", "client" | "server", "list"]
-    )
-}
-
 impl Cli {
-    pub fn run(self, matches: &clap::ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
-        crate::ssh::set_key_passphrase(self.ssh_passphrase.clone());
-        crate::network::set_network_flag(self.network_flag.clone());
-        let json = self.json;
+    pub fn run(self, ctx: &crate::context::Ctx) -> Result<(), Box<dyn std::error::Error>> {
+        crate::ssh::set_key_passphrase(self.ssh_passphrase);
+        crate::network::set_network_flag(self.network_flag);
+        let json = ctx.is_json();
 
-        if self.version {
-            crate::telemetry::maybe_send("version", self.ci, &display_version());
-            return print_version(json);
-        }
-
-        let Some(command) = self.command else {
+        let command = if self.version {
+            Some(Commands::Version)
+        } else {
+            self.command
+        };
+        let Some(command) = command else {
             if json {
-                return crate::output::json_result(serde_json::json!({
+                return ctx.ui.json_result(serde_json::json!({
                     "ok": true,
                     "command": "help",
                     "commands": Cli::command()
@@ -490,47 +375,39 @@ impl Cli {
                 }));
             } else {
                 Cli::command().print_help()?;
-                println!();
+                ctx.ui.data_line("")?;
                 return Ok(());
             }
         };
 
-        if self.dry_run && !matches!(command, Commands::Mcp) {
-            let path: Vec<_> =
-                std::iter::successors(matches.subcommand(), |(_, sub)| sub.subcommand())
-                    .map(|(name, _)| name)
-                    .collect();
-            if !supports_dry_run(&path) && !is_read_only(&path) {
-                return Err(format!("tako {} does not support --dry-run", path.join(" ")).into());
-            }
+        let policy = ctx.policy.ok_or("Missing command policy")?;
+        if ctx.is_dry_run() && !ctx.ui.mode.protocol && !policy.allows_dry_run() {
+            return Err(
+                format!("tako {} does not support --dry-run", policy.path.join(" ")).into(),
+            );
         }
-        crate::telemetry::maybe_send(telemetry_command(&command), self.ci, &display_version());
+        crate::telemetry::maybe_send(policy.telemetry, ctx.ui.mode, &display_version());
         // With TAKO_CLIENT_IDENTITY, network commands act as that client for
         // this process only; its keys stay in a private temporary directory.
         // Commands that need no network, several of which run project code,
         // never write the keys at all.
-        let _identity = if uses_network_identity(&command) {
+        let _identity = if policy.activates_identity() {
             crate::network::identity::activate_from_env()?
         } else {
             None
         };
 
         match command {
-            Commands::Version => print_version(json),
+            Commands::Version => print_version(ctx)?,
             Commands::Status => {
                 let rt = tokio::runtime::Runtime::new()?;
-                rt.block_on(commands::status::run(json, self.config.as_deref()))
+                rt.block_on(commands::status::run(ctx))?;
             }
-            Commands::Init => {
-                commands::init::run(self.config.as_deref())?;
-                json_success(json, "init")
-            }
-            Commands::Agents { agent, yes } => {
-                commands::agents::run(agent, yes, self.config.as_deref())
-            }
-            Commands::Mcp => commands::mcp::run(self.config.as_deref()),
+            Commands::Init => commands::init::run(ctx)?,
+            Commands::Agents { agent, yes } => commands::agents::run(ctx, agent, yes)?,
+            Commands::Mcp => commands::mcp::run(ctx)?,
             Commands::Logs { env, tail, days } => {
-                commands::logs::run(env.as_deref(), tail, days, json, self.config.as_deref())
+                commands::logs::run(ctx, env.as_deref(), tail, days)?
             }
             Commands::Dev { command, args } => {
                 let rt = tokio::runtime::Runtime::new()?;
@@ -538,133 +415,70 @@ impl Cli {
                 match command {
                     None => {
                         rt.block_on(commands::dev::run(
+                            ctx,
                             args.variant,
                             args.tunnel,
                             args.restart,
                             None,
-                            self.config.as_deref(),
                             args.background,
                             args.env.as_deref().unwrap_or("development"),
                         ))?;
-                        Ok(())
                     }
                     Some(DevSubcommands::Run(cmd)) => {
                         rt.block_on(commands::dev::run(
+                            ctx,
                             args.variant,
                             args.tunnel,
                             args.restart,
                             Some(cmd),
-                            self.config.as_deref(),
                             args.background,
                             args.env.as_deref().unwrap_or("development"),
                         ))?;
-                        Ok(())
                     }
                     Some(DevSubcommands::Stop { name, all }) => {
-                        rt.block_on(commands::dev::stop(
-                            name,
-                            all,
-                            self.config.as_deref(),
-                            args.env.as_deref(),
-                        ))?;
-                        json_success(json, "dev")
+                        rt.block_on(commands::dev::stop(ctx, name, all, args.env.as_deref()))?;
                     }
                     Some(DevSubcommands::List) => {
-                        rt.block_on(commands::dev::ls(args.env.as_deref()))?;
-                        Ok(())
+                        rt.block_on(commands::dev::ls(ctx, args.env.as_deref()))?;
                     }
                 }
             }
             Commands::Doctor => {
                 let rt = tokio::runtime::Runtime::new()?;
-                rt.block_on(commands::doctor::run(self.config.as_deref()))
+                rt.block_on(commands::doctor::run(ctx))?;
             }
-            Commands::Network(cmd) => commands::network::run(cmd),
-            Commands::Connect { network } => commands::network::connect(network.as_deref()),
-            Commands::Disconnect { network } => commands::network::disconnect(network.as_deref()),
-            Commands::Ssh { server, command } => commands::network::ssh(&server, None, &command),
-            Commands::Secret(cmd) => {
-                let emit_generic = json
-                    && !matches!(
-                        cmd,
-                        secret::SecretCommands::List | secret::SecretCommands::Clear { .. }
-                    );
-                secret::run(cmd, self.config.as_deref())?;
-                if emit_generic {
-                    json_success(true, "secret")
-                } else {
-                    Ok(())
-                }
+            Commands::Network(cmd) => commands::network::run(ctx, cmd)?,
+            Commands::Connect { network } => commands::network::connect(ctx, network.as_deref())?,
+            Commands::Disconnect { network } => {
+                commands::network::disconnect(ctx, network.as_deref())?
             }
-            Commands::Storage(cmd) => {
-                storage::run(cmd, self.config.as_deref())?;
-                json_success(json, "storage")
+            Commands::Ssh { server, command } => {
+                commands::network::ssh(ctx, &server, None, &command)?
             }
-            Commands::Db(cmd) => {
-                // Each subcommand prints its own JSON result.
-                db::run(cmd, self.config.as_deref())
+            Commands::Secret(cmd) => secret::run(ctx, cmd)?,
+            Commands::Storage(cmd) => storage::run(ctx, cmd)?,
+            Commands::Db(cmd) => db::run(ctx, cmd)?,
+            Commands::Kv(cmd) => kv::run(ctx, cmd)?,
+            Commands::Credential { command } => credentials::run(ctx, command)?,
+            Commands::Release(cmd) => releases::run(ctx, cmd)?,
+            Commands::Workflow(cmd) => workflows::run(ctx, cmd)?,
+            Commands::Upgrade => upgrade::run(ctx)?,
+            Commands::Completions { yes } => commands::completions::run(ctx, yes)?,
+            Commands::Uninstall { yes } => commands::implode::run(ctx, yes)?,
+            Commands::Generate { update_schemas } => commands::codegen::run(ctx, update_schemas)?,
+            Commands::Run { env, eval, command } => {
+                commands::run::run(ctx, env.as_deref(), eval.as_deref(), command)?
             }
-            Commands::Kv(cmd) => {
-                // Each subcommand prints its own JSON result.
-                kv::run(cmd, self.config.as_deref())
-            }
-            Commands::Credential { command } => {
-                let emit_generic =
-                    json && !matches!(command, None | Some(credentials::CredentialCommands::List));
-                credentials::run(command, self.config.as_deref())?;
-                if emit_generic {
-                    json_success(true, "credential")
-                } else {
-                    Ok(())
-                }
-            }
-            Commands::Release(cmd) => {
-                let emit_generic = json && !matches!(cmd, releases::ReleaseCommands::List { .. });
-                releases::run(cmd, self.config.as_deref())?;
-                if emit_generic {
-                    json_success(true, "release")
-                } else {
-                    Ok(())
-                }
-            }
-            Commands::Workflow(cmd) => workflows::run(cmd, self.config.as_deref()),
-            Commands::Upgrade => {
-                upgrade::run()?;
-                json_success(json, "upgrade")
-            }
-            Commands::Completions { yes } => {
-                commands::completions::run(yes)?;
-                json_success(json, "completions")
-            }
-
-            Commands::Uninstall { yes } => {
-                commands::implode::run(yes)?;
-                json_success(json, "uninstall")
-            }
-            Commands::Generate { update_schemas } => {
-                commands::codegen::run(self.config.as_deref(), update_schemas)?;
-                json_success(json, "generate")
-            }
-            Commands::Run { env, eval, command } => commands::run::run(
-                env.as_deref(),
-                eval.as_deref(),
-                command,
-                self.config.as_deref(),
-            ),
-            Commands::Preview(options) => options.run(self.config.as_deref()),
-            Commands::Build(options) => options.run(self.config.as_deref(), json),
+            Commands::Preview(options) => options.run(ctx)?,
+            Commands::Build(options) => options.run(ctx)?,
             Commands::Deploy {
                 images,
                 env,
                 yes,
                 description,
-            } => commands::deploy::run(
-                images,
-                env.as_deref(),
-                yes,
-                description.as_deref(),
-                self.config.as_deref(),
-            ),
+            } => {
+                commands::deploy::run(ctx, images, env.as_deref(), yes, description.as_deref())?;
+            }
             Commands::Delete {
                 env,
                 server,
@@ -674,13 +488,7 @@ impl Cli {
                 if let Some(service) = service {
                     return Err(format!("Cannot delete app '{service}' individually: it belongs to a Compose application group. Remove the service from the Compose file and redeploy, or delete the whole group.").into());
                 }
-                delete::run(
-                    env.as_deref(),
-                    server.as_deref(),
-                    yes,
-                    self.config.as_deref(),
-                )?;
-                json_success(json, "delete")
+                delete::run(ctx, env.as_deref(), server.as_deref(), yes)?;
             }
             Commands::Start {
                 service,
@@ -689,14 +497,13 @@ impl Cli {
                 app,
             } => {
                 commands::lifecycle::run(
+                    ctx,
                     true,
                     service.as_deref(),
                     env.as_deref(),
                     server.as_deref(),
                     app.as_deref(),
-                    self.config.as_deref(),
                 )?;
-                json_success(json, "start")
             }
             Commands::Stop {
                 service,
@@ -705,14 +512,13 @@ impl Cli {
                 app,
             } => {
                 commands::lifecycle::run(
+                    ctx,
                     false,
                     service.as_deref(),
                     env.as_deref(),
                     server.as_deref(),
                     app.as_deref(),
-                    self.config.as_deref(),
                 )?;
-                json_success(json, "stop")
             }
             Commands::Scale {
                 instances,
@@ -723,38 +529,33 @@ impl Cli {
                 app,
             } => {
                 scale::run(
+                    ctx,
                     instances,
                     service.as_deref(),
                     reset,
                     env.as_deref(),
                     server.as_deref(),
                     app.as_deref(),
-                    self.config.as_deref(),
                 )?;
-                json_success(json, "scale")
             }
-        }
-    }
-}
+        };
 
-fn json_success(json: bool, command: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if json {
-        crate::output::json_success(command)
-    } else {
+        if json && policy.emits_generic_json() && !ctx.is_dry_run() {
+            ctx.ui.json_success(policy.path[0])?;
+        }
         Ok(())
     }
 }
 
-fn print_version(json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    if json {
-        crate::output::json_result(serde_json::json!({
+fn print_version(ctx: &crate::context::Ctx) -> Result<(), Box<dyn std::error::Error>> {
+    if ctx.is_json() {
+        ctx.ui.json_result(serde_json::json!({
             "ok": true,
             "command": "version",
             "version": display_version(),
         }))
     } else {
-        println!("{}", display_version());
-        Ok(())
+        ctx.ui.data_line(&display_version())
     }
 }
 

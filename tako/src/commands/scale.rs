@@ -1,31 +1,22 @@
-use std::path::Path;
-
 use crate::commands::project_context;
 use crate::config::{ServerEntry, TakoToml};
+use crate::context::Ctx;
 use crate::management_http::ManagementClient;
 use crate::output;
 use tako_core::{Command, Response};
 use tracing::Instrument;
 
 pub fn run(
+    ctx: &Ctx,
     instances: Option<u8>,
     service: Option<&str>,
     reset: bool,
     env: Option<&str>,
     server: Option<&str>,
     app: Option<&str>,
-    config_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(
-        instances,
-        service,
-        reset,
-        env,
-        server,
-        app,
-        config_path,
-    ))
+    rt.block_on(run_async(instances, service, reset, env, server, app, ctx))
 }
 
 async fn run_async(
@@ -35,9 +26,9 @@ async fn run_async(
     env: Option<&str>,
     server: Option<&str>,
     app: Option<&str>,
-    config_path: Option<&Path>,
+    ctx: &Ctx,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let project_context = project_context::resolve_optional(config_path)?;
+    let project_context = project_context::resolve_optional(ctx.config())?;
     let project_tako = if let Some(context) = project_context.as_ref() {
         Some(TakoToml::load_from_file(&context.config_path)?)
     } else {
@@ -49,6 +40,7 @@ async fn run_async(
 
     let target = super::app_target::resolve(project_tako.as_ref(), config_path, app, env, server)?;
     let servers = super::env_network::servers_for_target(
+        ctx.ui,
         project_context
             .as_ref()
             .map(|context| context.config_path.as_path()),
@@ -80,14 +72,13 @@ async fn run_async(
         ));
     }
 
-    if output::is_dry_run() {
-        for name in &server_names {
-            output::dry_run_skip(&format!(
+    if ctx.is_dry_run() {
+        return ctx.preview(server_names.iter().map(|name| {
+            format!(
                 "Scale {}{service_label} to {desired} on {name}",
                 target.remote_app_name
-            ));
-        }
-        return Ok(());
+            )
+        }));
     }
 
     let mut tasks = Vec::new();
@@ -113,7 +104,7 @@ async fn run_async(
         ));
     }
 
-    let results = if output::is_interactive() && tasks.len() > 1 {
+    let results = if ctx.ui.mode.interactive && tasks.len() > 1 {
         output::with_spinner_async_simple(&format!("Scaling {} server(s)", tasks.len()), async {
             let mut results = Vec::new();
             for task in tasks {

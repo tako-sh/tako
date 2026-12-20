@@ -2,16 +2,15 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 
-use crate::output;
-
+use super::TreeNode;
 use super::render::{render_tree_to_lines, rendered_height, tree_node_has_running};
-use super::{TaskItemState, TaskState, TreeNode, TreeTextTone};
+use tako_ui::append_interrupt_message;
 
 const LIVE_RENDER_INTERVAL: Duration = Duration::from_millis(160);
 
@@ -27,12 +26,11 @@ pub struct TaskTreeSession {
 }
 
 struct SessionShared {
-    enabled: bool,
     stop: AtomicBool,
     finalized: AtomicBool,
     state: Mutex<SessionState>,
     tick_thread: Mutex<Option<thread::JoinHandle<()>>>,
-    terminal: Mutex<Option<RatatuiTerminal>>,
+    terminal: Mutex<RatatuiTerminal>,
 }
 
 struct SessionState {
@@ -50,17 +48,9 @@ pub fn cleanup_on_interrupt() {
 }
 
 impl TaskTreeSession {
-    pub fn new(tree: Vec<TreeNode>) -> Self {
-        let enabled = output::is_pretty() && output::is_interactive();
-
-        let terminal = if enabled {
-            create_inline_terminal(&tree).ok()
-        } else {
-            None
-        };
-
+    pub fn new(tree: Vec<TreeNode>) -> io::Result<Self> {
+        let terminal = create_inline_terminal(&tree)?;
         let shared = Arc::new(SessionShared {
-            enabled,
             stop: AtomicBool::new(false),
             finalized: AtomicBool::new(false),
             state: Mutex::new(SessionState {
@@ -76,7 +66,7 @@ impl TaskTreeSession {
             shared: shared.clone(),
         };
 
-        if enabled {
+        {
             *ACTIVE_SESSION.lock().unwrap() = Some(Arc::downgrade(&shared));
             session.draw_now();
             let thread_shared = shared.clone();
@@ -106,7 +96,7 @@ impl TaskTreeSession {
             *shared.tick_thread.lock().unwrap() = Some(handle);
         }
 
-        session
+        Ok(session)
     }
 
     pub fn set_tree(&self, tree: Vec<TreeNode>) {
@@ -114,9 +104,7 @@ impl TaskTreeSession {
             let mut state = self.shared.state.lock().unwrap();
             state.tree = tree;
         }
-        if self.shared.enabled {
-            self.draw_now();
-        }
+        self.draw_now();
     }
 
     /// Explicitly finalize this session: stop the tick thread and render the
@@ -130,9 +118,6 @@ impl TaskTreeSession {
     }
 
     fn draw_now(&self) {
-        if !self.shared.enabled {
-            return;
-        }
         draw_shared(&self.shared);
     }
 }
@@ -158,9 +143,6 @@ pub fn interrupt_with_message(message: &str) -> bool {
     let Some(shared) = shared else {
         return false;
     };
-    if !shared.enabled {
-        return false;
-    }
 
     {
         let mut state = shared.state.lock().unwrap();
@@ -205,19 +187,12 @@ fn draw_shared(shared: &SessionShared) {
         render_tree_to_lines(&state.tree, state.frame_index)
     };
 
-    if let Ok(mut term_guard) = shared.terminal.lock()
-        && let Some(term) = term_guard.as_mut()
-    {
+    if let Ok(mut term) = shared.terminal.lock() {
         let width = term.size().map(|s| s.width).unwrap_or(80);
         let needed = rendered_height(&lines, width);
         let current = term.size().map(|s| s.height).unwrap_or(0);
         if needed > current {
-            let _ = term.resize(ratatui::layout::Rect::new(
-                0,
-                0,
-                term.size().map(|s| s.width).unwrap_or(80),
-                needed.min(20),
-            ));
+            let _ = term.resize(ratatui::layout::Rect::new(0, 0, width, needed.min(20)));
         }
         let _ = term.draw(|frame| {
             let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
@@ -245,13 +220,7 @@ fn finalize_shared_session(shared: &Arc<SessionShared>) {
         let _ = handle.join();
     }
 
-    if !shared.enabled {
-        return;
-    }
-
-    if let Ok(mut term_guard) = shared.terminal.lock()
-        && let Some(term) = term_guard.as_mut()
-    {
+    if let Ok(mut term) = shared.terminal.lock() {
         let lines = {
             let state = shared.state.lock().unwrap();
             render_tree_to_lines(&state.tree, state.frame_index)
@@ -263,48 +232,5 @@ fn finalize_shared_session(shared: &Arc<SessionShared>) {
                 .wrap(Wrap { trim: false })
                 .render(buf.area, buf);
         });
-    }
-}
-
-pub(super) fn append_interrupt_message(tree: &mut Vec<TreeNode>, message: &str) {
-    let already_appended = matches!(
-        tree.last(),
-        Some(TreeNode::Text { text, tone: TreeTextTone::Error }) if text == message
-    );
-    if already_appended {
-        return;
-    }
-
-    cancel_running_tasks(tree, Instant::now());
-
-    if !tree.is_empty() && !matches!(tree.last(), Some(TreeNode::Spacer)) {
-        tree.push(TreeNode::Spacer);
-    }
-    tree.push(TreeNode::Text {
-        text: message.to_string(),
-        tone: TreeTextTone::Error,
-    });
-}
-
-fn cancel_running_tasks(tree: &mut [TreeNode], now: Instant) {
-    for node in tree {
-        match node {
-            TreeNode::Task(task) | TreeNode::AccentTask(task) => {
-                cancel_running_task_item(task, now);
-            }
-            TreeNode::Text { .. } | TreeNode::LabeledText { .. } | TreeNode::Spacer => {}
-        }
-    }
-}
-
-fn cancel_running_task_item(task: &mut TaskItemState, now: Instant) {
-    if let TaskState::Running { started_at } = task.state {
-        task.state = TaskState::Cancelled {
-            elapsed: Some(now.saturating_duration_since(started_at)),
-        };
-    }
-
-    for child in &mut task.children {
-        cancel_running_task_item(child, now);
     }
 }

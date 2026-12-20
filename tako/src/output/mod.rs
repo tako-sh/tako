@@ -12,8 +12,8 @@ pub use prompts::{
 
 // Re-export spinner types and functions
 pub use spinners::{
-    PhaseSpinner, SPINNER_TICKS, with_spinner, with_spinner_async, with_spinner_async_err,
-    with_spinner_async_simple, with_spinner_silent,
+    PhaseSpinner, SPINNER_TICKS, with_spinner, with_spinner_async, with_spinner_async_simple,
+    with_spinner_silent,
 };
 
 // Re-export tracing types
@@ -23,18 +23,25 @@ pub use tracing_fmt::{ScopeFormat, ScopeLayer, scope, timed};
 pub use cursor::{clear_interrupt_output, restore_cursor, set_cursor_globally_hidden};
 
 use std::fmt::Display;
-use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
+use tako_ui::OutputMode;
 
 use console::Term;
 use indicatif::ProgressBar;
 
-static VERBOSE: AtomicBool = AtomicBool::new(false);
-static CI: AtomicBool = AtomicBool::new(false);
-static DRY_RUN: AtomicBool = AtomicBool::new(false);
-static JSON: AtomicBool = AtomicBool::new(false);
+// Styling, terminal input, and tracing share the renderer's capabilities.
+// Command decisions (including dry runs) belong to Ctx.
+static RENDER: OnceLock<OutputMode> = OnceLock::new();
+
+pub fn install_renderer(mode: OutputMode) {
+    RENDER.set(mode).expect("CLI output already installed");
+}
+
+fn mode() -> OutputMode {
+    RENDER.get().copied().unwrap_or_default()
+}
 
 /// Active PhaseSpinner's ProgressBar. When set, all output routes through
 /// `pb.println()` so the spinner stays on the last line.
@@ -42,7 +49,7 @@ static PHASE_PB: Mutex<Option<ProgressBar>> = Mutex::new(None);
 
 /// Print a line to stderr, routing through the active PhaseSpinner if one exists.
 // CodeQL[rust/cleartext-logging]: secret-command diagnostics expose names/expiry metadata, not secret values.
-fn emit(line: &str) {
+pub(crate) fn emit(line: &str) {
     if let Some(pb) = PHASE_PB.lock().unwrap().as_ref() {
         pb.println(line);
     } else {
@@ -62,10 +69,7 @@ const THEME_RED: (u8, u8, u8) = (232, 163, 160); // #E8A3A0 — error
 const ACCENT: (u8, u8, u8) = (125, 196, 228); // #7DC4E4
 
 fn should_colorize() -> bool {
-    if cfg!(test) {
-        return false;
-    }
-    !is_ci() && std::io::stderr().is_terminal()
+    mode().color
 }
 
 fn rgb_fg<D: Display>(value: D, (r, g, b): (u8, u8, u8)) -> String {
@@ -131,37 +135,9 @@ pub fn underline<D: Display>(value: D) -> String {
 
 // ── Elapsed time formatting ────────────────────────────────────────────────
 
-pub fn format_elapsed(duration: Duration) -> String {
-    let secs = duration.as_secs_f64();
-    if secs < 0.1 {
-        String::new()
-    } else if secs < 10.0 {
-        format!("{:.1}s", secs)
-    } else if secs < 60.0 {
-        format!("{}s", secs as u64)
-    } else {
-        let mins = secs as u64 / 60;
-        let remaining = secs as u64 % 60;
-        format!("{}m{}s", mins, remaining)
-    }
-}
-
-/// Like `format_elapsed` but shows sub-100ms durations too.
-pub fn format_elapsed_always(duration: Duration) -> String {
-    if duration < Duration::from_millis(50) {
-        return String::new();
-    }
-    let secs = duration.as_secs_f64();
-    if secs < 10.0 {
-        format!("{:.1}s", secs)
-    } else if secs < 60.0 {
-        format!("{}s", secs as u64)
-    } else {
-        let mins = secs as u64 / 60;
-        let remaining = secs as u64 % 60;
-        format!("{}m{}s", mins, remaining)
-    }
-}
+pub use tako_ui::time::format_elapsed;
+#[cfg(test)]
+use tako_ui::time::format_elapsed_always;
 
 /// Format elapsed for TRACE log lines. Always shows a value (even sub-100ms).
 pub fn format_elapsed_trace(duration: Duration) -> String {
@@ -242,48 +218,12 @@ pub fn format_size(bytes: u64) -> String {
 
 // ── Mode flags ─────────────────────────────────────────────────────────────
 
-pub fn set_verbose(verbose: bool) {
-    VERBOSE.store(verbose, Ordering::Relaxed);
+fn is_interactive() -> bool {
+    mode().interactive
 }
 
-pub fn set_ci(ci: bool) {
-    CI.store(ci, Ordering::Relaxed);
-}
-
-pub fn set_json(json: bool) {
-    JSON.store(json, Ordering::Relaxed);
-}
-
-pub fn set_dry_run(dry_run: bool) {
-    DRY_RUN.store(dry_run, Ordering::Relaxed);
-}
-
-pub fn is_dry_run() -> bool {
-    DRY_RUN.load(Ordering::Relaxed)
-}
-
-pub fn is_interactive() -> bool {
-    #[cfg(test)]
-    {
-        false
-    }
-
-    #[cfg(not(test))]
-    {
-        !is_ci() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
-    }
-}
-
-pub fn is_verbose() -> bool {
-    VERBOSE.load(Ordering::Relaxed)
-}
-
-pub fn is_ci() -> bool {
-    CI.load(Ordering::Relaxed)
-}
-
-pub fn is_json() -> bool {
-    JSON.load(Ordering::Relaxed)
+fn is_ci() -> bool {
+    mode().non_interactive()
 }
 
 /// True when running as root (euid 0), meaning sudo prompts are unnecessary.
@@ -299,48 +239,8 @@ pub fn is_root() -> bool {
 
 /// True when pretty output should render (normal interactive mode).
 /// False in verbose or CI mode, where tracing handles all output.
-pub fn is_pretty() -> bool {
-    !is_verbose() && !is_ci() && !is_json()
-}
-
-pub fn json_success(command: &str) -> Result<(), Box<dyn std::error::Error>> {
-    json_result(serde_json::json!({
-        "ok": true,
-        "command": command,
-    }))
-}
-
-pub fn json_result(value: serde_json::Value) -> Result<(), Box<dyn std::error::Error>> {
-    println!("{}", serde_json::to_string(&value)?);
-    std::io::stdout().flush()?;
-    Ok(())
-}
-
-pub fn json_error(message: &str) -> Result<(), Box<dyn std::error::Error>> {
-    json_result(serde_json::json!({
-        "ok": false,
-        "error": {
-            "message": message,
-        },
-    }))
-}
-
-/// Print live stream output. Normal dev/log streaming keeps stdout for terminal
-/// use; JSON mode reserves stdout for machine-readable command results.
-pub fn stream_line(message: &str) {
-    if is_json() {
-        eprintln!("{message}");
-    } else {
-        println!("{message}");
-    }
-}
-
-pub fn stream_blank_line() {
-    if is_json() {
-        eprintln!();
-    } else {
-        println!();
-    }
+fn is_pretty() -> bool {
+    mode().is_pretty()
 }
 
 // ── Logo ───────────────────────────────────────────────────────────────────
@@ -600,7 +500,7 @@ pub fn dry_run_skip(message: &str) {
             theme_fg(message),
             theme_muted("(dry run)")
         ));
-    } else if is_ci() {
+    } else if mode().ci {
         emit(&format_dry_run_skip_plain(message));
     } else {
         tracing::info!("dry-run skip: {}", message);
@@ -629,9 +529,6 @@ pub fn hint(message: &str) {
 /// Indentation prefix for lines under a heading (2 spaces).
 pub const INDENT: &str = "  ";
 
-/// Diamond symbols for interactive prompts.
-pub const DIAMOND_FILLED: &str = "◆";
-pub const DIAMOND_OUTLINED: &str = "◇";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// In interactive pretty mode, prepend INDENT so plain text aligns with

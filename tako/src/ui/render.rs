@@ -3,13 +3,14 @@ use std::time::Instant;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::output;
+use tako_ui::task_tree::{
+    PROGRESS_BAR_WIDTH, format_task_detail, format_task_elapsed, pending_task_label, task_icon,
+};
 
-use super::{ELAPSED_GAP, TASK_INDENT, TaskIcon, TaskItemState, TaskState, TreeNode, TreeTextTone};
+use super::{ELAPSED_GAP, TASK_INDENT, TaskItemState, TaskState, TreeNode, TreeTextTone};
 
 const COLOR_ACCENT: Color = Color::Rgb(125, 196, 228);
 const COLOR_ERROR: Color = Color::Rgb(232, 163, 160);
-const PROGRESS_BAR_WIDTH: usize = 16;
 
 pub(super) fn rendered_height(lines: &[Line<'_>], width: u16) -> u16 {
     let width = width.max(1) as usize;
@@ -186,74 +187,6 @@ fn render_task_item(
     }
 }
 
-fn task_icon(icon: TaskIcon, state: &TaskState, frame_index: usize) -> &'static str {
-    match icon {
-        TaskIcon::Box => box_task_icon(state, frame_index),
-        TaskIcon::State => state_task_icon(state, frame_index),
-    }
-}
-
-fn box_task_icon(state: &TaskState, frame_index: usize) -> &'static str {
-    match state {
-        TaskState::Pending => "□",
-        TaskState::Running { .. } => {
-            output::SPINNER_TICKS[frame_index % output::SPINNER_TICKS.len()]
-        }
-        TaskState::Succeeded { .. } | TaskState::Failed { .. } => "■",
-        TaskState::Skipped { .. } | TaskState::Cancelled { .. } => "□",
-    }
-}
-
-fn state_task_icon(state: &TaskState, frame_index: usize) -> &'static str {
-    match state {
-        TaskState::Pending => "○",
-        TaskState::Running { .. } => {
-            output::SPINNER_TICKS[frame_index % output::SPINNER_TICKS.len()]
-        }
-        TaskState::Succeeded { .. } => "✔",
-        TaskState::Failed { .. } => "✘",
-        TaskState::Skipped { .. } | TaskState::Cancelled { .. } => "○",
-    }
-}
-
-fn pending_task_label(label: &str, state: &TaskState) -> String {
-    match state {
-        TaskState::Pending => format!("{label}…"),
-        TaskState::Running { .. } | TaskState::Skipped { .. } | TaskState::Cancelled { .. } => {
-            format!("{label}…")
-        }
-        _ => label.to_string(),
-    }
-}
-
-fn format_task_detail(task: &TaskItemState) -> Option<String> {
-    if matches!(task.state, TaskState::Failed { .. }) {
-        return None;
-    }
-    task.detail
-        .as_deref()
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .map(str::to_string)
-}
-
-fn format_task_elapsed(task: &TaskItemState, now: Instant) -> Option<String> {
-    match &task.state {
-        TaskState::Pending => None,
-        TaskState::Running { started_at } => {
-            let value = output::format_elapsed(now.saturating_duration_since(*started_at));
-            (!value.is_empty()).then_some(value)
-        }
-        TaskState::Succeeded { elapsed }
-        | TaskState::Failed { elapsed }
-        | TaskState::Skipped { elapsed }
-        | TaskState::Cancelled { elapsed } => elapsed.and_then(|e| {
-            let value = output::format_elapsed_always(e);
-            (!value.is_empty()).then_some(value)
-        }),
-    }
-}
-
 fn task_line_styles(state: &TaskState, is_group_like: bool) -> (Style, Style, Style) {
     let muted = Style::new().add_modifier(Modifier::DIM);
     let accent = Style::new().fg(COLOR_ACCENT);
@@ -295,94 +228,5 @@ fn render_block_bar_spans(spans: &mut Vec<Span<'static>>, fraction: f64) {
             "░".repeat(empty),
             Style::new().add_modifier(Modifier::DIM),
         ));
-    }
-}
-
-#[cfg(test)]
-pub fn render_plain_lines(tree: &[TreeNode]) -> Vec<String> {
-    let now = Instant::now();
-    let mut lines = Vec::new();
-    for node in tree {
-        match node {
-            TreeNode::Task(task) | TreeNode::AccentTask(task) => {
-                render_task_item_plain(&mut lines, task, "", now);
-            }
-            TreeNode::Text { text, .. } => {
-                lines.push(text.clone());
-            }
-            TreeNode::LabeledText { label, value } => {
-                if label.is_empty() {
-                    lines.push(value.clone());
-                } else {
-                    lines.push(format!("{label} {value}"));
-                }
-            }
-            TreeNode::Spacer => {
-                lines.push(String::new());
-            }
-        }
-    }
-    lines
-}
-
-#[cfg(test)]
-fn render_task_item_plain(
-    lines: &mut Vec<String>,
-    task: &TaskItemState,
-    prefix: &str,
-    now: Instant,
-) {
-    let is_group = !task.children.is_empty();
-    let icon = if is_group {
-        ""
-    } else {
-        task_icon(task.icon, &task.state, 0)
-    };
-    let label = pending_task_label(&task.label, &task.state);
-    let detail = format_task_detail(task);
-    let elapsed = if is_group {
-        None
-    } else {
-        format_task_elapsed(task, now)
-    };
-
-    let has_progress = task.progress.is_some();
-    let mut line = if icon.is_empty() {
-        format!("{prefix}{label}")
-    } else {
-        format!("{prefix}{icon} {label}")
-    };
-    if !has_progress && let Some(detail) = detail.as_deref() {
-        line.push(' ');
-        line.push_str(detail);
-    }
-    if let Some(elapsed) = elapsed {
-        line.push_str(&" ".repeat(ELAPSED_GAP));
-        line.push_str(&elapsed);
-    }
-    if has_progress {
-        line.push_str(&" ".repeat(2 + PROGRESS_BAR_WIDTH));
-        if let Some(detail) = detail.as_deref() {
-            line.push_str("  ");
-            line.push_str(detail);
-        }
-    }
-    lines.push(line);
-
-    if matches!(task.state, TaskState::Failed { .. })
-        && let Some(detail) = task
-            .detail
-            .as_deref()
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-    {
-        lines.push(format!("{prefix}{TASK_INDENT}{detail}"));
-    }
-
-    if is_group {
-        let child_prefix = format!("{prefix}{TASK_INDENT}");
-        for child in &task.children {
-            render_task_item_plain(lines, child, &child_prefix, now);
-        }
     }
 }

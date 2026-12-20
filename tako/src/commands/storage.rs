@@ -8,6 +8,7 @@ use crate::config::{
     BUILTIN_LOCAL_STORAGE_RESOURCE_NAME, EncryptedStorageCredentials, StorageResourceConfig,
     TakoToml, validate_storage_name,
 };
+use crate::context::Ctx;
 use crate::output;
 
 #[derive(Subcommand)]
@@ -76,11 +77,8 @@ pub enum StorageProviderArg {
     S3,
 }
 
-pub fn run(
-    cmd: StorageCommands,
-    config_path: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let context = crate::commands::project_context::resolve_existing(config_path)?;
+pub fn run(ctx: &Ctx, cmd: StorageCommands) -> Result<(), Box<dyn std::error::Error>> {
+    let context = crate::commands::project_context::resolve_existing(ctx.config())?;
     match cmd {
         StorageCommands::Add {
             name,
@@ -96,6 +94,7 @@ pub fn run(
             force_path_style,
             public_base_url,
         } => add_storage(StorageAddInput {
+            ui: ctx.ui,
             project_dir: &context.project_dir,
             config_path: &context.config_path,
             name,
@@ -118,6 +117,7 @@ pub fn run(
             secret_access_key,
             expires_on,
         } => set_storage_credentials(StorageCredentialsInput {
+            ui: ctx.ui,
             project_dir: &context.project_dir,
             config_path: &context.config_path,
             resource,
@@ -130,6 +130,7 @@ pub fn run(
 }
 
 struct StorageAddInput<'a> {
+    ui: crate::context::Ui,
     project_dir: &'a Path,
     config_path: &'a Path,
     name: String,
@@ -147,6 +148,7 @@ struct StorageAddInput<'a> {
 }
 
 struct StorageCredentialsInput<'a> {
+    ui: crate::context::Ui,
     project_dir: &'a Path,
     config_path: &'a Path,
     resource: String,
@@ -213,13 +215,17 @@ fn add_storage(input: StorageAddInput<'_>) -> Result<(), Box<dyn std::error::Err
 
     if matches!(input.provider, StorageProviderArg::S3) {
         write_storage_credentials(
-            input.project_dir,
             &TakoToml::load_from_file(input.config_path)?,
-            &input.env,
-            resource_name,
-            input.access_key_id,
-            input.secret_access_key,
-            input.expires_on,
+            StorageCredentialsInput {
+                ui: input.ui,
+                project_dir: input.project_dir,
+                config_path: input.config_path,
+                env: input.env.clone(),
+                resource: resource_name.to_owned(),
+                access_key_id: input.access_key_id,
+                secret_access_key: input.secret_access_key,
+                expires_on: input.expires_on,
+            },
         )?;
     }
 
@@ -249,46 +255,43 @@ fn set_storage_credentials(
         return Err("Only S3-compatible storage resources use credentials.".into());
     }
 
-    write_storage_credentials(
-        input.project_dir,
-        &config,
-        &input.env,
-        &input.resource,
-        input.access_key_id,
-        input.secret_access_key,
-        input.expires_on,
-    )?;
-
-    output::success(&format!(
+    let message = format!(
         "Updated storage credentials {} for {}.",
         output::strong(&input.resource),
         output::strong(&input.env)
-    ));
+    );
+    write_storage_credentials(&config, input)?;
+    output::success(&message);
     output::hint("Deploy to sync the storage credentials to your server.");
     Ok(())
 }
 
 fn write_storage_credentials(
-    project_dir: &Path,
     config: &TakoToml,
-    env: &str,
-    resource_name: &str,
-    access_key_id: Option<String>,
-    secret_access_key: Option<String>,
-    expires_on: Option<String>,
+    input: StorageCredentialsInput<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let StorageCredentialsInput {
+        ui,
+        project_dir,
+        ref env,
+        ref resource,
+        access_key_id,
+        secret_access_key,
+        expires_on,
+        ..
+    } = input;
     let mut secrets = crate::config::SecretsStore::load_for_environment(project_dir, config, env)?;
     secrets.ensure_env_key_id(env)?;
     let key =
-        crate::commands::secret::load_or_create_key_for_set(env, &secrets, Some(project_dir))?;
+        crate::commands::secret::load_or_create_key_for_set(ui, env, &secrets, Some(project_dir))?;
 
     let access_key_id = read_storage_credential(access_key_id, "Access key id")?;
     let secret_access_key = read_storage_credential(secret_access_key, "Secret access key")?;
-    let expires_on = crate::commands::secret::read_secret_expires_on(expires_on, "Expires on")?;
+    let expires_on = crate::commands::secret::read_secret_expires_on(ui, expires_on, "Expires on")?;
 
     secrets.set_storage_credentials(
         env,
-        resource_name,
+        resource,
         EncryptedStorageCredentials::new(
             crate::crypto::encrypt(&access_key_id, &key)?,
             crate::crypto::encrypt(&secret_access_key, &key)?,
@@ -573,6 +576,7 @@ mod tests {
         std::fs::write(&config_path, "name = \"demo\"\n").unwrap();
 
         add_storage(StorageAddInput {
+            ui: Default::default(),
             project_dir: temp.path(),
             config_path: &config_path,
             name: "uploads".to_string(),
@@ -603,6 +607,7 @@ mod tests {
         std::fs::write(&config_path, "name = \"demo\"\n").unwrap();
 
         let err = add_storage(StorageAddInput {
+            ui: Default::default(),
             project_dir: temp.path(),
             config_path: &config_path,
             name: "uploads".to_string(),
@@ -651,6 +656,7 @@ backup = { storage = "backups" }
             .unwrap();
 
             set_storage_credentials(StorageCredentialsInput {
+                ui: Default::default(),
                 project_dir: temp.path(),
                 config_path: &config_path,
                 resource: "backups".to_string(),
@@ -699,6 +705,7 @@ route = "demo.example.com"
             .unwrap();
 
             let err = set_storage_credentials(StorageCredentialsInput {
+                ui: Default::default(),
                 project_dir: temp.path(),
                 config_path: &config_path,
                 resource: "backups".to_string(),

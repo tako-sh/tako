@@ -2,7 +2,6 @@ use super::*;
 use std::io::{IsTerminal, Read};
 use tako_network::api::{RpcRequest, RpcResponse, SignedRequest};
 use tako_network::invitation::{ClaimInvitation, CreateInvitation, Invitation, InvitationToken};
-use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
 #[derive(Subcommand)]
@@ -221,7 +220,7 @@ fn invited_hint(name: &str, invited: &[String]) {
     }
 }
 
-pub(super) fn run(command: ClientCommands) -> Result<()> {
+pub(super) fn run(ctx: &Ctx, command: ClientCommands) -> Result<()> {
     match command {
         ClientCommands::Add {
             name,
@@ -229,10 +228,10 @@ pub(super) fn run(command: ClientCommands) -> Result<()> {
             expires_in,
             yes,
             identity,
-        } => add(&name, deploy, expires_in, yes, identity),
+        } => add(ctx.ui, &name, deploy, expires_in, yes, identity),
         ClientCommands::List { all } => {
-            let alias = network::resolve_network(None)?;
-            let profile = if output::is_dry_run() {
+            let alias = network::resolve_network(ctx.ui, None)?;
+            let profile = if ctx.is_dry_run() {
                 network::load_profile(&alias)?
             } else {
                 network::state::pull(&alias, None)?.0
@@ -242,8 +241,8 @@ pub(super) fn run(command: ClientCommands) -> Result<()> {
                 .into_iter()
                 .filter(|row| all || row.status == tako_network::MemberStatus::Active)
                 .collect();
-            if output::is_json() {
-                return output::json_result(serde_json::json!({
+            if ctx.is_json() {
+                return ctx.ui.json_result(serde_json::json!({
                     "ok": true,
                     "command": "network client list",
                     "network": alias.alias,
@@ -255,45 +254,23 @@ pub(super) fn run(command: ClientCommands) -> Result<()> {
                 tracing::warn!("No clients");
                 return Ok(());
             }
-            let width = |header: &str, value: &dyn Fn(&ClientRow) -> String| {
-                rows.iter()
-                    .map(|row| value(row).width())
-                    .chain(std::iter::once(header.width()))
-                    .max()
-                    .unwrap_or_default()
-            };
-            let name_width = width("NAME", &|row| row.name.clone());
-            let access_width = width("ACCESS", &|row| row.access());
-            let invited_width = width("INVITED BY", &|row| row.invited_by.clone());
-            let pad = |value: &str, width: usize| {
-                format!("{value}{}", " ".repeat(width.saturating_sub(value.width())))
-            };
             output::heading("Clients");
-            let header = format!(
-                "{}  {}  {}{}",
-                pad("NAME", name_width),
-                pad("ACCESS", access_width),
-                pad("INVITED BY", invited_width),
-                if all { "  STATUS" } else { "" }
-            );
-            output::info(header.trim_end());
+            let header: Vec<&str> = if all {
+                vec!["NAME", "ACCESS", "INVITED BY", "STATUS"]
+            } else {
+                vec!["NAME", "ACCESS", "INVITED BY"]
+            };
+            let mut table_rows = Vec::with_capacity(rows.len());
             for row in &rows {
                 let status = serde_json::to_value(row.status)?
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
-                let line = format!(
-                    "{}  {}  {}{}",
-                    pad(&row.name, name_width),
-                    pad(&row.access(), access_width),
-                    pad(&row.invited_by, invited_width),
-                    if all {
-                        format!("  {status}")
-                    } else {
-                        String::new()
-                    }
-                );
-                output::info(line.trim_end());
+                let mut cells = vec![row.name.clone(), row.access(), row.invited_by.clone()];
+                if all {
+                    cells.push(status.clone());
+                }
+                table_rows.push(cells);
                 tracing::info!(
                     "{} access={} invited_by={} status={status} device={}",
                     row.name,
@@ -301,6 +278,9 @@ pub(super) fn run(command: ClientCommands) -> Result<()> {
                     row.invited_by,
                     row.member.device_id
                 );
+            }
+            for line in tako_ui::table::render_table(&header, &table_rows) {
+                output::info(&line);
             }
             Ok(())
         }
@@ -310,24 +290,26 @@ pub(super) fn run(command: ClientCommands) -> Result<()> {
             yes,
         } => {
             if include_invited {
-                revoke_with_invited(&client, yes)
+                revoke_with_invited(ctx.ui, &client, yes)
             } else {
-                revoke(&client)
+                revoke(ctx.ui, &client)
             }
         }
     }
 }
 
 fn add(
+    ui: Ui,
     name: &tako_network::DeviceName,
     deploy: Vec<tako_network::AppEnv>,
     expires_in: u64,
     yes: bool,
     identity: bool,
 ) -> Result<()> {
-    let alias = network::resolve_network(None)?;
-    if output::is_dry_run() {
+    let alias = network::resolve_network(ui, None)?;
+    if ui.mode.dry_run {
         return finish(
+            ui,
             "Would create a client invitation",
             serde_json::json!({"dry_run":true,"network":alias.alias,"client":name}),
         );
@@ -359,7 +341,7 @@ fn add(
             }
         }
         if !yes {
-            if !output::is_interactive() {
+            if !ui.mode.interactive {
                 return Err(
                     format!("Client {name} is active. Pass --yes to replace its key.").into(),
                 );
@@ -431,19 +413,21 @@ fn add(
     };
     if identity {
         return print_identity(
+            ui,
             &alias,
-            name,
             &invitation,
             full,
-            replaced,
-            &conflicting,
-            invited,
-            known,
+            ClientReplacement {
+                replaced,
+                conflicting,
+                invited,
+                known,
+            },
         );
     }
     let invitation = invitation.encode()?;
-    if output::is_json() {
-        output::json_result(serde_json::json!({
+    if ui.mode.json {
+        ui.json_result(serde_json::json!({
             "network": alias.alias,
             "client": name,
             "invitation": invitation.as_str(),
@@ -454,7 +438,7 @@ fn add(
         }))?;
     } else {
         // Deliberate credential output; never put it in tracing or progress logs.
-        println!("{}", invitation.as_str());
+        ui.data_line(invitation.as_str())?;
         let message = if replaced.is_some() || !conflicting.is_empty() {
             format!("Revoked {name}'s key and created an invitation for a new one")
         } else if known {
@@ -471,18 +455,29 @@ fn add(
     Ok(())
 }
 
+struct ClientReplacement {
+    replaced: Option<tako_network::DeviceId>,
+    conflicting: Vec<tako_network::DeviceId>,
+    invited: Vec<String>,
+    known: bool,
+}
+
 /// Redeem `invitation` as a new device in a private temporary directory and
 /// print that device as a client identity. Its keys never reach the Tako home.
 fn print_identity(
+    ui: Ui,
     alias: &crate::config::LocalNetwork,
-    name: &tako_network::DeviceName,
     invitation: &Invitation,
     full: bool,
-    replaced: Option<tako_network::DeviceId>,
-    conflicting: &[tako_network::DeviceId],
-    invited: Vec<String>,
-    known: bool,
+    replacement: ClientReplacement,
 ) -> Result<()> {
+    let name = &invitation.client;
+    let ClientReplacement {
+        replaced,
+        conflicting,
+        invited,
+        known,
+    } = replacement;
     let identity = {
         let _temporary = network::identity::TemporaryState::new()?;
         let joined = redeem(invitation, &alias.alias)?;
@@ -497,8 +492,8 @@ fn print_identity(
         output::warning(&warning);
         tracing::warn!("{warning}");
     }
-    if output::is_json() {
-        output::json_result(serde_json::json!({
+    if ui.mode.json {
+        ui.json_result(serde_json::json!({
             "network": alias.alias,
             "client": name,
             "identity": identity.as_str(),
@@ -509,7 +504,7 @@ fn print_identity(
     } else {
         // Deliberate credential output on stdout, so it can be piped into a
         // secret store; never put it in tracing or progress logs.
-        println!("{}", identity.as_str());
+        ui.data_line(identity.as_str())?;
         let message = if replaced.is_some() || !conflicting.is_empty() {
             format!("Revoked {name}'s key and created an identity with a new one")
         } else if known {
@@ -527,9 +522,9 @@ fn print_identity(
     Ok(())
 }
 
-fn revoke(client: &str) -> Result<()> {
-    let alias = network::resolve_network(None)?;
-    let profile = if output::is_dry_run() {
+fn revoke(ui: Ui, client: &str) -> Result<()> {
+    let alias = network::resolve_network(ui, None)?;
+    let profile = if ui.mode.dry_run {
         network::load_profile(&alias)?
     } else {
         network::client::refresh(&alias)?
@@ -553,9 +548,10 @@ fn revoke(client: &str) -> Result<()> {
     let invited = invited_by(&rows, &target.member.device_id);
     let name = target.name.clone();
     let device = target.member.device_id.to_string();
-    if output::is_dry_run() {
+    if ui.mode.dry_run {
         network::revocation::project(&alias, &device)?;
         return finish(
+            ui,
             "Would revoke the client",
             serde_json::json!({"dry_run": true, "network": alias.alias, "client": name, "device": device, "invited": invited}),
         );
@@ -567,6 +563,7 @@ fn revoke(client: &str) -> Result<()> {
         ));
     }
     finish(
+        ui,
         &format!("Revoked {name}"),
         serde_json::json!({"network": alias.alias, "client": name, "revocation": revocation, "invited": invited, "enforcement": "pending"}),
     )?;
@@ -578,9 +575,9 @@ fn revoke(client: &str) -> Result<()> {
 }
 
 /// Revoke a client together with every client it invited.
-fn revoke_with_invited(client: &str, yes: bool) -> Result<()> {
-    let alias = network::resolve_network(None)?;
-    let profile = if output::is_dry_run() {
+fn revoke_with_invited(ui: Ui, client: &str, yes: bool) -> Result<()> {
+    let alias = network::resolve_network(ui, None)?;
+    let profile = if ui.mode.dry_run {
         network::load_profile(&alias)?
     } else {
         network::client::refresh(&alias)?
@@ -610,14 +607,15 @@ fn revoke_with_invited(client: &str, yes: bool) -> Result<()> {
     };
     let name = target.name.clone();
     let invited: Vec<String> = targets[1..].iter().map(|row| row.name.clone()).collect();
-    if output::is_dry_run() {
+    if ui.mode.dry_run {
         return finish(
+            ui,
             "Would revoke the client and the clients it invited",
             serde_json::json!({"dry_run": true, "network": alias.alias, "client": name, "revoked": listed(&targets)}),
         );
     }
     if !yes && !invited.is_empty() {
-        if !output::is_interactive() {
+        if !ui.mode.interactive {
             return Err(format!(
                 "{name} invited {}. Pass --yes to revoke them all.",
                 invited.join(", ")
@@ -656,6 +654,7 @@ fn revoke_with_invited(client: &str, yes: bool) -> Result<()> {
         )
     };
     finish(
+        ui,
         &message,
         serde_json::json!({"network": alias.alias, "client": name, "revoked": listed(&targets), "revocations": revocations, "enforcement": "pending"}),
     )?;
@@ -665,9 +664,10 @@ fn revoke_with_invited(client: &str, yes: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn join(from_stdin: bool, alias: Option<&str>) -> Result<()> {
-    if output::is_dry_run() {
+pub(super) fn join(ui: Ui, from_stdin: bool, alias: Option<&str>) -> Result<()> {
+    if ui.mode.dry_run {
         return finish(
+            ui,
             "Would join a network with a new local identity",
             serde_json::json!({"dry_run":true}),
         );
@@ -707,7 +707,7 @@ pub(super) fn join(from_stdin: bool, alias: Option<&str>) -> Result<()> {
             )
             .into());
         }
-        None => super::choose_alias(&networks, descriptor.name.as_str(), alias, "join")?,
+        None => super::choose_alias(ui, &networks, descriptor.name.as_str(), alias, "join")?,
     };
     let local = match &invitation {
         None => network::identity::store(&encoded, Some(&alias))?,
@@ -715,6 +715,7 @@ pub(super) fn join(from_stdin: bool, alias: Option<&str>) -> Result<()> {
     };
     network::state::pull(&local, None)?;
     finish(
+        ui,
         &format!("Joined network {}", network::network_label(&local)),
         serde_json::to_value(&local)?,
     )

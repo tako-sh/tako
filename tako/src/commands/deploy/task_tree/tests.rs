@@ -412,7 +412,7 @@ fn deploy_task_tree_build_failure_aborts_deploy_work() {
     controller.fail_build_step("shared target", "build-image", "Local build failed");
     controller.fail_build_target("shared target", "Local build failed");
     controller.cancel_pending_build_children("shared target");
-    controller.abort_incomplete("Aborted");
+    controller.abort_incomplete();
 
     let snapshot = controller.snapshot();
     let lines = ui::render_plain_lines(&build_deploy_tree(&snapshot));
@@ -433,7 +433,7 @@ fn deploy_task_tree_records_early_build_phase_failure() {
 
     controller.mark_build_target_running("shared target");
     controller.fail_current_build_target("Failed to create build dir");
-    controller.abort_incomplete("Aborted");
+    controller.abort_incomplete();
     controller.set_error_summary("Deploy failed".to_string());
 
     let snapshot = controller.snapshot();
@@ -537,4 +537,173 @@ fn find_deploy_step<'a>(
         .children
         .iter()
         .find(|c| c.id == step_id)
+}
+
+#[test]
+fn reporter_tracks_parallel_steps_and_emits_each_completion_once() {
+    use crate::task_events::test_support::RecordingReporter;
+
+    let recorder = Arc::new(RecordingReporter::default());
+    let controller = DeployTaskTreeController::build(
+        &["prod-a".to_string()],
+        &[sample_shared_build_group()],
+        |_| TaskDisplay::reporting(recorder.clone()),
+    );
+    assert!(!controller.is_live());
+    assert!(recorder.take().is_empty());
+
+    controller.mark_build_target_running("shared target");
+    controller.mark_build_step_running("shared target", "build-image");
+    controller.mark_deploy_step_running("prod-a", "connecting");
+    let starts = recorder.take();
+    assert_eq!(starts.len(), 4);
+    assert!(
+        starts
+            .iter()
+            .all(|e| matches!(e.state, TaskState::Running { .. }))
+    );
+
+    controller.succeed_build_step("shared target", "build-image", Some("image".into()));
+    controller.succeed_build_target("shared target", None);
+    controller.succeed_deploy_step("prod-a", "connecting", None);
+    controller.succeed_deploy_target("prod-a", None);
+    controller.finalize();
+
+    let events = recorder.take();
+    assert_eq!(
+        events.iter().map(|e| &e.id).collect::<Vec<_>>(),
+        vec![
+            &build_task_step_id("shared target", "build-image"),
+            &build_target_task_id("shared target"),
+            &deploy_task_step_id("prod-a", "connecting"),
+            &deploy_target_task_id("prod-a"),
+        ]
+    );
+    assert_eq!(events[0].detail.as_deref(), Some("image"));
+    assert!(
+        events
+            .iter()
+            .all(|e| matches!(e.state, TaskState::Succeeded { .. }))
+    );
+}
+
+#[test]
+fn build_failure_cancels_active_step_without_failing_another_target() {
+    use crate::task_events::test_support::RecordingReporter;
+    let recorder = Arc::new(RecordingReporter::default());
+    let controller = DeployTaskTreeController::build(&[], &sample_multi_build_groups(), |_| {
+        TaskDisplay::reporting(recorder.clone())
+    });
+    controller.mark_build_step_running("linux/amd64", "build-image");
+    controller.succeed_build_step("linux/amd64", "build-image", None);
+    controller.mark_build_step_running("linux/arm64", "build-image");
+    recorder.take();
+    controller.fail_current_build_target("Build task panicked");
+    controller.fail_current_build_target("Build failed");
+    controller.abort_incomplete();
+
+    let events = recorder.take();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].id, "build:linux/arm64:build-image");
+    assert!(matches!(events[0].state, TaskState::Cancelled { .. }));
+    assert_eq!(events[1].id, "build:linux/arm64");
+    assert!(matches!(events[1].state, TaskState::Failed { .. }));
+    assert_eq!(events[2].id, "build:linux/amd64");
+    assert!(matches!(events[2].state, TaskState::Cancelled { .. }));
+}
+
+#[test]
+fn release_added_after_preparation_reports_once_under_its_server() {
+    #[derive(Default)]
+    struct Transcript(Mutex<Vec<(String, String)>>);
+
+    impl tako_ui::Reporter for Transcript {
+        fn emit(&self, event: tako_ui::TaskEvent<'_>) {
+            if matches!(event.task.state, TaskState::Succeeded { .. }) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.target.unwrap().into(), event.task.id.clone()));
+            }
+        }
+    }
+    let transcript = Arc::new(Transcript::default());
+    let tree = DeployTaskTreeController::build(&["prod".into()], &[], |_| {
+        TaskDisplay::reporting(transcript.clone())
+    });
+    tree.mark_deploy_step_running("prod", "preparing");
+    tree.succeed_deploy_step("prod", "preparing", None);
+    tree.add_release_step("prod", true);
+    tree.mark_release_step_running("prod");
+    tree.succeed_release_step("prod", true);
+    tree.mark_deploy_step_running("prod", "starting");
+    assert_eq!(
+        *transcript.0.lock().unwrap(),
+        vec![
+            ("prod".into(), deploy_task_step_id("prod", "preparing")),
+            ("prod".into(), deploy_task_step_id("prod", "release")),
+        ]
+    );
+}
+
+#[test]
+fn untracked_failure_stops_the_server_and_preserves_step_errors() {
+    let tree = DeployTaskTreeController::new(&["prod".into(), "other".into()], &[]);
+    tree.mark_deploy_step_running("prod", "connecting");
+    tree.succeed_deploy_step("prod", "connecting", None);
+    tree.fail_unfinished_target("prod", "Upload plan rejected");
+    tree.mark_deploy_step_running("other", "uploading");
+    tree.fail_deploy_step("other", "uploading", "Connection closed");
+    tree.fail_unfinished_target("other", "Upload failed");
+    let state = tree.snapshot();
+    for server in &state.deploys {
+        assert!(matches!(server.state, TaskState::Failed { .. }));
+        assert!(
+            !server
+                .children
+                .iter()
+                .any(|step| matches!(step.state, TaskState::Running { .. } | TaskState::Pending))
+        );
+    }
+    let lines = ui::render_plain_lines(&build_deploy_tree(&state)).join("\n");
+    assert!(lines.contains("Upload plan rejected"));
+    assert!(lines.contains("Connection closed"));
+    assert!(!lines.contains("Upload failed"));
+}
+
+#[test]
+fn setup_failure_cancels_servers_after_preflight() {
+    let tree = DeployTaskTreeController::new(&["prod".into()], &[]);
+    {
+        let _setup = tree.guard_setup();
+        tree.mark_deploy_step_running("prod", "connecting");
+        tree.succeed_deploy_step("prod", "connecting", None);
+    }
+    let state = tree.snapshot();
+    let server = &state.deploys[0];
+    assert!(matches!(server.state, TaskState::Cancelled { .. }));
+    assert!(matches!(
+        server.children[0].state,
+        TaskState::Succeeded { .. }
+    ));
+    assert!(matches!(
+        server.children[1].state,
+        TaskState::Cancelled { .. }
+    ));
+}
+
+#[test]
+fn only_the_leader_reports_running_the_release_command() {
+    let tree = DeployTaskTreeController::new(&["prod".into(), "other".into()], &[]);
+    for (name, leader) in [("prod", true), ("other", false)] {
+        tree.mark_deploy_step_running(name, "preparing");
+        tree.succeed_deploy_step(name, "preparing", None);
+        tree.add_release_step(name, leader);
+        tree.mark_release_step_running(name);
+        tree.succeed_release_step(name, leader);
+    }
+    let state = tree.snapshot();
+    let lines = ui::render_plain_lines(&build_deploy_tree(&state)).join("\n");
+    assert_eq!(lines.matches("Release command completed").count(), 1);
+    assert_eq!(lines.matches("Waited for release command").count(), 1);
 }

@@ -3,18 +3,22 @@ mod system;
 use std::path::PathBuf;
 use std::process::Command;
 
+use crate::context::Ctx;
 use crate::output;
 use system::{
     gather_system_targets, has_ca_certs_in_keychain, remove_ca_certs_from_keychain,
     remove_system_targets,
 };
 
-pub fn run(assume_yes: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(ctx: &Ctx, assume_yes: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if !assume_yes && ctx.is_json() {
+        return Err("Pass --yes to uninstall Tako non-interactively.".into());
+    }
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(assume_yes))
+    rt.block_on(run_async(ctx, assume_yes))
 }
 
-async fn run_async(assume_yes: bool) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_async(ctx: &Ctx, assume_yes: bool) -> Result<(), Box<dyn std::error::Error>> {
     let user_targets = gather_user_targets()?;
     let system_targets = gather_system_targets();
     let has_ca_certs = has_ca_certs_in_keychain();
@@ -25,7 +29,7 @@ async fn run_async(assume_yes: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     output::warning("This will permanently remove Tako and all local data:");
-    eprintln!();
+    ctx.ui.blank_line();
     for target in &user_targets {
         output::muted(&format!("  {}", target.display()));
     }
@@ -38,7 +42,7 @@ async fn run_async(assume_yes: bool) -> Result<(), Box<dyn std::error::Error>> {
             output::muted("    CA certificate(s) in system keychain");
         }
     }
-    eprintln!();
+    ctx.ui.blank_line();
 
     if !assume_yes {
         let confirmed = output::confirm("Remove Tako and all local data?", false)?;
@@ -89,10 +93,10 @@ async fn run_async(assume_yes: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if errors.is_empty() {
-        eprintln!();
+        ctx.ui.blank_line();
         output::success("Tako has been removed");
     } else {
-        eprintln!();
+        ctx.ui.blank_line();
         output::warning(&format!(
             "Tako partially removed ({} item(s) could not be deleted)",
             errors.len()

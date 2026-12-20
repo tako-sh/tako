@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use crate::config::ServerInventory;
 use crate::management_http::{self, ManagementClient, NativeTarget};
 use crate::output;
@@ -9,16 +7,14 @@ use tracing::Instrument;
 
 use super::remote::parse_existing_routes_response;
 use super::task_tree::DeployTaskTreeController;
-use super::{PreflightPhaseResult, ServerCheck};
 
 pub(super) async fn run_server_preflight_checks(
     server_names: Vec<String>,
     servers: ServerInventory,
     deploy_app_name: String,
     routes: Vec<String>,
-    task_tree: Option<DeployTaskTreeController>,
-) -> Result<PreflightPhaseResult, String> {
-    let start = Instant::now();
+    task_tree: DeployTaskTreeController,
+) -> Result<(), String> {
     let mut check_set = tokio::task::JoinSet::new();
 
     for server_name in &server_names {
@@ -30,7 +26,6 @@ pub(super) async fn run_server_preflight_checks(
         })?;
         let name = server_name.clone();
         let task_tree_for_task = task_tree.clone();
-        let check_name = name.clone();
         let target = server
             .native_target()
             .map_err(|error| format!("Server '{server_name}' cannot be managed: {error}"))?;
@@ -44,9 +39,7 @@ pub(super) async fn run_server_preflight_checks(
 
                     // Mark "Preflight" as running in the task tree — this runs
                     // concurrently with the build phase so the user sees progress.
-                    if let Some(task_tree) = &task_tree_for_task {
-                        task_tree.mark_deploy_step_running(&name, "connecting");
-                    }
+                    task_tree_for_task.mark_deploy_step_running(&name, "connecting");
 
                     let mut client = map_preflight_management_result(
                         &target,
@@ -74,7 +67,12 @@ pub(super) async fn run_server_preflight_checks(
                         info,
                         "server info",
                     )?;
-                    let mode = info.mode;
+                    if info.mode == tako_core::UpgradeMode::Upgrading {
+                        return Err(management_http::ManagementError::Message(
+                            "Server is currently upgrading. Retry after the upgrade completes."
+                                .into(),
+                        ));
+                    }
 
                     // Disk space check
                     let disk = map_preflight_management_result(
@@ -113,43 +111,25 @@ pub(super) async fn run_server_preflight_checks(
                     }
 
                     // Mark "Preflight" as succeeded.
-                    if let Some(task_tree) = &task_tree_for_task {
-                        task_tree.succeed_deploy_step(&name, "connecting", None);
-                    }
+                    task_tree_for_task.succeed_deploy_step(&name, "connecting", None);
 
-                    Ok::<_, management_http::ManagementError>(ServerCheck { name, mode })
+                    Ok::<_, management_http::ManagementError>(())
                 }
                 .await;
-                if let Err(error) = &result
-                    && let Some(task_tree) = &task_tree_for_task
-                {
-                    task_tree.fail_preflight_check(&check_name, error.to_string());
-                }
-                result
+                result.map_err(|error| {
+                    task_tree_for_task.fail_preflight_check(&name, error.to_string());
+                    format!("Preflight failed for {name}: {error}")
+                })
             }
             .instrument(span),
         );
     }
 
     while let Some(result) = check_set.join_next().await {
-        let check = result
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-
-        if check.mode == tako_core::UpgradeMode::Upgrading {
-            if let Some(task_tree) = &task_tree {
-                task_tree.fail_preflight_check(&check.name, "Server is currently upgrading");
-            }
-            return Err(format!(
-                "{} is currently upgrading. Retry after the upgrade completes.",
-                check.name,
-            ));
-        }
+        result.map_err(|e| e.to_string())??;
     }
 
-    Ok(PreflightPhaseResult {
-        elapsed: start.elapsed(),
-    })
+    Ok(())
 }
 
 /// Fixed minimum free disk space required on the remote server.

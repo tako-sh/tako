@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
-use super::session::append_interrupt_message;
+use tako_ui::append_interrupt_message;
+
 use super::*;
 
 #[test]

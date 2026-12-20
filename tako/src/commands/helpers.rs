@@ -1,4 +1,5 @@
 use crate::config::{ServerInventory, TakoToml};
+use crate::context::Ui;
 use crate::output;
 
 /// Whether this device may configure the environment's bindings and secrets:
@@ -268,6 +269,7 @@ fn in_network(servers: &ServerInventory, name: &str, local: &crate::config::Loca
 /// `--network` one when given) for listing. Listing tolerates a network it
 /// cannot refresh; named networks do not.
 pub(crate) async fn load_management_servers(
+    ui: Ui,
     networks: Option<Vec<crate::config::LocalNetwork>>,
 ) -> Result<ServerInventory, String> {
     let mut servers = ServerInventory::default();
@@ -285,7 +287,7 @@ pub(crate) async fn load_management_servers(
         ),
         (None, None) => (aliases.networks.values().cloned().collect(), false),
     };
-    let refresh = !output::is_dry_run();
+    let refresh = !ui.mode.dry_run;
     for alias in selected {
         let network = alias.alias.clone();
         let namespace = alias.alias.clone();
@@ -331,11 +333,8 @@ pub(crate) async fn load_management_servers(
 }
 
 pub(crate) fn warn_network(message: &str) {
-    if output::is_pretty() {
-        output::warning(message);
-    } else {
-        tracing::warn!("{message}");
-    }
+    output::warning(message);
+    tracing::warn!("{message}");
 }
 
 pub(crate) fn native_server_entries(

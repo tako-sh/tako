@@ -369,6 +369,7 @@ enum LoopExit {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_dev_output(
+    ui: crate::context::Ui,
     app_name: String,
     adapter_name: String,
     hosts: Vec<String>,
@@ -571,7 +572,7 @@ pub async fn run_dev_output(
                         fs.refresh(&mut footer, &app_name, &adapter_name, &hosts, port);
                         if enabled
                             && let Some(url) = url {
-                                for line in format_tunnel_block(&url) {
+                                for line in format_tunnel_block(&url, true) {
                                     footer.println(&line);
                                 }
                         } else if !enabled {
@@ -660,18 +661,18 @@ pub async fn run_dev_output(
     // Build the exit value (now that log_rx/event_rx are no longer borrowed).
     let exit = match loop_exit {
         LoopExit::Terminate => {
-            crate::output::stream_line(&format!("\n{DIM}{app_name} stopped{RESET}"));
+            ui.stream_line(&format!("\n{DIM}{app_name} stopped{RESET}"));
             DevOutputExit::Terminate
         }
         LoopExit::Disconnect => {
-            crate::output::stream_blank_line();
-            crate::output::stream_line(&format!(
+            ui.stream_blank_line();
+            ui.stream_line(&format!(
                 "{DIM}{app_name} is running in the background — run `tako dev` to reconnect{RESET}"
             ));
             DevOutputExit::Disconnect { log_rx, event_rx }
         }
         LoopExit::Message(msg) => {
-            crate::output::stream_line(&format!("\n{DIM}{app_name} {msg}{RESET}"));
+            ui.stream_line(&format!("\n{DIM}{app_name} {msg}{RESET}"));
             DevOutputExit::Terminate
         }
     };

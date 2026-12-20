@@ -21,11 +21,16 @@ pub(crate) fn lifecycle_lock(alias: &LocalNetwork) -> Result<fs::File> {
     Ok(lock)
 }
 
-pub(crate) fn connect(alias: &LocalNetwork, profile: &Profile) -> Result<()> {
+pub(crate) fn connect(alias: &LocalNetwork, profile: &Profile, interactive: bool) -> Result<()> {
     connect_with(
         alias,
         profile,
-        || authorize("set up the local network interface, private DNS, and server names"),
+        || {
+            authorize(
+                interactive,
+                "set up the local network interface, private DNS, and server names",
+            )
+        },
         backend::invoke,
     )
 }
@@ -88,11 +93,16 @@ fn connect_with(
     Ok(())
 }
 
-pub(crate) fn disconnect(alias: &LocalNetwork, profile: &Profile) -> Result<()> {
+pub(crate) fn disconnect(alias: &LocalNetwork, profile: &Profile, interactive: bool) -> Result<()> {
     disconnect_with(
         alias,
         profile,
-        || authorize("remove the local network interface, private DNS, and server names"),
+        || {
+            authorize(
+                interactive,
+                "remove the local network interface, private DNS, and server names",
+            )
+        },
         backend::invoke,
     )
 }
@@ -377,7 +387,7 @@ fn interface_name(network: &NetworkId) -> String {
     format!("tako{}", &network.to_string()[..10])
 }
 
-fn authorize(action: &str) -> Result<()> {
+fn authorize(interactive: bool, action: &str) -> Result<()> {
     if output::is_root() {
         return Ok(());
     }
@@ -391,7 +401,7 @@ fn authorize(action: &str) -> Result<()> {
     if status.success() {
         return Ok(());
     }
-    if !output::is_interactive() {
+    if !interactive {
         return Err(format!(
             "Administrator access is required to {action}. Run this command in a terminal to authorize with sudo."
         )

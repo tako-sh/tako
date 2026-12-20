@@ -19,14 +19,6 @@ pub(super) fn format_build_plan_target_label(group: &ImageBuildGroup) -> String 
         .to_string()
 }
 
-pub(super) fn format_preflight_complete_message(server_names: &[String]) -> String {
-    if server_names.len() == 1 {
-        format!("Checked {}", server_names[0])
-    } else {
-        format!("Checked {} servers", server_names.len())
-    }
-}
-
 pub(super) fn format_deploy_summary_lines_with_https_port(
     primary_label: &str,
     primary_value: &str,
@@ -53,6 +45,7 @@ pub(super) fn format_deploy_summary_lines_with_https_port(
 }
 
 pub(super) fn print_deploy_summary_with_https_port(
+    ui: crate::context::Ui,
     primary_label: &str,
     primary_value: &str,
     routes: &[String],
@@ -68,8 +61,8 @@ pub(super) fn print_deploy_summary_with_https_port(
     for line in lines {
         let padded_label = format!("{:<width$}", line.label, width = max_label_width);
         let formatted = format!("{} {}", padded_label, line.value);
-        if output::is_pretty() {
-            output::line(&formatted);
+        if ui.mode.is_pretty() {
+            ui.line(&formatted);
         } else {
             tracing::info!("{}", formatted);
         }
@@ -132,20 +125,12 @@ pub(super) fn format_deploy_main_message(main: &str, target_label: &str) -> Stri
     format!("Deploy main: {} (image platform: {})", main, target_label)
 }
 
-pub(super) fn format_parallel_deploy_step(server_count: usize) -> String {
-    format!("Deploying to {} server(s) in parallel", server_count)
-}
-
 pub(super) fn format_server_deploy_target(name: &str, entry: &ServerEntry) -> String {
     if entry.native.is_some() {
         format!("{name} (HTTPS {}:{})", entry.host, entry.https_port)
     } else {
         format!("{name} (tako@{}:{})", entry.host, entry.port)
     }
-}
-
-pub(super) fn format_server_deploy_success(name: &str, entry: &ServerEntry) -> String {
-    format_server_deploy_target(name, entry)
 }
 
 pub(super) fn format_server_deploy_failure(name: &str, entry: &ServerEntry, error: &str) -> String {
@@ -197,10 +182,6 @@ pub(super) fn format_server_targets_summary(
     labels.sort();
     labels.dedup();
     Some(format!("Server targets: {}", labels.join(", ")))
-}
-
-pub(super) fn should_use_per_server_spinners(server_count: usize, interactive: bool) -> bool {
-    interactive && server_count == 1
 }
 
 /// Alias for the shared size formatter.

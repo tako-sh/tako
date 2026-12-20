@@ -1,14 +1,6 @@
 use super::*;
 
 #[test]
-fn verbose_round_trip() {
-    set_verbose(false);
-    assert!(!is_verbose());
-    set_verbose(true);
-    assert!(is_verbose());
-}
-
-#[test]
 fn strong_returns_plain_in_test() {
     assert_eq!(strong("production"), "production");
 }
@@ -63,15 +55,6 @@ fn format_dry_run_skip_plain_uses_ci_friendly_text() {
         format_dry_run_skip_plain("Add server test-srv"),
         "⏭ Add server test-srv (dry-run)"
     );
-}
-
-#[test]
-fn ci_round_trip() {
-    set_ci(false);
-    assert!(!is_ci());
-    set_ci(true);
-    assert!(is_ci());
-    set_ci(false);
 }
 
 #[test]

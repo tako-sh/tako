@@ -616,7 +616,7 @@ pub(crate) fn network_flag() -> Option<&'static str> {
 /// names, then `--network`, then the only network on this machine. There is
 /// no default network: with several and none named, an interactive terminal
 /// asks and anything else fails.
-pub(crate) fn resolve_network(value: Option<&str>) -> Result<LocalNetwork> {
+pub(crate) fn resolve_network(ui: crate::context::Ui, value: Option<&str>) -> Result<LocalNetwork> {
     let networks = LocalNetworks::load()?;
     if let (Some(value), Some(flag)) = (value, network_flag())
         && networks.find(value).map(|local| &local.id) != networks.find(flag).map(|local| &local.id)
@@ -634,7 +634,7 @@ pub(crate) fn resolve_network(value: Option<&str>) -> Result<LocalNetwork> {
     {
         return Ok(picked);
     }
-    if !crate::output::is_interactive() {
+    if !ui.mode.interactive {
         return Err(networks.select(None).unwrap_err().into());
     }
     let picked = pick_network(&networks, "Network")?;

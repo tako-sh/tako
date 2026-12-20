@@ -2,6 +2,7 @@ mod files;
 #[cfg(test)]
 mod tests;
 
+use crate::context::Ctx;
 use crate::output;
 use clap::ValueEnum;
 use std::path::Path;
@@ -71,13 +72,22 @@ fn detect(project: &Path, home: Option<&Path>) -> Vec<Agent> {
         .collect()
 }
 
-pub fn run(mut agents: Vec<Agent>, yes: bool, config: Option<&Path>) -> Result<()> {
+pub fn run(ctx: &Ctx, agents: Vec<Agent>, yes: bool) -> Result<()> {
+    run_with_config(ctx, agents, yes, ctx.config())
+}
+
+pub(crate) fn run_with_config(
+    ctx: &Ctx,
+    mut agents: Vec<Agent>,
+    yes: bool,
+    config: Option<&Path>,
+) -> Result<()> {
     let context = super::project_context::resolve(config)?;
     if agents.is_empty() {
         agents = detect(&context.project_dir, dirs::home_dir().as_deref());
     }
     if agents.is_empty() {
-        if !output::is_interactive() {
+        if !ctx.ui.mode.interactive {
             return Err("No coding agents detected. Select one with --agent codex,claude-code,cursor,github-copilot".into());
         }
         agents.push(output::select(
@@ -103,8 +113,8 @@ pub fn run(mut agents: Vec<Agent>, yes: bool, config: Option<&Path>) -> Result<(
         .map(|file| file.path.to_string_lossy().into_owned())
         .collect();
     let names: Vec<_> = agents.iter().map(|agent| agent.name()).collect();
-    if !output::is_dry_run() && !yes {
-        if !output::is_interactive() {
+    if !ctx.is_dry_run() && !yes {
+        if !ctx.ui.mode.interactive {
             return Err("Run tako agents --yes to install skills and configure MCP".into());
         }
         let description = format!(
@@ -120,7 +130,7 @@ pub fn run(mut agents: Vec<Agent>, yes: bool, config: Option<&Path>) -> Result<(
             return Ok(());
         }
     }
-    if !output::is_dry_run() {
+    if !ctx.is_dry_run() {
         for file in &files {
             file.write()?;
         }
@@ -131,9 +141,9 @@ pub fn run(mut agents: Vec<Agent>, yes: bool, config: Option<&Path>) -> Result<(
             output::dry_run_skip(&format!("Write {path}"));
         }
     }
-    if output::is_json() {
-        output::json_result(
-            serde_json::json!({"ok":true,"command":"agents","agents":names,"files":paths,"dry_run":output::is_dry_run()}),
+    if ctx.is_json() {
+        ctx.ui.json_result(
+            serde_json::json!({"ok":true,"command":"agents","agents":names,"files":paths,"dry_run":ctx.is_dry_run()}),
         )?;
     }
     Ok(())

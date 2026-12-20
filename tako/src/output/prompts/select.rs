@@ -2,11 +2,10 @@ use std::io;
 
 use console::Term;
 
-use super::super::{INDENT, is_interactive, is_pretty, theme_accent, theme_muted, underline};
+use super::super::{is_interactive, is_pretty};
 use super::{
-    EscapeAction, format_key_hints_with_enter_action, format_pretty_cancelled_prompt,
-    format_pretty_prompt_completion, format_pretty_prompt_header, format_pretty_prompt_hint_line,
-    is_wizard_back, prompt_escape_action, wizard_back_error,
+    EscapeAction, PROMPT, format_pretty_cancelled_prompt, is_wizard_back, prompt_escape_action,
+    wizard_back_error,
 };
 
 pub fn select<T>(
@@ -86,14 +85,14 @@ pub(in crate::output) fn raw_select(
     let mut out = io::stderr();
 
     // Print prompt (before raw mode) — diamond style
-    for line in format_select_prompt_header_lines(prompt) {
+    for line in PROMPT.select_header(prompt) {
         let _ = term.write_line(&line);
     }
 
     let key_hints = format_select_key_hints(escape_hint);
     let footer_spacing = usize::from(!footer_lines.is_empty());
     let draw = |sel: usize, out: &mut io::Stderr, key_hints: &str| {
-        for line in format_select_option_lines(labels, hints, sel) {
+        for line in PROMPT.select_options(labels, hints, sel) {
             let _ = write!(out, "{line}\r\n");
         }
         let _ = write!(out, "{key_hints}");
@@ -150,8 +149,7 @@ pub(in crate::output) fn raw_select(
             }
             // Move cursor up to first option, clear, and redraw
             // options + key hints line
-            let total_draw_lines =
-                select_draw_line_count(labels, hints, footer_spacing, footer_lines);
+            let total_draw_lines = select_draw_line_count(labels, footer_spacing, footer_lines);
             if total_draw_lines > 1 {
                 crossterm::execute!(out, cursor::MoveUp((total_draw_lines - 1) as u16),)?;
             }
@@ -187,8 +185,7 @@ pub(in crate::output) fn raw_select(
     } else if is_pretty() {
         // Completed selections and wizard-back navigation collapse the active UI.
         let prompt_lines = prompt.chars().filter(|c| *c == '\n').count() + 1;
-        let total =
-            prompt_lines + select_draw_line_count(labels, hints, footer_spacing, footer_lines);
+        let total = prompt_lines + select_draw_line_count(labels, footer_spacing, footer_lines);
         let _ = term.clear_last_lines(total);
 
         let title = prompt.lines().next().unwrap_or(prompt);
@@ -200,43 +197,16 @@ pub(in crate::output) fn raw_select(
     result
 }
 
-fn format_select_prompt_header_lines(prompt: &str) -> Vec<String> {
-    let mut lines = prompt.lines();
-    let title = lines.next().unwrap_or(prompt);
-    let mut formatted = format_pretty_prompt_header(title, None, None);
-    formatted.extend(lines.map(format_pretty_prompt_hint_line));
-    formatted
-}
-
 fn format_select_key_hints(escape_hint: Option<&str>) -> String {
-    format_key_hints_with_enter_action(escape_hint, "select")
-}
-
-fn format_select_option_lines(labels: &[&str], hints: &[&str], selected: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for (i, label) in labels.iter().enumerate() {
-        let hint = hints.get(i).filter(|h| !h.is_empty());
-        let mut line = if i == selected {
-            format!("{INDENT}{} {}", theme_accent("→"), underline(label))
-        } else {
-            format!("{INDENT}{INDENT}{label}")
-        };
-        if let Some(h) = hint {
-            line.push(' ');
-            line.push_str(&theme_muted(format!("({h})")));
-        }
-        lines.push(line);
-    }
-    lines
+    PROMPT.key_hints(escape_hint, "select")
 }
 
 fn select_draw_line_count(
     labels: &[&str],
-    hints: &[&str],
     footer_spacing: usize,
     footer_lines: &[String],
 ) -> usize {
-    format_select_option_lines(labels, hints, 0).len() + 1 + footer_spacing + footer_lines.len()
+    labels.len() + 1 + footer_spacing + footer_lines.len()
 }
 
 fn format_select_completion_lines(
@@ -245,7 +215,7 @@ fn format_select_completion_lines(
     result: &io::Result<usize>,
 ) -> Vec<String> {
     match result {
-        Ok(idx) => format_pretty_prompt_completion(title, labels[*idx]),
+        Ok(idx) => PROMPT.completion(title, None, labels[*idx]),
         _ => Vec::new(),
     }
 }
@@ -289,7 +259,7 @@ mod tests {
 
     #[test]
     fn select_prompt_description_is_muted_below_title() {
-        let lines = format_select_prompt_header_lines(
+        let lines = PROMPT.select_header(
             "Source IP mode\nCloudflare proxy mode is strict when an app environment only accepts Cloudflare traffic.",
         );
 
@@ -315,7 +285,7 @@ mod tests {
     #[test]
     fn select_options_render_labels_and_hints_only() {
         let lines =
-            format_select_option_lines(&["Direct traffic", "PROXY protocol"], &["", "detected"], 0);
+            PROMPT.select_options(&["Direct traffic", "PROXY protocol"], &["", "detected"], 0);
 
         assert_eq!(
             lines,

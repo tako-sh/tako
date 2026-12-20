@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use tako_ui::{Outcome, TaskUpdate};
 
-use crate::output;
-use crate::ui::{TaskIcon, TaskItemState, TaskState, TaskTreeSession, TreeNode, TreeTextTone};
+use crate::context::Ctx;
+use crate::task_events::TaskDisplay;
+use crate::ui::{TaskIcon, TaskItemState, TaskState, TreeNode, TreeTextTone};
 
 use super::format::{
     SummaryLine, format_build_plan_target_label, format_deploy_summary_lines_with_https_port,
@@ -27,19 +28,56 @@ pub(super) struct DeployTaskTreeState {
 #[derive(Clone)]
 pub(super) struct DeployTaskTreeController {
     state: Arc<Mutex<DeployTaskTreeState>>,
-    session: Option<TaskTreeSession>,
+    display: TaskDisplay,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum DeployCompletionKind {
-    Succeeded,
-    Skipped,
-    Failed,
-    Cancelled,
+/// The coordinator may return early between preflight and dispatch, for
+/// example when provisioning a database. Workers do not own this guard.
+pub(super) struct SetupGuard<'a>(Option<&'a DeployTaskTreeController>);
+
+impl SetupGuard<'_> {
+    pub(super) fn finish(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SetupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tree) = self.0 {
+            tree.abort_incomplete();
+        }
+    }
 }
 
 impl DeployTaskTreeController {
+    pub(super) fn guard_setup(&self) -> SetupGuard<'_> {
+        SetupGuard(Some(self))
+    }
+
+    pub(super) fn is_live(&self) -> bool {
+        self.display.is_live()
+    }
+
+    pub(super) fn for_ctx(
+        ctx: &Ctx,
+        server_names: &[String],
+        build_groups: &[ImageBuildGroup],
+    ) -> Self {
+        Self::build(server_names, build_groups, |state| {
+            ctx.ui.tasks(|| build_deploy_tree(state))
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn new(server_names: &[String], build_groups: &[ImageBuildGroup]) -> Self {
+        Self::build(server_names, build_groups, |_| TaskDisplay::Silent)
+    }
+
+    fn build(
+        server_names: &[String],
+        build_groups: &[ImageBuildGroup],
+        display: impl FnOnce(&DeployTaskTreeState) -> TaskDisplay,
+    ) -> Self {
         let state = DeployTaskTreeState {
             builds: build_groups
                 .iter()
@@ -74,18 +112,15 @@ impl DeployTaskTreeController {
             success_lines: Vec::new(),
             summary_line: None,
         };
-        let tree = build_deploy_tree(&state);
-        let session = should_use_deploy_task_tree().then(|| TaskTreeSession::new(tree));
         Self {
+            display: display(&state),
             state: Arc::new(Mutex::new(state)),
-            session,
         }
     }
 
     pub(super) fn fail_preflight_check(&self, server_name: &str, detail: impl Into<String>) {
-        let msg = detail.into();
-        self.fail_deploy_step(server_name, "connecting", msg.clone());
         self.rename_deploy_step(server_name, "connecting", "Preflight failed");
+        self.fail_deploy_step(server_name, "connecting", detail);
         self.fail_deploy_target_without_detail(server_name);
         self.cancel_pending_deploy_children(server_name);
     }
@@ -104,7 +139,7 @@ impl DeployTaskTreeController {
         self.complete_by_id(
             &build_task_step_id(target_label, step),
             detail,
-            DeployCompletionKind::Succeeded,
+            Outcome::Succeeded,
         );
     }
 
@@ -117,7 +152,7 @@ impl DeployTaskTreeController {
         self.complete_by_id(
             &build_task_step_id(target_label, step),
             Some(detail.into()),
-            DeployCompletionKind::Failed,
+            Outcome::Failed,
         );
     }
 
@@ -125,7 +160,7 @@ impl DeployTaskTreeController {
         self.complete_by_id(
             &build_target_task_id(target_label),
             detail,
-            DeployCompletionKind::Succeeded,
+            Outcome::Succeeded,
         );
     }
 
@@ -137,24 +172,44 @@ impl DeployTaskTreeController {
         self.complete_by_id(
             &build_target_task_id(target_label),
             Some(detail.into()),
-            DeployCompletionKind::Failed,
+            Outcome::Failed,
         );
     }
 
     pub(super) fn fail_current_build_target(&self, detail: impl Into<String>) {
         let detail = detail.into();
         let mut state = self.state.lock().unwrap();
-        if let Some(task) = state
+        // A step that already reported its own failure must not cause the
+        // enclosing build error to mark a second target failed.
+        if state
             .builds
-            .iter_mut()
-            .find(|task| matches!(task.state, TaskState::Running { .. } | TaskState::Pending))
+            .iter()
+            .any(|task| matches!(task.state, TaskState::Failed { .. }))
         {
-            let elapsed = match task.state {
-                TaskState::Running { started_at } => Some(started_at.elapsed()),
-                _ => None,
-            };
-            task.state = TaskState::Failed { elapsed };
-            task.detail = Some(detail);
+            return;
+        }
+        let builds = &mut state.builds;
+        let active = builds
+            .iter()
+            .position(|task| {
+                task.children
+                    .iter()
+                    .any(|child| matches!(child.state, TaskState::Running { .. }))
+            })
+            .or_else(|| {
+                builds.iter().position(|task| {
+                    matches!(task.state, TaskState::Running { .. } | TaskState::Pending)
+                })
+            });
+        if let Some(index) = active {
+            let task = &mut builds[index];
+            self.display
+                .cancel_children(task, &task.label.clone(), false);
+            self.display.send(
+                task,
+                None,
+                TaskUpdate::finish(Outcome::Failed, Some(detail)),
+            );
         }
         self.refresh_locked(&state);
     }
@@ -177,7 +232,7 @@ impl DeployTaskTreeController {
         self.complete_by_id(
             &deploy_task_step_id(server_name, step),
             detail,
-            DeployCompletionKind::Succeeded,
+            Outcome::Succeeded,
         );
     }
 
@@ -190,7 +245,7 @@ impl DeployTaskTreeController {
         self.complete_by_id(
             &deploy_task_step_id(server_name, step),
             Some(detail.into()),
-            DeployCompletionKind::Skipped,
+            Outcome::Skipped,
         );
     }
 
@@ -203,7 +258,7 @@ impl DeployTaskTreeController {
         self.complete_by_id(
             &deploy_task_step_id(server_name, step),
             Some(detail.into()),
-            DeployCompletionKind::Failed,
+            Outcome::Failed,
         );
     }
 
@@ -231,11 +286,19 @@ impl DeployTaskTreeController {
         self.mark_running_by_id(&deploy_task_step_id(server_name, "release"));
     }
 
-    pub(super) fn succeed_release_step(&self, server_name: &str, detail: Option<String>) {
-        self.complete_by_id(
+    pub(super) fn succeed_release_step(&self, server_name: &str, is_leader: bool) {
+        let label = if is_leader {
+            "Release command completed"
+        } else {
+            "Waited for release command"
+        };
+        self.update_by_id(
             &deploy_task_step_id(server_name, "release"),
-            detail,
-            DeployCompletionKind::Succeeded,
+            TaskUpdate::Finish {
+                outcome: Outcome::Succeeded,
+                label: Some(label.into()),
+                detail: None,
+            },
         );
     }
 
@@ -243,7 +306,7 @@ impl DeployTaskTreeController {
         self.complete_by_id(
             &deploy_task_step_id(server_name, "release"),
             Some(detail.into()),
-            DeployCompletionKind::Failed,
+            Outcome::Failed,
         );
     }
 
@@ -251,40 +314,59 @@ impl DeployTaskTreeController {
         self.complete_by_id(
             &deploy_task_step_id(server_name, "release"),
             Some(reason.into()),
-            DeployCompletionKind::Cancelled,
+            Outcome::Cancelled,
         );
     }
 
     pub(super) fn rename_deploy_step(&self, server_name: &str, step: &str, new_label: &str) {
-        self.update_by_id(&deploy_task_step_id(server_name, step), |task| {
-            task.label = new_label.to_string();
-        });
+        self.update_by_id(
+            &deploy_task_step_id(server_name, step),
+            TaskUpdate::Rename(new_label.into()),
+        );
     }
 
     pub(super) fn succeed_deploy_target(&self, server_name: &str, detail: Option<String>) {
         self.complete_by_id(
             &deploy_target_task_id(server_name),
             detail,
-            DeployCompletionKind::Succeeded,
+            Outcome::Succeeded,
         );
     }
 
+    /// Some failures (e.g. upload planning) happen outside a tracked step.
+    pub(super) fn fail_unfinished_target(&self, server: &str, message: &str) {
+        let mut state = self.state.lock().unwrap();
+        let task = find_task_mut(&mut state.deploys, &deploy_target_task_id(server))
+            .expect("known deploy target");
+        if !matches!(task.state, TaskState::Running { .. } | TaskState::Pending) {
+            return;
+        }
+        self.display.cancel_children(task, server, false);
+        let detail = (!task.children.iter().any(has_failure)).then(|| message.to_owned());
+        self.display
+            .send(task, None, TaskUpdate::finish(Outcome::Failed, detail));
+        self.refresh_locked(&state);
+    }
+
     pub(super) fn fail_deploy_target_without_detail(&self, server_name: &str) {
-        self.complete_by_id(
-            &deploy_target_task_id(server_name),
-            None,
-            DeployCompletionKind::Failed,
-        );
+        self.complete_by_id(&deploy_target_task_id(server_name), None, Outcome::Failed);
     }
 
     pub(super) fn cancel_pending_deploy_children(&self, server_name: &str) {
         self.cancel_pending_children(&deploy_target_task_id(server_name));
     }
 
-    pub(super) fn abort_incomplete(&self, _reason: &str) {
+    pub(super) fn abort_incomplete(&self) {
         let mut state = self.state.lock().unwrap();
-        abort_incomplete_tasks(&mut state.builds);
-        abort_incomplete_tasks(&mut state.deploys);
+        let DeployTaskTreeState {
+            builds, deploys, ..
+        } = &mut *state;
+        for task in builds.iter_mut().chain(deploys) {
+            self.display
+                .cancel_children(task, &task.label.clone(), false);
+            self.display
+                .send(task, None, TaskUpdate::finish(Outcome::Cancelled, None));
+        }
         self.refresh_locked(&state);
     }
 
@@ -307,9 +389,7 @@ impl DeployTaskTreeController {
     }
 
     pub(super) fn finalize(&self) {
-        if let Some(session) = &self.session {
-            session.finalize();
-        }
+        self.display.finalize();
     }
 
     #[cfg(test)]
@@ -318,88 +398,48 @@ impl DeployTaskTreeController {
     }
 
     fn mark_running_by_id(&self, id: &str) {
-        self.update_by_id(id, |task| {
-            if matches!(task.state, TaskState::Pending) {
-                task.state = TaskState::Running {
-                    started_at: Instant::now(),
-                };
-                task.detail = None;
-            }
-        });
+        self.update_by_id(id, TaskUpdate::Start);
     }
 
-    fn complete_by_id(&self, id: &str, detail: Option<String>, kind: DeployCompletionKind) {
-        self.update_by_id(id, |task| {
-            let elapsed = match task.state {
-                TaskState::Running { started_at } => Some(started_at.elapsed()),
-                _ => None,
-            };
-            task.state = match kind {
-                DeployCompletionKind::Succeeded => TaskState::Succeeded { elapsed },
-                DeployCompletionKind::Skipped => TaskState::Skipped { elapsed },
-                DeployCompletionKind::Failed => TaskState::Failed { elapsed },
-                DeployCompletionKind::Cancelled => TaskState::Cancelled { elapsed },
-            };
-            task.detail = detail;
-            task.progress = None;
-        });
+    fn complete_by_id(&self, id: &str, detail: Option<String>, kind: Outcome) {
+        self.update_by_id(id, TaskUpdate::finish(kind, detail));
     }
 
     fn cancel_pending_children(&self, parent_id: &str) {
         let mut state = self.state.lock().unwrap();
         let parent = find_task_mut_in_state(&mut state, parent_id)
             .unwrap_or_else(|| panic!("missing parent task {parent_id}"));
-        cancel_pending_children(parent);
+        self.display
+            .cancel_children(parent, &parent.label.clone(), true);
         self.refresh_locked(&state);
     }
 
-    fn update_by_id<F>(&self, id: &str, update: F)
-    where
-        F: FnOnce(&mut TaskItemState),
-    {
+    fn update_by_id(&self, id: &str, update: TaskUpdate) {
         let mut state = self.state.lock().unwrap();
-        let task =
-            find_task_mut_in_state(&mut state, id).unwrap_or_else(|| panic!("missing task {id}"));
-        update(task);
-        self.refresh_locked(&state);
+        let DeployTaskTreeState {
+            builds, deploys, ..
+        } = &mut *state;
+        for root in builds.iter_mut().chain(deploys) {
+            if root.id == id {
+                self.display.send(root, None, update);
+            } else if let Some(child) = find_task_mut(&mut root.children, id) {
+                self.display.send(child, Some(&root.label), update);
+            } else {
+                continue;
+            }
+            self.refresh_locked(&state);
+            return;
+        }
+        panic!("missing task {id}");
     }
 
     fn refresh_locked(&self, state: &DeployTaskTreeState) {
-        if let Some(session) = &self.session {
-            session.set_tree(build_deploy_tree(state));
-        }
+        self.display.redraw(|| build_deploy_tree(state));
     }
 }
 
-pub(super) fn should_use_deploy_task_tree() -> bool {
-    output::is_pretty() && output::is_interactive()
-}
-
-fn abort_incomplete_tasks(tasks: &mut [TaskItemState]) {
-    for task in tasks {
-        abort_incomplete_task(task);
-    }
-}
-
-fn abort_incomplete_task(task: &mut TaskItemState) {
-    for child in &mut task.children {
-        abort_incomplete_task(child);
-    }
-
-    let elapsed = match task.state {
-        TaskState::Running { started_at } => Some(started_at.elapsed()),
-        _ => None,
-    };
-
-    match task.state {
-        TaskState::Pending | TaskState::Running { .. } => {
-            task.state = TaskState::Cancelled { elapsed };
-        }
-        TaskState::Succeeded { .. }
-        | TaskState::Failed { .. }
-        | TaskState::Skipped { .. }
-        | TaskState::Cancelled { .. } => {}
-    }
+fn has_failure(task: &TaskItemState) -> bool {
+    matches!(task.state, TaskState::Failed { .. }) || task.children.iter().any(has_failure)
 }
 
 pub(super) fn build_target_task_id(target_label: &str) -> String {
@@ -570,16 +610,6 @@ fn find_task_mut_in_state<'a>(
     id: &str,
 ) -> Option<&'a mut TaskItemState> {
     find_task_mut(&mut state.builds, id).or_else(|| find_task_mut(&mut state.deploys, id))
-}
-
-fn cancel_pending_children(parent: &mut TaskItemState) {
-    for child in &mut parent.children {
-        if matches!(child.state, TaskState::Pending) {
-            child.state = TaskState::Cancelled { elapsed: None };
-            child.detail = None;
-        }
-        cancel_pending_children(child);
-    }
 }
 
 pub(super) fn build_image_target_groups(

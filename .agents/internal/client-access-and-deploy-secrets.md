@@ -207,9 +207,8 @@ check.
   the active generation's device ID and creation time. `--all` also shows
   revoked and expired clients and replaced key generations, each with a status
   column (`active`, `revoked`, `expired`, `replaced`, `conflict`) and invited-by.
-  `--json` returns a specialized object whose rows carry the same `status` field
-  (`.agents/internal/cli-output.md`, Modes). Today the list only shows effective
-  members (`tako/src/commands/network/client.rs`, `List`), so revoked clients
+  `--json` returns a specialized object whose rows carry the same `status` field.
+  Today the list only shows effective members (`tako/src/commands/network/client.rs`, `List`), so revoked clients
   vanish.
 - History shows the client name across generations. `secret list` already looks
   authors up across all members, revoked ones included
@@ -224,8 +223,8 @@ check.
 
 - `client add <name> --identity` prints an identity instead of an invitation. It
   works for full and deploy clients. Without `--deploy` it prints a warning, also
-  to tracing so `--ci` transcripts keep it (`warning` is pretty-only,
-  `.agents/internal/cli-output.md`, Text Helpers).
+  to tracing so `--ci` transcripts keep it. The [`warning` helper](../../tako/src/output/mod.rs)
+  only renders in pretty mode.
 - The identity is written to stdout as data, so
   `... --identity | gh secret set TAKO_CLIENT_IDENTITY --env production` works.
   Human output goes to stderr. With `--json` it is a field of the result object.

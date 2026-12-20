@@ -58,7 +58,7 @@ fn parse_local_dns_resolver_ignores_unknown_lines() {
 #[cfg(target_os = "macos")]
 #[test]
 fn ensure_local_dns_resolver_non_interactive_error_is_actionable() {
-    let err = ensure_local_dns_resolver_configured(65535)
+    let err = ensure_local_dns_resolver_configured(crate::context::Ui::default(), 65535)
         .expect_err("non-interactive setup should fail when resolver is not configured");
     let text = err.to_string();
     assert!(text.contains("/etc/resolver/tako"));

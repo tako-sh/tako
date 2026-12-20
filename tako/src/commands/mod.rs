@@ -1,3 +1,6 @@
+// Terminal rendering and machine-readable output share the invocation UI.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod agents;
 mod app_target;
 pub mod codegen;

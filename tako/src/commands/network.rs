@@ -10,6 +10,7 @@ use tako_network::{
 };
 
 use crate::config::LocalNetworks;
+use crate::context::{Ctx, Ui};
 use crate::network::{self, Profile, Result};
 use crate::output;
 
@@ -61,41 +62,44 @@ pub enum NetworkCommands {
     },
 }
 
-pub fn run(command: NetworkCommands) -> Result<()> {
+pub fn run(ctx: &Ctx, command: NetworkCommands) -> Result<()> {
     match command {
         NetworkCommands::Sync { network: value } => {
-            let alias = network::resolve_network(value.as_deref())?;
-            if !output::is_dry_run() {
+            let alias = network::resolve_network(ctx.ui, value.as_deref())?;
+            if !ctx.is_dry_run() {
                 network::state::pull(&alias, None)?;
             }
             finish(
+                ctx.ui,
                 "Synchronized network state",
-                serde_json::json!({"network":alias.alias,"dry_run":output::is_dry_run()}),
+                serde_json::json!({"network":alias.alias,"dry_run":ctx.is_dry_run()}),
             )
         }
-        NetworkCommands::Server(command) => super::server::run(command),
-        NetworkCommands::Client(command) => client::run(command),
+        NetworkCommands::Server(command) => super::server::run(ctx, command),
+        NetworkCommands::Client(command) => client::run(ctx, command),
         NetworkCommands::Join {
             invitation_stdin,
             alias,
-        } => client::join(invitation_stdin, alias.as_deref()),
-        NetworkCommands::Create { name, alias } => create(&name, alias.as_deref()),
-        NetworkCommands::Export { network, output } => export(network.as_deref(), &output),
-        NetworkCommands::List => list(),
+        } => client::join(ctx.ui, invitation_stdin, alias.as_deref()),
+        NetworkCommands::Create { name, alias } => create(ctx.ui, &name, alias.as_deref()),
+        NetworkCommands::Export { network, output } => export(ctx.ui, network.as_deref(), &output),
+        NetworkCommands::List => list(ctx.ui),
         NetworkCommands::Rename { network, alias } => {
-            if output::is_dry_run() {
+            if ctx.is_dry_run() {
                 return finish(
+                    ctx.ui,
                     "Would rename the network on this machine",
                     serde_json::json!({"dry_run": true, "network": network, "alias": alias}),
                 );
             }
             let renamed = LocalNetworks::rename(&network, &alias)?;
             finish(
+                ctx.ui,
                 &format!("Renamed network {network} to {}", renamed.alias),
                 serde_json::to_value(&renamed)?,
             )
         }
-        NetworkCommands::Status { network } => status(network.as_deref()),
+        NetworkCommands::Status { network } => status(ctx.ui, network.as_deref()),
     }
 }
 
@@ -123,13 +127,14 @@ pub(super) fn access(deploy: Vec<tako_network::AppEnv>) -> Permissions {
 }
 
 pub(super) fn manage_server(
+    ui: Ui,
     device: &str,
     value: Option<&str>,
     command: tako_core::Command,
 ) -> Result<()> {
     use crate::management_http::{ManagementClient, NativeTarget, parse_ok_data};
-    let alias = network::resolve_network(value)?;
-    let profile = if output::is_dry_run() {
+    let alias = network::resolve_network(ui, value)?;
+    let profile = if ui.mode.dry_run {
         network::load_profile(&alias)?
     } else {
         network::client::refresh(&alias)?
@@ -142,8 +147,9 @@ pub(super) fn manage_server(
     let [(id, member)] = candidates.as_slice() else {
         return Err("Server must uniquely match a name or device ID".into());
     };
-    if output::is_dry_run() {
+    if ui.mode.dry_run {
         return finish(
+            ui,
             "Would update server drain state",
             serde_json::json!({"dry_run": true, "network": alias.alias, "device": id, "command": command}),
         );
@@ -177,20 +183,21 @@ pub(super) fn manage_server(
     } else {
         output::success("Server resumed");
     }
-    if output::is_json() {
-        output::json_result(
+    if ui.mode.json {
+        ui.json_result(
             serde_json::json!({"network": alias.alias, "device": id, "result": result}),
         )?;
     }
     Ok(())
 }
 
-fn create(name: &str, alias: Option<&str>) -> Result<()> {
+fn create(ui: Ui, name: &str, alias: Option<&str>) -> Result<()> {
     crate::config::validate_network_name(name)?;
     let networks = LocalNetworks::load()?;
-    let alias = choose_alias(&networks, name, alias, "create")?;
-    if output::is_dry_run() {
+    let alias = choose_alias(ui, &networks, name, alias, "create")?;
+    if ui.mode.dry_run {
         return finish(
+            ui,
             "Would create a network and local device keys",
             serde_json::json!({"dry_run": true, "name": name, "alias": alias}),
         );
@@ -230,6 +237,7 @@ fn create(name: &str, alias: Option<&str>) -> Result<()> {
     network::store_keys(&request.request_id, &keys)?;
     let local = network::save_profile_as(&Profile::Created { request, snapshot }, Some(&alias))?;
     finish(
+        ui,
         &format!("Created network {}", network::network_label(&local)),
         serde_json::to_value(&local)?,
     )?;
@@ -247,6 +255,7 @@ fn create(name: &str, alias: Option<&str>) -> Result<()> {
 /// becoming `name-2`, so a script's next `--network name` cannot reach the
 /// older network.
 pub(super) fn choose_alias(
+    ui: Ui,
     networks: &LocalNetworks,
     name: &str,
     alias: Option<&str>,
@@ -271,7 +280,7 @@ pub(super) fn choose_alias(
     if action == "create" && suggested == name {
         return Ok(suggested);
     }
-    if !output::is_interactive() {
+    if !ui.mode.interactive {
         free(name)?;
         return Ok(name.to_string());
     }
@@ -282,17 +291,19 @@ pub(super) fn choose_alias(
     Ok(alias.trim().to_string())
 }
 
-fn export(value: Option<&str>, destination: &Path) -> Result<()> {
-    let alias = network::resolve_network(value)?;
+fn export(ui: Ui, value: Option<&str>, destination: &Path) -> Result<()> {
+    let alias = network::resolve_network(ui, value)?;
     let profile = network::load_profile(&alias)?;
-    if output::is_dry_run() {
+    if ui.mode.dry_run {
         return finish(
+            ui,
             "Would export the public network profile",
             serde_json::json!({"dry_run": true, "output": destination}),
         );
     }
     network::write_json(destination, &profile, false)?;
     finish(
+        ui,
         "Exported public network profile",
         serde_json::json!({"output": destination, "id": alias.id}),
     )?;
@@ -302,12 +313,12 @@ fn export(value: Option<&str>, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn list() -> Result<()> {
+fn list(ui: Ui) -> Result<()> {
     let networks = LocalNetworks::load()?;
     let mut listed: Vec<_> = networks.networks.values().collect();
     listed.sort_by(|a, b| a.alias.cmp(&b.alias));
-    if output::is_json() {
-        return output::json_result(serde_json::json!({ "networks": listed }));
+    if ui.mode.json {
+        return ui.json_result(serde_json::json!({ "networks": listed }));
     }
     for network in listed {
         let line = network::network_label(network);
@@ -337,20 +348,21 @@ fn device_name(name: Option<&str>) -> Result<DeviceName> {
     Ok(hostname.split('.').next().unwrap_or("laptop").parse()?)
 }
 
-fn finish(message: &str, value: serde_json::Value) -> Result<()> {
+fn finish(ui: Ui, message: &str, value: serde_json::Value) -> Result<()> {
     output::success(message);
-    if output::is_json() {
-        output::json_result(value)?;
+    if ui.mode.json {
+        ui.json_result(value)?;
     }
     Ok(())
 }
 
-pub fn connect(value: Option<&str>) -> Result<()> {
-    let alias = network::resolve_network(value)?;
-    if output::is_dry_run() {
+pub fn connect(ctx: &Ctx, value: Option<&str>) -> Result<()> {
+    let alias = network::resolve_network(ctx.ui, value)?;
+    if ctx.is_dry_run() {
         let profile = network::load_profile(&alias)?;
         require_full_client(&profile)?;
         return finish(
+            ctx.ui,
             "Would connect to the network",
             serde_json::json!({"dry_run": true, "network": alias.alias}),
         );
@@ -372,14 +384,14 @@ pub fn connect(value: Option<&str>) -> Result<()> {
     // switch disconnected, including a partly torn-down network, rather than
     // leaving no network connected.
     for (index, (other, other_profile)) in others.iter().enumerate() {
-        if let Err(error) = teardown(other, other_profile) {
-            restore_all(&others[..=index]);
+        if let Err(error) = teardown(ctx.ui, other, other_profile) {
+            restore_all(ctx.ui, &others[..=index]);
             return Err(error);
         }
         output::muted(&format!("Disconnected from {}", other.alias));
     }
-    if let Err(error) = network::wireguard::connect(&alias, &profile) {
-        restore_all(&others);
+    if let Err(error) = network::wireguard::connect(&alias, &profile, ctx.ui.mode.interactive) {
+        restore_all(ctx.ui, &others);
         return Err(error);
     }
     network::local_access::install(&alias, &profile).map_err(|error| {
@@ -414,14 +426,14 @@ pub fn connect(value: Option<&str>) -> Result<()> {
             tracing::warn!("{message}");
         }
     }
-    if output::is_json() {
+    if ctx.is_json() {
         let unreachable: Vec<_> = unreachable
             .iter()
             .map(|server| server.request.name.to_string())
             .collect();
         // Without a completed check, report reachability as unknown rather
         // than an empty list that would read as "every server answered".
-        output::json_result(serde_json::json!({
+        ctx.ui.json_result(serde_json::json!({
             "network": alias.alias,
             "connected": true,
             "reachability_checked": check_error.is_none(),
@@ -439,9 +451,9 @@ pub fn connect(value: Option<&str>) -> Result<()> {
 /// Long enough for a first handshake across continents, short enough to wait on.
 const HANDSHAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub fn disconnect(value: Option<&str>) -> Result<()> {
+pub fn disconnect(ctx: &Ctx, value: Option<&str>) -> Result<()> {
     // Read connected networks under the same lock that connect switches with.
-    let _switch = if output::is_dry_run() {
+    let _switch = if ctx.is_dry_run() {
         None
     } else {
         Some(switch_lock()?)
@@ -449,7 +461,7 @@ pub fn disconnect(value: Option<&str>) -> Result<()> {
     let value = value.or(network::network_flag());
     let targets = match value {
         Some(_) => {
-            let alias = network::resolve_network(value)?;
+            let alias = network::resolve_network(ctx.ui, value)?;
             let profile = local_profile(&alias)?;
             vec![(alias, profile)]
         }
@@ -459,37 +471,40 @@ pub fn disconnect(value: Option<&str>) -> Result<()> {
         .iter()
         .map(|(alias, _)| alias.alias.clone())
         .collect();
-    if output::is_dry_run() {
+    if ctx.is_dry_run() {
         return finish(
+            ctx.ui,
             "Would disconnect from the network",
             serde_json::json!({"dry_run": true, "networks": names}),
         );
     }
     if targets.is_empty() {
         return finish(
+            ctx.ui,
             "Not connected to a network",
             serde_json::json!({"networks": names, "connected": false}),
         );
     }
     for (alias, profile) in &targets {
-        teardown(alias, profile)?;
+        teardown(ctx.ui, alias, profile)?;
         output::success(&format!("Disconnected from {}", alias.alias));
     }
-    if output::is_json() {
-        output::json_result(serde_json::json!({"networks": names, "connected": false}))?;
+    if ctx.is_json() {
+        ctx.ui
+            .json_result(serde_json::json!({"networks": names, "connected": false}))?;
     }
     Ok(())
 }
 
-fn teardown(alias: &crate::config::LocalNetwork, profile: &Profile) -> Result<()> {
+fn teardown(ui: Ui, alias: &crate::config::LocalNetwork, profile: &Profile) -> Result<()> {
     let _lifecycle = network::wireguard::lifecycle_lock(alias)?;
-    network::wireguard::disconnect(alias, profile)?;
+    network::wireguard::disconnect(alias, profile, ui.mode.interactive)?;
     network::local_access::remove(alias)
 }
 
-fn restore_all(networks: &[(crate::config::LocalNetwork, Profile)]) {
+fn restore_all(ui: Ui, networks: &[(crate::config::LocalNetwork, Profile)]) {
     for (alias, profile) in networks {
-        match restore(alias, profile) {
+        match restore(ui, alias, profile) {
             Ok(()) => output::muted(&format!("Reconnected to {}", alias.alias)),
             Err(error) => {
                 output::warning(&format!("Could not reconnect to {}: {error}", alias.alias))
@@ -498,9 +513,9 @@ fn restore_all(networks: &[(crate::config::LocalNetwork, Profile)]) {
     }
 }
 
-fn restore(alias: &crate::config::LocalNetwork, profile: &Profile) -> Result<()> {
+fn restore(ui: Ui, alias: &crate::config::LocalNetwork, profile: &Profile) -> Result<()> {
     let _lifecycle = network::wireguard::lifecycle_lock(alias)?;
-    network::wireguard::connect(alias, profile)?;
+    network::wireguard::connect(alias, profile, ui.mode.interactive)?;
     network::local_access::install(alias, profile)
 }
 
@@ -554,9 +569,9 @@ fn local_profile(alias: &crate::config::LocalNetwork) -> Result<Profile> {
     Ok(profile)
 }
 
-pub fn ssh(server: &str, value: Option<&str>, remote_command: &[String]) -> Result<()> {
-    let alias = network::resolve_network(value)?;
-    let profile = if output::is_dry_run() {
+pub fn ssh(ctx: &Ctx, server: &str, value: Option<&str>, remote_command: &[String]) -> Result<()> {
+    let alias = network::resolve_network(ctx.ui, value)?;
+    let profile = if ctx.is_dry_run() {
         network::load_profile(&alias)?
     } else {
         network::client::refresh(&alias)?
@@ -582,8 +597,9 @@ pub fn ssh(server: &str, value: Option<&str>, remote_command: &[String]) -> Resu
     let user = permissions
         .ssh_user()
         .ok_or("Deploy clients have no SSH access")?;
-    if output::is_dry_run() {
+    if ctx.is_dry_run() {
         return finish(
+            ctx.ui,
             "Would connect using the approved SSH identity",
             serde_json::json!({"dry_run": true, "network": alias.alias, "server": id.to_string(), "user": user.as_str()}),
         );
@@ -694,16 +710,16 @@ pub(crate) fn validate_pending_approval(
     Ok(())
 }
 
-fn status(value: Option<&str>) -> Result<()> {
-    let alias = network::resolve_network(value)?;
-    let profile = if output::is_dry_run() {
+fn status(ui: Ui, value: Option<&str>) -> Result<()> {
+    let alias = network::resolve_network(ui, value)?;
+    let profile = if ui.mode.dry_run {
         network::load_profile(&alias)?
     } else {
         network::client::refresh(&alias)?
     };
     let members = profile.snapshot().effective_members(network::now()?)?;
-    if output::is_json() {
-        return output::json_result(
+    if ui.mode.json {
+        return ui.json_result(
             serde_json::json!({"network": alias, "members": members, "revocations": profile.snapshot().revocations}),
         );
     }

@@ -1,4 +1,5 @@
 use crate::cli::Cli;
+use crate::command_policy::{self, CommandPolicy};
 use clap::{ArgAction, Command, CommandFactory};
 use rmcp::model::{Tool, ToolAnnotations};
 use serde_json::{Map, Value, json};
@@ -9,6 +10,7 @@ pub(super) struct CommandTool {
     pub tool: Tool,
     pub path: Vec<String>,
     command: Command,
+    policy: &'static CommandPolicy,
 }
 
 const SKIP: &[&str] = &[
@@ -25,35 +27,23 @@ pub(super) fn catalog() -> BTreeMap<String, CommandTool> {
     let mut cli = Cli::command();
     cli.build();
     let mut tools = BTreeMap::new();
-    for command in cli.get_subcommands() {
-        if [
-            "init",
-            "agents",
-            "mcp",
-            "preview", // Foreground container session, no finite MCP operation.
-            "completions",
-            "upgrade",
-            "uninstall",
-            "help",
-        ]
-        .contains(&command.get_name())
-        {
-            continue;
-        }
+    for command in cli
+        .get_subcommands()
+        .filter(|cmd| !cmd.is_hide_set() && cmd.get_name() != "help")
+    {
         visit(command, vec![command.get_name().to_string()], &mut tools);
     }
     tools
 }
 
 fn visit(command: &Command, path: Vec<String>, tools: &mut BTreeMap<String, CommandTool>) {
-    if !command.is_subcommand_required_set() {
+    let names: Vec<_> = path.iter().map(String::as_str).collect();
+    if let Some(policy) = command_policy::for_path(&names)
+        && policy.is_mcp_exposed()
+    {
         let name = format!("tako_{}", path.join("_").replace('-', "_"));
-        let names: Vec<_> = path.iter().map(String::as_str).collect();
-        let read_only = crate::cli::is_read_only(&names);
-        // Retrying a run only adds work and renaming a network only changes
-        // this machine's alias; every other write may stop or remove work.
-        let destructive =
-            !read_only && !matches!(names[..], ["workflow", "retry"] | ["network", "rename"]);
+        let read_only = policy.is_read_only();
+        let destructive = policy.mcp_destructive();
         let description = format!(
             "{}\nUses the configured Tako project and CLI credentials. {}{}",
             command
@@ -73,7 +63,7 @@ fn visit(command: &Command, path: Vec<String>, tools: &mut BTreeMap<String, Comm
                 ""
             }
         );
-        let tool = Tool::new(name.clone(), description, schema(command, &names)).with_annotations(
+        let tool = Tool::new(name.clone(), description, schema(command, policy)).with_annotations(
             ToolAnnotations::new()
                 .read_only(read_only)
                 .destructive(destructive)
@@ -85,6 +75,7 @@ fn visit(command: &Command, path: Vec<String>, tools: &mut BTreeMap<String, Comm
                 tool,
                 path: path.clone(),
                 command: command.clone(),
+                policy,
             },
         );
     }
@@ -110,7 +101,7 @@ fn property_name(argument: &clap::Arg) -> &str {
     }
 }
 
-fn exposed(command: &Command, argument: &clap::Arg, path: &[&str]) -> bool {
+fn exposed(command: &Command, argument: &clap::Arg, policy: &CommandPolicy) -> bool {
     // A command that names its network positionally takes it that way.
     if argument.get_id() == NETWORK_FLAG
         && command
@@ -122,7 +113,7 @@ fn exposed(command: &Command, argument: &clap::Arg, path: &[&str]) -> bool {
     !SKIP.contains(&argument.get_id().as_str())
         && !argument.is_hide_set()
         && argument.get_id() != "tail"
-        && (argument.get_id() != "dry_run" || crate::cli::supports_dry_run(path))
+        && (argument.get_id() != "dry_run" || policy.exposes_dry_run_argument())
 }
 
 fn integer(argument: &clap::Arg) -> bool {
@@ -147,12 +138,12 @@ fn multiple(argument: &clap::Arg) -> bool {
             .is_some_and(|range| range.max_values() > 1)
 }
 
-fn schema(command: &Command, path: &[&str]) -> Map<String, Value> {
+fn schema(command: &Command, policy: &CommandPolicy) -> Map<String, Value> {
     let mut properties = Map::new();
     let mut required = Vec::new();
     for argument in command
         .get_arguments()
-        .filter(|argument| exposed(command, argument, path))
+        .filter(|argument| exposed(command, argument, policy))
     {
         let name = property_name(argument);
         let mut property = if matches!(
@@ -205,11 +196,10 @@ impl CommandTool {
         }
         let mut arguments = self.path.clone();
         let mut positionals = Vec::new();
-        let path: Vec<_> = self.path.iter().map(String::as_str).collect();
         for argument in self
             .command
             .get_arguments()
-            .filter(|argument| exposed(&self.command, argument, &path))
+            .filter(|argument| exposed(&self.command, argument, self.policy))
         {
             let name = property_name(argument);
             let Some(value) = input.get(name) else {
@@ -280,3 +270,56 @@ impl CommandTool {
 }
 
 use clap::Parser;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_previews_are_exposed_for_commands_that_can_write() {
+        let tools = catalog();
+        for name in [
+            "tako_db_migration_new",
+            "tako_db_migration_apply",
+            "tako_db_reset",
+        ] {
+            let tool = &tools[name].tool;
+            assert_eq!(
+                tool.input_schema["properties"]["dry_run"]["type"],
+                "boolean"
+            );
+            assert_eq!(
+                tool.annotations.as_ref().unwrap().read_only_hint,
+                Some(false)
+            );
+        }
+    }
+
+    #[test]
+    fn kv_tools_distinguish_reads_from_mutations_with_previews() {
+        let tools = catalog();
+        for command in ["backup", "restore", "import", "export"] {
+            let tool = &tools[&format!("tako_kv_{command}")].tool;
+            assert_eq!(
+                tool.input_schema["properties"]["dry_run"]["type"],
+                "boolean"
+            );
+            assert_eq!(
+                tool.annotations.as_ref().unwrap().read_only_hint,
+                Some(false)
+            );
+        }
+        for command in ["get", "backups"] {
+            let tool = &tools[&format!("tako_kv_{command}")].tool;
+            assert!(tool.input_schema["properties"].get("dry_run").is_none());
+            assert_eq!(
+                tool.annotations.as_ref().unwrap().read_only_hint,
+                Some(true)
+            );
+            assert_eq!(
+                tool.annotations.as_ref().unwrap().destructive_hint,
+                Some(false)
+            );
+        }
+    }
+}

@@ -4,12 +4,13 @@
 //! network, recorded in the network state under a name no database or store
 //! shares, and bound per environment, here in `[envs.<env>].kv`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 use tako_core::{Command, DatabaseEngine, KvRequest};
 
 use crate::commands::db::{self, Context, send};
+use crate::context::Ctx;
 use crate::output;
 
 #[derive(Args)]
@@ -127,17 +128,14 @@ pub enum KvCommands {
     },
 }
 
-pub fn run(args: KvArgs, config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(ctx: &Ctx, args: KvArgs) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(args, config_path))
+    rt.block_on(run_async(ctx, args))
 }
 
-async fn run_async(
-    args: KvArgs,
-    config_path: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_async(ctx: &Ctx, args: KvArgs) -> Result<(), Box<dyn std::error::Error>> {
     let network = crate::network::network_flag();
-    let ctx = Context::load(config_path, network).await?;
+    let ctx = Context::load(ctx, network).await?;
     match args.command {
         KvCommands::Create { name, server } => {
             db::create(&ctx, &name, server.as_deref(), DatabaseEngine::Kv).await
@@ -149,14 +147,13 @@ async fn run_async(
             let Some(json) = value.as_str() else {
                 return Err(format!("{key} is not set in {name}.").into());
             };
-            if output::is_json() {
+            if ctx.ui.mode.json {
                 let value: serde_json::Value = serde_json::from_str(json)?;
-                return output::json_result(
+                return ctx.ui.json_result(
                     serde_json::json!({"ok": true, "command": "kv get", "key": key, "value": value}),
                 );
             }
-            println!("{json}");
-            Ok(())
+            ctx.ui.data_line(json)
         }
         KvCommands::Put {
             name,
@@ -189,18 +186,18 @@ async fn run_async(
                 },
             )
             .await?;
-            if output::is_json() {
-                return output::json_result(
-                    serde_json::json!({"ok": true, "command": "kv put", "key": key}),
-                );
+            if ctx.ui.mode.json {
+                return ctx
+                    .ui
+                    .json_result(serde_json::json!({"ok": true, "command": "kv put", "key": key}));
             }
             output::success(&format!("Set {key} in {name}"));
             Ok(())
         }
         KvCommands::DeleteKey { name, key } => {
             query(&ctx, &name, KvRequest::Delete { key: key.clone() }).await?;
-            if output::is_json() {
-                return output::json_result(
+            if ctx.ui.mode.json {
+                return ctx.ui.json_result(
                     serde_json::json!({"ok": true, "command": "kv delete-key", "key": key}),
                 );
             }
@@ -216,28 +213,31 @@ async fn run_async(
             ctx.require_admin()?;
             let (_, home) = ctx.resource(&name, DatabaseEngine::Kv)?;
             db::confirm(
+                ctx.ui,
                 &format!("Replace every key of {name} with {}?", file.display()),
                 "Import replaces every key. Export the current data first if you need to keep it.",
                 yes,
             )?;
-            if output::is_dry_run() {
+            if ctx.ui.mode.dry_run {
                 return db::dry_run(
+                    ctx.ui,
                     &format!("Import {} into {name}", file.display()),
                     serde_json::json!({"database": name, "file": file}),
                 );
             }
-            db::transfer::import(&home, &name, &file, DatabaseEngine::Kv).await
+            db::transfer::import(ctx.ui, &home, &name, &file, DatabaseEngine::Kv).await
         }
         KvCommands::Export { name, file } => {
             ctx.require_admin()?;
             let (_, home) = ctx.resource(&name, DatabaseEngine::Kv)?;
-            if output::is_dry_run() {
+            if ctx.ui.mode.dry_run {
                 return db::dry_run(
+                    ctx.ui,
                     &format!("Export {name} to {}", file.display()),
                     serde_json::json!({"database": name, "file": file}),
                 );
             }
-            db::transfer::export(&home, &name, &file, DatabaseEngine::Kv).await
+            db::transfer::export(ctx.ui, &home, &name, &file, DatabaseEngine::Kv).await
         }
         KvCommands::Delete { name, server, yes } => match server {
             Some(server) => {

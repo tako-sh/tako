@@ -5,9 +5,7 @@ use console::Term;
 use super::super::{is_interactive, is_pretty, theme_accent, theme_muted};
 use super::prompt_escape_action;
 use super::{
-    EscapeAction, format_key_hints, format_pretty_cancelled_prompt,
-    format_pretty_confirm_completion, format_pretty_confirm_prompt_with_description,
-    pretty_prompt_input_column, wizard_back_error,
+    EscapeAction, PROMPT, format_key_hints, format_pretty_cancelled_prompt, wizard_back_error,
 };
 
 pub fn confirm(prompt: &str, default: bool) -> io::Result<bool> {
@@ -110,7 +108,7 @@ fn confirm_inner(
 
     let term = Term::stderr();
 
-    let prompt_lines = format_pretty_confirm_prompt_with_description(prompt, description, default);
+    let prompt_lines = PROMPT.confirm(prompt, description, default);
     for line in &prompt_lines {
         eprintln!("{line}");
     }
@@ -120,7 +118,7 @@ fn confirm_inner(
     let _ = crossterm::execute!(
         io::stderr(),
         cursor::MoveUp(2),
-        cursor::MoveToColumn(pretty_prompt_input_column(true, false))
+        cursor::MoveToColumn(console::measure_text_width(&PROMPT.input_prefix(false)) as u16)
     );
     let _ = std::io::Write::flush(&mut io::stderr());
 
@@ -169,7 +167,7 @@ fn confirm_inner(
         .as_ref()
         .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted && !super::is_wizard_back(e));
 
-    let total_rows = 3 + description.is_some() as usize;
+    let total_rows = prompt_lines.len() + 1;
     if is_cancelled {
         for line in format_pretty_cancelled_prompt() {
             let _ = term.write_line(&line);
@@ -178,7 +176,7 @@ fn confirm_inner(
         let _ = term.clear_last_lines(total_rows);
         if let Ok(answer) = &result {
             let answer_text = if *answer { "yes" } else { "no" };
-            for line in format_pretty_confirm_completion(prompt, default, answer_text) {
+            for line in PROMPT.completion(prompt, None, answer_text) {
                 let _ = term.write_line(&line);
             }
         }

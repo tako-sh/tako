@@ -82,9 +82,13 @@ fn telemetry_command_uses_top_level_name() {
         (&["tako", "workflow", "list"][..], "workflow"),
     ];
     for (args, expected) in cases {
-        let cli = Cli::try_parse_from(args).unwrap();
+        let matches = <Cli as clap::CommandFactory>::command()
+            .try_get_matches_from(args)
+            .unwrap();
         assert_eq!(
-            telemetry_command(cli.command.as_ref().expect("command")),
+            crate::command_policy::resolve(&matches, false)
+                .expect("policy")
+                .telemetry,
             expected,
             "args={args:?}"
         );

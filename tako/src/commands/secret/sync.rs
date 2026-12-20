@@ -1,16 +1,43 @@
 use std::collections::BTreeMap;
 
+use crate::context::Ui;
 use crate::network::secrets::LastChange;
 use crate::output;
 
+fn write_secret_table(
+    out: &mut tako_ui::Printer<impl std::io::Write>,
+    all_envs: &[String],
+    all_names: &[String],
+    cell: impl Fn(&str, &str) -> String,
+) -> std::io::Result<()> {
+    let environments = all_envs
+        .iter()
+        .map(|env| env.to_uppercase())
+        .collect::<Vec<_>>();
+    let headers = std::iter::once("SECRET")
+        .chain(environments.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    // CodeQL[rust/cleartext-logging]: list output shows names and who changed them, never values.
+    let rows = all_names
+        .iter()
+        .map(|name| {
+            std::iter::once(name.to_owned())
+                .chain(all_envs.iter().map(|env| cell(env, name)))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    out.table(&headers, &rows)
+}
+
 pub(super) async fn list_secrets(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let secrets = context.load_secrets()?;
+    let secrets = context.load_secrets(ui)?;
 
     if secrets.is_empty() {
-        if output::is_json() {
-            return output::json_result(serde_json::json!({
+        if ui.mode.json {
+            return ui.json_result(serde_json::json!({
                 "ok": true,
                 "command": "secret",
                 "secrets": [],
@@ -28,10 +55,10 @@ pub(super) async fn list_secrets(
     let all_envs = secrets.environment_names();
 
     let discrepancies = secrets.find_discrepancies();
-    let changes = last_changes(context, &all_envs)?;
+    let changes = last_changes(ui, context, &all_envs)?;
     let change = |env: &str, name: &str| changes.get(env).and_then(|changes| changes.get(name));
 
-    if output::is_json() {
+    if ui.mode.json {
         let listed = all_names
             .iter()
             .map(|name| {
@@ -61,7 +88,7 @@ pub(super) async fn list_secrets(
                 })
             })
             .collect::<Vec<_>>();
-        return output::json_result(serde_json::json!({
+        return ui.json_result(serde_json::json!({
             "ok": true,
             "command": "secret",
             "secrets": listed,
@@ -81,41 +108,8 @@ pub(super) async fn list_secrets(
         }
     };
 
-    if output::is_pretty() {
-        let widths: Vec<usize> = all_envs
-            .iter()
-            .map(|env| {
-                all_names
-                    .iter()
-                    .map(|name| cell(env, name).chars().count())
-                    .chain([env.chars().count(), 15])
-                    .max()
-                    .unwrap_or(15)
-            })
-            .collect();
-        // Print header
-        eprint!("{:<30}", "SECRET");
-        for (env, width) in all_envs.iter().zip(&widths) {
-            eprint!(" {:<width$}", env.to_uppercase());
-        }
-        eprintln!();
-
-        eprint!("{}", "-".repeat(30));
-        for width in &widths {
-            eprint!(" {}", "-".repeat(*width));
-        }
-        eprintln!();
-
-        // Print each secret
-        for name in &all_names {
-            // CodeQL[rust/cleartext-logging]: list output shows secret names and who changed them, never values.
-            eprint!("{:<30}", name);
-            for (env, width) in all_envs.iter().zip(&widths) {
-                eprint!(" {:<width$}", cell(env, name));
-            }
-
-            eprintln!();
-        }
+    if ui.mode.is_pretty() {
+        write_secret_table(&mut ui.stderr(), &all_envs, &all_names, cell)?;
     } else {
         for name in &all_names {
             let envs_with_secret: Vec<String> = all_envs
@@ -151,13 +145,19 @@ pub(super) async fn list_secrets(
 /// Who last changed each secret, by environment and then secret name. Local
 /// state only: listing never contacts a server.
 fn last_changes(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     envs: &[String],
 ) -> Result<BTreeMap<String, BTreeMap<String, LastChange>>, Box<dyn std::error::Error>> {
     let config = crate::config::TakoToml::load_from_file(&context.config_path)?;
     let mut changes = BTreeMap::new();
     for env in envs {
-        match crate::network::secrets::last_changes(&context.project_dir, &config, env) {
+        match crate::network::secrets::last_changes(
+            &context.project_dir,
+            &config,
+            env,
+            ui.mode.dry_run,
+        ) {
             Ok(env_changes) => {
                 changes.insert(env.clone(), env_changes);
             }
@@ -178,6 +178,7 @@ fn device_label(device: &tako_network::DeviceId, name: Option<&str>) -> String {
 }
 
 pub(super) async fn sync_secrets(
+    ctx: &crate::context::Ctx,
     context: &crate::commands::project_context::ProjectContext,
     target_env: Option<&str>,
     retry_expired: bool,
@@ -201,15 +202,18 @@ pub(super) async fn sync_secrets(
                 .into(),
         );
     }
+    let ui = ctx.ui;
+    let mut actions = Vec::new();
     for env in environments {
         // An environment named here gets a network now if it has none.
         crate::commands::env_network::resolve(
+            ui,
             &context.config_path,
             &env,
             crate::commands::env_network::Purpose::Record,
         )?;
-        if output::is_dry_run() {
-            output::dry_run_skip(&format!("Publish secret drafts for {env}"));
+        if ui.mode.dry_run {
+            actions.push(format!("Publish secret drafts for {env}"));
             continue;
         }
         tokio::task::block_in_place(|| {
@@ -223,6 +227,9 @@ pub(super) async fn sync_secrets(
         })?;
         output::success(&format!("Published secret drafts for {env}"));
     }
+    if ui.mode.dry_run {
+        return ctx.preview(actions);
+    }
     output::hint("Values in the network state apply to apps on their next deployment.");
     Ok(())
 }
@@ -232,4 +239,31 @@ pub(super) fn resolve_app_name(
 ) -> Result<String, Box<dyn std::error::Error>> {
     crate::app::require_app_name_from_config_path(config_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_table_keeps_environment_and_status_columns_aligned() {
+        let mut bytes = Vec::new();
+        write_secret_table(
+            &mut tako_ui::Printer::new(&mut bytes),
+            &["production".into(), "staging".into()],
+            &["TOKEN".into()],
+            |env, _| {
+                if env == "production" {
+                    "[set] by build".to_owned()
+                } else {
+                    "[draft]".to_owned()
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "SECRET  PRODUCTION      STAGING\nTOKEN   [set] by build  [draft]\n"
+        );
+    }
 }

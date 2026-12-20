@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::process::Command as ProcessCommand;
 use std::sync::OnceLock;
 
@@ -10,6 +9,7 @@ use time::{OffsetDateTime, UtcOffset};
 use crate::app::require_app_name_from_config_path;
 use crate::commands::project_context;
 use crate::config::{ServerEntry, ServerInventory, TakoToml};
+use crate::context::{Ctx, Ui};
 use crate::management_http::ManagementClient;
 use crate::output;
 use tako_core::{Command, ListReleasesResponse, ReleaseInfo, Response, RollbackPhase};
@@ -42,19 +42,13 @@ pub enum ReleaseCommands {
     },
 }
 
-pub fn run(
-    cmd: ReleaseCommands,
-    config_path: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(ctx: &Ctx, cmd: ReleaseCommands) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(cmd, config_path))
+    rt.block_on(run_async(ctx, cmd))
 }
 
-async fn run_async(
-    cmd: ReleaseCommands,
-    config_path: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let context = project_context::resolve_existing(config_path)?;
+async fn run_async(ctx: &Ctx, cmd: ReleaseCommands) -> Result<(), Box<dyn std::error::Error>> {
+    let context = project_context::resolve_existing(ctx.config())?;
     let app_name = require_app_name_from_config_path(&context.config_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let tako_config = TakoToml::load_from_file(&context.config_path)?;
@@ -63,24 +57,35 @@ async fn run_async(
         ReleaseCommands::List { env } => {
             let env = resolve_env_name(env.as_deref(), &tako_config)?;
             let servers = super::env_network::servers(
+                ctx.ui,
                 &context.config_path,
                 &env,
                 super::env_network::Purpose::Use,
             )
             .await?;
             let server_names = resolve_server_names_for_env(&tako_config, &servers, &env)?;
-            list_releases(&app_name, &env, &server_names, &servers).await
+            list_releases(ctx.ui, &app_name, &env, &server_names, &servers).await
         }
         ReleaseCommands::Rollback { release, env, yes } => {
             let env = resolve_env_name(env.as_deref(), &tako_config)?;
             let servers = super::env_network::servers(
+                ctx.ui,
                 &context.config_path,
                 &env,
                 super::env_network::Purpose::Use,
             )
             .await?;
             let server_names = resolve_server_names_for_env(&tako_config, &servers, &env)?;
-            rollback_release(&app_name, &release, &env, yes, &server_names, &servers).await
+            rollback_release(
+                ctx.ui,
+                &app_name,
+                &release,
+                &env,
+                yes,
+                &server_names,
+                &servers,
+            )
+            .await
         }
     }
 }
@@ -116,6 +121,7 @@ fn resolve_server_names_for_env(
 }
 
 async fn list_releases(
+    ui: Ui,
     app_name: &str,
     env: &str,
     server_names: &[String],
@@ -203,8 +209,8 @@ async fn list_releases(
             .then_with(|| b.version.cmp(&a.version))
     });
 
-    if output::is_json() {
-        return output::json_result(serde_json::json!({
+    if ui.mode.json {
+        return ui.json_result(serde_json::json!({
             "ok": true,
             "command": "release",
             "app": app_name,
@@ -226,6 +232,7 @@ async fn list_releases(
 }
 
 async fn rollback_release(
+    ui: Ui,
     app_name: &str,
     release: &str,
     env: &str,
@@ -234,7 +241,7 @@ async fn rollback_release(
     servers: &ServerInventory,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let remote_app_name = tako_core::deployment_app_id(app_name, env);
-    if should_confirm_production_rollback(env, assume_yes, output::is_interactive()) {
+    if should_confirm_production_rollback(env, assume_yes, ui.mode.interactive) {
         let confirmed = output::confirm(
             &format!(
                 "Rollback {} in {} to {}?",

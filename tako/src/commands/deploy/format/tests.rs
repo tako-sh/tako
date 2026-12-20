@@ -20,7 +20,7 @@ fn deploy_progress_helpers_render_preparing_and_single_line_server_results() {
         ..Default::default()
     };
     assert_eq!(
-        format_server_deploy_success("prod", &server),
+        format_server_deploy_target("prod", &server),
         "prod (tako@example.com:2222)"
     );
     assert_eq!(
@@ -140,13 +140,6 @@ fn image_progress_helpers_render_build_and_packaging_steps() {
 #[test]
 fn image_progress_helpers_render_shared_messages_without_target_label() {
     assert_eq!(format_prepare_image_message(None), "Preparing image");
-}
-
-#[test]
-fn should_use_per_server_spinners_only_for_single_interactive_target() {
-    assert!(should_use_per_server_spinners(1, true));
-    assert!(!should_use_per_server_spinners(2, true));
-    assert!(!should_use_per_server_spinners(1, false));
 }
 
 #[test]

@@ -8,28 +8,29 @@ pub struct ProjectContext {
 }
 
 impl ProjectContext {
-    pub fn load_secrets(&self) -> crate::config::Result<crate::config::SecretsStore> {
-        self.load_secrets_for_environment(None)
+    pub fn load_secrets(
+        &self,
+        ui: crate::context::Ui,
+    ) -> crate::config::Result<crate::config::SecretsStore> {
+        self.load_secrets_for_environment(ui, None)
     }
 
     pub fn load_secrets_for_environment(
         &self,
+        ui: crate::context::Ui,
         env: Option<&str>,
     ) -> crate::config::Result<crate::config::SecretsStore> {
         let config = crate::config::TakoToml::load_from_file(&self.config_path)?;
-        match env {
-            Some(env) => {
-                // `--network` applies to this read; it records nothing.
-                crate::commands::env_network::resolve_if_known(
-                    &self.config_path,
-                    env,
-                    crate::commands::env_network::Purpose::Use,
-                )
-                .map_err(crate::config::ConfigError::Validation)?;
-                crate::config::SecretsStore::load_for_environment(&self.project_dir, &config, env)
-            }
-            None => crate::config::SecretsStore::load_with_config(&self.project_dir, &config),
+        if let Some(env) = env {
+            crate::commands::env_network::resolve_if_known(
+                ui,
+                &self.config_path,
+                env,
+                crate::commands::env_network::Purpose::Use,
+            )
+            .map_err(crate::config::ConfigError::Validation)?;
         }
+        crate::config::SecretsStore::load_selected(&self.project_dir, &config, env, ui.mode.dry_run)
     }
 }
 

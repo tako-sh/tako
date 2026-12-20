@@ -4,12 +4,14 @@ mod time;
 
 use crate::commands::server;
 use crate::config::ServerInventory;
+use crate::context::{Ctx, Ui};
 use crate::output;
-use crate::ui::{TaskIcon, TaskItemState, TaskState, TaskTreeSession, TreeNode};
+use crate::task_events::TaskDisplay;
+use crate::ui::{TaskIcon, TaskItemState, TaskState, TreeNode};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::time::Instant;
 use tako_core::AppStatus;
+use tako_ui::{Outcome, TaskUpdate};
 use tracing::Instrument;
 
 use remote::{query_global_server_status, status_error};
@@ -65,12 +67,11 @@ struct GlobalServerStatusResult {
 #[cfg(test)]
 static LOCAL_OFFSET: std::sync::OnceLock<::time::UtcOffset> = std::sync::OnceLock::new();
 
-pub async fn run(
-    json: bool,
-    config: Option<&std::path::Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let networks = choose_networks(json)?;
-    let mut servers = super::helpers::load_management_servers(networks.clone()).await?;
+pub async fn run(ctx: &Ctx) -> Result<(), Box<dyn std::error::Error>> {
+    let json = ctx.is_json();
+    let config = ctx.config();
+    let networks = choose_networks(ctx.ui)?;
+    let mut servers = super::helpers::load_management_servers(ctx.ui, networks.clone()).await?;
     // A server added here joins the network status shows, if it picked one.
     let picked = match networks.as_deref() {
         Some([only]) => Some(only.id.clone()),
@@ -80,25 +81,26 @@ pub async fn run(
     if !json
         && servers.is_empty()
         && server::prompt_to_add_server(
+            ctx.ui,
             "No servers configured yet. Add one now to see deployment status.",
             picked.as_deref(),
         )
         .await?
         .is_some()
     {
-        servers = crate::commands::helpers::load_management_servers(networks).await?;
+        servers = crate::commands::helpers::load_management_servers(ctx.ui, networks).await?;
     }
 
-    let project = load_project(config, &servers);
-    run_global_status(&servers, project.as_ref(), json).await
+    let project = load_project(ctx.ui, config, &servers);
+    run_global_status(ctx, &servers, project.as_ref()).await
 }
 
 /// The networks to show. With several and no `--network`, an interactive
 /// terminal asks, offering every network; otherwise status shows them all.
 fn choose_networks(
-    json: bool,
+    ui: Ui,
 ) -> Result<Option<Vec<crate::config::LocalNetwork>>, Box<dyn std::error::Error>> {
-    if json || crate::network::network_flag().is_some() || !output::is_interactive() {
+    if !ui.mode.interactive || crate::network::network_flag().is_some() {
         return Ok(None);
     }
     let networks = crate::config::LocalNetworks::load()?;
@@ -123,6 +125,7 @@ fn choose_networks(
 /// The resources of the project in or named by `config`, when there is one.
 /// Status still renders servers when they can't be read.
 fn load_project(
+    ui: Ui,
     config: Option<&std::path::Path>,
     servers: &ServerInventory,
 ) -> Option<super::project_resources::ProjectResources> {
@@ -135,7 +138,7 @@ fn load_project(
         }
     };
     let _t = output::timed("Read project resources");
-    match tokio::task::block_in_place(|| super::project_resources::load(&context, servers)) {
+    match tokio::task::block_in_place(|| super::project_resources::load(ui, &context, servers)) {
         Ok(project) => Some(project),
         Err(error) => {
             output::warning(&format!("Could not read the project's resources: {error}"));
@@ -146,41 +149,36 @@ fn load_project(
 }
 
 async fn run_global_status(
+    ctx: &Ctx,
     servers: &ServerInventory,
     project: Option<&super::project_resources::ProjectResources>,
-    json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let json = ctx.is_json();
     if servers.is_empty() {
         if json {
-            output::json_result(serde_json::json!({
-                "ok": true,
-                "command": "status",
-                "servers": [],
-                "project": project.map(json_project),
-            }))?;
-        } else {
-            output::warning("No servers configured.");
-            tracing::warn!("No servers configured.");
-            output::hint(&format!(
-                "Run {} to add one.",
-                output::strong("tako network server add")
-            ));
+            return render_global_status_json(ctx, servers, &[], &HashMap::new(), project);
         }
+        output::warning("No servers configured.");
+        tracing::warn!("No servers configured.");
+        output::hint(&format!(
+            "Run {} to add one.",
+            output::strong("tako network server add")
+        ));
         if let Some(project) = project {
-            render::render_project(project);
+            render::render_project(ctx.ui, project)?;
         }
         return Ok(());
     }
 
     let server_names = sorted_server_names(servers);
 
-    let mut results = collect_global_status_results(servers, &server_names, !json).await?;
+    let mut results = collect_global_status_results(ctx, servers, &server_names).await?;
     if json {
-        render_global_status_json(servers, &server_names, &results, project)?;
+        render_global_status_json(ctx, servers, &server_names, &results, project)?;
     } else {
-        render_global_status(servers, &server_names, &mut results, project);
+        render_global_status(ctx.ui, servers, &server_names, &mut results, project)?;
         if let Some(project) = project {
-            render::render_project(project);
+            render::render_project(ctx.ui, project)?;
         }
     }
 
@@ -188,6 +186,7 @@ async fn run_global_status(
 }
 
 fn render_global_status_json(
+    ctx: &Ctx,
     servers: &ServerInventory,
     server_names: &[String],
     server_results: &HashMap<String, GlobalServerStatusResult>,
@@ -201,7 +200,7 @@ fn render_global_status_json(
         })
         .collect::<Vec<_>>();
 
-    output::json_result(serde_json::json!({
+    ctx.ui.json_result(serde_json::json!({
         "ok": true,
         "command": "status",
         "servers": servers,
@@ -274,157 +273,119 @@ fn sorted_server_names(servers: &ServerInventory) -> Vec<String> {
 }
 
 async fn collect_global_status_results(
+    ctx: &Ctx,
     servers: &ServerInventory,
     server_names: &[String],
-    show_task_tree: bool,
 ) -> Result<HashMap<String, GlobalServerStatusResult>, Box<dyn std::error::Error>> {
     let mut join_set = tokio::task::JoinSet::new();
-
-    for server_name in server_names {
-        let Some(entry) = servers.get(server_name.as_str()) else {
-            continue;
-        };
-
-        let name = server_name.clone();
+    // A panicking task still has an ID. Keep it associated with its server
+    // so a failure cannot mark a different in-flight query as failed.
+    let mut indices = HashMap::new();
+    for (index, name) in server_names.iter().enumerate() {
+        let entry = servers
+            .get(name)
+            .ok_or_else(|| format!("Server '{name}' not found."))?;
         let target = entry.native_target();
-        let span = output::scope(&name);
-        join_set.spawn(
+        let handle = join_set.spawn(
             async move {
-                let status = match target {
+                match target {
                     Ok(target) => query_global_server_status(&target).await,
                     Err(error) => status_error(error.to_string()),
-                };
-                (name, status)
+                }
             }
-            .instrument(span),
+            .instrument(output::scope(name)),
         );
+        indices.insert(handle.id(), index);
     }
 
-    let total = join_set.len();
-    let mut done = 0usize;
-    let task_started_at = Instant::now();
-    let mut status_tasks = server_names
-        .iter()
-        .map(|name| {
-            status_task(
-                name,
-                TaskState::Running {
-                    started_at: task_started_at,
-                },
-            )
-        })
-        .collect::<Vec<_>>();
-    let task_tree = (show_task_tree && output::is_pretty() && output::is_interactive())
-        .then(|| TaskTreeSession::new(build_status_task_tree(&status_tasks)));
-    let rendered_task_tree = task_tree.is_some();
+    let mut progress = ctx.uses_task_tree().then(|| {
+        let mut root = status_task_tree(server_names);
+        let display = ctx.ui.tasks(|| vec![TreeNode::Task(root.clone())]);
+        start_status_tasks(&mut root, &display);
+        (root, display)
+    });
+    let mut results = HashMap::new();
 
-    let mut server_results: HashMap<String, GlobalServerStatusResult> = HashMap::new();
-
-    while let Some(join_result) = join_set.join_next().await {
-        let (server_name, status) = match join_result {
+    while let Some(join_result) = join_set.join_next_with_id().await {
+        let (id, status) = match join_result {
             Ok(pair) => pair,
-            Err(err) => {
-                done += 1;
-                refresh_status_task_tree(&task_tree, &mut status_tasks, None, true);
-                output::error(&format!("Status task panicked: {err}"));
-                continue;
-            }
+            Err(err) => (
+                err.id(),
+                status_error(format!("Status task panicked: {err}")),
+            ),
         };
-
-        done += 1;
-        let failed = status.error.is_some();
-        refresh_status_task_tree(&task_tree, &mut status_tasks, Some(&server_name), failed);
-
-        server_results.insert(server_name, status);
+        let index = indices[&id];
+        if let Some((root, display)) = &mut progress {
+            finish_status_task(
+                root,
+                display,
+                index,
+                status.error.is_some(),
+                join_set.is_empty(),
+            );
+        }
+        results.insert(server_names[index].clone(), status);
     }
 
-    if let Some(session) = task_tree {
-        let final_state = if done == total {
-            TaskState::Succeeded { elapsed: None }
-        } else {
-            TaskState::Failed { elapsed: None }
-        };
-        session.set_tree(build_status_task_tree_with_state(
-            &status_tasks,
-            final_state,
-        ));
-        session.finalize();
+    if let Some((_, display)) = progress {
+        display.finalize();
+        if display.is_live() {
+            ctx.ui.blank_line();
+        }
     }
 
-    if rendered_task_tree {
-        eprintln!();
-    }
-
-    Ok(server_results)
+    Ok(results)
 }
 
-fn status_task(name: &str, state: TaskState) -> TaskItemState {
-    TaskItemState {
-        id: status_task_id(name),
-        label: name.to_string(),
-        state,
-        icon: TaskIcon::Box,
-        detail: None,
-        progress: None,
-        children: Vec::new(),
-    }
-}
-
-fn status_task_id(name: &str) -> String {
-    format!("status:{name}")
-}
-
-fn build_status_task_tree(tasks: &[TaskItemState]) -> Vec<TreeNode> {
-    build_status_task_tree_with_state(
-        tasks,
-        TaskState::Running {
-            started_at: Instant::now(),
-        },
+fn status_task_tree(server_names: &[String]) -> TaskItemState {
+    TaskItemState::pending("status", "Retrieving status").with_children(
+        server_names
+            .iter()
+            .map(|name| {
+                TaskItemState::pending(format!("status:{name}"), name).with_icon(TaskIcon::Box)
+            })
+            .collect(),
     )
 }
 
-fn build_status_task_tree_with_state(tasks: &[TaskItemState], state: TaskState) -> Vec<TreeNode> {
-    vec![TreeNode::Task(TaskItemState {
-        id: "status".into(),
-        label: "Retrieving status".into(),
-        state,
-        icon: TaskIcon::State,
-        detail: None,
-        progress: None,
-        children: tasks.to_vec(),
-    })]
+fn start_status_tasks(root: &mut TaskItemState, display: &TaskDisplay) {
+    display.send(root, None, TaskUpdate::Start);
+    for task in &mut root.children {
+        display.send(task, Some(&root.label), TaskUpdate::Start);
+    }
+    display.redraw(|| vec![TreeNode::Task(root.clone())]);
 }
 
-fn refresh_status_task_tree(
-    task_tree: &Option<TaskTreeSession>,
-    status_tasks: &mut [TaskItemState],
-    server_name: Option<&str>,
+fn finish_status_task(
+    root: &mut TaskItemState,
+    display: &TaskDisplay,
+    index: usize,
     failed: bool,
+    last: bool,
 ) {
-    let task = if let Some(server_name) = server_name {
-        let task_id = status_task_id(server_name);
-        status_tasks.iter_mut().find(|task| task.id == task_id)
+    let outcome = if failed {
+        Outcome::Failed
     } else {
-        status_tasks
-            .iter_mut()
-            .find(|task| matches!(task.state, TaskState::Running { .. }))
+        Outcome::Succeeded
     };
-
-    if let Some(task) = task {
-        let elapsed = match task.state {
-            TaskState::Running { started_at } => Some(started_at.elapsed()),
-            _ => None,
-        };
-        task.state = if failed {
-            TaskState::Failed { elapsed }
+    display.send(
+        &mut root.children[index],
+        Some(&root.label),
+        TaskUpdate::finish(outcome, None),
+    );
+    if last {
+        let group = if root
+            .children
+            .iter()
+            .all(|child| matches!(child.state, TaskState::Succeeded { .. }))
+        {
+            Outcome::Succeeded
         } else {
-            TaskState::Succeeded { elapsed }
+            Outcome::Failed
         };
+        display.send(root, None, TaskUpdate::finish(group, None));
     }
-
-    if let Some(session) = task_tree {
-        session.set_tree(build_status_task_tree(status_tasks));
-    }
+    display.redraw(|| vec![TreeNode::Task(root.clone())]);
 }
 
 #[cfg(test)]
@@ -625,15 +586,27 @@ mod tests {
     }
 
     #[test]
-    fn status_task_tree_uses_group_with_boxed_server_rows() {
-        let started_at = Instant::now();
-        let mut tasks = vec![
-            status_task("prod-a", TaskState::Running { started_at }),
-            status_task("prod-b", TaskState::Running { started_at }),
-        ];
+    fn failed_status_query_finishes_group_as_failed_after_other_servers() {
+        use crate::task_events::test_support::RecordingReporter;
+        use std::sync::Arc;
+        let recorder = Arc::new(RecordingReporter::default());
+        let display = TaskDisplay::reporting(recorder.clone());
+        let mut root = status_task_tree(&["prod-a".into(), "prod-b".into()]);
+        start_status_tasks(&mut root, &display);
+        assert_eq!(recorder.take().len(), 3);
+        finish_status_task(&mut root, &display, 1, true, false);
+        assert_eq!(recorder.take(), vec![root.children[1].clone()]);
+        finish_status_task(&mut root, &display, 0, false, true);
+        assert!(matches!(root.state, TaskState::Failed { .. }));
+        assert_eq!(recorder.take(), vec![root.children[0].clone(), root]);
+    }
 
-        refresh_status_task_tree(&None, &mut tasks, Some("prod-a"), false);
-        let lines = crate::ui::render_plain_lines(&build_status_task_tree(&tasks));
+    #[test]
+    fn status_task_tree_uses_group_with_boxed_server_rows() {
+        let mut root = status_task_tree(&["prod-a".into(), "prod-b".into()]);
+        start_status_tasks(&mut root, &TaskDisplay::Silent);
+        finish_status_task(&mut root, &TaskDisplay::Silent, 0, false, false);
+        let lines = crate::ui::render_plain_lines(&[TreeNode::Task(root)]);
 
         assert_eq!(lines[0], "Retrieving status…");
         assert!(lines[1].starts_with("  ■ prod-a"));

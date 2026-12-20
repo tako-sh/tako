@@ -1,5 +1,6 @@
 use crate::build::{self, BuildAdapter, resolve_local_build_adapter};
 use crate::config::{SecretsStore, TakoToml};
+use crate::context::{Ctx, Ui};
 use crate::output;
 use clap::Subcommand;
 use std::collections::BTreeSet;
@@ -134,13 +135,10 @@ pub enum SecretKeyCommands {
     },
 }
 
-pub fn run(
-    cmd: SecretCommands,
-    config_path: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let context = crate::commands::project_context::resolve_existing(config_path)?;
+pub fn run(ctx: &Ctx, cmd: SecretCommands) -> Result<(), Box<dyn std::error::Error>> {
+    let context = crate::commands::project_context::resolve_existing(ctx.config())?;
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(cmd, context))
+    rt.block_on(run_async(ctx, cmd, context))
 }
 
 fn read_secret_value(prompt: &str) -> Result<String, Box<dyn std::error::Error>> {
@@ -191,8 +189,8 @@ fn trim_secret_value(value: &str) -> String {
     value.trim().to_string()
 }
 
-fn maybe_trim_secret_value(value: String) -> Result<String, Box<dyn std::error::Error>> {
-    if !output::is_interactive() || !secret_value_has_surrounding_whitespace(&value) {
+fn maybe_trim_secret_value(ui: Ui, value: String) -> Result<String, Box<dyn std::error::Error>> {
+    if !ui.mode.interactive || !secret_value_has_surrounding_whitespace(&value) {
         return Ok(value);
     }
 
@@ -205,6 +203,7 @@ fn maybe_trim_secret_value(value: String) -> Result<String, Box<dyn std::error::
 }
 
 pub(crate) fn read_secret_expires_on(
+    ui: Ui,
     value: Option<String>,
     prompt: &str,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
@@ -212,7 +211,7 @@ pub(crate) fn read_secret_expires_on(
         return crate::config::normalize_secret_expires_on(&value).map_err(Into::into);
     }
 
-    if !output::is_interactive() {
+    if !ui.mode.interactive {
         return Ok(None);
     }
 
@@ -232,9 +231,11 @@ pub(crate) fn secret_expires_on_field(prompt: &str) -> output::TextField<'_> {
 }
 
 async fn run_async(
+    ctx: &Ctx,
     cmd: SecretCommands,
     context: crate::commands::project_context::ProjectContext,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let ui = ctx.ui;
     match cmd {
         SecretCommands::Set {
             name,
@@ -242,26 +243,26 @@ async fn run_async(
             expires_on,
         } => {
             let Some(input) =
-                resolve_secret_set_input(&context, env.as_deref(), &name, expires_on)?
+                resolve_secret_set_input(ui, &context, env.as_deref(), &name, expires_on)?
             else {
                 return Ok(());
             };
-            set_secret(&context, &name, input)
+            set_secret(ui, &context, &name, input)
         }
         SecretCommands::Rm { name, env, yes } => {
-            remove_secret(&context, &name, env.as_deref(), yes).await
+            remove_secret(ui, &context, &name, env.as_deref(), yes).await
         }
-        SecretCommands::List => list_secrets(&context).await,
+        SecretCommands::List => list_secrets(ui, &context).await,
         SecretCommands::Sync { env, retry_expired } => {
-            sync_secrets(&context, env.as_deref(), retry_expired).await
+            sync_secrets(ctx, &context, env.as_deref(), retry_expired).await
         }
-        SecretCommands::Clear { env, yes } => clear::clear_secrets(&context, &env, yes).await,
+        SecretCommands::Clear { env, yes } => clear::clear_secrets(ui, &context, &env, yes).await,
         SecretCommands::Key(SecretKeyCommands::Export { env }) => {
-            let env = resolve_secret_environment(&context, env.as_deref(), "Key environment")?;
+            let env = resolve_secret_environment(ui, &context, env.as_deref(), "Key environment")?;
             export_key(&context, &env).await
         }
         SecretCommands::Key(SecretKeyCommands::Import { passphrase, env }) => {
-            import_key(&context, passphrase, env.as_deref()).await
+            import_key(ui, &context, passphrase, env.as_deref()).await
         }
     }
 }
@@ -305,6 +306,7 @@ fn secret_environment_options(
 }
 
 pub(crate) fn resolve_secret_environment(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     requested: Option<&str>,
     label: &str,
@@ -314,7 +316,7 @@ pub(crate) fn resolve_secret_environment(
         return Ok(env.to_string());
     }
 
-    if !output::is_interactive() {
+    if !ui.mode.interactive {
         return Err(
             "Missing required environment. Pass --env or run interactively to choose one.".into(),
         );
@@ -365,11 +367,12 @@ fn replace_existing_value_prompt() -> &'static str {
 }
 
 fn confirm_secret_override(
+    ui: Ui,
     secrets: &crate::config::SecretsStore,
     name: &str,
     env: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    if !secrets.contains(env, name) || !output::is_interactive() {
+    if !secrets.contains(env, name) || !ui.mode.interactive {
         return Ok(true);
     }
 
@@ -457,10 +460,12 @@ fn read_secret_value_and_expires_on_in_wizard(
 /// with `--network`, binds its draft to that network and records it. Without
 /// either, the draft stays local until the environment's first deploy or sync.
 fn record_env_network(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     env: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     crate::commands::env_network::resolve_if_known(
+        ui,
         &context.config_path,
         env,
         crate::commands::env_network::Purpose::Record,
@@ -469,6 +474,7 @@ fn record_env_network(
 }
 
 fn resolve_secret_set_input(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     requested_env: Option<&str>,
     name: &str,
@@ -476,8 +482,8 @@ fn resolve_secret_set_input(
 ) -> Result<Option<SecretSetInput>, Box<dyn std::error::Error>> {
     let secrets = match requested_env {
         Some(env) => {
-            record_env_network(context, env)?;
-            context.load_secrets_for_environment(Some(env))?
+            record_env_network(ui, context, env)?;
+            context.load_secrets_for_environment(ui, Some(env))?
         }
         None => crate::config::SecretsStore::load_for_key_recovery(&context.project_dir)?,
     };
@@ -487,13 +493,13 @@ fn resolve_secret_set_input(
 
     if let Some(env) = requested_env {
         crate::config::validate_environment_name(env)?;
-        if !confirm_secret_override(&secrets, name, env)? {
+        if !confirm_secret_override(ui, &secrets, name, env)? {
             return Ok(None);
         }
         let prompt = secret_value_prompt(&secrets, name, env);
-        if requested_expires_on.is_none() && output::is_interactive() {
-            let value = maybe_trim_secret_value(read_secret_value(&prompt)?)?;
-            let expires_on = read_secret_expires_on(None, "Expires on")?;
+        if requested_expires_on.is_none() && ui.mode.interactive {
+            let value = maybe_trim_secret_value(ui, read_secret_value(&prompt)?)?;
+            let expires_on = read_secret_expires_on(ui, None, "Expires on")?;
             return Ok(Some(SecretSetInput {
                 secrets,
                 env: env.to_string(),
@@ -503,17 +509,17 @@ fn resolve_secret_set_input(
         }
         let expires_on = match requested_expires_on {
             Some(expires_on) => expires_on,
-            None => read_secret_expires_on(None, "Expires on")?,
+            None => read_secret_expires_on(ui, None, "Expires on")?,
         };
         return Ok(Some(SecretSetInput {
             secrets,
             env: env.to_string(),
-            value: maybe_trim_secret_value(read_secret_value(&prompt)?)?,
+            value: maybe_trim_secret_value(ui, read_secret_value(&prompt)?)?,
             expires_on,
         }));
     }
 
-    if !output::is_interactive() {
+    if !ui.mode.interactive {
         return Err(
             "Missing required environment. Pass --env or run interactively to choose one.".into(),
         );
@@ -548,8 +554,8 @@ fn resolve_secret_set_input(
 
         match choice {
             SecretEnvironmentChoice::Existing(env) => {
-                record_env_network(context, &env)?;
-                let secrets = context.load_secrets_for_environment(Some(&env))?;
+                record_env_network(ui, context, &env)?;
+                let secrets = context.load_secrets_for_environment(ui, Some(&env))?;
                 if secrets.contains(&env, name) {
                     wizard.set_visible("Override", true);
                     'override_existing: loop {
@@ -638,8 +644,8 @@ fn resolve_secret_set_input(
                         continue 'name;
                     }
 
-                    record_env_network(context, &env)?;
-                    let secrets = context.load_secrets_for_environment(Some(&env))?;
+                    record_env_network(ui, context, &env)?;
+                    let secrets = context.load_secrets_for_environment(ui, Some(&env))?;
                     if secrets.contains(&env, name) {
                         wizard.set_visible("Override", true);
                         'override_new: loop {
@@ -712,6 +718,7 @@ fn resolve_secret_set_input(
 }
 
 fn set_secret(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     name: &str,
     input: SecretSetInput,
@@ -730,7 +737,7 @@ fn set_secret(
 
     // Get or create the local encryption key only after the value prompt
     // succeeds, so cancelled wizards do not touch local state or key files.
-    let key = load_or_create_key_for_set(env, &secrets, Some(&context.project_dir))?;
+    let key = load_or_create_key_for_set(ui, env, &secrets, Some(&context.project_dir))?;
 
     // Encrypt and store
     let encrypted = encrypt(value, &key)?;
@@ -760,15 +767,19 @@ fn set_secret(
 }
 
 async fn remove_secret(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     name: &str,
     env: Option<&str>,
     assume_yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(env) = env {
-        record_env_network(context, env)?;
+    if !assume_yes && ui.mode.json {
+        return Err("Pass --yes to remove a secret non-interactively.".into());
     }
-    let mut secrets = context.load_secrets_for_environment(env)?;
+    if let Some(env) = env {
+        record_env_network(ui, context, env)?;
+    }
+    let mut secrets = context.load_secrets_for_environment(ui, env)?;
 
     if let Some(env) = env {
         // Remove from specific environment

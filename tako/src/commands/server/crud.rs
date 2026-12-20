@@ -1,3 +1,4 @@
+use crate::context::Ui;
 use crate::output;
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
@@ -24,19 +25,16 @@ fn revocation_prompt(name: &str, entry: &crate::config::ServerEntry) -> String {
 }
 
 pub(super) async fn revoke_server(
+    ctx: &crate::context::Ctx,
     name: Option<&str>,
     network: Option<&str>,
     assume_yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let servers = crate::commands::helpers::load_management_servers(None).await?;
+    let ui = ctx.ui;
+    let servers = crate::commands::helpers::load_management_servers(ui, None).await?;
 
     if servers.is_empty() {
-        output::error("No servers configured.");
-        output::hint(&format!(
-            "Run {} to add a server.",
-            output::strong("tako network server add")
-        ));
-        return Ok(());
+        return Err("No servers configured. Run tako network server add to add a server.".into());
     }
 
     let networks = crate::config::LocalNetworks::load()?;
@@ -44,13 +42,15 @@ pub(super) async fn revoke_server(
         let name =
             &crate::commands::helpers::resolve_server_selector(&networks, &servers, name, network)?;
 
-        refuse_last_server(name, servers.get(name).unwrap(), &servers)?;
-        if output::is_dry_run() {
-            output::dry_run_skip(&format!(
+        refuse_last_server(ui, name, servers.get(name).unwrap(), &servers)?;
+        if ui.mode.dry_run {
+            return ctx.preview([format!(
                 "Revoke network membership for {}",
                 output::strong(name)
-            ));
-            return Ok(());
+            )]);
+        }
+        if !assume_yes && ui.mode.json {
+            return Err("Pass --yes to revoke a server non-interactively.".into());
         }
         if !assume_yes
             && !output::confirm(&revocation_prompt(name, servers.get(name).unwrap()), false)?
@@ -59,13 +59,13 @@ pub(super) async fn revoke_server(
             return Ok(());
         }
 
-        revoke_entry(name, servers.get(name).unwrap())?;
+        revoke_entry(servers.get(name).unwrap())?;
 
         output::success(&format!("Revoked {}", output::strong(name)));
         return Ok(());
     }
 
-    if !output::is_interactive() {
+    if !ui.mode.interactive {
         return Err(
             "No server name provided and selection requires an interactive terminal. Run 'tako network server revoke <name>'."
                 .into(),
@@ -105,10 +105,17 @@ pub(super) async fn revoke_server(
             // Step 1: Confirm
             1 => {
                 refuse_last_server(
+                    ui,
                     &selected_name,
                     servers.get(&selected_name).unwrap(),
                     &servers,
                 )?;
+                if ui.mode.dry_run {
+                    return ctx.preview([format!(
+                        "Revoke network membership for {}",
+                        output::strong(&selected_name)
+                    )]);
+                }
                 let confirmed = if assume_yes {
                     Ok(true)
                 } else {
@@ -119,7 +126,7 @@ pub(super) async fn revoke_server(
                 };
                 match confirmed {
                     Ok(true) => {
-                        revoke_entry(&selected_name, servers.get(&selected_name).unwrap())?;
+                        revoke_entry(servers.get(&selected_name).unwrap())?;
                         output::success(&format!("Revoked {}", output::strong(&selected_name)));
                         return Ok(());
                     }
@@ -141,6 +148,7 @@ pub(super) async fn revoke_server(
 /// Revoking a network's last server leaves nothing to deploy to and no
 /// server to admit or recover clients, so another server must remain.
 fn refuse_last_server(
+    ui: Ui,
     name: &str,
     entry: &crate::config::ServerEntry,
     servers: &crate::config::ServerInventory,
@@ -152,7 +160,7 @@ fn refuse_last_server(
     // does not block a revocation: an unreachable server is often why it is
     // revoked. The inventory or a successful refresh must show no other one.
     if !super::remove::is_last_server(servers, entry)
-        && !matches!(super::remove::other_server_remains(target), Ok(false))
+        && (ui.mode.dry_run || !matches!(super::remove::other_server_remains(target), Ok(false)))
     {
         return Ok(());
     }
@@ -163,17 +171,7 @@ fn refuse_last_server(
     .into())
 }
 
-fn revoke_entry(
-    name: &str,
-    entry: &crate::config::ServerEntry,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if output::is_dry_run() {
-        output::dry_run_skip(&format!(
-            "Revoke network membership for {}",
-            output::strong(name)
-        ));
-        return Ok(());
-    }
+fn revoke_entry(entry: &crate::config::ServerEntry) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(target) = &entry.native {
         tokio::task::block_in_place(|| {
             crate::network::revocation::run(&target.network, &target.server_id.to_string())?;
@@ -189,12 +187,12 @@ fn revoke_entry(
     }
 }
 
-pub(super) async fn list_servers() -> Result<(), Box<dyn std::error::Error>> {
-    let servers = crate::commands::helpers::load_management_servers(None).await?;
+pub(super) async fn list_servers(ui: Ui) -> Result<(), Box<dyn std::error::Error>> {
+    let servers = crate::commands::helpers::load_management_servers(ui, None).await?;
 
     if servers.is_empty() {
-        if output::is_json() {
-            return output::json_result(serde_json::json!({
+        if ui.mode.json {
+            return ui.json_result(serde_json::json!({
                 "ok": true,
                 "command": "network server list",
                 "servers": [],
@@ -238,7 +236,7 @@ pub(super) async fn list_servers() -> Result<(), Box<dyn std::error::Error>> {
         .max()
         .unwrap_or_default();
 
-    if output::is_json() {
+    if ui.mode.json {
         let listed = rows
             .iter()
             .map(|(name, entry, _host)| {
@@ -254,7 +252,7 @@ pub(super) async fn list_servers() -> Result<(), Box<dyn std::error::Error>> {
                 })
             })
             .collect::<Vec<_>>();
-        return output::json_result(serde_json::json!({
+        return ui.json_result(serde_json::json!({
             "ok": true,
             "command": "network server list",
             "servers": listed,
@@ -303,6 +301,7 @@ pub(super) async fn list_servers() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 pub(super) async fn restart_server(
+    ui: Ui,
     name: &str,
     network: Option<&str>,
     force: bool,
@@ -310,7 +309,7 @@ pub(super) async fn restart_server(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::ssh::{SshClient, SshConfig};
 
-    let servers = crate::commands::helpers::load_management_servers(None).await?;
+    let servers = crate::commands::helpers::load_management_servers(ui, None).await?;
 
     let networks = crate::config::LocalNetworks::load()?;
     let name =

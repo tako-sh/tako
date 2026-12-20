@@ -5,21 +5,22 @@ use std::process::Command;
 
 use crate::build::{BuildAdapter, PresetGroup, resolve_local_build_adapter};
 use crate::config::{SecretsStore, TakoToml};
+use crate::context::Ctx;
 
 const DEFAULT_RUN_ENV: &str = "development";
 const LOCAL_RUN_BUILD: &str = "local";
 
 pub fn run(
+    ctx: &Ctx,
     env: Option<&str>,
     eval: Option<&str>,
     command: Vec<String>,
-    config_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = env.unwrap_or(DEFAULT_RUN_ENV);
     crate::config::validate_environment_name(env)?;
-    let context = crate::commands::project_context::resolve_existing(config_path)?;
+    let context = crate::commands::project_context::resolve_existing(ctx.config())?;
     let config = TakoToml::load_from_file(&context.config_path)?;
-    let secrets_store = context.load_secrets_for_environment(Some(env))?;
+    let secrets_store = context.load_secrets_for_environment(ctx.ui, Some(env))?;
     let secrets = decrypt_run_secrets(env, &secrets_store, Some(&context.project_dir))?;
     let storages = crate::commands::storage::decrypt_storage_bindings(
         env,

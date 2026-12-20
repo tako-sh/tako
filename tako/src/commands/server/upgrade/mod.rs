@@ -10,7 +10,7 @@ use tracing::Instrument;
 
 use compatibility::{remote_cleanup_upgrade_reload_command, remote_prepare_upgrade_reload_command};
 pub(super) use readiness::wait_for_primary_ready;
-use task_tree::{Step, UpgradeTaskTreeController, should_use_upgrade_task_tree};
+use task_tree::{Step, UpgradeTaskTreeController};
 
 pub(super) const UPGRADE_SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const UPGRADE_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -158,18 +158,14 @@ async fn refresh_upgrade_companions(ssh: &SshClient) -> Result<(), String> {
 }
 
 pub(super) async fn upgrade_servers(
+    ctx: &crate::context::Ctx,
     name: Option<&str>,
     network: Option<&str>,
     options: &super::MaintenanceSsh,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let servers = crate::commands::helpers::load_management_servers(None).await?;
+    let servers = crate::commands::helpers::load_management_servers(ctx.ui, None).await?;
     if servers.is_empty() {
-        output::error("No servers configured.");
-        output::hint(&format!(
-            "Run {} to add a server.",
-            output::strong("tako network server add")
-        ));
-        return Ok(());
+        return Err("No servers configured. Run tako network server add to add a server.".into());
     }
 
     let networks = crate::config::LocalNetworks::load()?;
@@ -181,8 +177,7 @@ pub(super) async fn upgrade_servers(
         let (local, names) =
             crate::commands::helpers::network_servers(&networks, &servers, network)?;
         if names.is_empty() {
-            output::error(&format!("No servers in network {}.", local.alias));
-            return Ok(());
+            return Err(format!("No servers in network {}.", local.alias).into());
         }
         names
     };
@@ -197,12 +192,12 @@ pub(super) async fn upgrade_servers(
         .await
         .map_err(|e| format!("Failed to resolve latest version: {e}"))?;
     tracing::info!("Upgrading to {latest_version}");
-    if output::is_pretty() {
-        output::line(&format!("Latest version: {latest_version}"));
-        eprintln!();
-    }
+    ctx.ui.line(&format!("Latest version: {latest_version}"));
+    ctx.ui.blank_line();
 
-    let task_tree = should_use_upgrade_task_tree().then(|| UpgradeTaskTreeController::new(&names));
+    let task_tree = ctx
+        .uses_task_tree()
+        .then(|| UpgradeTaskTreeController::for_ctx(ctx, &names));
 
     let mut handles = Vec::new();
     for server_name in &names {
@@ -253,9 +248,12 @@ fn finish_upgrades(
         let succeeded = total - failures.len();
         let summary = format!("Upgraded {succeeded}/{total} servers");
         if let Some(tree) = tree {
-            tree.set_error_summary(summary);
+            if tree.is_live() {
+                tree.set_error_summary(summary);
+                tree.finalize();
+                return Err(output::silent_exit_error().into());
+            }
             tree.finalize();
-            return Err(output::silent_exit_error().into());
         }
         return Err(format!("{summary}\n{}", failures.join("\n")).into());
     }

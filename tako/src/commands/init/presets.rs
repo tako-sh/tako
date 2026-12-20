@@ -1,13 +1,8 @@
 use crate::build::{BuildAdapter, PresetDefinition, load_available_group_preset_definitions};
-use crate::output;
 
 pub(super) fn fetch_group_presets_for_adapter(
     adapter: BuildAdapter,
 ) -> std::io::Result<Vec<PresetDefinition>> {
-    if !output::is_interactive() {
-        return Ok(Vec::new());
-    }
-
     if !adapter.supports_presets() {
         return Ok(Vec::new());
     }

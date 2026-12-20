@@ -142,8 +142,8 @@ fn json_level(level: &LogLevel) -> &'static str {
     }
 }
 
-pub(super) fn emit(value: Value) {
-    let _ = crate::output::json_result(value);
+pub(super) fn emit(ui: crate::context::Ui, value: Value) {
+    let _ = ui.json_result(value);
 }
 
 #[cfg(test)]

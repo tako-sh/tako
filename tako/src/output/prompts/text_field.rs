@@ -256,9 +256,7 @@ impl<'a> TextField<'a> {
         mut validate: impl FnMut(&str, Option<PromptValidationStatus>) -> Result<(), String>,
     ) -> io::Result<String> {
         let term = console::Term::stderr();
-        let hint_lines = self
-            .hint
-            .map(|hint| vec![super::format_pretty_prompt_hint_line(hint)]);
+        let hint_lines = self.hint.map(|hint| vec![super::PROMPT.hint_line(hint)]);
         let footer_spacing = usize::from(!self.footer_lines.is_empty());
 
         let mut error: Option<String> = None;
@@ -269,13 +267,13 @@ impl<'a> TextField<'a> {
                 + 1
                 + footer_spacing
                 + self.footer_lines.len();
-            for line in super::format_pretty_prompt_header(self.label, self.warning, active_error) {
+            for line in super::PROMPT.header(self.label, self.warning, active_error.is_some()) {
                 eprintln!("{line}");
             }
 
             eprintln!();
             if let Some(message) = active_error {
-                eprintln!("{}", super::format_pretty_prompt_error_line(message));
+                eprintln!("{}", super::PROMPT.error_line(message));
             }
             if let Some(lines) = &hint_lines {
                 for line in lines {
@@ -297,7 +295,7 @@ impl<'a> TextField<'a> {
             );
 
             let value = match raw_text_input(
-                &super::format_pretty_prompt_input_prefix_for_status(true, active_error.is_some()),
+                &super::PROMPT.input_prefix(active_error.is_some()),
                 RawTextInputOptions {
                     initial: if active_error.is_some() {
                         None
@@ -366,11 +364,7 @@ impl<'a> TextField<'a> {
             match validation {
                 Ok(()) => {
                     let done_value = self.completion_display_value(&value);
-                    for line in super::format_pretty_text_prompt_completion(
-                        self.label,
-                        self.warning,
-                        &done_value,
-                    ) {
+                    for line in super::PROMPT.completion(self.label, self.warning, &done_value) {
                         let _ = term.write_line(&line);
                     }
 

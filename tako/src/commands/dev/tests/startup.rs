@@ -51,14 +51,27 @@ fn dev_startup_lines_verbose_includes_banner() {
 }
 
 #[test]
-fn attach_dev_ui_skips_tui_in_json_mode() {
-    crate::output::set_json(false);
-    assert!(attach_dev_ui(true, true));
-    assert!(!attach_dev_ui(true, false));
-    assert!(!attach_dev_ui(false, true));
-
-    crate::output::set_json(true);
-    let attached = attach_dev_ui(true, true);
-    crate::output::set_json(false);
-    assert!(!attached);
+fn dev_tui_requires_a_terminal_and_an_interactive_mode() {
+    let mode = tako_ui::OutputMode::default();
+    assert!(attach_dev_ui(mode, true, true));
+    assert!(!attach_dev_ui(
+        tako_ui::OutputMode {
+            verbose: true,
+            ..mode
+        },
+        true,
+        true
+    ));
+    assert!(!attach_dev_ui(mode, true, false));
+    assert!(!attach_dev_ui(mode, false, true));
+    assert!(!attach_dev_ui(
+        tako_ui::OutputMode { json: true, ..mode },
+        true,
+        true
+    ));
+    assert!(!attach_dev_ui(
+        tako_ui::OutputMode { ci: true, ..mode },
+        true,
+        true
+    ));
 }

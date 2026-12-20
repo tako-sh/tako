@@ -35,12 +35,12 @@ pub(crate) fn pending_sudo_action() -> Result<Option<&'static str>, Box<dyn std:
 ///
 /// 1. Load existing or generate new Root CA
 /// 2. Install trust in the system store if needed (requires sudo)
-pub async fn setup_local_ca() -> Result<LocalCA, Box<dyn std::error::Error>> {
+pub async fn setup_local_ca(ui: crate::context::Ui) -> Result<LocalCA, Box<dyn std::error::Error>> {
     let store = LocalCAStore::new()?;
     let existing_ca = store.load_ca().ok();
     let install_trust = trust_install_required(existing_ca.is_some(), store.is_ca_trusted());
 
-    if install_trust && !output::is_interactive() && !output::is_root() {
+    if install_trust && !ui.mode.interactive && !output::is_root() {
         return Err(
             "local CA is not trusted; run `tako dev` interactively once to install it, or use `tako dev --tunnel` for a public preview without sudo".into(),
         );

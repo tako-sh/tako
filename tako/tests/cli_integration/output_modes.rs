@@ -337,3 +337,96 @@ fn json_failures_output_structured_error_stdout() {
         stderr_str(&output)
     );
 }
+
+#[test]
+fn json_status_in_a_project_keeps_the_human_summary_off_stderr() {
+    let temp = TempDir::new().unwrap();
+    let project = temp.path();
+    setup_minimal_bun_project(project);
+    fs::write(
+        project.join("tako.toml"),
+        "name = \"example\"\nruntime = \"bun\"\nmain = \"index.ts\"\n",
+    )
+    .unwrap();
+    let output = run_tako_with_env(
+        &["status", "--json"],
+        project,
+        project,
+        &project.join(".tako-home"),
+    );
+    assert!(output.status.success(), "{}", stderr_str(&output));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["command"], "status");
+    assert!(value["project"].is_object(), "{value}");
+    assert!(output.stderr.is_empty(), "{}", stderr_str(&output));
+}
+
+#[test]
+fn json_missing_targets_and_unconfirmed_removals_never_report_success() {
+    let temp = TempDir::new().unwrap();
+    let cwd = temp.path();
+    for args in [
+        &["--json", "network", "server", "revoke", "absent", "--yes"][..],
+        &["--json", "network", "server", "upgrade"],
+        &["--json", "uninstall"],
+    ] {
+        let output = run_tako_with_env(args, cwd, cwd, &cwd.join(".tako-home"));
+        assert!(!output.status.success(), "{args:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["ok"], false);
+        let error = value["error"]["message"].as_str().unwrap();
+        assert!(stderr_str(&output).contains(error), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn json_generic_success_uses_canonical_command_for_an_alias() {
+    let temp = TempDir::new().unwrap();
+    let cwd = temp.path();
+    setup_minimal_bun_project(cwd);
+    fs::write(
+        cwd.join("tako.toml"),
+        "name = \"example\"\nruntime = \"bun\"\nmain = \"index.ts\"\n",
+    )
+    .unwrap();
+    let output = run_tako_with_env(&["--json", "g"], cwd, cwd, &cwd.join(".tako-home"));
+    assert!(output.status.success(), "{}", stderr_str(&output));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result, serde_json::json!({"ok":true, "command":"generate"}));
+}
+
+#[test]
+fn mcp_dry_run_error_keeps_protocol_stdout_empty() {
+    let temp = TempDir::new().unwrap();
+    let output = run_tako(&["mcp", "--json", "--dry-run"], temp.path());
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(stderr_str(&output).contains("MCP is a stdio service"));
+}
+
+#[test]
+fn database_previews_report_the_plan_without_touching_the_project() {
+    let temp = TempDir::new().unwrap();
+    let cwd = temp.path();
+    fs::write(
+        cwd.join("tako.toml"),
+        r#"name = "shop"
+[envs.development]
+db = { main = "orders" }
+"#,
+    )
+    .unwrap();
+    for command in [
+        &["migration", "new", "add orders"][..],
+        &["migration", "apply", "--local"],
+        &["reset", "orders", "--local"],
+    ] {
+        let mut args = vec!["--json", "--dry-run", "db"];
+        args.extend_from_slice(command);
+        let output = run_tako_with_env(&args, cwd, cwd, &cwd.join(".home"));
+        assert!(output.status.success(), "{args:?} {}", stderr_str(&output));
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["dry_run"], true, "{args:?} {value}");
+        assert_eq!(fs::read_dir(cwd).unwrap().count(), 1, "{args:?}");
+    }
+}

@@ -2,6 +2,7 @@ use super::remote::{display_server_version, sort_global_apps};
 use super::time::{format_deployed_at, format_duration_human};
 use super::{GlobalServerStatusResult, ServerStatusResult};
 use crate::config::ServerInventory;
+use crate::context::Ui;
 use crate::output;
 use tako_core::compose::ComposeServiceKind;
 use tako_core::{AppState, InstanceState, RecoveryStatus};
@@ -23,11 +24,13 @@ fn colorize(text: &str, color: Option<StatusColor>) -> String {
 }
 
 pub(super) fn render_global_status(
+    ui: Ui,
     servers: &ServerInventory,
     server_names: &[String],
     server_results: &mut std::collections::HashMap<String, GlobalServerStatusResult>,
     project: Option<&crate::commands::project_resources::ProjectResources>,
-) {
+) -> std::io::Result<()> {
+    let mut out = ui.stderr();
     for server_name in server_names {
         let Some(global) = server_results.remove(server_name.as_str()) else {
             continue;
@@ -39,13 +42,15 @@ pub(super) fn render_global_status(
             .map(str::to_string);
 
         let databases = super::server_databases(servers, server_name, project);
-        for line in
-            format_server_status_lines(server_name, description.as_deref(), &global, &databases)
-        {
-            eprintln!("{line}");
-        }
-        eprintln!();
+        out.lines(&format_server_status_lines(
+            server_name,
+            description.as_deref(),
+            &global,
+            &databases,
+        ))?;
+        out.blank_line()?;
     }
+    Ok(())
 }
 
 fn format_server_status_lines(
@@ -182,15 +187,11 @@ fn format_resource_lines(host: &tako_core::HostStats) -> Vec<String> {
         ));
     }
 
-    let width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0);
-    rows.into_iter()
-        .map(|(label, text)| {
-            format!(
-                "{indent}{label:<width$}  {text}",
-                indent = output::INDENT.repeat(2)
-            )
-        })
-        .collect()
+    let pairs: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|(label, text)| (*label, text.as_str()))
+        .collect();
+    indent_key_values(2, &pairs)
 }
 
 fn format_usage(used: u64, total: u64) -> String {
@@ -221,8 +222,7 @@ fn usage_color(percent: u64) -> Option<StatusColor> {
 }
 
 fn format_route_lines(routes: &[(String, String)]) -> Vec<String> {
-    let label_width = routes.iter().map(|(app, _)| app.len()).max().unwrap_or(0);
-    let mut lines = Vec::new();
+    let mut pairs = Vec::with_capacity(routes.len());
     let mut last_app = "";
 
     for (app, pattern) in routes {
@@ -230,50 +230,53 @@ fn format_route_lines(routes: &[(String, String)]) -> Vec<String> {
             ""
         } else {
             last_app = app;
-            app
+            app.as_str()
         };
-        lines.push(format!(
-            "{indent}{label:<label_width$}  {pattern}",
-            indent = output::INDENT.repeat(2),
-        ));
+        pairs.push((label, pattern.as_str()));
     }
 
-    lines
+    indent_key_values(2, &pairs)
 }
 
 fn format_app_lines(apps: &[super::GlobalAppStatusResult]) -> Vec<String> {
     let mut apps = apps.to_vec();
     sort_global_apps(&mut apps);
 
-    let label_width = apps.iter().map(|app| app.app_name.len()).max().unwrap_or(0);
+    let details: Vec<String> = apps
+        .iter()
+        .map(|app| {
+            let (state, color) = app_state_summary(Some(&app.status));
+            let mut segments = vec![colorize(&state, Some(color))];
+
+            if app.env_name != "unknown" {
+                segments.push(app.env_name.clone());
+            }
+
+            if let Some(ref app_status) = app.status.app_status
+                && !app_status.version.is_empty()
+            {
+                segments.push(app_status.version.clone());
+            }
+
+            if let Some(unix_secs) = app.status.deployed_at_unix_secs
+                && let Some(formatted) = format_deployed_at(unix_secs)
+            {
+                segments.push(format!("deployed {formatted}"));
+            }
+
+            segments.join("  ")
+        })
+        .collect();
+    let pairs: Vec<(&str, &str)> = apps
+        .iter()
+        .zip(&details)
+        .map(|(app, detail)| (app.app_name.as_str(), detail.as_str()))
+        .collect();
+    let rendered_rows = tako_ui::key_values::render_key_values(&pairs);
     let mut lines = Vec::new();
 
-    for app in &apps {
-        let (state, color) = app_state_summary(Some(&app.status));
-        let mut segments = vec![colorize(&state, Some(color))];
-
-        if app.env_name != "unknown" {
-            segments.push(app.env_name.clone());
-        }
-
-        if let Some(ref app_status) = app.status.app_status
-            && !app_status.version.is_empty()
-        {
-            segments.push(app_status.version.clone());
-        }
-
-        if let Some(unix_secs) = app.status.deployed_at_unix_secs
-            && let Some(formatted) = format_deployed_at(unix_secs)
-        {
-            segments.push(format!("deployed {formatted}"));
-        }
-
-        lines.push(format!(
-            "{indent}{app_name:<label_width$}  {details}",
-            indent = output::INDENT.repeat(2),
-            app_name = app.app_name.as_str(),
-            details = segments.join("  "),
-        ));
+    for (app, row) in apps.iter().zip(rendered_rows) {
+        lines.push(format!("{}{row}", output::INDENT.repeat(2)));
         if let Some(status) = &app.status.app_status {
             for url in status.service_urls.values() {
                 lines.push(format!("{}{}", output::INDENT.repeat(3), url));
@@ -312,9 +315,9 @@ fn format_app_lines(apps: &[super::GlobalAppStatusResult]) -> Vec<String> {
                     .any(|app| app.service == service.service)
             }) {
                 lines.push(format!(
-                    "{}{}  {}  {}",
+                    "{}{} (Docker service)  {}  {}",
                     output::INDENT.repeat(3),
-                    format!("{} (Docker service)", service.service),
+                    service.service,
                     service.state,
                     service.health
                 ));
@@ -416,15 +419,10 @@ pub(super) fn app_state_summary(status: Option<&ServerStatusResult>) -> (String,
 /// One line per database homed on a server, naming the app environments of
 /// this project that bind it.
 fn format_database_lines(databases: &[(String, Vec<String>)]) -> Vec<String> {
-    let width = databases
+    let details: Vec<String> = databases
         .iter()
-        .map(|(name, _)| name.len())
-        .max()
-        .unwrap_or(0);
-    databases
-        .iter()
-        .map(|(name, bound_by)| {
-            let detail = if bound_by.is_empty() {
+        .map(|(_, bound_by)| {
+            if bound_by.is_empty() {
                 output::theme_muted("not used by this project").to_string()
             } else {
                 let users: Vec<_> = bound_by
@@ -432,21 +430,33 @@ fn format_database_lines(databases: &[(String, Vec<String>)]) -> Vec<String> {
                     .map(|scope| crate::commands::project_resources::database_user_label(scope))
                     .collect();
                 format!("used by {}", users.join(", "))
-            };
-            format!(
-                "{indent}{name:<width$}  {detail}",
-                indent = output::INDENT.repeat(2)
-            )
+            }
         })
+        .collect();
+    let pairs: Vec<(&str, &str)> = databases
+        .iter()
+        .zip(&details)
+        .map(|((name, _), detail)| (name.as_str(), detail.as_str()))
+        .collect();
+    indent_key_values(2, &pairs)
+}
+
+fn indent_key_values(indent_levels: usize, pairs: &[(&str, &str)]) -> Vec<String> {
+    let indent = output::INDENT.repeat(indent_levels);
+    tako_ui::key_values::render_key_values(pairs)
+        .into_iter()
+        .map(|line| format!("{indent}{line}"))
         .collect()
 }
 
 /// The project's app environments and what each holds, after the servers.
-pub(super) fn render_project(project: &crate::commands::project_resources::ProjectResources) {
-    for line in format_project_lines(project) {
-        eprintln!("{line}");
-    }
-    eprintln!();
+pub(super) fn render_project(
+    ui: Ui,
+    project: &crate::commands::project_resources::ProjectResources,
+) -> std::io::Result<()> {
+    let mut out = ui.stderr();
+    out.lines(&format_project_lines(project))?;
+    out.blank_line()
 }
 
 fn format_project_lines(
@@ -534,6 +544,7 @@ fn format_project_lines(
 
 #[cfg(test)]
 mod tests {
+    use super::super::GlobalAppStatusResult;
     use super::*;
     use tako_core::{AppStatus, InstanceExitReason, InstanceStatus};
 
@@ -932,6 +943,36 @@ mod tests {
         assert!(usage_color(79).is_none());
         assert!(matches!(usage_color(80), Some(StatusColor::Warning)));
         assert!(matches!(usage_color(90), Some(StatusColor::Error)));
+    }
+
+    #[test]
+    fn app_rows_align_names_before_status_columns() {
+        let status = ServerStatusResult {
+            service_status: "active".into(),
+            server_version: None,
+            app_status: None,
+            deployed_at_unix_secs: None,
+            error: None,
+        };
+        let apps = vec![
+            GlobalAppStatusResult {
+                app_name: "api".into(),
+                env_name: "production".into(),
+                status: status.clone(),
+            },
+            GlobalAppStatusResult {
+                app_name: "frontend".into(),
+                env_name: "staging".into(),
+                status,
+            },
+        ];
+        assert_eq!(
+            plain(format_app_lines(&apps)),
+            [
+                "    api       not deployed  production",
+                "    frontend  not deployed  staging",
+            ]
+        );
     }
 
     #[test]

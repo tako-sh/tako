@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -11,11 +10,13 @@ mod events;
 mod reload;
 mod signals;
 
+use crate::context::{Ctx, Ui};
+
 use super::json;
 use super::prepare::{DevSession, PrepareOutcome, prepare};
 use super::*;
 
-pub(super) use events::{emit_output_event, emit_output_log};
+pub(super) use events::{DevStream, run_non_interactive_output};
 
 pub(super) fn bootstrap_dev_events(status: &str, pid: Option<u32>) -> Vec<DevEvent> {
     match (status, pid) {
@@ -27,11 +28,12 @@ pub(super) fn bootstrap_dev_events(status: &str, pid: Option<u32>) -> Vec<DevEve
 
 /// Run the dev server
 pub async fn stop(
+    ctx: &Ctx,
     name: Option<String>,
     all: bool,
-    config_path: Option<&Path>,
     environment: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let config_path = ctx.config();
     if let Some(environment) = environment {
         crate::config::validate_environment_name(environment)?;
     }
@@ -100,7 +102,7 @@ pub async fn stop(
     Ok(())
 }
 
-pub async fn ls(environment: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn ls(ctx: &Ctx, environment: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(environment) = environment {
         crate::config::validate_environment_name(environment)?;
     }
@@ -114,8 +116,8 @@ pub async fn ls(environment: Option<&str>) -> Result<(), Box<dyn std::error::Err
                 )
             }) =>
         {
-            if crate::output::is_json() {
-                return crate::output::json_result(super::json::list_record(&[]));
+            if ctx.is_json() {
+                return ctx.ui.json_result(super::json::list_record(&[]));
             }
             crate::output::muted("No dev server running.");
             return Ok(());
@@ -127,8 +129,8 @@ pub async fn ls(environment: Option<&str>) -> Result<(), Box<dyn std::error::Err
         .filter(|app| environment.is_none_or(|env| app.environment == env))
         .collect();
 
-    if crate::output::is_json() {
-        return crate::output::json_result(super::json::list_record(&apps));
+    if ctx.is_json() {
+        return ctx.ui.json_result(super::json::list_record(&apps));
     }
 
     if apps.is_empty() {
@@ -136,7 +138,7 @@ pub async fn ls(environment: Option<&str>) -> Result<(), Box<dyn std::error::Err
         return Ok(());
     }
 
-    crate::output::stream_line(&format!(
+    ctx.ui.stream_line(&format!(
         "{:<20} {:<16} {:<10} {:<30} {:<30} CONFIG",
         "NAME", "ENV", "STATUS", "URL", "TUNNEL"
     ));
@@ -147,7 +149,7 @@ pub async fn ls(environment: Option<&str>) -> Result<(), Box<dyn std::error::Err
             String::new()
         };
         let tunnel = app.tunnel_url.as_deref().unwrap_or("-");
-        crate::output::stream_line(&format!(
+        ctx.ui.stream_line(&format!(
             "{:<20} {:<16} {:<10} {:<30} {:<30} {}",
             app.app_name, app.environment, app.status, url, tunnel, app.config_file
         ));
@@ -156,20 +158,21 @@ pub async fn ls(environment: Option<&str>) -> Result<(), Box<dyn std::error::Err
 }
 
 pub async fn run(
+    ctx: &Ctx,
     variant: Option<String>,
     tunnel: bool,
     restart: bool,
     command_override: Option<Vec<String>>,
-    config_path: Option<&Path>,
     background: bool,
     environment: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let ui = ctx.ui;
     let session = match prepare(
         variant,
         tunnel,
         restart,
         command_override,
-        config_path,
+        ctx,
         background,
         environment,
     )
@@ -275,7 +278,7 @@ pub async fn run(
         preferred_public_url(&primary_host, &reg_url, public_port, public_url_port)
     });
     if background {
-        emit_background_ready(&app_name, &url, &hosts);
+        emit_background_ready(ui, &app_name, &url, &hosts);
         return Ok(());
     }
     let initial_lan_enabled = crate::dev_server_client::info()
@@ -320,6 +323,7 @@ pub async fn run(
         let event_rx = event_rx_opt.take().unwrap();
         output_handle = Some(tokio::spawn(async move {
             output::run_dev_output(
+                ui,
                 app_name_for_output,
                 adapter_name_for_output,
                 hosts,
@@ -335,9 +339,9 @@ pub async fn run(
         }));
     }
 
-    let verbose = crate::output::is_verbose();
-    if crate::output::is_json() {
-        json::emit(json::ready_record(&app_name, &url, &hosts));
+    let verbose = ui.mode.verbose;
+    if ctx.is_json() {
+        json::emit(ui, json::ready_record(&app_name, &url, &hosts));
     } else if !interactive {
         for line in dev_startup_lines(
             verbose,
@@ -347,7 +351,7 @@ pub async fn run(
                 .map_or_else(|| project_dir.clone(), |entry| project_dir.join(entry)),
             &url,
         ) {
-            crate::output::stream_line(&line);
+            ui.stream_line(&line);
         }
     }
 
@@ -358,12 +362,12 @@ pub async fn run(
         config_path.clone(),
         cfg_tx,
     )?
-    .start()?;
+    .start(ui)?;
 
     if verbose && !interactive {
-        crate::output::stream_line(&format!("Starting server at {url}…"));
-        crate::output::stream_line("Press Ctrl+c or q to stop");
-        crate::output::stream_blank_line();
+        ui.stream_line(&format!("Starting server at {url}…"));
+        ui.stream_line("Press Ctrl+c or q to stop");
+        ui.stream_blank_line();
     }
 
     control::spawn_control_loop(control::ControlLoop {
@@ -398,7 +402,7 @@ pub async fn run(
         cfg_rx,
     );
 
-    signals::spawn_signal_handlers(should_exit_tx.clone(), terminate_requested.clone(), verbose);
+    signals::spawn_signal_handlers(should_exit_tx.clone(), terminate_requested.clone(), ui);
 
     if interactive {
         if let Some(mut handle) = output_handle.take() {
@@ -439,7 +443,7 @@ pub async fn run(
         let event_rx = event_rx_opt
             .take()
             .expect("non-interactive should have event rx");
-        events::run_non_interactive_output(log_rx, event_rx, should_exit_rx).await;
+        run_non_interactive_output(ui, DevStream::Launch, log_rx, event_rx, should_exit_rx).await;
     }
 
     let _ = crate::dev_server_client::unregister_app(&config_key).await;
@@ -463,9 +467,9 @@ fn load_dev_storages(
 }
 
 /// The daemon owns the app process; a background client can exit at readiness.
-pub(super) fn emit_background_ready(app: &str, url: &str, hosts: &[String]) {
-    if crate::output::is_json() {
-        json::emit(json::ready_record(app, url, hosts));
+pub(super) fn emit_background_ready(ui: Ui, app: &str, url: &str, hosts: &[String]) {
+    if ui.mode.json {
+        json::emit(ui, json::ready_record(app, url, hosts));
     } else {
         crate::output::success(&format!("{app} is running in the background"));
         crate::output::hint(url);

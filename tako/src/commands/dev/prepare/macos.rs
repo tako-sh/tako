@@ -468,14 +468,14 @@ pub(crate) fn pending_sudo_action() -> Result<Option<&'static str>, Box<dyn std:
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn ensure_installed() -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn ensure_installed(ui: crate::context::Ui) -> Result<(), Box<dyn std::error::Error>> {
     let current_plan = current_repair_plan()?;
 
     if current_plan == DevProxyRepairPlan::None {
         return Ok(());
     }
 
-    if !crate::output::is_interactive() && !crate::output::is_root() {
+    if !ui.mode.interactive && !crate::output::is_root() {
         return Err(
             "local dev proxy is not configured; run `tako dev` interactively once to install it, or use `tako dev --tunnel` for a public preview without sudo"
                 .into(),

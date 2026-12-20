@@ -31,7 +31,10 @@ use prepare::local::{local_https_probe_host, wait_for_https_host_reachable_via_i
 #[cfg(target_os = "macos")]
 use prepare::macos::ensure_local_dns_resolver_configured;
 #[cfg(not(target_os = "macos"))]
-fn ensure_local_dns_resolver_configured(_port: u16) -> Result<bool, Box<dyn std::error::Error>> {
+fn ensure_local_dns_resolver_configured(
+    _ui: crate::context::Ui,
+    _port: u16,
+) -> Result<bool, Box<dyn std::error::Error>> {
     Ok(true)
 }
 #[cfg(all(test, target_os = "macos"))]
