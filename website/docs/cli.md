@@ -204,7 +204,9 @@ Secrets are not process env vars. `tako run` is local-only in v0; it does not ru
 tako preview [--port <port>] [--env <env>] [--service <name>]
 ```
 
-Runs the production HTTP container in the foreground on local Docker. The default URL is `http://127.0.0.1:3000`. Use `-p` or `--port` to change the host port. The container keeps its configured listener. `--env` defaults to `production` and selects non-secret variables and build settings. For a Compose group, `--service` chooses which HTTP service to expose. Press Ctrl+C to tear down the preview.
+Runs the production HTTP container in the foreground on local Docker. The default URL is `http://127.0.0.1:3000`. Use `-p` or `--port` to change the host port. The container keeps its configured listener. `--env` defaults to `production` and selects non-secret variables and build settings. Press Ctrl+C to tear down the preview.
+
+For a Compose group, preview exposes its sole HTTP service automatically. If several qualify, choose one in the terminal or pass `--service <name>`. In non-interactive runs, including `--ci` and `--json`, an ambiguous selection lists the eligible service names.
 
 With `--json`, stdout receives a `starting` event with the URL. Wait for an HTTP response to confirm readiness. Container logs go to stderr. See [Preview locally](/deployment/#preview-locally) for requirements and limitations.
 

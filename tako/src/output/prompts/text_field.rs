@@ -122,7 +122,7 @@ impl<'a> TextField<'a> {
             self.empty_completion.unwrap_or_default().to_string()
         } else if self.password {
             let chars = value.chars().collect::<Vec<_>>();
-            theme_muted(raw::password_display_value(&chars)).to_string()
+            raw::format_password_display(&chars, false)
         } else {
             value.to_string()
         }
