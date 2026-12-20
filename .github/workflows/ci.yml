@@ -16,7 +16,7 @@ permissions:
 
 env:
   TAKO_TELEMETRY: "0"
-  BUN_VERSION: 1.4.4
+  BUN_VERSION: 1.5.0
 
 jobs:
   alma-fixture:
@@ -314,6 +314,9 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - name: Lint JavaScript and TypeScript
+        run: bun run lint
 
       - name: SDK build
         run: bun run --filter 'tako.sh' build
