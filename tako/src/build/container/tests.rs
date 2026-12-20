@@ -306,9 +306,7 @@ fn compiled_bun_custom_bases_copy_the_selected_compiler() {
             .unwrap();
         let (build, release) = file.split_once("FROM custom:run AS runtime").unwrap();
         assert!(build.contains(r#"["/opt/tako/bun/bin/bun","compile","--no-compile-runtime""#));
-        assert!(
-            release.contains("COPY --from=build /opt/tako/bun/bin/bun /tako-bun")
-        );
+        assert!(release.contains("COPY --from=build /opt/tako/bun/bin/bun /tako-bun"));
     }
 }
 
