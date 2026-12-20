@@ -54,7 +54,7 @@ run = [
 
 [tasks."build:tako"]
 description = "Build the release tako binary"
-run = "cargo build -p tako --bin tako --release"
+run = "cargo build -p tako-cli --bin tako --release"
 
 [tasks."build:tako-server-all"]
 description = "Build the Linux server archive for x86_64 and aarch64"
