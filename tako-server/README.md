@@ -11,7 +11,7 @@ Rust crate for the remote Tako runtime and proxy.
 - Serve static files from opened descriptors, rejecting symlinks in the public file path, including directory indexes.
 - Bound response compression to 256 KiB per response and 32 concurrent responses; larger responses pass through without proxy compression.
 - Admit at most 16 concurrent image requests before loading their sources.
-- Cache proxied `GET`/`HEAD` upstream responses in-memory when response cache directives explicitly allow caching.
+- Cache small, explicitly shared public `GET` responses and reuse them for `HEAD`. The proxy requires a known length up to 256 KiB and a positive `s-maxage` or `public, max-age`. See [HTTP response cache](../website/docs/how-tako-works.md#http-response-cache).
 - Perform health probing using `Host: <app>.tako` + `/status` against each app instance.
 - Perform active health probing.
 - Serve management commands over Unix socket.
@@ -50,6 +50,7 @@ scope, pool bounds and tests. This does not enable TLS handshake offloading.
 - Server identity: `/opt/tako/identity.key`, `/opt/tako/identity.pub`
 - App releases: `/opt/tako/apps/<app>/<env>/releases/<version>/`
 - App data: `/opt/tako/apps/<app>/<env>/data/app/` and `/opt/tako/apps/<app>/<env>/data/tako/`
+- HTTP response cache: `--http-cache-mib` overrides the shared budget (1/64 of RAM, 32–64 MiB, 32 MiB if unknown). Set it to `0` to disable caching.
 - Image source cache: in-memory, scoped to each app release.
 - Image transform cache: system temp directory, usually `/tmp/tako-image-cache`.
 

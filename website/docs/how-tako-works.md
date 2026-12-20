@@ -64,6 +64,16 @@ Unknown production routes return `404`. Unknown managed local development hosts 
 
 The production proxy accepts request bodies up to 128 MiB. Channel WebSocket frame payloads use the same limit. Each client IP may have 2,048 active requests by default; operators can override that ceiling with `TAKO_MAX_REQUESTS_PER_IP`.
 
+## HTTP Response Cache
+
+To share a response across visitors, return `Cache-Control: public, max-age=60` or `Cache-Control: s-maxage=60`. Use `s-maxage` to set the proxy lifetime independently of the browser lifetime. Use `private` or `no-store` for personalized responses.
+
+The production proxy caches complete `200` responses to public `GET` requests with a known body length up to 256 KiB. A `HEAD` request can reuse a cached response. Cookies, authorization, conditional requests, ranges and client cache directives bypass the cache. Responses with `Set-Cookie`, `private`, `no-cache`, `no-store` or a `Vary` field other than `Accept-Encoding` bypass it too. The proxy separates apps, releases, services, hosts, schemes, paths and query strings. It checks the accepted encoding before reusing encoded responses. Successful writes invalidate the matching URL.
+
+Each server shares one memory budget across apps. The default is 1/64 of host RAM, between 32 and 64 MiB. Set `tako-server --http-cache-mib 48` to choose a budget or use `0` to disable it. One eighth is reserved for responses still arriving. When the cache fills, the app using the most bytes gives up its least recently used response first.
+
+Large responses pass through. Optimized image variants use a separate disk cache. The SDK's `tako.cache` uses redb and is independent of the proxy cache.
+
 ## TLS And Source IP
 
 Public routes use Let's Encrypt by default. Exact Let's Encrypt routes use HTTP-01 unless the environment has `ssl.cloudflare`, in which case they use Cloudflare DNS-01. Wildcard Let's Encrypt routes always require `ssl.cloudflare`. `ssl = "cloudflare"` uses Cloudflare Origin CA certificates instead.

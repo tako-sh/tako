@@ -50,6 +50,8 @@ tako-storage = { path = "../tako-storage" }
 object_store.workspace = true
 futures-util = "0.3"
 http = "1"
+httpdate = "1"
+lru = "0.18"
 thiserror.workspace = true
 dashmap = "6.2"
 parking_lot = "0.13"

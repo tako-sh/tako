@@ -14,11 +14,15 @@ pub(crate) fn read(data_dir: &Path) -> HostStats {
                 .as_deref()
                 .and_then(parse_loadavg),
         }),
-        memory: read_proc("/proc/meminfo")
-            .as_deref()
-            .and_then(parse_meminfo),
+        memory: memory(),
         disk: disk_stats(data_dir),
     }
+}
+
+pub(crate) fn memory() -> Option<MemoryStats> {
+    read_proc("/proc/meminfo")
+        .as_deref()
+        .and_then(parse_meminfo)
 }
 
 fn read_proc(path: &str) -> Option<String> {

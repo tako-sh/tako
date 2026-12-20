@@ -18,18 +18,17 @@ use super::TakoProxy;
 use super::compression::ResponseCompression;
 use super::observe::RequestObservation;
 use super::request::{
-    ClientIpResolution, ForwardedHeaderTrust, build_proxy_cache_key, client_ip_for_source_ip_mode,
-    client_ip_from_session, create_production_error_response, https_redirect_host,
-    insert_body_headers, ip_header_value, is_effective_request_https, path_looks_like_static_asset,
-    path_uses_tako_handler, request_host, request_is_proxy_cacheable, response_cacheability,
+    ClientIpResolution, ForwardedHeaderTrust, client_ip_for_source_ip_mode, client_ip_from_session,
+    create_production_error_response, https_redirect_host, insert_body_headers, ip_header_value,
+    is_effective_request_https, path_looks_like_static_asset, path_uses_tako_handler, request_host,
     should_redirect_http_request,
 };
+use super::response_cache::{CacheKey, PendingResponse};
 use crate::lb::Backend;
 use crate::metrics::RequestTimer;
 use crate::proxy::limits::RateLimitKey;
 use async_trait::async_trait;
 use bytes::Bytes;
-use pingora_cache::{CacheKey, CacheMeta, ForcedFreshness, HitHandler, RespCacheable};
 use pingora_core::prelude::*;
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_http::{RequestHeader, ResponseHeader};
@@ -79,8 +78,36 @@ pub struct RequestCtx {
     pub(super) body_bytes_received: u64,
     /// Set when the upstream request is sent; observed when response headers arrive.
     pub(super) upstream_start: Option<Instant>,
+    cache_key: Option<CacheKey>,
+    pending_response: Option<Box<PendingResponse>>,
     pub(super) compression: ResponseCompression,
     pub(super) observation: RequestObservation,
+}
+
+impl Default for RequestCtx {
+    fn default() -> Self {
+        Self {
+            request_guard: None,
+            private_request: false,
+            relay_peer: None,
+            backend: None,
+            backend_request_started: false,
+            upgraded: false,
+            backend_long_lived: false,
+            is_https: false,
+            matched_route_path: None,
+            compose_service: None,
+            request_timer: None,
+            client_ip: None,
+            rate_limit_key: None,
+            body_bytes_received: 0,
+            upstream_start: None,
+            cache_key: None,
+            pending_response: None,
+            compression: ResponseCompression::new(),
+            observation: RequestObservation::new(),
+        }
+    }
 }
 
 impl RequestCtx {
@@ -166,25 +193,7 @@ impl ProxyHttp for TakoProxy {
     type CTX = RequestCtx;
 
     fn new_ctx(&self) -> Self::CTX {
-        RequestCtx {
-            request_guard: None,
-            private_request: false,
-            relay_peer: None,
-            backend: None,
-            backend_request_started: false,
-            upgraded: false,
-            backend_long_lived: false,
-            is_https: false,
-            matched_route_path: None,
-            compose_service: None,
-            request_timer: None,
-            client_ip: None,
-            rate_limit_key: None,
-            body_bytes_received: 0,
-            upstream_start: None,
-            compression: ResponseCompression::new(),
-            observation: RequestObservation::new(),
-        }
+        RequestCtx::default()
     }
 
     fn init_downstream_modules(&self, _modules: &mut pingora_core::modules::http::HttpModules) {}
@@ -213,80 +222,6 @@ impl ProxyHttp for TakoProxy {
             }
         }
         Ok(())
-    }
-
-    fn request_cache_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<()> {
-        if ctx.private_request {
-            return Ok(());
-        }
-        let Some(cache) = self.response_cache else {
-            return Ok(());
-        };
-
-        if !request_is_proxy_cacheable(session.req_header()) {
-            return Ok(());
-        }
-
-        session.cache.enable(
-            cache.storage,
-            Some(cache.eviction),
-            None,
-            Some(cache.cache_lock),
-            None,
-        );
-        session
-            .cache
-            .set_max_file_size_bytes(cache.max_file_size_bytes);
-
-        Ok(())
-    }
-
-    fn cache_miss(&self, session: &mut Session, ctx: &mut Self::CTX) {
-        session.cache.cache_miss();
-        ctx.observation.set_cache_result("miss");
-    }
-
-    async fn cache_hit_filter(
-        &self,
-        _session: &mut Session,
-        _meta: &CacheMeta,
-        _hit_handler: &mut HitHandler,
-        is_fresh: bool,
-        ctx: &mut Self::CTX,
-    ) -> Result<Option<ForcedFreshness>>
-    where
-        Self::CTX: Send + Sync,
-    {
-        if is_fresh {
-            ctx.observation.set_cache_result("hit");
-        } else {
-            ctx.observation.set_cache_result("stale");
-        }
-        Ok(None)
-    }
-
-    fn cache_key_callback(&self, session: &Session, _ctx: &mut Self::CTX) -> Result<CacheKey> {
-        let host = request_host(session.req_header());
-        Ok(build_proxy_cache_key(
-            host,
-            &session.req_header().uri.to_string(),
-        ))
-    }
-
-    fn response_cache_filter(
-        &self,
-        session: &Session,
-        resp: &ResponseHeader,
-        _ctx: &mut Self::CTX,
-    ) -> Result<RespCacheable> {
-        if self.response_cache.is_none() {
-            return Ok(RespCacheable::Uncacheable(
-                pingora_cache::NoCacheReason::Custom("proxy_cache_disabled"),
-            ));
-        }
-
-        let authorization_present = session.req_header().headers.contains_key("authorization");
-        Ok(response_cacheability(resp, authorization_present))
     }
 
     async fn upstream_peer(
@@ -428,6 +363,28 @@ impl ProxyHttp for TakoProxy {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        // Keep the request key for the final response after e.g. 103 Early Hints.
+        if upstream_response.status.is_informational() {
+            return Ok(());
+        }
+        if !session.req_header().method.is_safe()
+            && !ctx.private_request
+            && (upstream_response.status.is_success() || upstream_response.status.is_redirection())
+            && let (Some(cache), Some(backend)) = (&self.config.response_cache, &ctx.backend)
+        {
+            cache.invalidate(&CacheKey::resource(
+                session.req_header(),
+                &backend.app_name,
+                backend.instance().build_version(),
+                ctx.compose_service.as_deref(),
+                ctx.is_https,
+            ));
+        }
+        if let (Some(cache), Some(key)) = (&self.config.response_cache, ctx.cache_key.take())
+            && !native::is_event_stream(upstream_response)
+        {
+            ctx.pending_response = cache.start(key, upstream_response);
+        }
         if ctx.backend.is_some() {
             ctx.compression
                 .prepare(session.req_header(), upstream_response)?;
@@ -442,6 +399,15 @@ impl ProxyHttp for TakoProxy {
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<Option<Duration>> {
+        if let Some(mut pending) = ctx.pending_response.take()
+            && pending.append(body.as_deref().unwrap_or_default())
+        {
+            if end_of_stream {
+                pending.finish();
+            } else {
+                ctx.pending_response = Some(pending);
+            }
+        }
         ctx.compression.filter_body(body, end_of_stream)
     }
 

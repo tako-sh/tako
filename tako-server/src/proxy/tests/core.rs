@@ -234,25 +234,7 @@ fn proxy_does_not_install_default_downstream_compression_module() {
 
 #[test]
 fn request_context_skips_metric_timers_when_metrics_are_disabled() {
-    let mut ctx = service::RequestCtx {
-        request_guard: None,
-        private_request: false,
-        relay_peer: None,
-        backend: None,
-        backend_request_started: false,
-        upgraded: false,
-        backend_long_lived: false,
-        is_https: false,
-        matched_route_path: None,
-        compose_service: None,
-        request_timer: None,
-        client_ip: None,
-        rate_limit_key: None,
-        body_bytes_received: 0,
-        upstream_start: None,
-        compression: super::compression::ResponseCompression::new(),
-        observation: super::observe::RequestObservation::new(),
-    };
+    let mut ctx = service::RequestCtx::default();
 
     ctx.start_request_metrics("test-app", false);
     ctx.start_upstream_metrics(false);

@@ -354,7 +354,10 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         dev_mode: false,
         cert_dir,
         redirect_http_to_https: true,
-        response_cache: None,
+        response_cache: crate::proxy::ResponseCache::for_server(
+            args.http_cache_mib,
+            crate::host_stats::memory().map(|memory| memory.total_bytes),
+        ),
         metrics_port: if args.metrics_port == 0 {
             None
         } else {
