@@ -21,6 +21,7 @@ pub(super) struct CacheKey {
     app: Arc<str>,
     digest: [u8; 16],
     encoding: Option<[u8; 16]>,
+    generation: u64,
 }
 
 impl CacheKey {
@@ -76,6 +77,7 @@ impl CacheKey {
         let host = request_host(req).trim().to_ascii_lowercase();
         let mut bytes = vec![u8::from(https)];
         for part in [
+            app.as_bytes(),
             release.as_bytes(),
             service.unwrap_or_default().as_bytes(),
             host.as_bytes(),
@@ -88,6 +90,7 @@ impl CacheKey {
             app: app.clone(),
             digest: pingora_cache::CacheKey::new(bytes, "").to_compact().primary,
             encoding: None,
+            generation: 0,
         }
     }
 }
@@ -160,13 +163,24 @@ struct AppCache {
     bytes: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Pool {
+    // A fixed table avoids tracking every URL ever written. Collisions can
+    // only skip an unrelated fill, never invalidate another cached entry.
+    generations: [u64; 256],
     apps: HashMap<Arc<str>, AppCache>,
     bytes: usize,
 }
 
 impl Pool {
+    fn new() -> Self {
+        Self {
+            generations: [0; 256],
+            apps: HashMap::new(),
+            bytes: 0,
+        }
+    }
+
     fn get(&mut self, key: &CacheKey) -> Option<Arc<Entry>> {
         let app = self.apps.get_mut(&key.app)?;
         let (_, entry) = app.entries.peek(&key.digest)?;
@@ -200,6 +214,9 @@ impl Pool {
     }
 
     fn insert(&mut self, key: CacheKey, entry: Entry, budget: usize) {
+        if key.generation != self.generations[key.digest[0] as usize] {
+            return;
+        }
         let app = self.apps.entry(key.app).or_insert_with(|| AppCache {
             entries: LruCache::unbounded(),
             bytes: 0,
@@ -253,18 +270,27 @@ impl ResponseCache {
         // A busy or slow origin must never block the proxy on cache space.
         let pending = total / 8;
         Some(Arc::new(Self {
-            pool: Mutex::default(),
+            pool: Mutex::new(Pool::new()),
             budget: total - pending,
             fills: Arc::new(Semaphore::new(pending)),
         }))
     }
 
     pub(super) fn invalidate(&self, key: &CacheKey) {
-        self.pool.lock().remove(key);
+        let mut pool = self.pool.lock();
+        let generation = &mut pool.generations[key.digest[0] as usize];
+        *generation = generation.wrapping_add(1);
+        pool.remove(key);
     }
 
-    pub(super) fn get(&self, key: &CacheKey) -> Option<(ResponseHeader, Bytes)> {
-        let entry = self.pool.lock().get(key)?;
+    pub(super) fn lookup(&self, key: &mut CacheKey) -> Option<(ResponseHeader, Bytes)> {
+        // Snapshot before contacting the origin. A write can race both the
+        // upstream response headers and its body.
+        let entry = {
+            let mut pool = self.pool.lock();
+            key.generation = pool.generations[key.digest[0] as usize];
+            pool.get(key)?
+        };
         let mut header = entry.header.clone();
         let age = entry.initial_age + entry.received.elapsed();
         header.insert_header("Age", age.as_secs()).ok()?;
@@ -391,11 +417,12 @@ mod tests {
 
     #[test]
     fn replacement_and_expiry_release_all_accounted_bytes() {
-        let mut pool = Pool::default();
+        let mut pool = Pool::new();
         let key = CacheKey {
             app: "a".into(),
             digest: [1; 16],
             encoding: None,
+            generation: 0,
         };
         for weight in [32, 16] {
             pool.insert(

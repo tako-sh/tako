@@ -363,6 +363,10 @@ impl ProxyHttp for TakoProxy {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        // Keep the request key for the final response after e.g. 103 Early Hints.
+        if upstream_response.status.is_informational() {
+            return Ok(());
+        }
         if !session.req_header().method.is_safe()
             && !ctx.private_request
             && (upstream_response.status.is_success() || upstream_response.status.is_redirection())

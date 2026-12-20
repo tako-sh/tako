@@ -459,7 +459,7 @@ impl TakoProxy {
         if let Some(cache) = &self.config.response_cache
             && !ctx.private_request
             && session.is_body_empty()
-            && let Some(key) = CacheKey::for_request(
+            && let Some(mut key) = CacheKey::for_request(
                 session.req_header(),
                 &backend.app_name,
                 backend.instance().build_version(),
@@ -468,7 +468,7 @@ impl TakoProxy {
             )
         {
             let head = session.req_header().method == http::Method::HEAD;
-            if let Some((mut header, bytes)) = cache.get(&key) {
+            if let Some((mut header, bytes)) = cache.lookup(&mut key) {
                 ctx.observation.set_cache_result("hit");
                 ctx.observation.set_handler("proxy", "cache");
                 header.insert_header("X-Request-ID", ctx.observation.request_id())?;

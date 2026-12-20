@@ -112,36 +112,60 @@ fn admission_requires_an_explicit_shared_lifetime_and_bounded_body() {
 fn encoded_responses_never_cross_variants_and_writes_clear_the_resource() {
     let cache = ResponseCache::for_server(None, None).unwrap();
     let mut req = request("GET", "example.com", "/");
-    let plain = key(&req).unwrap();
+    let mut plain = key(&req).unwrap();
     req.insert_header("accept-encoding", "gzip").unwrap();
-    let gzip = key(&req).unwrap();
+    let mut gzip = key(&req).unwrap();
     let mut resp = response("s-maxage=60", 4);
     resp.insert_header("vary", "Accept-Encoding").unwrap();
     let mut pending = cache.start(gzip.clone(), &resp).unwrap();
     assert!(pending.append(b"da"));
-    assert!(cache.get(&gzip).is_none());
+    assert!(cache.lookup(&mut gzip).is_none());
     assert!(pending.append(b"ta"));
     pending.finish();
-    assert_eq!(cache.get(&gzip).unwrap().1, "data");
-    assert!(cache.get(&plain).is_none());
+    assert_eq!(cache.lookup(&mut gzip).unwrap().1, "data");
+    assert!(cache.lookup(&mut plain).is_none());
     cache.invalidate(&plain);
-    assert!(cache.get(&gzip).is_none());
+    assert!(cache.lookup(&mut gzip).is_none());
+}
+
+#[test]
+fn a_write_during_an_origin_request_prevents_stale_refill() {
+    let cache = ResponseCache::for_server(None, None).unwrap();
+    let mut k = key(&request("GET", "example.com", "/")).unwrap();
+    let resp = response("s-maxage=60", 1);
+    for before_headers in [true, false] {
+        assert!(cache.lookup(&mut k).is_none());
+        if before_headers {
+            cache.invalidate(&k);
+        }
+        let mut stale = cache.start(k.clone(), &resp).unwrap();
+        if !before_headers {
+            cache.invalidate(&k);
+        }
+        assert!(stale.append(b"1"));
+        stale.finish();
+        assert!(cache.lookup(&mut k).is_none());
+    }
+    let mut fresh = cache.start(k.clone(), &resp).unwrap();
+    assert!(fresh.append(b"2"));
+    fresh.finish();
+    assert_eq!(cache.lookup(&mut k).unwrap().1, "2");
 }
 
 #[test]
 fn unfinished_oversized_and_concurrent_fills_do_not_escape_the_budget() {
     let cache = ResponseCache::for_server(Some(1), None).unwrap();
-    let k = key(&request("GET", "example.com", "/")).unwrap();
+    let mut k = key(&request("GET", "example.com", "/")).unwrap();
     let resp = response("s-maxage=60", 80 * 1024);
     let mut partial = cache.start(k.clone(), &resp).unwrap();
     assert!(partial.append(b"short"));
     assert!(cache.start(k.clone(), &resp).is_none());
     partial.finish();
-    assert!(cache.get(&k).is_none());
+    assert!(cache.lookup(&mut k).is_none());
     let mut overflow = cache.start(k.clone(), &resp).unwrap();
     assert!(!overflow.append(&vec![0; 80 * 1024 + 1]));
     drop(overflow);
-    assert!(cache.get(&k).is_none());
+    assert!(cache.lookup(&mut k).is_none());
     assert!(cache.start(k, &resp).is_some());
 }
 
@@ -172,11 +196,11 @@ fn pressure_evicts_the_largest_apps_least_recently_used_response() {
     for id in 0..8 {
         fill("busy", &format!("/{id}"), 100 * 1024);
     }
-    assert!(cache.get(&k("busy", "/0")).is_some());
+    assert!(cache.lookup(&mut k("busy", "/0")).is_some());
     fill("busy", "/8", 100 * 1024);
-    assert!(cache.get(&k("busy", "/1")).is_none());
-    assert!(cache.get(&k("busy", "/0")).is_some());
-    assert!(cache.get(&k("quiet", "/0")).is_some());
+    assert!(cache.lookup(&mut k("busy", "/1")).is_none());
+    assert!(cache.lookup(&mut k("busy", "/0")).is_some());
+    assert!(cache.lookup(&mut k("quiet", "/0")).is_some());
 }
 
 async fn through_proxy(
@@ -206,7 +230,7 @@ async fn through_proxy(
         .unwrap()
         .unwrap();
     task.await.unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("HTTP/1.1 200"), "{response}");
     response.to_ascii_lowercase()
 }
 
@@ -246,6 +270,15 @@ async fn public_proxy_reuses_get_for_head_and_get_but_bypasses_cookies() {
             let (socket, _) = origin.accept().await.unwrap();
             let mut session = pingora_proxy::Session::new_h1(Box::new(Stream::from(socket)));
             session.read_request().await.unwrap();
+            if id == 1 {
+                session
+                    .write_response_header(
+                        Box::new(ResponseHeader::build(103, None).unwrap()),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+            }
             let mut header = response("public, max-age=60", 1);
             header.insert_header("connection", "close").unwrap();
             header.insert_header("age", "12").unwrap();
