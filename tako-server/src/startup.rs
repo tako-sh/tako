@@ -23,7 +23,7 @@ mod standby;
 mod tasks;
 
 use acme::{AcmeInitConfig, init_acme_client, spawn_certificate_renewals};
-use cloudflare::{should_skip_cloudflare_ip_refresh, spawn_cloudflare_ip_refresh};
+use cloudflare::spawn_cloudflare_ip_refresh;
 pub(crate) use data_dir::prepare_data_dir;
 use signals::{TakoShutdownSignalWatch, spawn_reload_signal_handlers};
 use standby::{StandbyPromotionConfig, spawn_standby_monitor};
@@ -378,14 +378,12 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             prometheus::default_registry(),
         )?;
     }
-    if !should_skip_cloudflare_ip_refresh() {
-        spawn_cloudflare_ip_refresh(
-            &rt,
-            cloudflare_ips.clone(),
-            cloudflare_ip_cache_path,
-            state.routes(),
-        );
-    }
+    spawn_cloudflare_ip_refresh(
+        &rt,
+        cloudflare_ips.clone(),
+        cloudflare_ip_cache_path,
+        state.routes(),
+    );
 
     let server = proxy::build_server_with_acme(proxy::ServerBuildConfig {
         draining: state.drain_flag(),

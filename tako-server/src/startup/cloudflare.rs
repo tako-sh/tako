@@ -6,10 +6,6 @@ use crate::proxy;
 
 const CLOUDFLARE_IP_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
-pub(super) fn should_skip_cloudflare_ip_refresh() -> bool {
-    std::env::var_os("TAKO_TEST_SKIP_CLOUDFLARE_IP_REFRESH").is_some()
-}
-
 pub(super) fn spawn_cloudflare_ip_refresh(
     rt: &tokio::runtime::Runtime,
     cloudflare_ips: proxy::CloudflareIpRanges,

@@ -44,10 +44,9 @@ pub fn workflows_grant_scope(app: &str) -> String {
 
 /// Default loopback port of the database endpoint for apps.
 pub const DATABASE_APP_PORT: u16 = 9845;
-/// Default private-network port where home servers accept forwarded requests.
+/// Fixed private-network port for SQL forwarding, reserved by the network helper.
 pub const DATABASE_PEER_PORT: u16 = 9847;
-/// Default private-network port where a KV store's server accepts
-/// requests forwarded for apps on other servers.
+/// Fixed private-network port for KV forwarding, reserved by the network helper.
 pub const KV_PEER_PORT: u16 = 9848;
 /// Bytes of a Turso database file or KV export moved per transfer request.
 pub const DATABASE_TRANSFER_CHUNK_BYTES: u64 = 512 * 1024;
