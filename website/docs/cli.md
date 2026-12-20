@@ -258,7 +258,7 @@ tako destroy ...
 
 Deletes one deployment target, drains and stops the app, removes runtime state and its database and KV store bindings, and removes the server-side app data tree for that app/environment on the selected server. Hosted databases and KV stores are not deleted; use `tako db delete` or `tako kv delete`.
 
-A Compose service cannot be deleted independently: `tako delete --service <service>` is rejected before contacting a server. Remove the service from the Compose file and redeploy, or delete the whole group. Named volumes remain after group deletion.
+For Compose, `tako delete` removes the entire group on the selected server and preserves named volumes. To remove one service, edit the Compose file and redeploy.
 
 ## Releases
 

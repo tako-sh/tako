@@ -92,15 +92,14 @@ describe("application lifecycle", () => {
     });
   }
 
-  test("child deletion fails with group guidance before resolving a deployment", async () => {
+  test("delete rejects --service during argument parsing even with --yes", async () => {
     const { term, exitCode } = await run(["delete", "--service", "api", "--yes"], {
       cwd: tempDir,
       cols: 240,
       env: { HOME: tempDir, TAKO_HOME: takoHome },
     });
-    expect(exitCode).not.toBe(0);
-    expect(term.fullText()).toContain("Cannot delete app 'api' individually");
-    expect(term.fullText()).toContain("whole group");
+    expect(exitCode).toBe(2);
+    expect(term.fullText()).toContain("unexpected argument '--service'");
   });
 });
 
