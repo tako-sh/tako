@@ -129,10 +129,7 @@ fn releases_rollback_parses_release_id_and_yes_flag() {
 #[test]
 fn delete_without_env_parses_env_as_none() {
     let cli = Cli::try_parse_from(["tako", "delete"]).unwrap();
-    let Some(Commands::Delete {
-        env, server, yes, ..
-    }) = cli.command
-    else {
+    let Some(Commands::Delete { env, server, yes }) = cli.command else {
         panic!("expected Delete");
     };
     assert!(env.is_none());
@@ -196,10 +193,7 @@ fn delete_aliases_parse() {
 #[test]
 fn delete_parses_server_flag() {
     let cli = Cli::try_parse_from(["tako", "delete", "--server", "lax"]).unwrap();
-    let Some(Commands::Delete {
-        env, server, yes, ..
-    }) = cli.command
-    else {
+    let Some(Commands::Delete { env, server, yes }) = cli.command else {
         panic!("expected Delete");
     };
     assert!(env.is_none());
@@ -211,10 +205,7 @@ fn delete_parses_server_flag() {
 fn delete_parses_env_and_server_flags_together() {
     let cli =
         Cli::try_parse_from(["tako", "delete", "--env", "production", "--server", "lax"]).unwrap();
-    let Some(Commands::Delete {
-        env, server, yes, ..
-    }) = cli.command
-    else {
+    let Some(Commands::Delete { env, server, yes }) = cli.command else {
         panic!("expected Delete");
     };
     assert_eq!(env.as_deref(), Some("production"));

@@ -244,12 +244,9 @@ pub enum Commands {
         yes: bool,
     },
 
-    /// Delete a deployed app from a specific environment/server deployment
+    /// Delete a deployed app or entire Compose group from a server
     #[command(visible_aliases = ["rm", "remove", "undeploy", "destroy"])]
     Delete {
-        /// Compose children cannot be deleted individually; edit Compose and redeploy
-        #[arg(long)]
-        service: Option<String>,
         /// Environment to delete from
         #[arg(long)]
         env: Option<String>,
@@ -479,15 +476,7 @@ impl Cli {
             } => {
                 commands::deploy::run(ctx, images, env.as_deref(), yes, description.as_deref())?;
             }
-            Commands::Delete {
-                env,
-                server,
-                yes,
-                service,
-            } => {
-                if let Some(service) = service {
-                    return Err(format!("Cannot delete app '{service}' individually: it belongs to a Compose application group. Remove the service from the Compose file and redeploy, or delete the whole group.").into());
-                }
+            Commands::Delete { env, server, yes } => {
                 delete::run(ctx, env.as_deref(), server.as_deref(), yes)?;
             }
             Commands::Start {

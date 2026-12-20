@@ -292,7 +292,7 @@ Only services with `x-tako` support individual start and stop. Routes remain con
 
 Starting the group resumes its ordinary services and apps, except apps that were individually stopped. Start the group before resuming one of those apps. Explicit stops take precedence over `depends_on`: starting or redeploying a consumer does not resume a stopped dependency or wait for it to become healthy. Consumers must handle that dependency being unavailable.
 
-Deployment, rollback, and deletion belong to the group. `tako delete --service api` is rejected. To remove a service, edit the Compose file and redeploy. To remove the whole deployment, use `tako delete --env production`. Named volumes remain in either case.
+Deployment, rollback, and deletion apply to the whole group. To remove one service, edit the Compose file and redeploy. To remove the whole deployment, use `tako delete --env production`. Named volumes remain in either case.
 
 ## Verify and develop locally
 

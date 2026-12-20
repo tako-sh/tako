@@ -19,6 +19,17 @@ fn schemas_and_argument_translation_follow_cli_definitions() {
             .unwrap(),
         ["deploy", "--env=preview", "--yes", "--dry-run"]
     );
+    let delete = &catalog["tako_delete"];
+    assert!(
+        delete.tool.input_schema["properties"]
+            .get("service")
+            .is_none()
+    );
+    assert!(
+        delete
+            .arguments(json!({"service":"api", "yes":true}).as_object().unwrap())
+            .is_err()
+    );
     let scale = &catalog["tako_scale"];
     assert!(
         scale
