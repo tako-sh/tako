@@ -58,7 +58,7 @@ pub struct WorkerSpec {
     pub app: String,
     /// Number of always-on workers. `0` = scale-to-zero.
     pub workers: u32,
-    /// Per-worker concurrency (passed as env var).
+    /// Per-worker claim limit. Also the SDK concurrency when there are no explicit lanes.
     pub concurrency: u32,
     /// Idle-exit timeout for scale-to-zero workers (ms). `0` = never exit.
     pub idle_timeout_ms: u64,
@@ -126,8 +126,6 @@ impl WorkerSpec {
         }
     }
 
-    /// Env vars this supervisor always sets for workers, independent of
-    /// the caller-supplied `env`. Caller's `env` is layered on top.
     fn resolved_lanes(&self) -> Vec<WorkerLane> {
         if self.lanes.is_empty() {
             vec![WorkerLane {
@@ -819,20 +817,16 @@ fn create_bootstrap_pipe(
 }
 
 /// Scale-to-zero lanes for every worker group declared under `workflows_dir`,
-/// plus the default group. Used by tako-server and `tako dev`.
-pub fn workflow_lanes_from_dir(
-    workflows_dir: &std::path::Path,
-    workers: u32,
-    concurrency: u32,
-) -> Vec<WorkerLane> {
+/// plus the default group. Used by deployment discovery and `tako dev`.
+pub fn workflow_lanes_from_dir(workflows_dir: &std::path::Path) -> Vec<WorkerLane> {
     let mut names = std::collections::BTreeSet::from(["default".to_string()]);
     collect_worker_group_names(workflows_dir, &mut names);
     names
         .into_iter()
         .map(|name| WorkerLane {
             name,
-            workers,
-            concurrency,
+            workers: 0,
+            concurrency: crate::DEFAULT_WORKER_CONCURRENCY,
             command: None,
         })
         .collect()

@@ -373,8 +373,9 @@
       "properties": {
         "concurrency": {
           "description": "Max parallel task slots per worker.",
+          "format": "uint32",
           "maximum": 4294967295,
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "run": {
@@ -387,6 +388,7 @@
         },
         "workers": {
           "description": "Number of always-on worker processes. `0` means scale-to-zero.",
+          "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
@@ -453,7 +455,8 @@
         "concurrency": {
           "description": "Max parallel task slots per worker.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 4294967295,
+          "minimum": 1,
           "type": "integer"
         },
         "run": {
@@ -467,6 +470,7 @@
         "workers": {
           "description": "Number of always-on worker processes. `0` means scale-to-zero.",
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         }
@@ -481,8 +485,9 @@
       "properties": {
         "concurrency": {
           "description": "Max parallel task slots per worker.",
+          "format": "uint32",
           "maximum": 4294967295,
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "retention": {
@@ -502,6 +507,7 @@
         },
         "workers": {
           "description": "Number of always-on worker processes. `0` means scale-to-zero.",
+          "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"

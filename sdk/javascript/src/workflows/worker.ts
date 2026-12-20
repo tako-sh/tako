@@ -142,7 +142,7 @@ export interface WorkerOptions {
   idleTimeoutMs?: number;
   /**
    * Max concurrent in-flight runs.
-   * @defaultValue 500
+   * @defaultValue 10
    */
   concurrency?: number;
   /** Base logger. Per-run children are tagged `worker:<workflowName>`. */
@@ -163,8 +163,22 @@ const DEFAULTS = {
   baseBackoffMs: 1_000,
   maxBackoffMs: 3_600_000,
   idleTimeoutMs: 0,
-  concurrency: 500,
+  concurrency: 10,
 } as const;
+
+export function workerConcurrency(value: string | number | undefined): number {
+  if (value === undefined || value === "") return DEFAULTS.concurrency;
+  const n = Number(value);
+  if (
+    (typeof value === "string" && !/^\d+$/.test(value)) ||
+    !Number.isInteger(n) ||
+    n < 1 ||
+    n > 0xffff_ffff
+  ) {
+    throw new RangeError("TAKO_WORKER_CONCURRENCY must be a positive 32-bit integer");
+  }
+  return n;
+}
 
 /**
  * Workflow worker loop.
@@ -201,7 +215,7 @@ export class Worker {
     this.baseBackoffMs = opts.baseBackoffMs ?? DEFAULTS.baseBackoffMs;
     this.maxBackoffMs = opts.maxBackoffMs ?? DEFAULTS.maxBackoffMs;
     this.idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULTS.idleTimeoutMs;
-    this.concurrency = Math.max(1, opts.concurrency ?? DEFAULTS.concurrency);
+    this.concurrency = workerConcurrency(opts.concurrency);
     this.log = opts.logger ?? createLogger("worker");
     this.lastClaimAt = Date.now();
   }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"strconv"
@@ -446,6 +447,11 @@ func RegisterWorkflow(name string, h Handler, opts ...WorkflowOption) {
 // the claim loop until ctx is cancelled or the idle timeout fires. Cancellation
 // stops new claims and drains active handlers with their leases still renewed.
 func RunWorker(ctx context.Context) error {
+	concurrency, err := parseWorkerConcurrency()
+	if err != nil {
+		return err
+	}
+
 	registryMu.Lock()
 	if len(registry) == 0 {
 		registryMu.Unlock()
@@ -483,13 +489,12 @@ func RunWorker(ctx context.Context) error {
 	}
 
 	w := newWorker(ctx, client, handlers)
-	return w.run()
+	return w.run(concurrency)
 }
 
 type worker struct {
 	ctx         context.Context
 	runCtx      context.Context
-	concurrency int
 	client      *Client
 	handlers    map[string]workflowRegistration
 	workerID    string
@@ -512,7 +517,6 @@ func newWorker(ctx context.Context, client *Client, handlers map[string]workflow
 	w := &worker{
 		ctx:         ctx,
 		runCtx:      context.WithoutCancel(ctx),
-		concurrency: parseWorkerConcurrency(),
 		client:      client,
 		handlers:    handlers,
 		workerID:    fmt.Sprintf("worker-%d-%x", os.Getpid(), processID),
@@ -529,10 +533,10 @@ func newWorker(ctx context.Context, client *Client, handlers map[string]workflow
 	return w
 }
 
-func (w *worker) run() error {
+func (w *worker) run(concurrency int) error {
 	var active sync.WaitGroup
 	defer active.Wait()
-	slots := make(chan struct{}, w.concurrency)
+	slots := make(chan struct{}, concurrency)
 	names := make([]string, 0, len(w.handlers))
 	for name := range w.handlers {
 		names = append(names, name)
@@ -803,10 +807,14 @@ func parseIdleTimeout() time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
-func parseWorkerConcurrency() int {
-	value, err := strconv.Atoi(os.Getenv("TAKO_WORKER_CONCURRENCY"))
-	if err != nil || value < 1 {
-		return 500
+func parseWorkerConcurrency() (int, error) {
+	raw := os.Getenv("TAKO_WORKER_CONCURRENCY")
+	if raw == "" {
+		return 10, nil
 	}
-	return value
+	value, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || value == 0 || value > math.MaxInt {
+		return 0, errors.New("tako: TAKO_WORKER_CONCURRENCY must be a positive 32-bit integer")
+	}
+	return int(value), nil
 }

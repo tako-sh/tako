@@ -69,7 +69,14 @@ fn workflow_lanes_from_dir_include_default_and_declared_groups() {
     )
     .unwrap();
 
-    let lanes = workflow_lanes_from_dir(dir.path(), 0, 10);
+    let mut spec = sleep_spec(dir.path().into(), 0, "10");
+    spec.concurrency = crate::MANAGED_WORKER_CLAIM_LIMIT;
+    spec.lanes = workflow_lanes_from_dir(dir.path());
+    let lanes = spec.resolved_lanes();
+    for lane in &lanes {
+        assert_eq!(lane.workers, 0);
+        assert_eq!(spec.effective_env(lane)["TAKO_WORKER_CONCURRENCY"], "10");
+    }
     let names: Vec<&str> = lanes.iter().map(|lane| lane.name.as_str()).collect();
     assert_eq!(names, ["default", "email"]);
 }

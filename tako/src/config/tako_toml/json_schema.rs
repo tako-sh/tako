@@ -49,20 +49,18 @@ pub(super) fn generate() -> Value {
         "Deploy environment from `[envs.<name>]`. Use either `route` or `routes`, not both. Put environment variables in `[vars.<name>]`.".into(),
     );
     env_definition.insert("not".into(), json!({ "required": ["route", "routes"] }));
-    definitions.insert(
-        "WorkflowWorkerConfig".into(),
-        merge(
-            definitions["WorkflowWorkerConfig"].clone(),
-            json!({ "description": "Workflow worker group from `[workflows.<group>]` or `[servers.<server>.workflows.<group>]`." }),
-        ),
+    let worker_definition = definitions
+        .get_mut("WorkflowWorkerConfig")
+        .expect("WorkflowWorkerConfig definition");
+    worker_definition["description"] = json!(
+        "Workflow worker group from `[workflows.<group>]` or `[servers.<server>.workflows.<group>]`."
     );
+    let properties = &mut worker_definition["properties"];
+    properties["workers"]["maximum"] = json!(u32::MAX);
+    properties["concurrency"]["minimum"] = json!(1);
+    properties["concurrency"]["maximum"] = json!(u32::MAX);
 
-    let worker_count = json!({ "type": "integer", "minimum": 0, "maximum": u32::MAX });
-    let base_workflow_properties = json!({
-        "run": definitions["WorkflowWorkerConfig"]["properties"]["run"].clone(),
-        "workers": merge(worker_count.clone(), json!({ "description": "Number of always-on worker processes. `0` means scale-to-zero." })),
-        "concurrency": merge(worker_count, json!({ "description": "Max parallel task slots per worker." })),
-    });
+    let base_workflow_properties = properties.clone();
     let mut app_workflow_properties = base_workflow_properties.clone();
     app_workflow_properties["retention"] = json!({
         "type": "string",

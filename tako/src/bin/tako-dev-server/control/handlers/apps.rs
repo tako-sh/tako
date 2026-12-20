@@ -489,7 +489,7 @@ async fn ensure_workflow_runtime(
         env: build_worker_env(&spec_app, &env, &socket, app_root.as_deref()),
         app: spec_app.clone(),
         workers: 0,
-        concurrency: 500,
+        concurrency: tako_workflows::MANAGED_WORKER_CLAIM_LIMIT,
         idle_timeout_ms: 3_000,
         command: cmd_os,
         lanes: discover_dev_workflow_lanes(&cwd, app_root.as_deref()),
@@ -933,7 +933,7 @@ fn discover_dev_workflow_lanes(
         Some(root) => project_dir.join(root).join("workflows"),
         None => project_dir.join("workflows"),
     };
-    tako_workflows::workflow_lanes_from_dir(&workflows_dir, 0, 500)
+    tako_workflows::workflow_lanes_from_dir(&workflows_dir)
 }
 
 fn spawn_restarted_app_process(state: Arc<Mutex<State>>, config_path: String) {

@@ -336,7 +336,7 @@ impl ServerState {
         let mut spec = crate::workflows::worker_spec_for_command(
             app_name,
             0,
-            500,
+            tako_workflows::MANAGED_WORKER_CLAIM_LIMIT,
             300_000,
             std::path::Path::new("/run/tako/internal.sock"),
             Vec::new(),

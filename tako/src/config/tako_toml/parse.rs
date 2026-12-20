@@ -194,7 +194,7 @@ impl TakoToml {
         // Parse [servers.*] sections.
         if let Some(table) = parse_optional_table(&raw, "servers")? {
             for (key, value) in table {
-                let server_config = parse_server_config(value)?;
+                let server_config = parse_server_config(key, value)?;
                 config.servers.per_server.insert(key.clone(), server_config);
             }
         }
@@ -285,38 +285,38 @@ fn parse_images_config(raw: &toml::Value) -> Result<tako_images::ImagesConfig> {
     toml::from_str(&toml::to_string(value)?).map_err(ConfigError::TomlParse)
 }
 
-fn parse_server_config(value: &toml::Value) -> Result<ServerConfig> {
+fn parse_server_config(name: &str, value: &toml::Value) -> Result<ServerConfig> {
     let table = value
         .as_table()
-        .ok_or_else(|| ConfigError::Validation("[servers.<name>] must be a table".to_string()))?;
+        .ok_or_else(|| ConfigError::Validation(format!("[servers.{name}] must be a table")))?;
     for key in table.keys() {
         if key != "workflows" {
             return Err(ConfigError::Validation(format!(
-                "Unknown key 'servers.<name>.{key}'"
+                "Unknown key 'servers.{name}.{key}'"
             )));
         }
     }
-    let workflows = parse_workflows_config(value, "workflows", false)?;
+    let workflows = parse_workflows_config(value, &format!("servers.{name}.workflows"), false)?;
     Ok(ServerConfig { workflows })
 }
 
 fn parse_workflows_config(
     raw: &toml::Value,
-    key: &str,
+    path: &str,
     allow_retention: bool,
 ) -> Result<Option<WorkflowsConfig>> {
-    let Some(value) = raw.get(key) else {
+    let Some(value) = raw.get("workflows") else {
         return Ok(None);
     };
     let table = value
         .as_table()
-        .ok_or_else(|| ConfigError::Validation(format!("'{key}' must be a table")))?;
+        .ok_or_else(|| ConfigError::Validation(format!("'{path}' must be a table")))?;
 
     let mut config = WorkflowsConfig::default();
     for (field, field_value) in table {
         match field.as_str() {
             "run" => {
-                config.base.run = Some(parse_command_args(field_value, &format!("{key}.run"))?);
+                config.base.run = Some(parse_command_args(field_value, &format!("{path}.run"))?);
             }
             "retention" if allow_retention => {
                 config.retention_ms = parse_workflow_retention(field_value)?;
@@ -327,19 +327,23 @@ fn parse_workflows_config(
                 ));
             }
             "workers" => {
-                config.base.workers = Some(parse_u32_field(field_value, &format!("{key}.workers"))?)
+                config.base.workers =
+                    Some(parse_u32_field(field_value, &format!("{path}.workers"), 0)?)
             }
             "concurrency" => {
-                config.base.concurrency =
-                    Some(parse_u32_field(field_value, &format!("{key}.concurrency"))?)
+                config.base.concurrency = Some(parse_u32_field(
+                    field_value,
+                    &format!("{path}.concurrency"),
+                    1,
+                )?)
             }
             worker => {
                 let group_table = field_value.as_table().ok_or_else(|| {
-                    ConfigError::Validation(format!("'{key}.{worker}' must be a table"))
+                    ConfigError::Validation(format!("'{path}.{worker}' must be a table"))
                 })?;
                 config.groups.insert(
                     worker.to_string(),
-                    parse_workflow_worker_config(group_table, &format!("{key}.{worker}"))?,
+                    parse_workflow_worker_config(group_table, &format!("{path}.{worker}"))?,
                 );
             }
         }
@@ -389,9 +393,12 @@ fn parse_workflow_worker_config(
     let mut config = WorkflowWorkerConfig::default();
     for (field, value) in table {
         match field.as_str() {
-            "workers" => config.workers = Some(parse_u32_field(value, &format!("{path}.workers"))?),
+            "workers" => {
+                config.workers = Some(parse_u32_field(value, &format!("{path}.workers"), 0)?)
+            }
             "concurrency" => {
-                config.concurrency = Some(parse_u32_field(value, &format!("{path}.concurrency"))?)
+                config.concurrency =
+                    Some(parse_u32_field(value, &format!("{path}.concurrency"), 1)?)
             }
             "run" => config.run = Some(parse_command_args(value, &format!("{path}.run"))?),
             other => {
@@ -404,12 +411,12 @@ fn parse_workflow_worker_config(
     Ok(config)
 }
 
-fn parse_u32_field(value: &toml::Value, path: &str) -> Result<u32> {
+fn parse_u32_field(value: &toml::Value, path: &str, min: u32) -> Result<u32> {
     let n = value
         .as_integer()
         .ok_or_else(|| ConfigError::Validation(format!("'{path}' must be an integer")))?;
-    u32::try_from(n).map_err(|_| {
-        ConfigError::Validation(format!("'{path}' must be between 0 and {}", u32::MAX))
+    u32::try_from(n).ok().filter(|&v| v >= min).ok_or_else(|| {
+        ConfigError::Validation(format!("'{path}' must be between {min} and {}", u32::MAX))
     })
 }
 

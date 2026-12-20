@@ -127,6 +127,33 @@ fn runtime_pins_preserve_adapter_and_preset_selection() {
 }
 
 #[test]
+fn tako_toml_json_schema_and_parser_require_positive_worker_concurrency() {
+    for section in [
+        "workflows",
+        "workflows.email",
+        "servers.lax.workflows",
+        "servers.lax.workflows.email",
+    ] {
+        let config = format!("[{section}]\nworkers = 0\nconcurrency = ");
+        for value in [1, 499, 500, 501] {
+            let valid = format!("{config}{value}");
+            TakoToml::parse(&valid).unwrap();
+            assert!(schema_errors(&valid).is_empty(), "{valid}");
+        }
+
+        for value in ["0", "-1", "4294967296"] {
+            let invalid = format!("{config}{value}");
+            let err = TakoToml::parse(&invalid).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("{section}.concurrency")),
+                "{err}"
+            );
+            assert!(!schema_errors(&invalid).is_empty(), "{invalid}");
+        }
+    }
+}
+
+#[test]
 fn tako_toml_json_schema_rejects_common_mistakes_the_parser_rejects() {
     let route = "[envs.production]\nroute = \"app.example.com\"\n";
     for (mistake, content) in [

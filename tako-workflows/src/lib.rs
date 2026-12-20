@@ -10,6 +10,12 @@
 //! - `supervisor` — per-app worker process lifecycle
 //! - `enqueue_socket` — per-app unix socket listener for SDK RPCs
 
+/// Maximum parallel runs per worker when no concurrency is configured.
+pub const DEFAULT_WORKER_CONCURRENCY: u32 = 10;
+
+/// Independent server-side limit on active claims per managed worker process.
+pub const MANAGED_WORKER_CLAIM_LIMIT: u32 = 500;
+
 mod blocking;
 pub mod cron;
 pub mod dispatcher;
