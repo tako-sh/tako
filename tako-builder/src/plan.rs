@@ -303,15 +303,15 @@ fn parse_from(
         let flag = &words[index];
         if let Some(value) = flag.strip_prefix("--platform=") {
             let requested = Platform::parse(value).map_err(|e| {
-                BuildError::new(format!("unsupported FROM platform '{value}': {e}"))
+                BuildError::unsupported(format!("unsupported FROM platform '{value}': {e}"))
             })?;
             if requested.os != platform.os || requested.arch != platform.arch {
-                return Err(BuildError::new(format!(
+                return Err(BuildError::unsupported(format!(
                     "unsupported FROM --platform={value}: does not match the requested target platform {platform}"
                 )));
             }
         } else {
-            return Err(BuildError::new(format!("unsupported FROM flag '{flag}'")));
+            return Err(BuildError::new(format!("unknown FROM flag '{flag}'")));
         }
         index += 1;
     }
@@ -354,7 +354,7 @@ fn parse_from(
         if named_bases.contains_key(&source) {
             BaseSpec::NamedContext(source.clone())
         } else {
-            return Err(BuildError::new(format!(
+            return Err(BuildError::unsupported(format!(
                 "unsupported FROM named build context '{source}': image configuration is unavailable"
             )));
         }
@@ -528,21 +528,19 @@ COPY --from=build /out /out
             dockerfile::parse("FROM --platform=linux/amd64 alpine AS build\n").unwrap(),
             &options(""),
         )
-        .unwrap_err()
-        .to_string();
-        assert!(crate::is_unsupported_feature_error(&err), "{err}");
+        .unwrap_err();
+        assert!(err.is_unsupported(), "{err}");
     }
 
     #[test]
     fn rejects_unknown_targets_and_pre_from_instructions() {
         let opts = options("");
-        assert!(
-            Plan::parse(
-                dockerfile::parse("RUN echo hi\nFROM alpine\n").unwrap(),
-                &opts
-            )
-            .is_err()
-        );
+        let err = Plan::parse(
+            dockerfile::parse("RUN echo hi\nFROM alpine\n").unwrap(),
+            &opts,
+        )
+        .unwrap_err();
+        assert!(!err.is_unsupported(), "{err}");
         let mut opts = options("");
         opts.target = Some("missing".into());
         assert!(Plan::parse(dockerfile::parse("FROM alpine\n").unwrap(), &opts).is_err());

@@ -84,15 +84,12 @@ impl BuildOptions {
             ..
         } = super::stage_image(project, config, &self.env).await?;
         let mut native_error = None;
-        if self
-            .platforms
-            .iter()
-            .all(|platform| tako_compose::native_builder_supports_platform(platform))
-        {
+        let builder =
+            tako_compose::BuilderChoice::select(self.platforms.iter().map(String::as_str))?;
+        if builder.uses_native() {
             let reference = tako_builder::ImageRef::parse(&self.push)
                 .map_err(|e| format!("Publish {}: {e}", self.push))?;
             let mut images = Vec::with_capacity(self.platforms.len());
-            let mut unsupported = false;
             for platform in &self.platforms {
                 let mut options = tako_builder::BuildOptions::new(&context);
                 options.dockerfile = Some(Path::new(&file).to_path_buf());
@@ -101,21 +98,20 @@ impl BuildOptions {
                     .map_err(|e| format!("Publish {} for {platform}: {e}", self.push))?;
                 match tako_builder::build(options).await {
                     Ok(image) => images.push(image),
-                    Err(error) => {
+                    Err(error) if builder.can_fallback(&error) => {
                         let message = format!("Publish {} for {platform}: {error}", self.push);
-                        if tako_builder::is_unsupported_feature_error(&message) {
-                            output::warning(&format!(
-                                "Native image builder does not support this Dockerfile; falling back to Buildx: {message}"
-                            ));
-                            native_error = Some(message);
-                            unsupported = true;
-                            break;
-                        }
-                        return Err(message);
+                        output::warning(&format!(
+                            "Native image builder does not support this Dockerfile; falling back to Buildx: {message}"
+                        ));
+                        native_error = Some(message);
+                        break;
+                    }
+                    Err(error) => {
+                        return Err(format!("Publish {} for {platform}: {error}", self.push));
                     }
                 }
             }
-            if !unsupported {
+            if native_error.is_none() {
                 let digest = tako_builder::push_images(&images, &reference)
                     .await
                     .map_err(|e| format!("Publish {}: {e}", self.push))?;

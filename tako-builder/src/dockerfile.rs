@@ -193,7 +193,7 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
         let mut heredocs = Vec::new();
         if !markers.is_empty() {
             if !matches!(keyword.as_str(), "run" | "copy" | "add") {
-                return Err(BuildError::new(format!(
+                return Err(BuildError::unsupported(format!(
                     "Dockerfile line {pending_line}: heredocs are only supported on RUN, COPY and ADD"
                 )));
             }
@@ -474,7 +474,7 @@ fn expand_braced(body: &str, vars: &BTreeMap<String, String>, out: &mut String) 
     } else if let Some(w) = rest.strip_prefix('+') {
         ("+", w)
     } else {
-        return Err(BuildError::new(format!(
+        return Err(BuildError::unsupported(format!(
             "unsupported variable expansion ${{{body}}}"
         )));
     };

@@ -150,7 +150,7 @@ pub async fn package_compose_images_with_overrides(
     // Concurrent deploys must never build to, export, or remove each other's tags.
     let attempt = tempfile::tempdir().map_err(|e| e.to_string())?;
     let tag_prefix = format!("tako-build-{}", digest(&attempt.path().to_string_lossy()));
-    let (mut build, tags) = split_models(&mut runtime, &tag_prefix)?;
+    let (build, tags) = split_models(&mut runtime, &tag_prefix)?;
     let app = staging.join("app");
     std::fs::create_dir_all(&app).map_err(|e| e.to_string())?;
     validation::validate_source(&runtime, &app, None)?;
@@ -160,16 +160,15 @@ pub async fn package_compose_images_with_overrides(
         if let Some(key) = vars.keys().find(|key| crate::reserved_client_variable(key)) {
             return Err(format!("'{key}' is reserved for the Compose client"));
         }
-        let native_supported = crate::native_builder_supports_platform(platform);
+        let builder = crate::BuilderChoice::select([platform])?;
         let mut native_error = None;
-        if native_supported {
+        if builder.uses_native() {
             match native::package_native_compose(
                 project_dir,
                 source_root,
                 &attempt,
-                &mut build,
+                &build,
                 &mut runtime,
-                &tags,
                 platform,
                 vars,
                 staging,
@@ -177,7 +176,7 @@ pub async fn package_compose_images_with_overrides(
             .await
             {
                 Ok(()) => {}
-                Err(error) if tako_builder::is_unsupported_feature_error(&error) => {
+                Err(error) if builder.can_fallback(&error) => {
                     eprintln!(
                         "warning: native Compose builder does not support this stack; falling back to Docker: {error}"
                     );
@@ -185,10 +184,10 @@ pub async fn package_compose_images_with_overrides(
                     let _ = std::fs::remove_dir_all(attempt.path().join("workspace"));
                     native_error = Some(error);
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.to_string()),
             }
         }
-        if !native_supported || native_error.is_some() {
+        if !builder.uses_native() || native_error.is_some() {
             let docker_result: Result<(), String> = async {
                 let project = inputs::stage(
                     &build,

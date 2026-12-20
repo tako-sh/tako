@@ -77,7 +77,11 @@ With `TAKO_CLIENT_IDENTITY` set, the command acts as that client and keeps its k
 
 ## Build images
 
-Run `tako deploy --env production` on your build machine or CI runner. On Linux, Tako builds source images with its native daemonless builder when it can create user and mount namespaces (as root or through rootless `unshare`); no Docker Engine is needed for source builds. On unsupported hosts, or when `TAKO_BUILDER=docker` is set, install the Docker CLI, Buildx and an engine that supports platform-specific image export (client and server API 1.48 or newer). Fallback Compose builds also need the Docker Compose plugin.
+Run `tako deploy --env production` on your build machine or CI runner. Leave `TAKO_BUILDER` unset for automatic selection. Tako uses its native daemonless builder on Linux when it can create user and mount namespaces with `unshare` and run the target architecture. Other hosts use Docker Buildx. If a build needs an unsupported feature such as `COPY --link` or Compose `build.shm_size`, Tako retries with Docker before publishing. A failed `RUN` command, missing input, or registry error stops the build.
+
+To require a specific builder, set `TAKO_BUILDER=native` or `TAKO_BUILDER=docker`. Forced native builds fail if the host or build needs Docker. Other values are rejected.
+
+For Docker builds, install the Docker CLI, Buildx and an engine that supports platform-specific image export (client and server API 1.48 or newer). Compose builds with Docker also need the Docker Compose plugin.
 
 - **Apple Silicon, macOS 15 or later** — The native builder does not yet run on macOS, so Tako uses the Docker fallback. Install [Lighter](https://github.com/fieldwork-ai/lighter#install) and the Docker CLI plugins. Run `lighter start`, then check that `docker context show` prints `lighter`. Tako uses that context for builds and local previews. Run `lighter doctor` to check Rosetta if you target x86-64.
 - **Linux** — The native builder is the default and needs no VM or Docker daemon. On hosts without user namespaces, Docker Engine is the fallback. To avoid local builds, deploy a prebuilt registry image.
