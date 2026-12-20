@@ -146,8 +146,13 @@ fn load_or_create_key_for_set_creates_random_key_for_empty_env() {
         let mut secrets = crate::config::SecretsStore::parse("{}").unwrap();
         let key_id = secrets.ensure_env_key_id("development").unwrap();
 
-        let key = load_or_create_key_for_set("development", &secrets, Some(Path::new("/tmp/tako")))
-            .expect("empty env should get a new local key");
+        let key = load_or_create_key_for_set(
+            Ui::default(),
+            "development",
+            &secrets,
+            Some(Path::new("/tmp/tako")),
+        )
+        .expect("empty env should get a new local key");
         let key_store = crate::crypto::KeyStore::for_key_id(&key_id).unwrap();
         assert!(key_store.key_exists());
         assert_eq!(key_store.load_key().unwrap().as_bytes(), key.as_bytes());
@@ -166,6 +171,7 @@ fn load_or_create_key_for_set_errors_when_credentials_have_no_key() {
         let secrets = crate::config::SecretsStore::parse(json).unwrap();
 
         let err = match load_or_create_key_for_set(
+            Ui::default(),
             "production",
             &secrets,
             Some(Path::new("/tmp/tako")),
@@ -234,7 +240,7 @@ fn keychain_storage_hint_handles_unknown_environment() {
 #[test]
 fn resolve_key_import_source_uses_passphrase_flag() {
     assert_eq!(
-        resolve_key_import_source(true).unwrap(),
+        resolve_key_import_source(Ui::default(), true).unwrap(),
         KeyImportSource::Passphrase
     );
 }
@@ -242,7 +248,7 @@ fn resolve_key_import_source_uses_passphrase_flag() {
 #[test]
 fn resolve_key_import_source_defaults_to_exported_key_non_interactively() {
     assert_eq!(
-        resolve_key_import_source(false).unwrap(),
+        resolve_key_import_source(Ui::default(), false).unwrap(),
         KeyImportSource::ExportedKey
     );
 }

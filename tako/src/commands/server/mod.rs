@@ -8,6 +8,8 @@ pub use wizard::prompt_to_add_server;
 
 use clap::Subcommand;
 
+use crate::context::Ctx;
+
 #[derive(Subcommand)]
 pub enum ServerCommands {
     /// Stop new application traffic and drain a server, keeping management available
@@ -89,15 +91,16 @@ pub enum ServerCommands {
     },
 }
 
-pub fn run(cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(ctx: &Ctx, cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(cmd))
+    rt.block_on(run_async(ctx, cmd))
 }
 
-async fn run_async(cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_async(ctx: &Ctx, cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         ServerCommands::Drain { device, timeout } => tokio::task::block_in_place(|| {
             super::network::manage_server(
+                ctx.ui,
                 &device,
                 crate::network::network_flag(),
                 tako_core::Command::DrainServer {
@@ -107,6 +110,7 @@ async fn run_async(cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>
         }),
         ServerCommands::Resume { device } => tokio::task::block_in_place(|| {
             super::network::manage_server(
+                ctx.ui,
                 &device,
                 crate::network::network_flag(),
                 tako_core::Command::ResumeServer,
@@ -116,9 +120,18 @@ async fn run_async(cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>
             name,
             token_stdin,
             resume,
-        } => wizard::add(crate::network::network_flag(), name, token_stdin, resume).await,
+        } => {
+            wizard::add(
+                ctx.ui,
+                crate::network::network_flag(),
+                name,
+                token_stdin,
+                resume,
+            )
+            .await
+        }
         ServerCommands::Revoke { name, yes } => {
-            crud::revoke_server(name.as_deref(), crate::network::network_flag(), yes).await
+            crud::revoke_server(ctx, name.as_deref(), crate::network::network_flag(), yes).await
         }
         ServerCommands::Remove {
             name,
@@ -132,6 +145,7 @@ async fn run_async(cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>
                 remove::Removal::Reset
             };
             remove::remove_server(
+                ctx.ui,
                 name.as_deref(),
                 crate::network::network_flag(),
                 removal,
@@ -140,12 +154,13 @@ async fn run_async(cmd: ServerCommands) -> Result<(), Box<dyn std::error::Error>
             )
             .await
         }
-        ServerCommands::List => crud::list_servers().await,
+        ServerCommands::List => crud::list_servers(ctx.ui).await,
         ServerCommands::Reload { name, force, ssh } => {
-            crud::restart_server(&name, crate::network::network_flag(), force, &ssh).await
+            crud::restart_server(ctx.ui, &name, crate::network::network_flag(), force, &ssh).await
         }
         ServerCommands::Upgrade { name, ssh } => {
-            upgrade::upgrade_servers(name.as_deref(), crate::network::network_flag(), &ssh).await
+            upgrade::upgrade_servers(ctx, name.as_deref(), crate::network::network_flag(), &ssh)
+                .await
         }
     }
 }

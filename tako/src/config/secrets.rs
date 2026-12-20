@@ -190,8 +190,7 @@ impl SecretsStore {
 
     /// Materialize the shared cache for the configuration chosen by the caller.
     pub fn load_with_config(project_dir: &Path, config: &super::TakoToml) -> Result<Self> {
-        crate::network::secrets::load_local_with_config(project_dir, Some(config), None)
-            .map_err(|error| ConfigError::Validation(error.to_string()))
+        Self::load_selected(project_dir, config, None, false)
     }
 
     /// Load cached values only for the environment this command will use.
@@ -200,13 +199,27 @@ impl SecretsStore {
         config: &super::TakoToml,
         env: &str,
     ) -> Result<Self> {
-        crate::network::secrets::load_local_with_config(project_dir, Some(config), Some(env))
-            .map_err(|error| ConfigError::Validation(error.to_string()))
+        Self::load_selected(project_dir, config, Some(env), false)
+    }
+
+    pub(crate) fn load_selected(
+        project_dir: &Path,
+        config: &super::TakoToml,
+        environment: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Self> {
+        crate::network::secrets::load_local_with_config(
+            project_dir,
+            Some(config),
+            environment,
+            dry_run,
+        )
+        .map_err(|error| ConfigError::Validation(error.to_string()))
     }
 
     /// Read existing encrypted values without requiring keys or binding a cache.
     pub fn load_for_key_recovery(project_dir: &Path) -> Result<Self> {
-        crate::network::secrets::load_local_with_config(project_dir, None, None)
+        crate::network::secrets::load_local_with_config(project_dir, None, None, false)
             .map_err(|error| ConfigError::Validation(error.to_string()))
     }
 

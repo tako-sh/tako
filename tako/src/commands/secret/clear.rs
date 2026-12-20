@@ -1,14 +1,17 @@
+use crate::context::Ui;
 use crate::output;
 
 /// Unlike `set` and `rm`, which only edit drafts, `clear` publishes at once:
 /// it is meant for environments that may never be deployed or synced again.
 pub(super) async fn clear_secrets(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     env: &str,
     assume_yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     crate::config::validate_environment_name(env)?;
     if crate::commands::env_network::resolve_if_known(
+        ui,
         &context.config_path,
         env,
         crate::commands::env_network::Purpose::Use,
@@ -22,15 +25,15 @@ pub(super) async fn clear_secrets(
     }
     let app = super::sync::resolve_app_name(&context.config_path)?;
 
-    if output::is_dry_run() {
+    if ui.mode.dry_run {
         // Preview from this device's cache and drafts without contacting the network.
         let names = crate::network::secrets::preview_clear(&context.project_dir, &app, env)?;
         output::dry_run_skip(&format!("Clear {} from {env}", secret_count(names.len())));
-        return finish(env, &names, true);
+        return finish(ui, env, &names, true);
     }
 
     if !assume_yes {
-        if !output::is_interactive() {
+        if !ui.mode.interactive {
             return Err("Clearing secrets requires --yes in non-interactive mode.".into());
         }
         // Refresh the cache first so the confirmation lists the network's
@@ -47,7 +50,7 @@ pub(super) async fn clear_secrets(
         })?;
         if names.is_empty() {
             output::info(&format!("No secrets to clear in {}", output::strong(env)));
-            return finish(env, &names, false);
+            return finish(ui, env, &names, false);
         }
         // CodeQL[rust/cleartext-logging]: the prompt lists secret names only, never values.
         let description = format!(
@@ -86,7 +89,7 @@ pub(super) async fn clear_secrets(
         ));
         output::hint("Running apps keep their values until their next deployment.");
     }
-    finish(env, &cleared, false)
+    finish(ui, env, &cleared, false)
 }
 
 fn secret_count(count: usize) -> String {
@@ -97,11 +100,16 @@ fn secret_count(count: usize) -> String {
     }
 }
 
-fn finish(env: &str, names: &[String], dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
-    if !output::is_json() {
+fn finish(
+    ui: Ui,
+    env: &str,
+    names: &[String],
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !ui.mode.json {
         return Ok(());
     }
-    output::json_result(serde_json::json!({
+    ui.json_result(serde_json::json!({
         "ok": true,
         "command": "secret",
         "environment": env,

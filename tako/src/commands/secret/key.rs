@@ -2,6 +2,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+use crate::context::Ui;
 use crate::output;
 
 use super::resolve_secret_environment;
@@ -113,11 +114,12 @@ pub(super) fn decode_key_bundle(
 }
 
 pub(super) fn resolve_key_import_source(
+    ui: Ui,
     passphrase: bool,
 ) -> Result<KeyImportSource, Box<dyn std::error::Error>> {
     match passphrase {
         true => Ok(KeyImportSource::Passphrase),
-        false if output::is_interactive() => Ok(output::select(
+        false if ui.mode.interactive => Ok(output::select(
             "Key source",
             None,
             vec![
@@ -161,18 +163,20 @@ pub(super) async fn export_key(
 }
 
 pub(super) async fn import_key(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     passphrase: bool,
     requested_env: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let source = resolve_key_import_source(passphrase)?;
+    let source = resolve_key_import_source(ui, passphrase)?;
     match source {
-        KeyImportSource::ExportedKey => import_exported_key(context, requested_env).await,
-        KeyImportSource::Passphrase => import_passphrase_key(context, requested_env).await,
+        KeyImportSource::ExportedKey => import_exported_key(ui, context, requested_env).await,
+        KeyImportSource::Passphrase => import_passphrase_key(ui, context, requested_env).await,
     }
 }
 
 async fn import_exported_key(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     requested_env: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -199,7 +203,13 @@ async fn import_exported_key(
     }
 
     let key_store = crate::crypto::KeyStore::for_key_id(&key_id)?;
-    save_key_with_storage_prompt(&key_store, &key, env.as_deref(), Some(&context.project_dir))?;
+    save_key_with_storage_prompt(
+        ui,
+        &key_store,
+        &key,
+        env.as_deref(),
+        Some(&context.project_dir),
+    )?;
     if secrets_changed {
         secrets.save_to_dir(&context.project_dir)?;
     }
@@ -214,20 +224,21 @@ async fn import_exported_key(
 }
 
 async fn import_passphrase_key(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     requested_env: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if requested_env.is_none() && !output::is_interactive() {
+    if requested_env.is_none() && !ui.mode.interactive {
         return Err("Missing required environment. Pass --env with --passphrase.".into());
     }
 
-    let env = resolve_secret_environment(context, requested_env, "Key environment")?;
+    let env = resolve_secret_environment(ui, context, requested_env, "Key environment")?;
     let mut secrets = crate::config::SecretsStore::load_for_key_recovery(&context.project_dir)?;
     let key_id = secrets.ensure_env_key_id(&env)?;
     let key = read_passphrase_key_for_env(&secrets, &env, &key_id)?;
 
     let key_store = crate::crypto::KeyStore::for_key_id(&key_id)?;
-    save_key_with_storage_prompt(&key_store, &key, Some(&env), Some(&context.project_dir))?;
+    save_key_with_storage_prompt(ui, &key_store, &key, Some(&env), Some(&context.project_dir))?;
     secrets.save_to_dir(&context.project_dir)?;
 
     output::success(&format!("Imported {} key.", output::strong(&env)));
@@ -301,6 +312,7 @@ pub fn load_secret_key(
 }
 
 pub(crate) fn load_or_create_key_for_set(
+    ui: Ui,
     env: &str,
     secrets: &crate::config::SecretsStore,
     usage_path: Option<&Path>,
@@ -319,18 +331,19 @@ pub(crate) fn load_or_create_key_for_set(
     }
 
     let key = crate::crypto::EncryptionKey::generate()?;
-    save_key_with_storage_prompt(&key_store, &key, Some(env), usage_path)?;
+    save_key_with_storage_prompt(ui, &key_store, &key, Some(env), usage_path)?;
 
     Ok(key)
 }
 
 fn save_key_with_storage_prompt(
+    ui: Ui,
     key_store: &crate::crypto::KeyStore,
     key: &crate::crypto::EncryptionKey,
     env: Option<&str>,
     usage_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let choice = resolve_key_storage_choice(env)?;
+    let choice = resolve_key_storage_choice(ui, env)?;
     save_key_with_storage_choice(key_store, key, choice, usage_path)?;
 
     Ok(())
@@ -369,13 +382,12 @@ fn save_key_to_icloud_keychain(
 }
 
 fn resolve_key_storage_choice(
+    ui: Ui,
     env: Option<&str>,
 ) -> Result<KeyStorageChoice, Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     {
-        use std::io::IsTerminal;
-
-        if !output::is_interactive() || !std::io::stdin().is_terminal() {
+        if !ui.mode.interactive {
             return Ok(KeyStorageChoice::LocalFile);
         }
 
@@ -391,7 +403,7 @@ fn resolve_key_storage_choice(
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = env;
+        let _ = (env, ui);
         Ok(KeyStorageChoice::LocalFile)
     }
 }

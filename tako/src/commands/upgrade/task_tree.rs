@@ -1,8 +1,9 @@
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use tako_ui::{Outcome, TaskUpdate};
 
-use crate::output;
-use crate::ui::{TaskIcon, TaskItemState, TaskState, TaskTreeSession, TreeNode};
+use crate::context::Ctx;
+use crate::task_events::TaskDisplay;
+use crate::ui::{TaskIcon, TaskItemState, TreeNode};
 
 const UPGRADE_TASK_ID: &str = "cli-upgrade";
 
@@ -14,88 +15,53 @@ pub(super) struct LocalUpgradeTaskState {
 #[derive(Clone)]
 pub(super) struct LocalUpgradeTask {
     state: Arc<Mutex<LocalUpgradeTaskState>>,
-    session: Option<TaskTreeSession>,
+    display: TaskDisplay,
 }
 
 impl LocalUpgradeTask {
-    pub(super) fn start(label: &str) -> Self {
-        let mut task = TaskItemState::pending(UPGRADE_TASK_ID, label).with_icon(TaskIcon::State);
-        set_running(&mut task);
-        let state = LocalUpgradeTaskState { task };
-        let tree = build_tree(&state);
-        let session = should_use_local_upgrade_task_tree().then(|| TaskTreeSession::new(tree));
-
-        Self {
-            state: Arc::new(Mutex::new(state)),
-            session,
-        }
+    pub(super) fn for_ctx(ctx: &Ctx, label: &str) -> Self {
+        Self::build(label, |state| ctx.ui.tasks(|| build_tree(state)))
     }
 
-    pub(super) fn is_rendered(&self) -> bool {
-        self.session.is_some()
+    fn build(label: &str, display: impl FnOnce(&LocalUpgradeTaskState) -> TaskDisplay) -> Self {
+        let task = TaskItemState::pending(UPGRADE_TASK_ID, label).with_icon(TaskIcon::State);
+        let mut state = LocalUpgradeTaskState { task };
+        let display = display(&state);
+        display.send(&mut state.task, None, TaskUpdate::Start);
+        display.redraw(|| build_tree(&state));
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            display,
+        }
     }
 
     pub(super) fn succeed(&self, label: impl Into<String>) {
-        let mut state = self.state.lock().unwrap();
-        state.task.label = label.into();
-        set_succeeded(&mut state.task);
-        self.refresh_locked(&state);
-        self.finalize();
+        self.finish(Outcome::Succeeded, label.into(), None);
     }
 
     pub(super) fn fail(&self, label: impl Into<String>, detail: impl Into<String>) {
+        self.finish(Outcome::Failed, label.into(), Some(detail.into()));
+    }
+
+    fn finish(&self, outcome: Outcome, label: String, detail: Option<String>) {
         let mut state = self.state.lock().unwrap();
-        state.task.label = label.into();
-        set_failed(&mut state.task, Some(detail.into()));
-        self.refresh_locked(&state);
-        self.finalize();
-    }
-
-    fn finalize(&self) {
-        if let Some(session) = &self.session {
-            session.finalize();
-        }
-    }
-
-    fn refresh_locked(&self, state: &LocalUpgradeTaskState) {
-        if let Some(session) = &self.session {
-            session.set_tree(build_tree(state));
-        }
+        self.display.send(
+            &mut state.task,
+            None,
+            TaskUpdate::Finish {
+                outcome,
+                label: Some(label),
+                detail,
+            },
+        );
+        self.display.redraw(|| build_tree(&state));
+        self.display.finalize();
     }
 
     #[cfg(test)]
     pub(super) fn snapshot(&self) -> LocalUpgradeTaskState {
         self.state.lock().unwrap().clone()
     }
-}
-
-fn should_use_local_upgrade_task_tree() -> bool {
-    output::is_pretty() && output::is_interactive()
-}
-
-fn set_running(task: &mut TaskItemState) {
-    task.state = TaskState::Running {
-        started_at: Instant::now(),
-    };
-    task.detail = None;
-}
-
-fn set_succeeded(task: &mut TaskItemState) {
-    let elapsed = match task.state {
-        TaskState::Running { started_at } => Some(started_at.elapsed()),
-        _ => None,
-    };
-    task.state = TaskState::Succeeded { elapsed };
-    task.detail = None;
-}
-
-fn set_failed(task: &mut TaskItemState, detail: Option<String>) {
-    let elapsed = match task.state {
-        TaskState::Running { started_at } => Some(started_at.elapsed()),
-        _ => None,
-    };
-    task.state = TaskState::Failed { elapsed };
-    task.detail = detail;
 }
 
 pub(super) fn build_tree(state: &LocalUpgradeTaskState) -> Vec<TreeNode> {
@@ -105,10 +71,11 @@ pub(super) fn build_tree(state: &LocalUpgradeTaskState) -> Vec<TreeNode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::TaskState;
 
     #[test]
     fn starts_with_blank_line_then_running_upgrade_task() {
-        let task = LocalUpgradeTask::start("Upgrading");
+        let task = LocalUpgradeTask::build("Upgrading", |_| TaskDisplay::Silent);
         let lines = crate::ui::render_plain_lines(&build_tree(&task.snapshot()));
 
         assert_eq!(lines.first().map(String::as_str), Some(""));
@@ -117,7 +84,7 @@ mod tests {
 
     #[test]
     fn success_renames_upgrade_task() {
-        let task = LocalUpgradeTask::start("Upgrading");
+        let task = LocalUpgradeTask::build("Upgrading", |_| TaskDisplay::Silent);
         task.succeed("Upgraded to 0.0.0-258982c");
 
         let lines = crate::ui::render_plain_lines(&build_tree(&task.snapshot()));
@@ -132,7 +99,7 @@ mod tests {
 
     #[test]
     fn failure_keeps_detail_under_failed_task() {
-        let task = LocalUpgradeTask::start("Upgrading");
+        let task = LocalUpgradeTask::build("Upgrading", |_| TaskDisplay::Silent);
         task.fail("Upgrade failed", "download failed");
 
         let lines = crate::ui::render_plain_lines(&build_tree(&task.snapshot()));
@@ -144,5 +111,20 @@ mod tests {
                 .is_some_and(|line| line.starts_with("✘ Upgrade failed"))
         );
         assert_eq!(lines.get(2).map(String::as_str), Some("  download failed"));
+    }
+
+    #[test]
+    fn reports_renamed_failure_with_detail_in_one_event() {
+        use crate::task_events::test_support::RecordingReporter;
+        let recorder = Arc::new(RecordingReporter::default());
+        let task =
+            LocalUpgradeTask::build("Upgrading", |_| TaskDisplay::reporting(recorder.clone()));
+        task.fail("Upgrade failed", "download failed");
+        let events = recorder.take();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].label, "Upgrading");
+        assert_eq!(events[1].label, "Upgrade failed");
+        assert_eq!(events[1].detail.as_deref(), Some("download failed"));
+        assert!(matches!(events[1].state, TaskState::Failed { .. }));
     }
 }

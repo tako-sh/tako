@@ -1,15 +1,11 @@
-use std::path::Path;
-
 use crate::build::{self, BuildAdapter, resolve_local_build_adapter};
 use crate::commands::project_context;
 use crate::config::TakoToml;
+use crate::context::Ctx;
 use crate::output;
 
-pub fn run(
-    config_path: Option<&Path>,
-    update_schemas: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = project_context::resolve(config_path)?;
+pub fn run(ctx: &Ctx, update_schemas: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = project_context::resolve(ctx.config())?;
     let tako_config = TakoToml::load_from_file(&ctx.config_path)?;
     for warning in tako_config.ignored_reserved_var_warnings() {
         output::warning(&format!("Validation: {}", warning));

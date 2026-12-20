@@ -18,6 +18,7 @@ use tokio::time::timeout;
 
 use super::{BuildAdapter, TakoToml, build_manifest_env_vars, output};
 use crate::commands::project_context;
+use crate::context::Ctx;
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct PreviewOptions {
@@ -34,9 +35,15 @@ pub(crate) struct PreviewOptions {
     env: String,
 }
 
+struct PreviewSession<'a> {
+    ui: crate::context::Ui,
+    name: &'a str,
+    stop: &'a Notify,
+}
+
 impl PreviewOptions {
-    pub(crate) fn run(self, path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
-        let project = project_context::resolve_existing(path)?;
+    pub(crate) fn run(self, ctx: &Ctx) -> Result<(), Box<dyn std::error::Error>> {
+        let project = project_context::resolve_existing(ctx.config())?;
         let config = TakoToml::load_from_file(&project.config_path)?;
         tokio::runtime::Runtime::new()?.block_on(async {
             let mut interrupt = signal(SignalKind::interrupt())?;
@@ -45,7 +52,7 @@ impl PreviewOptions {
             let stop = Notify::new();
             let preview = tako_compose::with_command_cancellation(
                 cancelled.clone(),
-                self.start(&project.project_dir, &config, &stop),
+                self.start(ctx.ui, &project.project_dir, &config, &stop),
             );
             tokio::pin!(preview);
             tokio::select! {
@@ -64,9 +71,20 @@ impl PreviewOptions {
         })
     }
 
-    async fn start(&self, project: &Path, config: &TakoToml, stop: &Notify) -> Result<(), String> {
+    async fn start(
+        &self,
+        ui: crate::context::Ui,
+        project: &Path,
+        config: &TakoToml,
+        stop: &Notify,
+    ) -> Result<(), String> {
         let nonce = getrandom::u64().map_err(|e| e.to_string())?;
         let name = format!("tako-preview-{nonce:016x}");
+        let session = PreviewSession {
+            ui,
+            name: &name,
+            stop,
+        };
         if let Some(compose) = &config.compose {
             let source = super::super::project::source_bundle_root(project, "container");
             let vars = build_manifest_env_vars(
@@ -75,7 +93,7 @@ impl PreviewOptions {
                 &self.env,
                 "container",
             );
-            return compose::run(project, &source, compose, &vars, self, &name, stop).await;
+            return compose::run(&session, project, &source, compose, &vars, self).await;
         }
         if self.service.is_some() {
             return Err("--service requires a Compose project".into());
@@ -115,7 +133,7 @@ impl PreviewOptions {
             (tag.as_str(), staged.runtime)
         };
         let result = self
-            .run_image(project, config, runtime, image, &name, stop)
+            .run_image(&session, project, config, runtime, image)
             .await;
         if config.image.is_none() {
             remove_image(&tag, result).await
@@ -126,13 +144,13 @@ impl PreviewOptions {
 
     async fn run_image(
         &self,
+        session: &PreviewSession<'_>,
         project: &Path,
         config: &TakoToml,
         runtime: BuildAdapter,
         image: &str,
-        name: &str,
-        stop: &Notify,
     ) -> Result<(), String> {
+        let name = session.name;
         let options = &config.container_options;
         let mut up = docker_command();
         up.args([
@@ -185,7 +203,7 @@ impl PreviewOptions {
         up.arg(&image.reference).args(&image.command);
         let mut down = docker_command();
         down.args(["rm", "--force", "--volumes", name]);
-        let result = run_preview(up, down, self.port, name, stop).await;
+        let result = run_preview(session, up, down, self.port).await;
         if image.temporary {
             remove_image(&image.reference, result).await
         } else {
@@ -249,17 +267,17 @@ async fn cleanup(
 }
 
 async fn run_preview(
+    session: &PreviewSession<'_>,
     mut up: Command,
     down: Command,
     port: u16,
-    name: &str,
-    stop: &Notify,
 ) -> Result<(), String> {
+    let PreviewSession { ui, name, stop } = *session;
     let url = format!("http://127.0.0.1:{port}");
-    if output::is_json() {
+    if ui.mode.json {
         // Keep arbitrary container output off the structured stream.
         up.stdout(Stdio::from(std::io::stderr()));
-        output::json_result(serde_json::json!({"event": "starting", "url": url}))
+        ui.json_result(serde_json::json!({"event": "starting", "url": url}))
             .map_err(|e| e.to_string())?;
     } else {
         output::hint(&format!("Starting preview at {url} (Ctrl+C to stop)"));

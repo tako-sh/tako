@@ -5,9 +5,10 @@ pub(super) mod local;
 pub(crate) mod macos;
 pub(super) mod tls;
 
+use crate::context::{Ctx, Ui};
 use std::collections::HashMap;
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use super::*;
@@ -45,8 +46,8 @@ pub(super) enum PrepareOutcome {
     AlreadyConnected,
 }
 
-pub(super) fn attach_dev_ui(stdin_tty: bool, stdout_tty: bool) -> bool {
-    !crate::output::is_json() && stdin_tty && stdout_tty
+pub(super) fn attach_dev_ui(mode: tako_ui::OutputMode, stdin_tty: bool, stdout_tty: bool) -> bool {
+    mode.is_pretty() && stdin_tty && stdout_tty
 }
 
 pub(super) async fn prepare(
@@ -54,12 +55,13 @@ pub(super) async fn prepare(
     tunnel: bool,
     restart: bool,
     command_override: Option<Vec<String>>,
-    config_path: Option<&Path>,
+    ctx: &Ctx,
     background: bool,
     environment: &str,
 ) -> Result<PrepareOutcome, Box<dyn std::error::Error>> {
     let public_port = 47831;
-    let context = crate::commands::project_context::resolve_existing(config_path)?;
+    let ui = ctx.ui;
+    let context = crate::commands::project_context::resolve_existing(ctx.config())?;
     let config_key = super::shared::dev_config_key(&context.config_path, environment);
     let project_dir = context.project_dir.clone();
     let config_path = context.config_path.clone();
@@ -167,7 +169,7 @@ pub(super) async fn prepare(
         let short = true;
         (false, short)
     } else {
-        prepare_local_routes().await?
+        prepare_local_routes(ui).await?
     };
 
     let domain = if short_domain_active {
@@ -297,6 +299,7 @@ pub(super) async fn prepare(
 
         if probe_result.is_err() {
             probe_result = repair_https_probe(
+                ui,
                 &listen_addr,
                 DEV_LOOPBACK_ADDR,
                 probe_host,
@@ -323,6 +326,7 @@ pub(super) async fn prepare(
     // unless --restart asked for a hard process restart.
     let interactive = !background
         && attach_dev_ui(
+            ui.mode,
             std::io::stdin().is_terminal(),
             std::io::stdout().is_terminal(),
         );
@@ -344,7 +348,7 @@ pub(super) async fn prepare(
             )
         };
         if background {
-            super::runner::emit_background_ready(&app_name, &url, &display_hosts);
+            super::runner::emit_background_ready(ui, &app_name, &url, &display_hosts);
             return Ok(PrepareOutcome::AlreadyConnected);
         }
         let session = ConnectedDevClient {
@@ -355,7 +359,7 @@ pub(super) async fn prepare(
             pid: existing.pid,
             tunnel_url,
         };
-        run_connected_dev_client(&app_name, interactive, session, display_hosts).await?;
+        run_connected_dev_client(ui, &app_name, interactive, session, display_hosts).await?;
         return Ok(PrepareOutcome::AlreadyConnected);
     }
 
@@ -399,17 +403,37 @@ fn local_routing_configured() -> bool {
     false
 }
 
-async fn prepare_local_routes() -> Result<(bool, bool), Box<dyn std::error::Error>> {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn confirm_sudo_setup(ui: Ui, items: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    crate::output::warning("sudo access required");
+    ui.line("Tako needs this to set up your development environment:");
+    for item in items {
+        ui.line(&format!("- {item}"));
+    }
+    ui.blank_line();
+
+    let status = std::process::Command::new("sudo")
+        .arg("-v")
+        .status()
+        .map_err(|e| -> Box<dyn std::error::Error> { format!("failed to run sudo: {e}").into() })?;
+    if !status.success() {
+        return Err(crate::output::silent_exit_error().into());
+    }
+
+    Ok(())
+}
+
+async fn prepare_local_routes(ui: Ui) -> Result<(bool, bool), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
-    macos::explain_pending_sudo_setup(LOCAL_DNS_PORT)?;
+    macos::explain_pending_sudo_setup(ui, LOCAL_DNS_PORT)?;
     #[cfg(target_os = "linux")]
-    linux::explain_pending_sudo_setup()?;
-    let ca = setup_local_ca().await?;
-    let short = ensure_local_dns_resolver_configured(LOCAL_DNS_PORT)?;
+    linux::explain_pending_sudo_setup(ui)?;
+    let ca = setup_local_ca(ui).await?;
+    let short = ensure_local_dns_resolver_configured(ui, LOCAL_DNS_PORT)?;
     #[cfg(target_os = "macos")]
-    macos::ensure_installed()?;
+    macos::ensure_installed(ui)?;
     #[cfg(target_os = "linux")]
-    linux::ensure_installed()?;
+    linux::ensure_installed(ui)?;
     Ok((record_dev_ca_fingerprint(&ca)?, short))
 }
 
@@ -485,6 +509,7 @@ pub(super) async fn wait_for_dev_server_stopped_with_socket_path(
 ///   1. Dev proxy installed & listening? → ensure_installed
 ///   2. Dev server responding?           → restart dev server
 async fn repair_https_probe(
+    ui: Ui,
     listen_addr: &str,
     dns_ip: &str,
     probe_host: &str,
@@ -496,11 +521,11 @@ async fn repair_https_probe(
     {
         let status = macos::status();
         if !status.https_ready || !status.http_ready || !status.installed {
-            let _ = macos::ensure_installed();
+            let _ = macos::ensure_installed(ui);
         }
     }
     #[cfg(target_os = "linux")]
-    let _ = linux::ensure_installed();
+    let _ = linux::ensure_installed(ui);
 
     // 2. Dev server — restart to pick up any config/cert changes
     warn_restart_stops_apps(config_key).await;

@@ -8,6 +8,7 @@ use clap::CommandFactory;
 use clap_complete::{generate, shells};
 
 use crate::cli::Cli;
+use crate::context::Ctx;
 use crate::output;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +23,7 @@ pub struct CompletionPlan {
     pub zsh_needs_fpath_hint: bool,
 }
 
-pub fn run(yes: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(ctx: &Ctx, yes: bool) -> Result<(), Box<dyn std::error::Error>> {
     let home = dirs::home_dir().ok_or("could not determine home directory")?;
     let available = detected_shells();
     if available.is_empty() {
@@ -35,8 +36,8 @@ pub fn run(yes: bool) -> Result<(), Box<dyn std::error::Error>> {
         return Err("no completion directories available".into());
     }
 
-    if !yes {
-        if !output::is_interactive() {
+    if !yes && !ctx.is_dry_run() {
+        if !ctx.ui.mode.interactive {
             return Err("re-run with --yes to install completions".into());
         }
         if !plan.targets.is_empty() {
@@ -59,14 +60,14 @@ pub fn run(yes: bool) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if output::is_dry_run() {
-        for target in &plan.targets {
-            output::dry_run_skip(&format!(
+    if ctx.is_dry_run() {
+        ctx.preview(plan.targets.iter().map(|target| {
+            format!(
                 "Write {} completions to {}",
                 target.shell,
                 target.path.display()
-            ));
-        }
+            )
+        }))?;
         hint_zsh_fpath(&plan);
         return Ok(());
     }

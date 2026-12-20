@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::config::{EncryptedSecretValue, SSL_CLOUDFLARE_CREDENTIAL_NAME};
+use crate::context::{Ctx, Ui};
 use crate::output;
 
 #[derive(Subcommand)]
@@ -37,41 +38,46 @@ pub enum CredentialCommands {
     List,
 }
 
-pub fn run(
-    cmd: Option<CredentialCommands>,
-    config_path: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let context = crate::commands::project_context::resolve_existing(config_path)?;
+pub fn run(ctx: &Ctx, cmd: Option<CredentialCommands>) -> Result<(), Box<dyn std::error::Error>> {
+    let context = crate::commands::project_context::resolve_existing(ctx.config())?;
     match cmd {
         Some(CredentialCommands::Set {
             name,
             env,
             expires_on,
-        }) => set_credential_command(&context, name.as_deref(), env.as_deref(), expires_on),
+        }) => set_credential_command(
+            ctx.ui,
+            &context,
+            name.as_deref(),
+            env.as_deref(),
+            expires_on,
+        ),
         Some(CredentialCommands::Rm { name, env }) => {
-            remove_credential_command(&context, &name, env.as_deref())
+            remove_credential_command(ctx.ui, &context, &name, env.as_deref())
         }
-        Some(CredentialCommands::List) | None => list_credentials(&context),
+        Some(CredentialCommands::List) | None => list_credentials(ctx.ui, &context),
     }
 }
 
 fn set_credential_command(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     requested_name: Option<&str>,
     requested_env: Option<&str>,
     requested_expires_on: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let name = resolve_credential_name(requested_name)?;
-    let env = resolve_credential_environment(context, requested_env)?;
-    let secrets = context.load_secrets_for_environment(Some(&env))?;
-    if !confirm_credential_override(&secrets, &name, &env)? {
+    let name = resolve_credential_name(ui, requested_name)?;
+    let env = resolve_credential_environment(ui, context, requested_env)?;
+    let secrets = context.load_secrets_for_environment(ui, Some(&env))?;
+    if !confirm_credential_override(ui, &secrets, &name, &env)? {
         return Ok(());
     }
     let value = read_credential_value(None, credential_value_prompt(&name, &secrets, &env))?;
     let expires_on =
-        crate::commands::secret::read_secret_expires_on(requested_expires_on, "Expires on")?;
+        crate::commands::secret::read_secret_expires_on(ui, requested_expires_on, "Expires on")?;
     let existed = secrets.contains_credential(&env, &name);
     save_credential_value(
+        ui,
         &context.project_dir,
         secrets,
         &env,
@@ -98,18 +104,22 @@ fn set_credential_command(
 }
 
 fn remove_credential_command(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     name: &str,
     requested_env: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let name = normalize_credential_name(name);
     crate::config::validate_credential_name(&name)?;
-    let env = resolve_credential_environment(context, requested_env)?;
-    let mut secrets = context.load_secrets_for_environment(Some(&env))?;
+    let env = resolve_credential_environment(ui, context, requested_env)?;
+    let mut secrets = context.load_secrets_for_environment(ui, Some(&env))?;
     if !secrets.contains_credential(&env, &name) {
         return Err(format!("Credential '{name}' not found in environment '{env}'").into());
     }
 
+    if ui.mode.json {
+        return Err("Removing a credential requires an interactive terminal.".into());
+    }
     let confirm = output::confirm(
         &format!(
             "Remove credential {} from {}?",
@@ -145,14 +155,17 @@ fn credential_options() -> Vec<(String, String, &'static str)> {
     )]
 }
 
-fn resolve_credential_name(requested: Option<&str>) -> Result<String, Box<dyn std::error::Error>> {
+fn resolve_credential_name(
+    ui: Ui,
+    requested: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
     if let Some(name) = requested {
         let name = normalize_credential_name(name);
         crate::config::validate_settable_credential_name(&name)?;
         return Ok(name);
     }
 
-    if !output::is_interactive() {
+    if !ui.mode.interactive {
         return Err(
             "Missing required credential name. Run `tako credential set <name>` or run interactively to choose one."
                 .into(),
@@ -201,6 +214,7 @@ fn validate_requested_credential_environment(
 }
 
 fn resolve_credential_environment(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     requested: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -208,7 +222,7 @@ fn resolve_credential_environment(
         return validate_requested_credential_environment(env);
     }
 
-    if !output::is_interactive() {
+    if !ui.mode.interactive {
         return Err(
             "Missing required environment. Pass --env with a deployment environment or run interactively to choose one."
                 .into(),
@@ -267,14 +281,46 @@ fn credential_status_rows(
     (envs, rows)
 }
 
+fn write_credential_table(
+    out: &mut tako_ui::Printer<impl std::io::Write>,
+    all_envs: &[String],
+    rows: &[CredentialStatusRow],
+) -> std::io::Result<()> {
+    let mut headers = vec!["CREDENTIAL".to_owned()];
+    if all_envs.is_empty() {
+        headers.push("STATUS".to_owned());
+    } else {
+        headers.extend(all_envs.iter().map(|env| env.to_uppercase()));
+    }
+    let headers = headers.iter().map(String::as_str).collect::<Vec<_>>();
+    let cells = rows
+        .iter()
+        .map(|row| {
+            let mut cells = vec![row.name.clone()];
+            if row.envs.is_empty() {
+                cells.push("-".to_owned());
+            } else {
+                cells.extend(
+                    row.envs
+                        .iter()
+                        .map(|(_, set)| if *set { "[set]" } else { "-" }.to_owned()),
+                );
+            }
+            cells
+        })
+        .collect::<Vec<_>>();
+    out.table(&headers, &cells)
+}
+
 fn list_credentials(
+    ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let secrets = context.load_secrets()?;
+    let secrets = context.load_secrets(ui)?;
     let tako_config = crate::config::TakoToml::load_from_file(&context.config_path)?;
     let (all_envs, rows) = credential_status_rows(&tako_config, &secrets);
 
-    if output::is_json() {
+    if ui.mode.json {
         let listed = rows
             .iter()
             .map(|row| {
@@ -291,7 +337,7 @@ fn list_credentials(
                 })
             })
             .collect::<Vec<_>>();
-        return output::json_result(serde_json::json!({
+        return ui.json_result(serde_json::json!({
             "ok": true,
             "command": "credential",
             "credentials": listed,
@@ -299,35 +345,8 @@ fn list_credentials(
     }
 
     output::section("Credentials");
-    if output::is_pretty() {
-        if all_envs.is_empty() {
-            eprintln!("{:<30} {:<15}", "CREDENTIAL", "STATUS");
-            eprintln!("{} {}", "-".repeat(30), "-".repeat(15));
-        } else {
-            eprint!("{:<30}", "CREDENTIAL");
-            for env in &all_envs {
-                eprint!(" {:<15}", env.to_uppercase());
-            }
-            eprintln!();
-
-            eprint!("{}", "-".repeat(30));
-            for _ in &all_envs {
-                eprint!(" {}", "-".repeat(15));
-            }
-            eprintln!();
-        }
-
-        for row in &rows {
-            eprint!("{:<30}", row.name);
-            if row.envs.is_empty() {
-                eprint!(" {:<15}", "-");
-            } else {
-                for (_, is_set) in &row.envs {
-                    eprint!(" {:<15}", if *is_set { "[set]" } else { "-" });
-                }
-            }
-            eprintln!();
-        }
+    if ui.mode.is_pretty() {
+        write_credential_table(&mut ui.stderr(), &all_envs, &rows)?;
     } else {
         for row in &rows {
             if row.envs.is_empty() {
@@ -349,11 +368,12 @@ fn list_credentials(
 }
 
 fn confirm_credential_override(
+    ui: Ui,
     secrets: &crate::config::SecretsStore,
     name: &str,
     env: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    if !secrets.contains_credential(env, name) || !output::is_interactive() {
+    if !secrets.contains_credential(env, name) || !ui.mode.interactive {
         return Ok(true);
     }
 
@@ -411,12 +431,14 @@ pub(crate) fn read_credential_value(
 }
 
 pub(crate) fn set_ssl_cloudflare_credential(
+    ui: Ui,
     project_dir: &Path,
     env: &str,
     value: &str,
     expires_on: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     set_credential_value(
+        ui,
         project_dir,
         env,
         SSL_CLOUDFLARE_CREDENTIAL_NAME,
@@ -426,6 +448,7 @@ pub(crate) fn set_ssl_cloudflare_credential(
 }
 
 fn set_credential_value(
+    ui: Ui,
     project_dir: &Path,
     env: &str,
     name: &str,
@@ -433,10 +456,11 @@ fn set_credential_value(
     expires_on: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let secrets = crate::config::SecretsStore::load_from_dir(project_dir)?;
-    save_credential_value(project_dir, secrets, env, name, value, expires_on)
+    save_credential_value(ui, project_dir, secrets, env, name, value, expires_on)
 }
 
 fn save_credential_value(
+    ui: Ui,
     project_dir: &Path,
     mut secrets: crate::config::SecretsStore,
     env: &str,
@@ -448,7 +472,7 @@ fn save_credential_value(
     crate::config::validate_settable_credential_name(&name)?;
     secrets.ensure_env_key_id(env)?;
     let key =
-        crate::commands::secret::load_or_create_key_for_set(env, &secrets, Some(project_dir))?;
+        crate::commands::secret::load_or_create_key_for_set(ui, env, &secrets, Some(project_dir))?;
     let encrypted = crate::crypto::encrypt(value, &key)?;
     secrets.set_credential(env, &name, EncryptedSecretValue::new(encrypted, expires_on))?;
     secrets.save_to_dir(project_dir)?;
@@ -500,6 +524,7 @@ mod tests {
             let project = tempfile::TempDir::new().unwrap();
 
             set_ssl_cloudflare_credential(
+                Ui::default(),
                 project.path(),
                 "production",
                 "cloudflare-token",
@@ -521,6 +546,7 @@ mod tests {
             let project = tempfile::TempDir::new().unwrap();
 
             set_credential_value(
+                Ui::default(),
                 project.path(),
                 "production",
                 "SSL.CLOUDFLARE",
@@ -590,6 +616,19 @@ mod tests {
 
         let (envs, rows) = credential_status_rows(&config, &secrets);
 
+        let mut bytes = Vec::new();
+        write_credential_table(&mut tako_ui::Printer::new(&mut bytes), &envs, &rows).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+            ["CREDENTIAL", "PRODUCTION", "STAGING"]
+        );
+        assert_eq!(
+            lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+            [SSL_CLOUDFLARE_CREDENTIAL_NAME, "[set]", "-"]
+        );
+        assert_eq!(lines.next(), None);
         assert_eq!(envs, vec!["production", "staging"]);
         assert_eq!(
             rows,
@@ -640,7 +679,7 @@ mod tests {
 
     #[test]
     fn missing_credential_name_requires_interactive_selector() {
-        let err = resolve_credential_name(None).unwrap_err();
+        let err = resolve_credential_name(Ui::default(), None).unwrap_err();
 
         assert_eq!(
             err.to_string(),

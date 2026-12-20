@@ -1,6 +1,6 @@
 use crate::output;
 
-use super::common::{format_active_status, heading, hinted_row, label_width};
+use super::common::{Report, format_active_status, hinted_row, label_width};
 
 #[cfg(target_os = "linux")]
 pub(super) struct LinuxData {
@@ -62,8 +62,8 @@ pub(super) fn gather_linux_data(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn format_linux_sections(buf: &mut Vec<String>, linux: &LinuxData) {
-    heading(buf, "Port Redirect");
+pub(super) fn format_linux_sections(buf: &mut Report, linux: &LinuxData) {
+    buf.heading("Port Redirect");
     let fwd_width = label_width(&[
         "Alias",
         "TCP 443 redirect",
@@ -111,12 +111,12 @@ pub(super) fn format_linux_sections(buf: &mut Vec<String>, linux: &LinuxData) {
 
 #[cfg(target_os = "linux")]
 pub(super) fn format_linux_dns(
-    buf: &mut Vec<String>,
+    buf: &mut Report,
     _dev_info: &Result<serde_json::Value, Box<dyn std::error::Error>>,
     _apps: &[crate::dev_server_client::ListedApp],
     linux: &LinuxData,
 ) {
-    heading(buf, "Local DNS");
+    buf.heading("Local DNS");
 
     let mut dns_labels: Vec<&str> = vec!["Resolved config"];
     let host_strs: Vec<&str> = linux

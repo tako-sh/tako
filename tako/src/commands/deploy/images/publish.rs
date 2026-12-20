@@ -7,6 +7,7 @@ use std::path::Path;
 use super::super::project::source_bundle_root;
 use super::{TakoToml, output};
 use crate::commands::project_context;
+use crate::context::Ctx;
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct BuildOptions {
@@ -31,19 +32,15 @@ enum Published {
 }
 
 impl BuildOptions {
-    pub(crate) fn run(
-        mut self,
-        config_path: Option<&Path>,
-        json: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let project = project_context::resolve_existing(config_path)?;
+    pub(crate) fn run(mut self, ctx: &Ctx) -> Result<(), Box<dyn std::error::Error>> {
+        let project = project_context::resolve_existing(ctx.config())?;
         let config = TakoToml::load_from_file(&project.config_path)?;
         self.platforms.sort();
         self.platforms.dedup();
         let runtime = tokio::runtime::Runtime::new()?;
         let published = runtime.block_on(self.publish(&project.project_dir, &config))?;
-        if json {
-            return output::json_result(serde_json::to_value(published)?);
+        if ctx.is_json() {
+            return ctx.ui.json_result(serde_json::to_value(published)?);
         }
         match published {
             Published::Image { image } => output::success(&format!("Published {image}")),

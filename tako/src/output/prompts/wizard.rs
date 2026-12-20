@@ -2,13 +2,12 @@ use std::io;
 
 use console::Term;
 
-use super::super::{DIAMOND_OUTLINED, is_interactive, is_pretty, theme_muted};
+use super::super::{is_interactive, is_pretty};
 use super::select::raw_select;
 use super::text_field::TextField;
 use super::{
-    confirm::confirm_with_description_back, confirm_with_description,
-    format_pretty_confirm_completion, format_pretty_prompt_completion,
-    format_pretty_text_prompt_completion, is_wizard_back, wizard_back_error,
+    PROMPT, confirm::confirm_with_description_back, confirm_with_description, is_wizard_back,
+    wizard_back_error,
 };
 
 struct WizardField {
@@ -162,13 +161,7 @@ impl Wizard {
         if !field.completion_lines.is_empty() {
             field.completion_lines.clone()
         } else if field.visited {
-            let diamond = theme_muted(DIAMOND_OUTLINED);
-            let label = theme_muted(&field.label);
-            vec![
-                format!("{diamond} {label}"),
-                theme_muted("›").to_string(),
-                String::new(),
-            ]
+            PROMPT.placeholder(&field.label)
         } else {
             Vec::new()
         }
@@ -242,7 +235,7 @@ impl Wizard {
             }
             match builder.prompt() {
                 Ok(value) => {
-                    let completion = format_pretty_text_prompt_completion(label, info, &value);
+                    let completion = PROMPT.completion(label, info, &value);
                     self.rendered_lines += completion.len();
                     self.set_completed(label, &value, completion);
                     return Ok(value);
@@ -294,7 +287,7 @@ impl Wizard {
                     let value = options.into_iter().nth(index).unwrap().1;
                     let title = prompt.lines().next().unwrap_or(prompt);
                     // raw_select already wrote the completion to terminal
-                    let completion = format_pretty_prompt_completion(title, &display_label);
+                    let completion = PROMPT.completion(title, None, &display_label);
                     self.rendered_lines += completion.len();
                     self.set_completed(label, &display_label, completion);
                     return Ok(value);
@@ -406,7 +399,7 @@ impl Wizard {
             match result {
                 Ok(answer) => {
                     let answer_text = if answer { "yes" } else { "no" };
-                    let completion = format_pretty_confirm_completion(prompt, default, answer_text);
+                    let completion = PROMPT.completion(prompt, None, answer_text);
                     self.rendered_lines += completion.len();
                     self.set_completed(field_label, answer_text, completion);
                     return Ok(answer);
@@ -456,7 +449,7 @@ fn format_text_field_completion(
     value: &str,
 ) -> Vec<String> {
     let display_value = builder.completion_display_value(value);
-    format_pretty_text_prompt_completion(prompt_label, warning, &display_value)
+    PROMPT.completion(prompt_label, warning, &display_value)
 }
 
 #[cfg(test)]

@@ -6,14 +6,14 @@ use serde_json::{Value, json};
 use tako_core::compose::ComposeConfig;
 
 pub(super) async fn run(
+    session: &super::PreviewSession<'_>,
     project: &Path,
     source: &Path,
     config: &ComposeConfig,
     vars: &BTreeMap<String, String>,
     options: &super::PreviewOptions,
-    name: &str,
-    stop: &tokio::sync::Notify,
 ) -> Result<(), String> {
+    let name = session.name;
     let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
     let (directory, mut model, normalized) = tako_compose::preview_model(
         project,
@@ -59,11 +59,10 @@ pub(super) async fn run(
         command
     };
     super::run_preview(
+        session,
         compose(&["up", "--build"]),
         compose(&["down", "--volumes", "--remove-orphans", "--rmi", "local"]),
         port,
-        name,
-        stop,
     )
     .await
 }

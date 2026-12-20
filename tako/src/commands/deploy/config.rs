@@ -71,8 +71,12 @@ pub(super) fn format_production_deploy_confirm_hint() -> String {
     output::theme_muted("Pass --yes/-y to skip this prompt.")
 }
 
-pub(super) fn confirm_production_deploy(env: &str, skip: bool) -> std::io::Result<()> {
-    if !should_confirm_production_deploy(env, skip, output::is_interactive()) {
+pub(super) fn confirm_production_deploy(
+    env: &str,
+    skip: bool,
+    interactive: bool,
+) -> std::io::Result<()> {
+    if !should_confirm_production_deploy(env, skip, interactive) {
         return Ok(());
     }
 
@@ -109,6 +113,7 @@ pub(super) fn resolve_deploy_server_names(
 /// Deploy targets, offering to add a server when the environment's network
 /// has none yet.
 pub(super) async fn resolve_deploy_server_names_with_setup(
+    ui: crate::context::Ui,
     tako_config: &TakoToml,
     servers: &mut ServerInventory,
     env: &str,
@@ -130,6 +135,7 @@ pub(super) async fn resolve_deploy_server_names_with_setup(
         return Err(original_error);
     }
     let added = server::prompt_to_add_server(
+        ui,
         &format!(
             "Network {} has no servers yet. Deploying {env} needs at least one.",
             network.alias
@@ -141,7 +147,7 @@ pub(super) async fn resolve_deploy_server_names_with_setup(
     if added.is_none() {
         return Err(original_error);
     }
-    *servers = crate::commands::helpers::load_management_servers(Some(vec![network])).await?;
+    *servers = crate::commands::helpers::load_management_servers(ui, Some(vec![network])).await?;
     resolve_deploy_server_names(tako_config, servers, env)
 }
 

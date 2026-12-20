@@ -5,7 +5,7 @@ type InitSslToken = Option<(String, Option<String>)>;
 pub(super) fn prompt_init_ssl_token(
     production_route: &str,
 ) -> Result<InitSslToken, Box<dyn std::error::Error>> {
-    if !output::is_interactive() || !production_route_needs_wildcard_ssl(production_route) {
+    if !production_route_needs_wildcard_ssl(production_route) {
         return Ok(None);
     }
 

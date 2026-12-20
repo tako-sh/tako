@@ -325,6 +325,7 @@ fn two_worktrees_share_published_values_but_keep_drafts_and_deletions_separate()
         &"demo/production".parse().unwrap(),
         &fixture.profile,
         &cache,
+        false,
     )
     .unwrap();
     assert_eq!(decrypted(&state.values, "TOKEN"), "draft-a");
@@ -463,7 +464,7 @@ fn last_changes_name_the_publishing_device_and_mark_unpublished_drafts() {
     values.remove("production", "REMOVED").unwrap();
     save_local(&project, &values).unwrap();
 
-    let changes = last_changes(&project, &config, "production").unwrap();
+    let changes = last_changes(&project, &config, "production", false).unwrap();
     let device = fixture
         .profile
         .request()
@@ -485,7 +486,7 @@ fn last_changes_name_the_publishing_device_and_mark_unpublished_drafts() {
     ));
     // An environment without a network has no record of who changed it.
     assert!(
-        last_changes(&project, &config, "staging")
+        last_changes(&project, &config, "staging", false)
             .unwrap()
             .is_empty()
     );

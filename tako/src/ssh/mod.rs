@@ -30,10 +30,7 @@ pub(crate) fn key_passphrase_for_path(path: &Path) -> Option<String> {
         return Some(passphrase);
     }
 
-    if !crate::output::is_interactive() {
-        return None;
-    }
-
+    // Password prompts reject non-interactive input without reading stdin.
     let passphrase =
         crate::output::TextField::new(&format!("SSH passphrase for {}", path.display()))
             .password()

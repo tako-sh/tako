@@ -1,4 +1,5 @@
 use crate::config::{ServerEntry, ServerInventory};
+use crate::context::Ui;
 use crate::output;
 
 /// What `tako network server remove` leaves on the machine.
@@ -21,13 +22,14 @@ impl Removal {
 }
 
 pub(super) async fn remove_server(
+    ui: Ui,
     name: Option<&str>,
     network: Option<&str>,
     removal: Removal,
     assume_yes: bool,
     options: &super::MaintenanceSsh,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let servers = crate::commands::helpers::load_management_servers(None).await?;
+    let servers = crate::commands::helpers::load_management_servers(ui, None).await?;
     if servers.is_empty() {
         return Err("No servers configured. Run 'tako network server add' to add one.".into());
     }
@@ -38,7 +40,7 @@ pub(super) async fn remove_server(
             crate::commands::helpers::resolve_server_selector(&networks, &servers, name, network)?
         }
         None => {
-            if !output::is_interactive() {
+            if !ui.mode.interactive {
                 return Err(
                     "No server name provided and selection requires an interactive terminal. Run 'tako network server remove <name>'."
                         .into(),
@@ -82,7 +84,7 @@ pub(super) async fn remove_server(
         "uninstalled": removal == Removal::Uninstall,
     });
 
-    if output::is_dry_run() {
+    if ui.mode.dry_run {
         if server.native.is_some() {
             output::dry_run_skip(&format!("Revoke network membership for {server_name}"));
         }
@@ -90,10 +92,10 @@ pub(super) async fn remove_server(
         if removal == Removal::Uninstall {
             output::dry_run_skip(&format!("Remove tako-server from {server_name}"));
         }
-        if output::is_json() {
+        if ui.mode.json {
             let mut summary = summary;
             summary["dry_run"] = true.into();
-            output::json_result(summary)?;
+            ui.json_result(summary)?;
         }
         return Ok(());
     }
@@ -102,7 +104,7 @@ pub(super) async fn remove_server(
         "This permanently deletes every app and its data on {}",
         output::strong(&server_name),
     ));
-    eprintln!();
+    ui.blank_line();
     output::muted(&format!("  Apps:      {listed}"));
     output::muted(
         "  Data:      /opt/tako/ (releases, volumes, databases, backups, network identity)",
@@ -116,10 +118,10 @@ pub(super) async fn remove_server(
             "  Binaries:  /usr/local/bin/tako-server, tako-server-service, tako-server-install-refresh",
         );
     }
-    eprintln!();
+    ui.blank_line();
 
     if !assume_yes {
-        if !output::is_interactive() {
+        if !ui.mode.interactive {
             return Err(format!("Pass --yes to remove {server_name}.").into());
         }
         // Another removal may have run since the inventory was read.
@@ -206,8 +208,8 @@ pub(super) async fn remove_server(
             output::strong("tako network server add")
         ));
     }
-    if output::is_json() {
-        output::json_result(summary)?;
+    if ui.mode.json {
+        ui.json_result(summary)?;
     }
     Ok(())
 }

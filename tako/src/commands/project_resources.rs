@@ -138,12 +138,13 @@ impl ProjectResources {
 
 /// Load the project's resources. Network failures become notes, not errors.
 pub(crate) fn load(
+    ui: crate::context::Ui,
     context: &crate::commands::project_context::ProjectContext,
     inventory: &ServerInventory,
 ) -> Result<ProjectResources, Box<dyn std::error::Error>> {
     let config = TakoToml::load_from_file(&context.config_path)?;
     let app = config.name.clone().unwrap_or_else(|| "app".to_string());
-    let secrets = context.load_secrets().unwrap_or_default();
+    let secrets = context.load_secrets(ui).unwrap_or_default();
     let aliases = LocalNetworks::load().ok();
     let needs_replay = super::deploy::project_needs_channel_replay(&context.project_dir, &config);
     let needs_workflows = super::deploy::project_needs_workflows(&context.project_dir, &config);
@@ -182,7 +183,8 @@ pub(crate) fn load(
         if let (Some(id), Some(alias)) = (network_id.as_ref(), alias.as_ref())
             && !databases.contains_key(id)
         {
-            let records = crate::network::databases::list(alias).map_err(|error| error.to_string());
+            let records = crate::network::databases::list_from(alias, ui.mode.dry_run)
+                .map_err(|error| error.to_string());
             databases.insert(id.clone(), records);
         }
         let homes = network_id
@@ -463,6 +465,7 @@ pub(crate) fn expiring_values(secrets: &SecretsStore, env: &str, days: i64) -> V
 /// Target servers that haven't received key grants for some of the
 /// environment's current secret records, with how many each lacks.
 pub(crate) fn missing_key_grants(
+    dry_run: bool,
     env: &EnvResources,
     app: &str,
     inventory: &ServerInventory,
@@ -475,8 +478,15 @@ pub(crate) fn missing_key_grants(
     let scope = format!("{app}/{}", env.name)
         .parse::<tako_network::AppEnv>()
         .map_err(|error| error.to_string())?;
-    let (_, cache) = crate::network::state::pull(alias, Some(scope.clone()))
-        .map_err(|error| error.to_string())?;
+    let cache = if dry_run {
+        crate::network::state::read_cache(alias)
+            .map_err(|error| error.to_string())?
+            .ok_or("No cached network state")?
+    } else {
+        crate::network::state::pull(alias, Some(scope.clone()))
+            .map_err(|error| error.to_string())?
+            .1
+    };
     let latest = cache.latest().map_err(|error| error.to_string())?;
     let holders: Vec<BTreeSet<String>> = latest
         .values()

@@ -33,15 +33,15 @@ pub(super) struct ProjectReport {
     pub checks: Vec<Check>,
 }
 
-/// Run the project checks for the project in or named by `config`. Outside
-/// a project there is nothing to check.
-pub(super) async fn gather(config: Option<&std::path::Path>) -> Option<ProjectReport> {
-    let context = crate::commands::project_context::resolve_optional(config).ok()??;
-    let inventory = crate::commands::helpers::load_management_servers(None)
+/// Run project checks when the command resolves to a project.
+pub(super) async fn gather(ctx: &crate::context::Ctx) -> Option<ProjectReport> {
+    let context = crate::commands::project_context::resolve_optional(ctx.config()).ok()??;
+    let inventory = crate::commands::helpers::load_management_servers(ctx.ui, None)
         .await
         .unwrap_or_default();
     let project =
-        match tokio::task::block_in_place(|| project_resources::load(&context, &inventory)) {
+        match tokio::task::block_in_place(|| project_resources::load(ctx.ui, &context, &inventory))
+        {
             Ok(project) => project,
             Err(error) => {
                 return Some(ProjectReport {
@@ -57,7 +57,7 @@ pub(super) async fn gather(config: Option<&std::path::Path>) -> Option<ProjectRe
         };
     let checks = tokio::task::block_in_place(|| {
         checks(&project, |env| {
-            project_resources::missing_key_grants(env, &project.app, &inventory)
+            project_resources::missing_key_grants(ctx.is_dry_run(), env, &project.app, &inventory)
         })
     });
     Some(ProjectReport {
@@ -214,8 +214,8 @@ pub(super) fn checks(
     ]
 }
 
-pub(super) fn format(buf: &mut Vec<String>, report: &ProjectReport) {
-    super::common::heading(buf, &format!("Project {}", report.app));
+pub(super) fn format(buf: &mut super::common::Report, report: &ProjectReport) {
+    buf.heading(&format!("Project {}", report.app));
     let labels: Vec<&str> = report.checks.iter().map(|check| check.label).collect();
     let width = super::common::label_width(&labels);
     for check in &report.checks {

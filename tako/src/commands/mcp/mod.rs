@@ -7,11 +7,7 @@ mod tests;
 
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext};
 use serde_json::json;
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 struct TakoMcp {
     executable: PathBuf,
@@ -20,13 +16,13 @@ struct TakoMcp {
     commands: BTreeMap<String, catalog::CommandTool>,
 }
 
-pub fn run(config: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
-    if crate::output::is_dry_run() {
+pub fn run(ctx: &crate::context::Ctx) -> Result<(), Box<dyn std::error::Error>> {
+    if ctx.is_dry_run() {
         return Err(
             "MCP is a stdio service. Run tako agents --dry-run to preview configuration".into(),
         );
     }
-    let context = super::project_context::resolve(config)?;
+    let context = super::project_context::resolve(ctx.config())?;
     let server = TakoMcp {
         executable: std::env::current_exe()?,
         project: context.project_dir,

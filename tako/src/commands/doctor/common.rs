@@ -1,9 +1,24 @@
 use crate::output;
 
-pub(super) fn heading(buf: &mut Vec<String>, title: &str) {
-    if output::is_pretty() {
-        buf.push(String::new());
-        buf.push(output::strong(title));
+#[derive(Debug)]
+pub(super) struct Report {
+    pub(super) lines: Vec<String>,
+    pretty: bool,
+}
+
+impl Report {
+    pub(super) fn new(pretty: bool) -> Self {
+        Self {
+            lines: Vec::new(),
+            pretty,
+        }
+    }
+
+    pub(super) fn heading(&mut self, title: &str) {
+        if self.pretty {
+            self.lines.push(String::new());
+            self.lines.push(output::strong(title));
+        }
     }
 }
 
@@ -11,22 +26,17 @@ pub(super) fn label_width(labels: &[&str]) -> usize {
     labels.iter().map(|s| s.len()).max().unwrap_or(0)
 }
 
-pub(super) fn row(buf: &mut Vec<String>, label: &str, value: &str, width: usize) {
+pub(super) fn row(buf: &mut Report, label: &str, value: &str, width: usize) {
     let padding = width.saturating_sub(label.len());
-    buf.push(format!("  {}{}  {}", label, " ".repeat(padding), value,));
+    buf.lines
+        .push(format!("  {}{}  {}", label, " ".repeat(padding), value,));
 }
 
-pub(super) fn hint(buf: &mut Vec<String>, text: &str) {
-    buf.push(format!("    {}", output::theme_muted(text)));
+pub(super) fn hint(buf: &mut Report, text: &str) {
+    buf.lines.push(format!("    {}", output::theme_muted(text)));
 }
 
-pub(super) fn hinted_row(
-    buf: &mut Vec<String>,
-    label: &str,
-    value: &str,
-    width: usize,
-    text: &str,
-) {
+pub(super) fn hinted_row(buf: &mut Report, label: &str, value: &str, width: usize, text: &str) {
     row(buf, label, value, width);
     hint(buf, text);
 }
@@ -71,8 +81,8 @@ pub(super) fn gather_ca_status() -> CaStatus {
     }
 }
 
-pub(super) fn format_paths(buf: &mut Vec<String>, config_dir: &str, data_dir: &str) {
-    heading(buf, "Paths");
+pub(super) fn format_paths(buf: &mut Report, config_dir: &str, data_dir: &str) {
+    buf.heading("Paths");
     let w = label_width(&["Config", "Data"]);
     hinted_row(
         buf,
@@ -90,8 +100,8 @@ pub(super) fn format_paths(buf: &mut Vec<String>, config_dir: &str, data_dir: &s
     );
 }
 
-pub(super) fn format_certificate(buf: &mut Vec<String>, status: &CaStatus) {
-    heading(buf, "Local CA");
+pub(super) fn format_certificate(buf: &mut Report, status: &CaStatus) {
+    buf.heading("Local CA");
     let w = label_width(&["Status"]);
     let value = match status {
         CaStatus::Error(e) => output::theme_error(format!("error: {e}")),
@@ -109,12 +119,12 @@ pub(super) fn format_certificate(buf: &mut Vec<String>, status: &CaStatus) {
 }
 
 pub(super) fn format_dev_server(
-    buf: &mut Vec<String>,
+    buf: &mut Report,
     dev_info: &Result<serde_json::Value, Box<dyn std::error::Error>>,
 ) {
     use super::super::dev::{LOCAL_DNS_PORT, is_dev_server_unavailable_error_message};
 
-    heading(buf, "Development server");
+    buf.heading("Development server");
 
     let w = label_width(&["Status", "Listen", "Port", "Local DNS", "Local DNS port"]);
 
@@ -191,11 +201,11 @@ pub(super) fn format_dev_server(
         "UDP port used by the local Tako DNS responder",
     );
 }
-pub(super) fn format_apps(buf: &mut Vec<String>, apps: &[crate::dev_server_client::ListedApp]) {
+pub(super) fn format_apps(buf: &mut Report, apps: &[crate::dev_server_client::ListedApp]) {
     if apps.is_empty() {
         return;
     }
-    heading(buf, "Apps");
+    buf.heading("Apps");
     for a in apps {
         let hosts = if a.hosts.is_empty() {
             "(default)".to_string()
@@ -206,7 +216,7 @@ pub(super) fn format_apps(buf: &mut Vec<String>, apps: &[crate::dev_server_clien
             .pid
             .map(|p| format!("  {}", output::theme_muted(format!("pid {p}"))))
             .unwrap_or_default();
-        buf.push(format!(
+        buf.lines.push(format!(
             "  {}  {}  port {}{}",
             output::strong(&a.app_name),
             output::theme_muted(&hosts),
@@ -219,7 +229,7 @@ pub(super) fn format_apps(buf: &mut Vec<String>, apps: &[crate::dev_server_clien
 // ─── Private networks ────────────────────────────────────────────────────────
 
 pub(super) fn format_networks(
-    buf: &mut Vec<String>,
+    buf: &mut Report,
     networks: &Result<Vec<crate::network::diagnose::NetworkReport>, String>,
 ) {
     use crate::network::diagnose::ServerStatus;
@@ -228,7 +238,7 @@ pub(super) fn format_networks(
     let networks = match networks {
         Ok(networks) => networks,
         Err(error) => {
-            heading(buf, "Networks");
+            buf.heading("Networks");
             let w = label_width(&["Status"]);
             row(
                 buf,
@@ -240,7 +250,7 @@ pub(super) fn format_networks(
         }
     };
     for network in networks {
-        heading(buf, &format!("Network {}", network.name));
+        buf.heading(&format!("Network {}", network.name));
         let servers = match &network.result {
             Ok(servers) => servers,
             Err(error) => {

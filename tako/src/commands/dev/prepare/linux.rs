@@ -366,8 +366,10 @@ pub(crate) fn status() -> LinuxSetupStatus {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn explain_pending_sudo_setup() -> Result<(), Box<dyn std::error::Error>> {
-    if !crate::output::is_interactive() {
+pub(crate) fn explain_pending_sudo_setup(
+    ui: crate::context::Ui,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !ui.mode.interactive {
         return Ok(());
     }
 
@@ -385,24 +387,7 @@ pub(crate) fn explain_pending_sudo_setup() -> Result<(), Box<dyn std::error::Err
         return Ok(());
     }
 
-    crate::output::warning("sudo access required");
-    if crate::output::is_pretty() {
-        eprintln!("Tako needs this to set up your development environment:");
-        for item in &items {
-            eprintln!("- {item}");
-        }
-    }
-    eprintln!();
-
-    let status = std::process::Command::new("sudo")
-        .arg("-v")
-        .status()
-        .map_err(|e| -> Box<dyn std::error::Error> { format!("failed to run sudo: {e}").into() })?;
-    if !status.success() {
-        return Err(crate::output::silent_exit_error().into());
-    }
-
-    Ok(())
+    super::confirm_sudo_setup(ui, &items)
 }
 
 #[cfg(target_os = "linux")]
@@ -545,31 +530,31 @@ fn has_systemd_resolved() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn explain_nixos_setup() -> Result<(), Box<dyn std::error::Error>> {
+fn explain_nixos_setup(ui: crate::context::Ui) -> Result<(), Box<dyn std::error::Error>> {
     crate::output::warning_full(
         "NixOS detected — imperative iptables setup would be lost on rebuild.",
     );
-    eprintln!();
-    eprintln!("Add the following to your configuration.nix:\n");
-    eprintln!("{}", nixos_config_snippet());
-    eprintln!();
+    ui.diagnostic(&format!(
+        "\nAdd the following to your configuration.nix:\n\n{}\n",
+        nixos_config_snippet()
+    ));
     crate::output::info("After applying, run `tako dev` again.");
     Err("NixOS requires declarative configuration — see snippet above".into())
 }
 
 /// Main entry point. Checks current status and runs setup if needed.
 #[cfg(target_os = "linux")]
-pub(crate) fn ensure_installed() -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn ensure_installed(ui: crate::context::Ui) -> Result<(), Box<dyn std::error::Error>> {
     let s = status();
     let plan = repair_plan(&s);
 
     match plan {
         LinuxRepairPlan::None => return Ok(()),
-        LinuxRepairPlan::NixOsManual => return explain_nixos_setup(),
+        LinuxRepairPlan::NixOsManual => return explain_nixos_setup(ui),
         _ => {}
     }
 
-    if !crate::output::is_interactive() && !crate::output::is_root() {
+    if !ui.mode.interactive && !crate::output::is_root() {
         return Err(
             "Linux port redirect is not configured; run `tako dev` interactively once to set it up, or use `tako dev --tunnel` for a public preview without sudo"
                 .into(),

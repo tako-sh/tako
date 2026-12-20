@@ -60,6 +60,7 @@ pub(crate) fn short_dns_resolver_configured(port: u16) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn ensure_local_dns_resolver_configured(
+    ui: crate::context::Ui,
     port: u16,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let tako_ok = local_dns_resolver_configured(port);
@@ -69,7 +70,7 @@ pub(crate) fn ensure_local_dns_resolver_configured(
         return Ok(true);
     }
 
-    if !crate::output::is_interactive() && !crate::output::is_root() {
+    if !ui.mode.interactive && !crate::output::is_root() {
         if tako_ok {
             return Ok(short_ok);
         }
@@ -97,7 +98,7 @@ pub(crate) fn ensure_local_dns_resolver_configured(
     } else if !Path::new(SHORT_RESOLVER_FILE).exists() {
         write_system_file_with_sudo(SHORT_RESOLVER_FILE, &local_dns_resolver_contents(port))?;
         short_dns_resolver_configured(port)
-    } else if crate::output::is_interactive() {
+    } else if ui.mode.interactive {
         crate::output::warning(
             "Another tool owns /etc/resolver/test. Override it for shorter *.test URLs?",
         );
@@ -140,8 +141,11 @@ pub(crate) fn sudo_setup_action_items(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn explain_pending_sudo_setup(port: u16) -> Result<(), Box<dyn std::error::Error>> {
-    if !crate::output::is_interactive() {
+pub(crate) fn explain_pending_sudo_setup(
+    ui: crate::context::Ui,
+    port: u16,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !ui.mode.interactive {
         return Ok(());
     }
 
@@ -155,24 +159,7 @@ pub(crate) fn explain_pending_sudo_setup(port: u16) -> Result<(), Box<dyn std::e
         return Ok(());
     }
 
-    crate::output::warning("sudo access required");
-    if crate::output::is_pretty() {
-        eprintln!("Tako needs this to set up your development environment:");
-        for item in items {
-            eprintln!("- {item}");
-        }
-    }
-    eprintln!();
-
-    let status = std::process::Command::new("sudo")
-        .arg("-v")
-        .status()
-        .map_err(|e| -> Box<dyn std::error::Error> { format!("failed to run sudo: {e}").into() })?;
-    if !status.success() {
-        return Err(crate::output::silent_exit_error().into());
-    }
-
-    Ok(())
+    super::super::confirm_sudo_setup(ui, &items)
 }
 
 #[cfg(target_os = "macos")]

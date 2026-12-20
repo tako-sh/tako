@@ -31,8 +31,8 @@ pub(crate) struct TelemetryState {
     notice_shown: bool,
 }
 
-pub fn maybe_send(command: &str, ci_flag: bool, version: &str) {
-    if crate::output::is_dry_run() {
+pub fn maybe_send(command: &str, mode: tako_ui::OutputMode, version: &str) {
+    if mode.dry_run {
         return;
     }
     let Some(token) = compiled_token() else {
@@ -47,7 +47,7 @@ pub fn maybe_send(command: &str, ci_flag: bool, version: &str) {
         true,
         telemetry_env.as_deref(),
         ci_env.as_deref(),
-        ci_flag,
+        mode.ci,
         local_build,
     ) {
         return;
@@ -60,7 +60,7 @@ pub fn maybe_send(command: &str, ci_flag: bool, version: &str) {
         return;
     };
 
-    if !state.notice_shown && crate::output::is_pretty() {
+    if !state.notice_shown && mode.is_pretty() {
         crate::output::hint(NOTICE);
         state.notice_shown = true;
         let _ = save_state(&path, &state);

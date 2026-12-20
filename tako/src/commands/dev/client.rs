@@ -6,10 +6,10 @@ use tokio::sync::watch;
 #[cfg(test)]
 use tokio::time::timeout;
 
-use super::runner::{bootstrap_dev_events, emit_output_event, emit_output_log};
+use super::runner::{DevStream, bootstrap_dev_events, run_non_interactive_output};
 use super::{
-    DevEvent, ScopedLog, TunnelCloseReason, infer_preset_name_from_ref, json, load_dev_tako_toml,
-    output, output_render::format_tunnel_block, resolve_dev_preset_ref,
+    DevEvent, ScopedLog, infer_preset_name_from_ref, json, load_dev_tako_toml, output,
+    resolve_dev_preset_ref,
 };
 
 #[derive(Debug, Clone)]
@@ -54,6 +54,7 @@ pub(super) fn host_and_port_from_url(url: &str) -> Option<(String, u16)> {
 }
 
 pub(super) async fn run_connected_dev_client(
+    ui: crate::context::Ui,
     app_name: &str,
     interactive: bool,
     session: ConnectedDevClient,
@@ -122,8 +123,8 @@ pub(super) async fn run_connected_dev_client(
                     }
                 }
             }
-            let _ = stop_tx.send(true);
             let _ = event_tx.send(exit).await;
+            let _ = stop_tx.send(true);
         });
     }
 
@@ -252,6 +253,7 @@ pub(super) async fn run_connected_dev_client(
         };
 
         output::run_dev_output(
+            ui,
             app_name.to_string(),
             adapter_name,
             display_hosts,
@@ -263,124 +265,18 @@ pub(super) async fn run_connected_dev_client(
             control_tx,
         )
         .await?;
-    } else if crate::output::is_json() {
-        json::emit(json::ready_record(app_name, &session.url, &display_hosts));
-        let mut log_rx = log_rx;
-        let mut event_rx = event_rx;
-        let mut stop_rx = stop_rx.clone();
-        tokio::select! {
-            _ = async {
-                loop {
-                    tokio::select! {
-                        Some(log) = log_rx.recv() => {
-                            emit_output_log(&log);
-                        }
-                        Some(event) = event_rx.recv() => {
-                            if emit_output_event(event) {
-                                break;
-                            }
-                        }
-                        else => break,
-                    }
-                }
-            } => {}
-            _ = async {
-                while stop_rx.changed().await.is_ok() {
-                    if *stop_rx.borrow() {
-                        break;
-                    }
-                }
-            } => {}
-            _ = tokio::signal::ctrl_c() => {}
-        }
     } else {
-        crate::output::stream_line(&session.url);
-        crate::output::stream_line(&format!("Connected to running dev app '{}'.", app_name));
-
-        let mut log_rx = log_rx;
-        let mut event_rx = event_rx;
-        let mut stop_rx = stop_rx.clone();
+        if ui.mode.json {
+            json::emit(
+                ui,
+                json::ready_record(app_name, &session.url, &display_hosts),
+            );
+        } else {
+            ui.stream_line(&session.url);
+            ui.stream_line(&format!("Connected to running dev app '{}'.", app_name));
+        }
         tokio::select! {
-            _ = async {
-                loop {
-                    tokio::select! {
-                        Some(log) = log_rx.recv() => {
-                            crate::output::stream_line(&format!(
-                                "{} {:<5} [{}] {}",
-                                log.timestamp, log.level, log.scope, log.message
-                            ));
-                        }
-                        Some(event) = event_rx.recv() => {
-                            match event {
-                                DevEvent::AppStopped => crate::output::stream_line("○ App stopped (idle)"),
-                                // App errors are rendered once through the log stream.
-                                DevEvent::AppError(_) => {},
-                                DevEvent::ExitWithMessage(msg) => {
-                                    crate::output::stream_line(&msg);
-                                    break;
-                                }
-                                DevEvent::ClientConnected { is_self, client_id } => {
-                                    if !is_self {
-                                        crate::output::stream_line(&format!("Client {} connected", client_id));
-                                    }
-                                }
-                                DevEvent::ClientDisconnected { client_id } => {
-                                    crate::output::stream_line(&format!("Client {} disconnected", client_id));
-                                }
-                                DevEvent::AppLaunching
-                                | DevEvent::AppStarted
-                                | DevEvent::AppReady
-                                | DevEvent::AppPid(_)
-                                | DevEvent::AppProcessExited(_)
-                                | DevEvent::LanStarting
-                                | DevEvent::LanFailed
-                                | DevEvent::LanModeChanged { .. }
-                                | DevEvent::TunnelStarting
-                                | DevEvent::TunnelFailed => {}
-                                DevEvent::TunnelModeChanged {
-                                    enabled: true,
-                                    url,
-                                    ..
-                                } => {
-                                    if let Some(url) = url {
-                                        for line in format_tunnel_block(&url) {
-                                            crate::output::stream_line(&line);
-                                        }
-                                    }
-                                }
-                                | DevEvent::TunnelConnectionChanged {
-                                    connected: true, ..
-                                } => {
-                                    crate::output::stream_line("Tunnel reconnected");
-                                }
-                                | DevEvent::TunnelConnectionChanged {
-                                    connected: false, ..
-                                } => {
-                                    crate::output::stream_line("Tunnel reconnecting: connection lost");
-                                }
-                                | DevEvent::TunnelModeChanged {
-                                    enabled: false,
-                                    close_reason,
-                                    ..
-                                } => {
-                                    let message = close_reason
-                                        .map(TunnelCloseReason::log_message)
-                                        .unwrap_or("Tunnel off");
-                                    crate::output::stream_line(message);
-                                }
-                            }
-                        }
-                        else => break,
-                    }
-                }
-            } => {}
-            _ = async {
-                while stop_rx.changed().await.is_ok() {
-                    if *stop_rx.borrow() {
-                        break;
-                    }
-                }
-            } => {}
+            _ = run_non_interactive_output(ui, DevStream::Attach, log_rx, event_rx, stop_rx) => {}
             _ = tokio::signal::ctrl_c() => {}
         }
     }

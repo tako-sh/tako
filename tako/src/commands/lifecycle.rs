@@ -1,18 +1,17 @@
-use std::path::Path;
-
+use crate::context::Ctx;
 use crate::{config::TakoToml, management_http::ManagementClient, output};
 use tako_core::{Command, Response};
 
 pub fn run(
+    ctx: &Ctx,
     running: bool,
     service: Option<&str>,
     env: Option<&str>,
     server: Option<&str>,
     app: Option<&str>,
-    config_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::runtime::Runtime::new()?.block_on(async {
-        let context = super::project_context::resolve_optional(config_path)?;
+        let context = super::project_context::resolve_optional(ctx.config())?;
         let config = context
             .as_ref()
             .map(|c| TakoToml::load_from_file(&c.config_path))
@@ -25,6 +24,7 @@ pub fn run(
             server,
         )?;
         let servers = super::env_network::servers_for_target(
+        ctx.ui,
             context.as_ref().map(|c| c.config_path.as_path()),
             config.as_ref(),
             target.env_name.as_deref(),
@@ -43,6 +43,9 @@ pub fn run(
             None => target.remote_app_name.clone(),
         };
         output::section(verb);
+        if ctx.is_dry_run() {
+            return ctx.preview(names.iter().map(|name| format!("{verb} {label} on {name}")));
+        }
         let command = if running {
             Command::Start {
                 app: target.remote_app_name,
@@ -56,10 +59,6 @@ pub fn run(
         };
         let mut failures = Vec::new();
         for name in names {
-            if output::is_dry_run() {
-                output::dry_run_skip(&format!("{verb} {label} on {name}"));
-                continue;
-            }
             let _timer = output::timed(&format!("[{name}] {verb} {label}"));
             let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
                 let entry = servers

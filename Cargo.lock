@@ -7368,6 +7368,7 @@ dependencies = [
  "tako-socket",
  "tako-spawn",
  "tako-storage",
+ "tako-ui",
  "tako-workflows",
  "tar",
  "tempfile",
@@ -7707,6 +7708,15 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "tako-ui"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]

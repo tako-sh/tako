@@ -3,12 +3,12 @@ mod remote;
 mod render;
 
 use std::io::{IsTerminal, Write};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use crate::commands::project_context;
 use crate::config::{ServerInventory, TakoToml};
+use crate::context::{Ctx, Ui};
 use crate::output;
 use json::JsonLogWriter;
 use json::json_records;
@@ -17,35 +17,31 @@ use remote::stream_remote_logs;
 use render::{LogWriter, extract_timestamp, format_and_dedup, format_prefix};
 use tracing::Instrument;
 
-#[derive(Clone)]
 struct LogOutputOptions {
     show_prefix: bool,
-    colorize: bool,
-    page: bool,
-    json: bool,
+    interactive_stdout: bool,
+    ui: Ui,
     app_name: String,
     environment: String,
 }
 
 pub fn run(
+    ctx: &Ctx,
     requested_env: Option<&str>,
     tail: bool,
     days: u32,
-    json: bool,
-    config_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(requested_env, tail, days, json, config_path))
+    rt.block_on(run_async(ctx, requested_env, tail, days))
 }
 
 async fn run_async(
+    ctx: &Ctx,
     requested_env: Option<&str>,
     tail: bool,
     days: u32,
-    json: bool,
-    config_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let context = project_context::resolve_existing(config_path)?;
+    let context = project_context::resolve_existing(ctx.config())?;
 
     let tako_config = TakoToml::load_from_file(&context.config_path)?;
     if let Some(runtime) = &tako_config.runtime {
@@ -54,6 +50,7 @@ async fn run_async(
     let env = super::helpers::resolve_env_silent(requested_env);
     let network = if tako_config.envs.contains_key(env.as_str()) {
         Some(super::env_network::resolve(
+            ctx.ui,
             &context.config_path,
             &env,
             super::env_network::Purpose::Use,
@@ -61,7 +58,8 @@ async fn run_async(
     } else {
         None
     };
-    let mut servers = super::helpers::load_management_servers(network.map(|n| vec![n])).await?;
+    let mut servers =
+        super::helpers::load_management_servers(ctx.ui, network.map(|n| vec![n])).await?;
 
     let app_name = crate::app::require_app_name_from_config_path(&context.config_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -87,42 +85,28 @@ async fn run_async(
 
     let server_names = resolve_log_server_names(&tako_config, &mut servers, &env).await?;
 
-    let interactive_stdout = logs_stdout_is_interactive();
-    let colorize = interactive_stdout;
-    let show_prefix = server_names.len() > 1;
-    let log_output = LogOutputOptions {
-        show_prefix,
-        colorize,
-        page: interactive_stdout,
-        json,
-        app_name: app_name.clone(),
-        environment: env.clone(),
-    };
-
-    if tail {
-        if !json {
-            output::hint(&super::helpers::format_environment_notice(&env));
-        }
-        stream_logs(
-            &server_names,
-            &servers,
-            &remote_app_name,
-            &app_name,
-            show_prefix,
-            colorize,
-            json,
-        )
-        .await
-    } else {
-        if !json {
-            output::hint(&super::helpers::format_environment_notice(&env));
-        }
-        if !json {
+    let interactive_stdout =
+        should_page_logs(ctx.ui.mode.interactive, std::io::stdout().is_terminal());
+    if !ctx.is_json() {
+        output::hint(&super::helpers::format_environment_notice(&env));
+        if !tail {
             output::hint(&format!(
                 "Showing logs for the last {days} days. Use {} to change",
                 output::strong("--days")
             ));
         }
+    }
+    let log_output = LogOutputOptions {
+        show_prefix: server_names.len() > 1,
+        interactive_stdout,
+        ui: ctx.ui,
+        app_name,
+        environment: env,
+    };
+
+    if tail {
+        stream_logs(&server_names, &servers, &remote_app_name, log_output).await
+    } else {
         fetch_logs(&server_names, &servers, &remote_app_name, days, log_output).await
     }
 }
@@ -131,11 +115,12 @@ async fn stream_logs(
     server_names: &[String],
     servers: &ServerInventory,
     remote_app_name: &str,
-    display_app_name: &str,
-    show_prefix: bool,
-    colorize: bool,
-    json: bool,
+    options: LogOutputOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let display_app_name = &options.app_name;
+    let json = options.ui.mode.json;
+    let show_prefix = options.show_prefix;
+    let colorize = options.interactive_stdout;
     if !json {
         output::info(&format!(
             "Streaming logs for {} {}",
@@ -156,7 +141,7 @@ async fn stream_logs(
         let host = server.host.clone();
         let target = server.native_target()?;
         let remote_app_name = remote_app_name.to_string();
-        let display_app_name = display_app_name.to_string();
+        let display_app_name = display_app_name.clone();
         let writer = writer.clone();
         let prefix = format_prefix(server_name, show_prefix, colorize);
         let name = server_name.to_string();
@@ -231,7 +216,8 @@ async fn fetch_logs(
     } else {
         "Fetching logs…".to_string()
     };
-    let phase = (!output_options.json).then(|| output::PhaseSpinner::start(&progress_label));
+    let phase =
+        (!output_options.ui.mode.json).then(|| output::PhaseSpinner::start(&progress_label));
 
     let collected: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -306,14 +292,14 @@ async fn fetch_logs(
         if let Some(phase) = phase {
             phase.finish("No logs found");
         }
-        if !output_options.json {
+        if !output_options.ui.mode.json {
             output::warning(&format!(
                 "No logs in the last {} days. Try {} to stream live logs.",
                 days,
                 output::strong("--tail")
             ));
         } else {
-            output::json_result(serde_json::json!({
+            output_options.ui.json_result(serde_json::json!({
                 "ok": true,
                 "command": "logs",
                 "app": output_options.app_name,
@@ -329,8 +315,8 @@ async fn fetch_logs(
         phase.finish("Logs fetched");
     }
 
-    if output_options.json {
-        return output::json_result(serde_json::json!({
+    if output_options.ui.mode.json {
+        return output_options.ui.json_result(serde_json::json!({
             "ok": true,
             "command": "logs",
             "app": output_options.app_name,
@@ -345,29 +331,22 @@ async fn fetch_logs(
         &lines,
         &output_options.app_name,
         output_options.show_prefix,
-        output_options.colorize,
+        output_options.interactive_stdout,
     );
 
     // Show history in a pager for consistent search/navigation in interactive terminals.
-    if output_options.page {
-        if let Some(mut child) = spawn_pager() {
-            if let Some(ref mut stdin) = child.stdin {
-                let _ = stdin.write_all(formatted.as_bytes());
-            }
-            drop(child.stdin.take());
-            let _ = child.wait();
-        } else {
-            print!("{formatted}");
+    if output_options.interactive_stdout
+        && let Some(mut child) = spawn_pager()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(formatted.as_bytes());
         }
+        let _ = child.wait();
     } else {
-        print!("{formatted}");
+        output_options.ui.stdout().write_str(&formatted)?;
     }
 
     Ok(())
-}
-
-fn logs_stdout_is_interactive() -> bool {
-    should_page_logs(output::is_interactive(), std::io::stdout().is_terminal())
 }
 
 fn should_page_logs(interactive: bool, stdout_is_terminal: bool) -> bool {

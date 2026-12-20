@@ -5,6 +5,7 @@ pub(crate) mod version;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::context::Ctx;
 use crate::output;
 
 use install::{detect_platform, download_and_install, resolve_install_dir};
@@ -24,12 +25,12 @@ struct CliUpgradeDetectionContext {
     brew_formula_installed: bool,
 }
 
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(ctx: &Ctx) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
     let ver = current_version();
     output::line(&format!("Current version: {}", output::strong(&ver)));
     tracing::info!("Current version: {ver}");
-    let task = LocalUpgradeTask::start("Upgrading");
+    let task = LocalUpgradeTask::for_ctx(ctx, "Upgrading");
 
     rt.block_on(run_upgrade(task))
 }
@@ -59,9 +60,6 @@ async fn run_upgrade(task: LocalUpgradeTask) -> Result<(), Box<dyn std::error::E
         }
     };
     task.succeed(&label);
-    if !task.is_rendered() {
-        output::info(&label);
-    }
     match stop {
         DevServerStop::Stopped => output::hint(
             "Stopped the local dev server. Run `tako dev` in each project to resume development.",

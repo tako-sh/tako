@@ -17,7 +17,9 @@ use linux::{format_linux_dns, format_linux_sections, gather_linux_data};
 use macos::{format_local_dns, format_macos_sections, gather_macos_data};
 use serde_json::{Value, json};
 
-pub async fn run(config: Option<&std::path::Path>) -> Result<(), Box<dyn std::error::Error>> {
+use crate::context::Ctx;
+
+pub async fn run(ctx: &Ctx) -> Result<(), Box<dyn std::error::Error>> {
     // ── Gather all data upfront ──────────────────────────────────────────
 
     let config_dir = crate::paths::tako_config_dir()
@@ -36,14 +38,14 @@ pub async fn run(config: Option<&std::path::Path>) -> Result<(), Box<dyn std::er
 
     let networks = crate::network::diagnose::gather().await;
     // Project checks run only inside a project.
-    let project = project::gather(config).await;
+    let project = project::gather(ctx).await;
 
     #[cfg(target_os = "macos")]
     let macos_data = gather_macos_data(&dev_info, &apps);
     #[cfg(target_os = "linux")]
     let linux_data = gather_linux_data(&dev_info, &apps);
 
-    if crate::output::is_json() {
+    if ctx.is_json() {
         let mut report = json_report(
             &config_dir,
             &data_dir,
@@ -57,12 +59,12 @@ pub async fn run(config: Option<&std::path::Path>) -> Result<(), Box<dyn std::er
         );
         report["networks"] = json_networks(&networks);
         report["project"] = project::json(project.as_ref());
-        return crate::output::json_result(report);
+        return ctx.ui.json_result(report);
     }
 
     // ── Format output ────────────────────────────────────────────────────
 
-    let mut buf = Vec::new();
+    let mut buf = common::Report::new(ctx.ui.mode.is_pretty());
 
     format_paths(&mut buf, &config_dir, &data_dir);
     format_certificate(&mut buf, &ca_status);
@@ -84,8 +86,8 @@ pub async fn run(config: Option<&std::path::Path>) -> Result<(), Box<dyn std::er
     #[cfg(target_os = "linux")]
     format_linux_dns(&mut buf, &dev_info, &apps, &linux_data);
 
-    for line in &buf {
-        eprintln!("{line}");
+    for line in &buf.lines {
+        ctx.ui.diagnostic(line);
     }
 
     Ok(())

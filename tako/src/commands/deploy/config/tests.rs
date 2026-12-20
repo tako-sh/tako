@@ -530,9 +530,14 @@ fn resolve_deploy_servers_errors_for_non_production_without_mapping() {
 async fn resolve_deploy_servers_with_setup_reports_the_error_without_a_network() {
     let config = TakoToml::default();
     let mut servers = ServerInventory::default();
-    let err = resolve_deploy_server_names_with_setup(&config, &mut servers, "production")
-        .await
-        .unwrap_err();
+    let err = resolve_deploy_server_names_with_setup(
+        Default::default(),
+        &config,
+        &mut servers,
+        "production",
+    )
+    .await
+    .unwrap_err();
     assert!(err.contains("No servers"), "{err}");
 }
 

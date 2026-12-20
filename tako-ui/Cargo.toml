@@ -1,0 +1,10 @@
+[package]
+name = "tako-ui"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+unicode-width = "0.2"

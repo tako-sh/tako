@@ -11,8 +11,7 @@ pub use wizard::Wizard;
 use std::io;
 
 use super::{
-    DIAMOND_FILLED, DIAMOND_OUTLINED, INDENT, OPERATION_CANCELLED, emit, theme_accent, theme_dim,
-    theme_error, theme_muted, theme_warning,
+    OPERATION_CANCELLED, emit, theme_accent, theme_dim, theme_error, theme_muted, theme_warning,
 };
 
 // ---------------------------------------------------------------------------
@@ -85,161 +84,17 @@ fn prompt_escape_action(show_back: bool) -> EscapeAction {
 // Prompt format helpers
 // ---------------------------------------------------------------------------
 
-fn format_pretty_prompt_warning_line(message: &str) -> String {
-    format!("{INDENT}{}", theme_warning(message))
-}
+const PROMPT: tako_ui::prompts::PromptTheme = tako_ui::prompts::PromptTheme {
+    accent: |text| theme_accent(text),
+    muted: |text| theme_muted(text),
+    error: |text| theme_error(text),
+    warning: |text| theme_warning(text),
+    dim: |text| theme_dim(text),
+    underline: |text| super::underline(text),
+};
 
-fn format_pretty_prompt_error_line(message: &str) -> String {
-    format!("{INDENT}{}", theme_error(message))
-}
-
-fn format_pretty_prompt_header(
-    label: &str,
-    warning: Option<&str>,
-    error: Option<&str>,
-) -> Vec<String> {
-    let has_error = error.is_some();
-    let diamond = if has_error {
-        theme_error(DIAMOND_FILLED)
-    } else {
-        theme_accent(DIAMOND_FILLED)
-    };
-    let label = if has_error {
-        theme_error(label)
-    } else {
-        theme_accent(label)
-    };
-    let mut lines = vec![format!("{diamond} {label}")];
-    if let Some(warning_text) = warning {
-        lines.push(format_pretty_prompt_warning_line(warning_text));
-    }
-    lines
-}
-
-fn format_pretty_prompt_input_prefix(active: bool) -> String {
-    format_pretty_prompt_input_prefix_for_status(active, false)
-}
-
-fn format_pretty_prompt_input_prefix_for_status(active: bool, has_error: bool) -> String {
-    let marker = if active {
-        if has_error {
-            theme_error("›")
-        } else {
-            theme_accent("›")
-        }
-    } else {
-        theme_muted("›")
-    };
-    format!("{INDENT}{marker} ")
-}
-
-fn pretty_prompt_input_column(active: bool, has_error: bool) -> u16 {
-    console::measure_text_width(&format_pretty_prompt_input_prefix_for_status(
-        active, has_error,
-    )) as u16
-}
-
-fn format_pretty_prompt_value_line(value: &str) -> String {
-    if value.is_empty() {
-        String::new()
-    } else {
-        format!("{INDENT}{value}")
-    }
-}
-
-fn format_pretty_prompt_completion(label: &str, value: &str) -> Vec<String> {
-    let done_diamond = theme_muted(DIAMOND_OUTLINED);
-    let done_label = theme_muted(label);
-    vec![
-        format!("{done_diamond} {done_label}"),
-        format_pretty_prompt_value_line(value),
-        String::new(),
-    ]
-}
-
-fn format_pretty_text_prompt_completion(
-    label: &str,
-    warning: Option<&str>,
-    value: &str,
-) -> Vec<String> {
-    let done_diamond = theme_muted(DIAMOND_OUTLINED);
-    let done_label = theme_muted(label);
-    let mut lines = vec![format!("{done_diamond} {done_label}")];
-    if let Some(warning_text) = warning {
-        lines.push(format_pretty_prompt_warning_line(warning_text));
-    }
-    lines.push(format_pretty_prompt_value_line(value));
-    lines.push(String::new());
-    lines
-}
-
-/// Keyboard shortcut hints shown below the active prompt input line.
-/// `show_back` adds "esc go back" for non-first wizard steps.
-pub fn format_key_hints(show_back: bool) -> String {
-    let escape_action = show_back.then_some("back");
-    format_key_hints_with_enter_action(escape_action, "submit")
-}
-
-fn format_key_hints_with_enter_action(escape_action: Option<&str>, enter_action: &str) -> String {
-    let dot = theme_dim("·");
-    let mut parts = Vec::new();
-    if let Some(action) = escape_action {
-        parts.push(format!("{} {}", theme_muted("esc"), theme_dim(action)));
-    }
-    parts.push(format!(
-        "{} {}",
-        theme_muted("enter"),
-        theme_dim(enter_action)
-    ));
-    format!("{INDENT}{}", parts.join(&format!(" {dot} ")))
-}
-
-fn format_pretty_prompt_hint_line(message: &str) -> String {
-    format!("{INDENT}{}", theme_muted(message))
-}
-
-fn format_pretty_confirm_label(label: &str, default: bool, active: bool) -> String {
-    let diamond = if active {
-        theme_accent(DIAMOND_FILLED)
-    } else {
-        theme_muted(DIAMOND_OUTLINED)
-    };
-    let label = if active {
-        theme_accent(label)
-    } else {
-        theme_muted(label)
-    };
-    if active {
-        let hint = if default { "[Y/n]" } else { "[y/N]" };
-        format!("{diamond} {label} {}", theme_muted(hint))
-    } else {
-        format!("{diamond} {label}")
-    }
-}
-
-fn format_pretty_confirm_prompt_with_description(
-    label: &str,
-    description: Option<&str>,
-    default: bool,
-) -> Vec<String> {
-    let mut lines = vec![format_pretty_confirm_label(label, default, true)];
-    if let Some(description) = description {
-        lines.push(format_pretty_prompt_hint_line(description));
-    }
-    lines.push(
-        format_pretty_prompt_input_prefix(true)
-            .trim_end()
-            .to_string(),
-    );
-    lines
-}
-
-fn format_pretty_confirm_completion(label: &str, default: bool, value: &str) -> Vec<String> {
-    vec![
-        format_pretty_confirm_label(label, default, false),
-        format_pretty_prompt_value_line(value),
-        String::new(),
-    ]
+fn format_key_hints(show_back: bool) -> String {
+    PROMPT.key_hints(show_back.then_some("back"), "submit")
 }
 
 /// Blank separation appended after preserving an active prompt on Ctrl-C.
@@ -253,10 +108,10 @@ mod tests {
 
     #[test]
     fn pretty_prompt_header_places_warning_below_label() {
-        let lines = format_pretty_prompt_header(
+        let lines = PROMPT.header(
             "Application name",
             Some("Name cannot be changed after the first deployment."),
-            None,
+            false,
         );
 
         assert_eq!(
@@ -270,7 +125,7 @@ mod tests {
 
     #[test]
     fn pretty_prompt_header_marks_error_without_rendering_error_text() {
-        let lines = format_pretty_prompt_header("Passphrase", None, Some("Invalid passphrase"));
+        let lines = PROMPT.header("Passphrase", None, true);
 
         assert_eq!(lines, vec!["◆ Passphrase".to_string()]);
     }
@@ -278,7 +133,7 @@ mod tests {
     #[test]
     fn pretty_prompt_error_line_is_indented_without_icon() {
         assert_eq!(
-            format_pretty_prompt_error_line("Invalid passphrase"),
+            PROMPT.error_line("Invalid passphrase"),
             "  Invalid passphrase".to_string(),
         );
     }
@@ -286,21 +141,20 @@ mod tests {
     #[test]
     fn pretty_prompt_hint_line_is_indented() {
         assert_eq!(
-            format_pretty_prompt_hint_line("Cloudflare API token"),
+            PROMPT.hint_line("Cloudflare API token"),
             "  Cloudflare API token".to_string()
         );
     }
 
     #[test]
     fn pretty_prompt_input_prefix_uses_chevron() {
-        assert_eq!(format_pretty_prompt_input_prefix(true), "  › ".to_string());
-        assert_eq!(format_pretty_prompt_input_prefix(false), "  › ".to_string());
+        assert_eq!(PROMPT.input_prefix(true), "  › ".to_string());
+        assert_eq!(PROMPT.input_prefix(false), "  › ".to_string());
     }
 
     #[test]
     fn pretty_confirm_prompt_keeps_default_choice_on_label_line() {
-        let lines =
-            format_pretty_confirm_prompt_with_description("Overwrite configuration?", None, false);
+        let lines = PROMPT.confirm("Overwrite configuration?", None, false);
         assert_eq!(
             lines,
             vec![
@@ -312,7 +166,7 @@ mod tests {
 
     #[test]
     fn pretty_confirm_prompt_indents_description_inside_prompt_body() {
-        let lines = format_pretty_confirm_prompt_with_description(
+        let lines = PROMPT.confirm(
             "Use iCloud Keychain?",
             Some("Stores the key in your macOS login keychain."),
             false,
@@ -329,7 +183,7 @@ mod tests {
 
     #[test]
     fn pretty_confirm_completion_aligns_answer_under_label_without_chevron() {
-        let lines = format_pretty_confirm_completion("Overwrite configuration?", false, "no");
+        let lines = PROMPT.completion("Overwrite configuration?", None, "no");
         assert_eq!(
             lines,
             vec![
@@ -342,7 +196,7 @@ mod tests {
 
     #[test]
     fn pretty_prompt_completion_shows_value_on_separate_line() {
-        let lines = format_pretty_prompt_completion("Runtime", "bun");
+        let lines = PROMPT.completion("Runtime", None, "bun");
         assert_eq!(
             lines,
             vec!["◇ Runtime".to_string(), "  bun".to_string(), String::new(),]
@@ -403,7 +257,7 @@ mod tests {
 
     #[test]
     fn pretty_text_prompt_completion_keeps_warning_and_value_on_separate_lines() {
-        let lines = format_pretty_text_prompt_completion(
+        let lines = PROMPT.completion(
             "Application name",
             Some("Name cannot be changed after the first deployment."),
             "my-app",

@@ -5,8 +5,6 @@
 //! answers is used. Retry and cancel first read the run, then act on the
 //! server that answered.
 
-use std::path::Path;
-
 use clap::{Subcommand, ValueEnum};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -22,6 +20,7 @@ use crate::commands::server_target::{
     EnvTarget as Target, resolve_env_target, send_typed_to_server,
 };
 use crate::config::{ServerInventory, TakoToml};
+use crate::context::{Ctx, Ui};
 use crate::output;
 
 mod render;
@@ -123,25 +122,20 @@ impl WorkflowCommands {
     }
 }
 
-pub fn run(
-    cmd: WorkflowCommands,
-    config_path: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(ctx: &Ctx, cmd: WorkflowCommands) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(cmd, config_path))
+    rt.block_on(run_async(ctx, cmd))
 }
 
-async fn run_async(
-    cmd: WorkflowCommands,
-    config_path: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_async(ctx: &Ctx, cmd: WorkflowCommands) -> Result<(), Box<dyn std::error::Error>> {
     let (env, server) = cmd.target_args();
     reject_development(env)?;
-    let context = project_context::resolve_existing(config_path)?;
+    let context = project_context::resolve_existing(ctx.config())?;
     let app_name = require_app_name_from_config_path(&context.config_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let tako_config = TakoToml::load_from_file(&context.config_path)?;
     let servers = super::env_network::servers_for_target(
+        ctx.ui,
         Some(&context.config_path),
         Some(&tako_config),
         Some(env.unwrap_or("production")),
@@ -155,11 +149,23 @@ async fn run_async(
             name,
             limit,
             ..
-        } => list_runs(&target, &servers, status.map(Into::into), name, limit).await,
-        WorkflowCommands::Show { run_id, .. } => show_run(&target, &servers, &run_id).await,
-        WorkflowCommands::Retry { run_id, .. } => retry_run(&target, &servers, &run_id).await,
+        } => {
+            list_runs(
+                ctx.ui,
+                &target,
+                &servers,
+                status.map(Into::into),
+                name,
+                limit,
+            )
+            .await
+        }
+        WorkflowCommands::Show { run_id, .. } => show_run(ctx.ui, &target, &servers, &run_id).await,
+        WorkflowCommands::Retry { run_id, .. } => {
+            retry_run(ctx.ui, &target, &servers, &run_id).await
+        }
         WorkflowCommands::Cancel { run_id, yes, .. } => {
-            cancel_run(&target, &servers, &run_id, yes).await
+            cancel_run(ctx.ui, &target, &servers, &run_id, yes).await
         }
     }
 }
@@ -228,6 +234,7 @@ async fn first_answer<T>(
 /// Send `command` to the target's servers in order until one answers. Servers
 /// skipped on the way are reported as warnings (in JSON, as `errors`).
 async fn ask<T: DeserializeOwned>(
+    ui: Ui,
     target: &Target,
     servers: &ServerInventory,
     command: Command,
@@ -246,7 +253,7 @@ async fn ask<T: DeserializeOwned>(
         }),
     )
     .await?;
-    if !output::is_json() {
+    if !ui.mode.json {
         for error in &answer.errors {
             output::warning(&format!(
                 "{}: failed to load workflow runs ({})",
@@ -258,6 +265,7 @@ async fn ask<T: DeserializeOwned>(
 }
 
 async fn list_runs(
+    ui: Ui,
     target: &Target,
     servers: &ServerInventory,
     status: Option<WorkflowRunStatus>,
@@ -267,6 +275,7 @@ async fn list_runs(
     let answer = {
         let _t = output::timed("Load workflow runs");
         ask::<ListWorkflowRunsResponse>(
+            ui,
             target,
             servers,
             Command::ListWorkflowRuns {
@@ -281,33 +290,38 @@ async fn list_runs(
         .await?
     };
 
-    if output::is_json() {
-        return output::json_result(render::list_json(
+    if ui.mode.json {
+        return ui.json_result(render::list_json(
             &target.app_name,
             &target.env,
             &answer.reply,
             &answer.errors,
         ));
     }
-    emit(&render::list_lines(
-        &Heading {
-            app: &target.app_name,
-            env: &target.env,
-        },
-        &answer.reply,
-        &Clock::local(),
-    ));
+    emit(
+        ui,
+        &render::list_lines(
+            &Heading {
+                app: &target.app_name,
+                env: &target.env,
+            },
+            &answer.reply,
+            &Clock::local(),
+        ),
+    );
     Ok(())
 }
 
 /// Read run `id` from the first server that answers.
 async fn find_run(
+    ui: Ui,
     target: &Target,
     servers: &ServerInventory,
     run_id: &str,
 ) -> Result<Answer<WorkflowRunDetail>, Box<dyn std::error::Error>> {
     let _t = output::timed(&format!("Find workflow run {run_id}"));
     let answer = ask::<GetWorkflowRunResponse>(
+        ui,
         target,
         servers,
         Command::GetWorkflowRun {
@@ -336,47 +350,53 @@ fn found_run(
 }
 
 async fn show_run(
+    ui: Ui,
     target: &Target,
     servers: &ServerInventory,
     run_id: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let found = find_run(target, servers, run_id).await?;
-    if output::is_json() {
-        return output::json_result(render::show_json(&target.app_name, &target.env, &found));
+    let found = find_run(ui, target, servers, run_id).await?;
+    if ui.mode.json {
+        return ui.json_result(render::show_json(&target.app_name, &target.env, &found));
     }
-    emit(&render::show_lines(
-        &Heading {
-            app: &target.app_name,
-            env: &target.env,
-        },
-        &found.reply,
-        &Clock::local(),
-    ));
+    emit(
+        ui,
+        &render::show_lines(
+            &Heading {
+                app: &target.app_name,
+                env: &target.env,
+            },
+            &found.reply,
+            &Clock::local(),
+        ),
+    );
     Ok(())
 }
 
 async fn retry_run(
+    ui: Ui,
     target: &Target,
     servers: &ServerInventory,
     run_id: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let found = find_run(target, servers, run_id).await?;
+    let found = find_run(ui, target, servers, run_id).await?;
     let command = Command::RetryWorkflowRun {
         app: target.remote_app_name.clone(),
         id: run_id.to_string(),
     };
-    transition(target, servers, &found, command, "Retried").await
+    transition(ui, target, servers, &found, command, "Retried").await
 }
 
 async fn cancel_run(
+    ui: Ui,
     target: &Target,
     servers: &ServerInventory,
     run_id: &str,
     assume_yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let found = find_run(target, servers, run_id).await?;
+    let found = find_run(ui, target, servers, run_id).await?;
     let run = &found.reply;
-    if should_confirm_cancel(run.status, assume_yes, output::is_interactive()) {
+    if should_confirm_cancel(run.status, assume_yes, ui.mode.interactive) {
         let confirmed = output::confirm_with_description(
             &format!(
                 "Cancel workflow run {} ({}, {}) in {}?",
@@ -397,7 +417,7 @@ async fn cancel_run(
         app: target.remote_app_name.clone(),
         id: run_id.to_string(),
     };
-    transition(target, servers, &found, command, "Cancelled").await
+    transition(ui, target, servers, &found, command, "Cancelled").await
 }
 
 /// Cancel stops work, so it asks first in an interactive terminal, like
@@ -414,6 +434,7 @@ fn should_confirm_cancel(status: WorkflowRunStatus, assume_yes: bool, interactiv
 
 /// Send a retry or cancel to the server that answered for the run.
 async fn transition(
+    ui: Ui,
     target: &Target,
     servers: &ServerInventory,
     found: &Answer<WorkflowRunDetail>,
@@ -426,7 +447,15 @@ async fn transition(
             found.server
         )
     })?;
-    if output::is_dry_run() {
+    if ui.mode.dry_run {
+        if ui.mode.json {
+            return ui.json_result(serde_json::json!({
+                "ok": true, "command": "workflow", "dry_run": true,
+                "app": target.app_name, "environment": target.env, "id": found.reply.id,
+                "action": if matches!(command, Command::RetryWorkflowRun { .. }) { "retry" } else { "cancel" },
+                "errors": found.errors,
+            }));
+        }
         output::dry_run_skip(&format!("{action} workflow run {}", found.reply.id));
         return Ok(());
     }
@@ -439,8 +468,8 @@ async fn transition(
         send_typed_to_server::<WorkflowRunTransition>(server, command, response_name).await?
     };
 
-    if output::is_json() {
-        return output::json_result(render::transition_json(
+    if ui.mode.json {
+        return ui.json_result(render::transition_json(
             &target.app_name,
             &target.env,
             &transition,

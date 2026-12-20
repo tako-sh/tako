@@ -1,6 +1,6 @@
 use crate::output;
 
-use super::common::{format_active_status, heading, hinted_row, label_width};
+use super::common::{Report, format_active_status, hinted_row, label_width};
 
 pub(super) struct MacosData {
     pub(super) dev_proxy: super::super::dev::DevProxyStatus,
@@ -86,7 +86,7 @@ impl MacosData {
 }
 
 pub(super) fn format_macos_sections(
-    buf: &mut Vec<String>,
+    buf: &mut Report,
     _dev_info: &Result<serde_json::Value, Box<dyn std::error::Error>>,
     _apps: &[crate::dev_server_client::ListedApp],
     macos: &MacosData,
@@ -102,7 +102,7 @@ pub(super) fn format_macos_sections(
         &tcp_80,
     ]);
 
-    heading(buf, "Dev Proxy");
+    buf.heading("Dev Proxy");
     hinted_row(
         buf,
         "Installed",
@@ -148,14 +148,14 @@ pub(super) fn format_macos_sections(
 }
 
 pub(super) fn format_local_dns(
-    buf: &mut Vec<String>,
+    buf: &mut Report,
     _dev_info: &Result<serde_json::Value, Box<dyn std::error::Error>>,
     _apps: &[crate::dev_server_client::ListedApp],
     macos: &MacosData,
 ) {
     use super::super::dev::TAKO_RESOLVER_FILE;
 
-    heading(buf, "Local DNS");
+    buf.heading("Local DNS");
 
     let mut dns_labels: Vec<&str> = vec!["Resolver"];
     let host_strs: Vec<&str> = macos

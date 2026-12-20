@@ -68,19 +68,16 @@ fn write_workspace(project: &Path, state: &Workspace) -> Result<()> {
 
 pub(crate) fn load_local(project: &Path) -> Result<SecretsStore> {
     let config = TakoToml::load_from_dir(project).ok();
-    load_local_with_config(project, config.as_ref(), None)
+    load_local_with_config(project, config.as_ref(), None, false)
 }
 
 pub(crate) fn load_local_with_config(
     project: &Path,
     config: Option<&TakoToml>,
     environment: Option<&str>,
+    dry_run: bool,
 ) -> Result<SecretsStore> {
-    let _lock = if crate::output::is_dry_run() {
-        None
-    } else {
-        Some(lock(project)?)
-    };
+    let _lock = if dry_run { None } else { Some(lock(project)?) };
     let mut state = read_workspace(project)?;
     let mut materialized = false;
     // A new worktree starts from the machine's authenticated shared cache. It
@@ -129,7 +126,7 @@ pub(crate) fn load_local_with_config(
                 continue;
             };
             let profile = super::load_profile(alias)?;
-            merge_remote(&mut state, env, &scope, &profile, &cache)?;
+            merge_remote(&mut state, env, &scope, &profile, &cache, dry_run)?;
             materialized = true;
         }
     }
@@ -137,7 +134,7 @@ pub(crate) fn load_local_with_config(
     // a later edit could mistake cached values for unpublished local changes.
     // A read must not rewrite existing drafts: dev watches this file and reloads
     // secrets when it changes, so rewriting here would trigger a restart loop.
-    if !crate::output::is_dry_run() && materialized {
+    if !dry_run && materialized {
         write_workspace(project, &state)?;
     }
     let mut values = state.values;
@@ -254,6 +251,7 @@ pub(crate) fn last_changes(
     project: &Path,
     config: &TakoToml,
     env: &str,
+    dry_run: bool,
 ) -> Result<BTreeMap<String, LastChange>> {
     let mut changes = BTreeMap::new();
     let (Some(app), Some(id)) = (
@@ -298,11 +296,7 @@ pub(crate) fn last_changes(
             }
         }
     }
-    let _lock = if crate::output::is_dry_run() {
-        None
-    } else {
-        Some(lock(project)?)
-    };
+    let _lock = if dry_run { None } else { Some(lock(project)?) };
     let state = read_workspace(project)?;
     let current = local::rows(state.values.environments.get(env))?;
     let drafts = match state.environments.get(env) {
@@ -324,6 +318,7 @@ fn merge_remote(
     scope: &AppEnv,
     profile: &Profile,
     cache: &SharedSnapshot,
+    dry_run: bool,
 ) -> Result<()> {
     // Bind first: moving to another network drops the old network's copies,
     // and rows read before that would come back as drafts for the new one.
@@ -356,7 +351,7 @@ fn merge_remote(
         Some(key) => key,
         None if !had_values => {
             let key = crate::crypto::EncryptionKey::generate()?;
-            if !crate::output::is_dry_run() {
+            if !dry_run {
                 store.save_key(&key)?;
             }
             key
@@ -413,7 +408,7 @@ pub(crate) fn sync_environment(
     let _lock = lock(project)?;
     let mut state = read_workspace(project)?;
     let (profile, cache) = pull(&alias, Some(scope.clone()))?;
-    merge_remote(&mut state, env, &scope, &profile, &cache)?;
+    merge_remote(&mut state, env, &scope, &profile, &cache, false)?;
     write_workspace(project, &state)?;
     let mut published = Vec::new();
     if publish {
@@ -426,7 +421,7 @@ pub(crate) fn sync_environment(
         }
         published = publish_changes(project, &mut state, env, &scope, &alias, &profile, None)?;
         let (profile, cache) = pull(&alias, Some(scope.clone()))?;
-        merge_remote(&mut state, env, &scope, &profile, &cache)?;
+        merge_remote(&mut state, env, &scope, &profile, &cache, false)?;
         write_workspace(project, &state)?;
     }
     let mut values = state.values;
@@ -476,7 +471,7 @@ pub(crate) fn clear_environment(project: &Path, app: &str, env: &str) -> Result<
     // Merge first so values published by other devices or worktrees are known
     // and receive a deletion marker, not only this worktree's drafts.
     let (profile, cache) = pull(&alias, Some(scope.clone()))?;
-    merge_remote(&mut state, env, &scope, &profile, &cache)?;
+    merge_remote(&mut state, env, &scope, &profile, &cache, false)?;
     // Published values whose drafts were already removed are deleted as well.
     let mut cleared: BTreeSet<String> = bind(&mut state, env, &scope, &cache.network)?
         .base
@@ -509,7 +504,7 @@ pub(crate) fn clear_environment(project: &Path, app: &str, env: &str) -> Result<
             Some(RecordKind::App),
         )?;
         let (profile, cache) = pull(&alias, Some(scope.clone()))?;
-        merge_remote(&mut state, env, &scope, &profile, &cache)?;
+        merge_remote(&mut state, env, &scope, &profile, &cache, false)?;
         write_workspace(project, &state)
     })()
     .map_err(|error| {

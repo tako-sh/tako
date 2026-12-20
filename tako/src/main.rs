@@ -1,5 +1,7 @@
 mod cli;
+mod command_policy;
 mod commands;
+mod context;
 mod database_migrations;
 mod dev_server_client;
 mod github;
@@ -11,6 +13,7 @@ mod output;
 mod paths;
 mod release_trust;
 pub mod shell;
+mod task_events;
 mod telemetry;
 mod ui;
 
@@ -52,21 +55,22 @@ fn main() {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
 
-    crate::output::set_verbose(cli.verbose);
-    crate::output::set_json(cli.json);
-    let mcp = matches!(cli.command, Some(cli::Commands::Mcp));
-    crate::output::set_ci(cli.ci || cli.json || mcp);
-    crate::output::set_dry_run(cli.dry_run);
+    let policy = command_policy::resolve(&matches, cli.version);
+    let ctx = context::Ctx::new(&cli, policy);
+    output::install_renderer(ctx.ui.mode);
 
     // Hide cursor for the entire process lifetime when running in interactive
     // pretty mode. Individual prompts (text fields) temporarily show it while
     // the user is typing. The Ctrl-C handler and exit paths restore it.
-    if crate::output::is_pretty() && crate::output::is_interactive() {
+    if ctx.is_pretty_interactive() {
         crate::output::set_cursor_globally_hidden();
     }
 
-    // Preview owns SIGINT while it takes down its Docker resources.
-    if !matches!(cli.command, Some(cli::Commands::Preview(_))) {
+    // Commands such as preview own SIGINT while they clean up resources.
+    let ignores_sigint = ctx
+        .policy
+        .is_some_and(|policy| policy.signal == command_policy::SignalPolicy::Ignore);
+    if !ignores_sigint {
         ctrlc::set_handler(|| {
             crate::output::restore_cursor();
             crate::output::clear_interrupt_output();
@@ -86,8 +90,8 @@ fn main() {
     // Tracing subscriber: only installed in verbose/CI/JSON mode.
     // In normal mode, tracing calls are no-ops (no subscriber).
     // JSON-only keeps stderr for errors so stdout stays parseable.
-    if cli.verbose || cli.ci || cli.json {
-        let default_filter = if cli.json && !cli.verbose && !cli.ci {
+    if cli.verbose || cli.ci || cli.json || ctx.ui.mode.protocol {
+        let default_filter = if !cli.verbose && !cli.ci {
             "tako=error,rustls=off,error"
         } else {
             "tako=trace,rustls=off,warn"
@@ -108,7 +112,7 @@ fn main() {
     }
 
     // Run the command
-    let result = cli.run(&matches);
+    let result = cli.run(&ctx);
     crate::telemetry::flush();
     if let Err(e) = result {
         crate::output::restore_cursor();
@@ -124,12 +128,12 @@ fn main() {
         let _ = crate::ui::finalize_active_session();
         if !crate::output::is_silent_exit_error(e.as_ref()) {
             let message = e.to_string();
-            crate::output::error_stderr(&message);
-            if !mcp
-                && crate::output::is_json()
-                && let Err(json_error) = crate::output::json_error(&message)
+            output::error_stderr(&message);
+            if !ctx.ui.mode.protocol
+                && ctx.is_json()
+                && let Err(json_error) = ctx.ui.json_error(&message)
             {
-                crate::output::error_stderr(&json_error.to_string());
+                output::error_stderr(&json_error.to_string());
             }
         }
         std::process::exit(1);

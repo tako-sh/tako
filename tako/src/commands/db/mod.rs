@@ -11,6 +11,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clap::{Args, Subcommand};
 use serde::de::DeserializeOwned;
+
+use crate::context::{Ctx, Ui};
 use tako_core::{
     Command, DatabaseEngine, DatabaseInfo, DatabaseRestoreTarget, DatabaseSnapshot, Response,
     SnapshotReason,
@@ -172,25 +174,27 @@ pub enum MigrationCommands {
 
 /// Reports what a dry run skipped; in JSON mode as `{"dry_run": true, ...}`.
 pub(crate) fn dry_run(
+    ui: Ui,
     message: &str,
     mut value: serde_json::Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
     output::dry_run_skip(message);
-    if output::is_json() {
+    if ui.mode.json {
         value["dry_run"] = serde_json::Value::Bool(true);
-        output::json_result(value)?;
+        ui.json_result(value)?;
     }
     Ok(())
 }
 
-pub fn run(args: DbArgs, config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(ctx: &Ctx, args: DbArgs) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(args, config_path))
+    rt.block_on(run_async(ctx, args))
 }
 
 /// The network a project's databases live in: `requested`, else the one its
 /// environments record, else this machine's only network or the one picked.
 fn project_network(
+    ui: Ui,
     config: &TakoToml,
     requested: Option<&str>,
 ) -> Result<crate::config::LocalNetwork, Box<dyn std::error::Error>> {
@@ -204,7 +208,7 @@ fn project_network(
         .filter_map(|(_, spec)| spec.network.as_deref())
         .collect();
     match networks.len() {
-        0 => Ok(crate::network::resolve_network(None)?),
+        0 => Ok(crate::network::resolve_network(ui, None)?),
         1 => Ok(crate::network::find_network(
             networks.into_iter().next().expect("one network"),
         )?),
@@ -352,6 +356,7 @@ fn database_users<'a>(
 
 /// The project and network a command acts in.
 pub(crate) struct Context {
+    pub(crate) ui: Ui,
     project_dir: PathBuf,
     config_path: PathBuf,
     config: TakoToml,
@@ -367,19 +372,21 @@ pub(crate) struct Context {
 
 impl Context {
     pub(crate) async fn load(
-        config_path: Option<&Path>,
+        ctx: &Ctx,
         network: Option<&str>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let project = project_context::resolve_existing(config_path)?;
+        let project = project_context::resolve_existing(ctx.config())?;
         let config = TakoToml::load_from_file(&project.config_path)?;
-        let network = project_network(&config, network)?;
+        let network = project_network(ctx.ui, &config, network)?;
         let servers =
-            crate::commands::helpers::load_management_servers(Some(vec![network.clone()])).await?;
+            crate::commands::helpers::load_management_servers(ctx.ui, Some(vec![network.clone()]))
+                .await?;
         let needs_replay =
             crate::commands::deploy::project_needs_channel_replay(&project.project_dir, &config);
         let needs_workflows =
             crate::commands::deploy::project_needs_workflows(&project.project_dir, &config);
         Ok(Self {
+            ui: ctx.ui,
             project_dir: project.project_dir,
             config_path: project.config_path,
             config,
@@ -472,7 +479,9 @@ impl Context {
 
     fn records(&self) -> Result<Vec<DatabaseRecord>, Box<dyn std::error::Error>> {
         let alias = self.alias()?;
-        tokio::task::block_in_place(|| crate::network::databases::list(&alias))
+        tokio::task::block_in_place(|| {
+            crate::network::databases::list_from(&alias, self.ui.mode.dry_run)
+        })
     }
 
     fn publish(
@@ -520,7 +529,7 @@ impl Context {
                 project_dir: self.project_dir.clone(),
                 config_path: self.config_path.clone(),
             }
-            .load_secrets_for_environment(Some(env))?;
+            .load_secrets_for_environment(self.ui, Some(env))?;
             if let Some(storage) = crate::commands::storage::decrypt_database_backup_storage(
                 env,
                 &self.config,
@@ -664,15 +673,16 @@ pub(crate) async fn send<T: DeserializeOwned>(
 }
 
 pub(crate) fn confirm(
+    ui: Ui,
     question: &str,
     description: &str,
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if yes || !output::is_interactive() {
-        if !yes && !output::is_dry_run() {
-            return Err(format!("{question} Pass --yes to confirm.").into());
-        }
+    if yes || ui.mode.dry_run {
         return Ok(());
+    }
+    if !ui.mode.interactive {
+        return Err(format!("{question} Pass --yes to confirm.").into());
     }
     if output::confirm_with_description(question, Some(description), false)? {
         Ok(())
@@ -681,89 +691,89 @@ pub(crate) fn confirm(
     }
 }
 
-async fn run_async(
-    args: DbArgs,
-    config_path: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_async(ctx: &Ctx, args: DbArgs) -> Result<(), Box<dyn std::error::Error>> {
     let network = crate::network::network_flag();
     match args.command {
         DbCommands::Create { name, server } => {
-            let ctx = Context::load(config_path, network).await?;
+            let ctx = Context::load(ctx, network).await?;
             create(&ctx, &name, server.as_deref(), DatabaseEngine::Sql).await
         }
         DbCommands::List => {
-            let ctx = Context::load(config_path, network).await?;
+            let ctx = Context::load(ctx, network).await?;
             list(&ctx, DatabaseEngine::Sql)
         }
         DbCommands::Status { name } => {
-            let ctx = Context::load(config_path, network).await?;
+            let ctx = Context::load(ctx, network).await?;
             status(&ctx, name.as_deref(), DatabaseEngine::Sql).await
         }
         DbCommands::Query { name, sql } => {
-            let ctx = Context::load(config_path, network).await?;
+            let ctx = Context::load(ctx, network).await?;
             ctx.require_admin()?;
             let (_, home) = ctx.database(&name)?;
-            query::run(&home, &name, &sql).await
+            query::run(ctx.ui, &home, &name, &sql).await
         }
         DbCommands::Migration(command) => match command {
             MigrationCommands::New { name, binding } => {
-                new_migration(config_path, &name, binding.as_deref())
+                new_migration(ctx, &name, binding.as_deref())
             }
             MigrationCommands::List { database, local } => {
                 if local {
-                    return migrate_local(config_path, database.as_deref(), true);
+                    return migrate_local(ctx, database.as_deref(), true);
                 }
-                let ctx = Context::load(config_path, network).await?;
+                let ctx = Context::load(ctx, network).await?;
                 migrate(&ctx, database.as_deref(), true).await
             }
             MigrationCommands::Apply { database, local } => {
                 if local {
-                    return migrate_local(config_path, database.as_deref(), false);
+                    return migrate_local(ctx, database.as_deref(), false);
                 }
-                let ctx = Context::load(config_path, network).await?;
+                let ctx = Context::load(ctx, network).await?;
                 migrate(&ctx, database.as_deref(), false).await
             }
         },
         DbCommands::Backup { name } => {
-            let ctx = Context::load(config_path, network).await?;
+            let ctx = Context::load(ctx, network).await?;
             backup_now(&ctx, &name, DatabaseEngine::Sql).await
         }
         DbCommands::Backups { name } => {
-            let ctx = Context::load(config_path, network).await?;
+            let ctx = Context::load(ctx, network).await?;
             backups(&ctx, &name, DatabaseEngine::Sql).await
         }
         DbCommands::Restore { name, server, yes } => {
-            let ctx = Context::load(config_path, network).await?;
+            let ctx = Context::load(ctx, network).await?;
             restore(&ctx, &name, server.as_deref(), yes, DatabaseEngine::Sql).await
         }
         DbCommands::Import { name, file, yes } => {
-            let ctx = Context::load(config_path, network).await?;
+            let ctx = Context::load(ctx, network).await?;
             ctx.require_admin()?;
             let (_, home) = ctx.database(&name)?;
             confirm(
+                ctx.ui,
                 &format!("Replace {name} with {}?", file.display()),
                 "App requests pause during replacement. Import proceeds even if the backup fails. Export the current data first if you need to keep it.",
                 yes,
             )?;
-            if output::is_dry_run() {
+            if ctx.ui.mode.dry_run {
                 return dry_run(
+                    ctx.ui,
                     &format!("Import {} into {name}", file.display()),
                     serde_json::json!({"database": name, "file": file}),
                 );
             }
-            transfer::import(&home, &name, &file, DatabaseEngine::Sql).await
+            transfer::import(ctx.ui, &home, &name, &file, DatabaseEngine::Sql).await
         }
         DbCommands::Export { name, file } => {
-            let ctx = Context::load(config_path, network).await?;
+            let ctx = Context::load(ctx, network).await?;
             ctx.require_admin()?;
             let (_, home) = ctx.database(&name)?;
-            if output::is_dry_run() {
+            if ctx.ui.mode.dry_run {
                 return dry_run(
+                    ctx.ui,
                     &format!("Export {name} to {}", file.display()),
                     serde_json::json!({"database": name, "file": file}),
                 );
             }
-            transfer::export(&home, &name, &file, DatabaseEngine::Sql).await
+            transfer::export(ctx.ui, &home, &name, &file, DatabaseEngine::Sql).await
         }
         DbCommands::Reset {
             name,
@@ -772,13 +782,13 @@ async fn run_async(
             yes,
         } => {
             if local {
-                return reset_local(config_path, &name, yes);
+                return reset_local(ctx, &name, yes);
             }
-            let ctx = Context::load(config_path, network).await?;
+            let ctx = Context::load(ctx, network).await?;
             reset(&ctx, &name, force, yes).await
         }
         DbCommands::Delete { name, server, yes } => {
-            let ctx = Context::load(config_path, network).await?;
+            let ctx = Context::load(ctx, network).await?;
             match server {
                 Some(server) => {
                     delete_old_copy(&ctx, &name, &server, yes, DatabaseEngine::Sql).await
@@ -847,8 +857,9 @@ pub(crate) async fn create(
         )
         .into());
     }
-    if output::is_dry_run() {
+    if ctx.ui.mode.dry_run {
         return dry_run(
+            ctx.ui,
             &format!("Create {noun} {name} on {}", home.name),
             serde_json::json!({"database": name, "engine": engine, "server": home.name}),
         );
@@ -871,8 +882,8 @@ pub(crate) async fn create(
         },
     )
     .await?;
-    if output::is_json() {
-        return output::json_result(serde_json::json!({
+    if ctx.ui.mode.json {
+        return ctx.ui.json_result(serde_json::json!({
             "ok": true,
             "command": command_name(engine),
             "database": {"name": name, "engine": engine, "server": home.name},
@@ -1027,7 +1038,7 @@ pub(crate) fn list(
             .map(|native| native.server_name.to_string())
             .unwrap_or_else(|| id.to_owned())
     };
-    if output::is_json() {
+    if ctx.ui.mode.json {
         let empty = DatabaseUsers::default();
         let databases: Vec<_> = records
             .iter()
@@ -1045,7 +1056,7 @@ pub(crate) fn list(
                 })
             })
             .collect();
-        return output::json_result(
+        return ctx.ui.json_result(
             serde_json::json!({"ok": true, "command": command_name(engine), "databases": databases}),
         );
     }
@@ -1116,7 +1127,7 @@ pub(crate) async fn status(
             infos.push((name.clone(), home.name.clone(), info));
         }
     }
-    if output::is_json() {
+    if ctx.ui.mode.json {
         let empty = DatabaseUsers::default();
         let databases: Vec<_> = infos
             .iter()
@@ -1128,7 +1139,7 @@ pub(crate) async fn status(
                 })
             })
             .collect();
-        return output::json_result(
+        return ctx.ui.json_result(
             serde_json::json!({"ok": true, "command": command_name(engine), "databases": databases}),
         );
     }
@@ -1192,8 +1203,8 @@ pub(crate) async fn backup_now(
     ctx.require_admin()?;
     let (_, home) = ctx.resource(name, engine)?;
     let label = format!("Back up {name}");
-    if output::is_dry_run() {
-        return dry_run(&label, serde_json::json!({"database": name}));
+    if ctx.ui.mode.dry_run {
+        return dry_run(ctx.ui, &label, serde_json::json!({"database": name}));
     }
     let _t = output::timed(&label);
     let value: serde_json::Value = output::with_spinner_async(
@@ -1213,8 +1224,8 @@ pub(crate) async fn backup_now(
         },
     )
     .await?;
-    if output::is_json() {
-        return output::json_result(
+    if ctx.ui.mode.json {
+        return ctx.ui.json_result(
             serde_json::json!({"ok": true, "command": command_name(engine), "result": value}),
         );
     }
@@ -1240,8 +1251,8 @@ pub(crate) async fn backups(
     )
     .await?;
     let snapshots: Vec<DatabaseSnapshot> = serde_json::from_value(value["snapshots"].clone())?;
-    if output::is_json() {
-        return output::json_result(serde_json::json!({
+    if ctx.ui.mode.json {
+        return ctx.ui.json_result(serde_json::json!({
             "ok": true,
             "command": command_name(engine),
             "database": name,
@@ -1298,12 +1309,14 @@ pub(crate) async fn restore(
         ));
     }
     confirm(
+        ctx.ui,
         &format!("Restore {name} from its latest backup on {}?", target.name),
         "Recovery replaces the destination with the latest uploaded backup. Writes since that backup are lost.",
         yes,
     )?;
-    if output::is_dry_run() {
+    if ctx.ui.mode.dry_run {
         return dry_run(
+            ctx.ui,
             &format!("Restore {name} on {}", target.name),
             serde_json::json!({"database": name, "server": target.name}),
         );
@@ -1451,7 +1464,7 @@ pub(crate) async fn restore(
                 "{name} now lives on {}. Deploy every app that binds it.",
                 target.name
             ));
-            return finish_restore(&value, engine);
+            return finish_restore(ctx.ui, &value, engine);
         };
         // The old copy, when its server is still up, would keep backing up
         // to the same destination and overwriting the new copy's backup.
@@ -1476,7 +1489,7 @@ pub(crate) async fn restore(
             ));
         }
     }
-    finish_restore(&value, engine)
+    finish_restore(ctx.ui, &value, engine)
 }
 
 /// Where a restore runs, and whether it moves the database there. Without a
@@ -1500,12 +1513,13 @@ fn restore_target(
 }
 
 fn finish_restore(
+    ui: Ui,
     value: &serde_json::Value,
     engine: DatabaseEngine,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    print_warnings(value);
-    if output::is_json() {
-        return output::json_result(
+    print_warnings(ui, value);
+    if ui.mode.json {
+        return ui.json_result(
             serde_json::json!({"ok": true, "command": command_name(engine), "result": value}),
         );
     }
@@ -1592,18 +1606,21 @@ pub(crate) async fn delete(
     }
     match engine {
         DatabaseEngine::Sql => confirm(
+            ctx.ui,
             &format!("Delete database {name} and its latest backup?"),
             "The database and its backup are deleted permanently. Apps must not bind it anymore.",
             yes,
         )?,
         DatabaseEngine::Kv => confirm(
+            ctx.ui,
             &format!("Delete KV store {name} and its latest backup?"),
             "The store, every key in it, and its backup are deleted permanently. Apps must not bind it anymore.",
             yes,
         )?,
     }
-    if output::is_dry_run() {
+    if ctx.ui.mode.dry_run {
         return dry_run(
+            ctx.ui,
             &format!("Delete {noun} {name}"),
             serde_json::json!({"database": name, "engine": engine}),
         );
@@ -1626,7 +1643,7 @@ pub(crate) async fn delete(
             },
         )
         .await?;
-        print_warnings(&deleted);
+        print_warnings(ctx.ui, &deleted);
     }
     // Copies that an unfinished move left on other servers go too.
     remove_leftover_copies(ctx, name, &record.generation, &home).await?;
@@ -1638,8 +1655,8 @@ pub(crate) async fn delete(
         }
         DatabaseEngine::Kv => TakoToml::remove_kv_from_file(&ctx.config_path, name, &ctx.network)?,
     }
-    if output::is_json() {
-        return output::json_success(command_name(engine));
+    if ctx.ui.mode.json {
+        return ctx.ui.json_success(command_name(engine));
     }
     Ok(())
 }
@@ -1656,12 +1673,14 @@ fn forget_lost_store(
         "KV store {name} lived on a server that is no longer in this network. If it has a backup, recover it with `tako kv restore {name} --server <server>`."
     ));
     confirm(
+        ctx.ui,
         &format!("Forget KV store {name}?"),
         "Its network record and this project's bindings to it are removed, so the name can be created again.",
         yes,
     )?;
-    if output::is_dry_run() {
+    if ctx.ui.mode.dry_run {
         return dry_run(
+            ctx.ui,
             &format!("Forget KV store {name}"),
             serde_json::json!({"database": name, "engine": DatabaseEngine::Kv}),
         );
@@ -1669,8 +1688,8 @@ fn forget_lost_store(
     let alias = ctx.alias()?;
     tokio::task::block_in_place(|| crate::network::databases::remove(&alias, record))?;
     TakoToml::remove_kv_from_file(&ctx.config_path, name, &ctx.network)?;
-    if output::is_json() {
-        return output::json_success(command_name(DatabaseEngine::Kv));
+    if ctx.ui.mode.json {
+        return ctx.ui.json_success(command_name(DatabaseEngine::Kv));
     }
     Ok(())
 }
@@ -1753,7 +1772,7 @@ async fn remove_leftover_copies(
         .await
         {
             Ok(deleted) => {
-                print_warnings(&deleted);
+                print_warnings(ctx.ui, &deleted);
                 output::info(&format!("Removed the copy of {name} on {}", other.name));
             }
             Err(error) => output::warning(&format!(
@@ -1799,6 +1818,7 @@ pub(crate) async fn delete_old_copy(
     let same = generation == record.generation;
     if same {
         confirm(
+            ctx.ui,
             &format!("Delete the old copy of {name} on {}?", old.name),
             &format!(
                 "Writes made to it since {name} moved to {} are lost. The database and its backups stay.",
@@ -1808,6 +1828,7 @@ pub(crate) async fn delete_old_copy(
         )?;
     } else {
         confirm(
+            ctx.ui,
             &format!("Delete the database named {name} on {}?", old.name),
             &format!(
                 "This deletes an earlier database and its backups. The network's {name} stays on {}.",
@@ -1816,8 +1837,9 @@ pub(crate) async fn delete_old_copy(
             yes,
         )?;
     }
-    if output::is_dry_run() {
+    if ctx.ui.mode.dry_run {
         return dry_run(
+            ctx.ui,
             &format!("Delete the copy of {name} on {}", old.name),
             serde_json::json!({"database": name, "server": old.name, "generation": generation}),
         );
@@ -1833,18 +1855,18 @@ pub(crate) async fn delete_old_copy(
         },
     )
     .await?;
-    print_warnings(&deleted);
-    if output::is_json() {
-        return output::json_success(command);
+    print_warnings(ctx.ui, &deleted);
+    if ctx.ui.mode.json {
+        return ctx.ui.json_success(command);
     }
     output::success(&format!("Deleted the copy of {name} on {}", old.name));
     Ok(())
 }
 
-fn print_warnings(value: &serde_json::Value) {
+fn print_warnings(ui: Ui, value: &serde_json::Value) {
     for warning in value["warnings"].as_array().into_iter().flatten() {
         if let Some(warning) = warning.as_str() {
-            if output::is_pretty() {
+            if ui.mode.is_pretty() {
                 output::warning(warning);
             } else {
                 tracing::warn!("{warning}");
@@ -1914,7 +1936,7 @@ async fn migrate(
     let owner = migration_owner(ctx)?;
     let permissions = crate::commands::helpers::network_permissions(&ctx.network)?;
     let full = permissions.is_full();
-    let dry_run = dry_run || output::is_dry_run();
+    let dry_run = dry_run || ctx.ui.mode.dry_run;
     let mut results = Vec::new();
     for (database, bindings) in bound {
         // Deployers act for an environment that binds the database and that
@@ -1955,12 +1977,12 @@ async fn migrate(
             results.push((binding, database.clone(), report));
         }
     }
-    if output::is_json() {
+    if ctx.ui.mode.json {
         let databases: Vec<_> = results
             .iter()
             .map(|(binding, database, report)| serde_json::json!({"binding": binding, "database": database, "report": report}))
             .collect();
-        return output::json_result(serde_json::json!({
+        return ctx.ui.json_result(serde_json::json!({
             "ok": true, "command": "db", "dry_run": dry_run, "migrations": databases,
         }));
     }
@@ -1991,11 +2013,11 @@ fn load_project(
 }
 
 fn migrate_local(
-    config_path: Option<&Path>,
+    ctx: &Ctx,
     database: Option<&str>,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (project, config) = load_project(config_path)?;
+    let (project, config) = load_project(ctx.config())?;
     if let Some(database) = database
         && !crate::local_databases::development_bindings(&config)
             .values()
@@ -2003,7 +2025,7 @@ fn migrate_local(
     {
         return Err(format!("This project binds no local database named '{database}'.").into());
     }
-    let dry_run = dry_run || output::is_dry_run();
+    let dry_run = dry_run || ctx.ui.mode.dry_run;
     let migrated = crate::local_databases::development_migrations(
         &project.project_dir,
         &config,
@@ -2013,8 +2035,8 @@ fn migrate_local(
     for warning in &migrated.warnings {
         output::warning(warning);
     }
-    if output::is_json() {
-        return output::json_result(serde_json::json!({
+    if ctx.ui.mode.json {
+        return ctx.ui.json_result(serde_json::json!({
             "ok": true, "command": "db", "dry_run": dry_run,
             "applied": migrated.applied, "pending": migrated.pending,
         }));
@@ -2035,11 +2057,11 @@ fn migrate_local(
 
 /// Creates `migrations/[<binding>/]<UTC timestamp>_<slug>.sql`.
 fn new_migration(
-    config_path: Option<&Path>,
+    ctx: &Ctx,
     name: &str,
     binding: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (project, config) = load_project(config_path)?;
+    let (project, config) = load_project(ctx.config())?;
     let slug = migration_slug(name)
         .ok_or("A migration name needs at least one letter or digit, such as \"add orders\".")?;
     let root = project.project_dir.join("migrations");
@@ -2079,8 +2101,9 @@ fn new_migration(
     if file.exists() {
         return Err(format!("{} already exists.", file.display()).into());
     }
-    if output::is_dry_run() {
+    if ctx.ui.mode.dry_run {
         return dry_run(
+            ctx.ui,
             &format!("Create {}", file.display()),
             serde_json::json!({"path": file}),
         );
@@ -2092,8 +2115,8 @@ fn new_migration(
         .unwrap_or(&file)
         .display()
         .to_string();
-    if output::is_json() {
-        return output::json_result(serde_json::json!({
+    if ctx.ui.mode.json {
+        return ctx.ui.json_result(serde_json::json!({
             "ok": true, "command": "db", "path": shown,
         }));
     }
@@ -2150,25 +2173,23 @@ fn utc_timestamp() -> Result<String, Box<dyn std::error::Error>> {
     ))
 }
 
-fn reset_local(
-    config_path: Option<&Path>,
-    name: &str,
-    yes: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn reset_local(ctx: &Ctx, name: &str, yes: bool) -> Result<(), Box<dyn std::error::Error>> {
     tako_core::validate_database_name(name)?;
-    let (project, config) = load_project(config_path)?;
+    let (project, config) = load_project(ctx.config())?;
     let project_dir = project
         .project_dir
         .canonicalize()
         .unwrap_or_else(|_| project.project_dir.clone());
     let path = crate::local_databases::database_path(&project_dir, name);
     confirm(
+        ctx.ui,
         &format!("Reset the local database {name}?"),
         "Reset drops every table and reapplies the development migrations.",
         yes,
     )?;
-    if output::is_dry_run() {
+    if ctx.ui.mode.dry_run {
         return dry_run(
+            ctx.ui,
             &format!("Reset the local database {name}"),
             serde_json::json!({"database": name}),
         );
@@ -2186,8 +2207,8 @@ fn reset_local(
     for warning in &migrated.warnings {
         output::warning(warning);
     }
-    if output::is_json() {
-        return output::json_result(serde_json::json!({
+    if ctx.ui.mode.json {
+        return ctx.ui.json_result(serde_json::json!({
             "ok": true, "command": "db", "reset": name, "applied": migrated.applied,
         }));
     }
@@ -2224,12 +2245,14 @@ async fn reset(
         .into());
     }
     confirm(
+        ctx.ui,
         &format!("Reset {name} on {}?", home.name),
         "Reset deletes every table and reapplies this project's migrations, even if the backup fails. Export the current data first if you need to keep it.",
         yes,
     )?;
-    if output::is_dry_run() {
+    if ctx.ui.mode.dry_run {
         return dry_run(
+            ctx.ui,
             &format!("Reset {name}"),
             serde_json::json!({"database": name}),
         );
@@ -2267,18 +2290,18 @@ async fn reset(
         },
     )
     .await?;
-    print_warnings(&reset);
+    print_warnings(ctx.ui, &reset);
     let applied: Vec<String> = reset["applied"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|name| name.as_str().map(str::to_owned))
         .collect();
-    if output::is_json() {
+    if ctx.ui.mode.json {
         let result = serde_json::json!({
             "ok": true, "command": "db", "reset": name, "applied": applied,
         });
-        return output::json_result(replacement_result(result, &reset));
+        return ctx.ui.json_result(replacement_result(result, &reset));
     }
     if !applied.is_empty() {
         output::info(&format!("Applied {}", applied.join(", ")));
@@ -2320,6 +2343,17 @@ fn format_time(unix: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmation_uses_the_invocation_dry_run_flag() {
+        let mut ui = Ui::default();
+        let error = confirm(ui, "Reset?", "", false).unwrap_err();
+        assert!(error.to_string().contains("--yes"));
+        ui.mode.dry_run = true;
+        confirm(ui, "Reset?", "", false).unwrap();
+        ui.mode.interactive = true;
+        confirm(ui, "Reset?", "", false).unwrap();
+    }
 
     #[test]
     fn replacement_reports_backup_failures_in_json() {
@@ -2512,13 +2546,13 @@ mod tests {
         )
         .unwrap();
         // Nothing recorded and no network on this machine.
-        let error = project_network(&config, None).unwrap_err();
+        let error = project_network(Ui::default(), &config, None).unwrap_err();
         assert!(error.to_string().contains("No network"), "{error}");
         config.envs.get_mut("production").unwrap().network =
             Some("0123456789abcdef0123456789abcdef".into());
         config.envs.get_mut("staging").unwrap().network =
             Some("fedcba9876543210fedcba9876543210".into());
-        let error = project_network(&config, None).unwrap_err();
+        let error = project_network(Ui::default(), &config, None).unwrap_err();
         assert!(error.to_string().contains("--network"), "{error}");
     }
 

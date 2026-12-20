@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use crate::app::require_app_name_from_config_path;
 use crate::commands::project_context;
 use crate::config::{ServerEntry, ServerInventory, TakoToml};
+use crate::context::Ctx;
 use crate::management_http::ManagementClient;
 use crate::output;
 use tako_core::{Command, Response};
@@ -25,24 +25,24 @@ struct DeleteSelectionOptions {
 }
 
 pub fn run(
+    ctx: &Ctx,
     env: Option<&str>,
     server: Option<&str>,
     assume_yes: bool,
-    config_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(env, server, assume_yes, config_path))
+    rt.block_on(run_async(env, server, assume_yes, ctx))
 }
 
 async fn run_async(
     requested_env: Option<&str>,
     requested_server: Option<&str>,
     assume_yes: bool,
-    config_path: Option<&Path>,
+    ctx: &Ctx,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let interactive = output::is_interactive();
+    let interactive = ctx.ui.mode.interactive;
 
-    let project_context = project_context::resolve_optional(config_path)?;
+    let project_context = project_context::resolve_optional(ctx.config())?;
     let project_tako = if let Some(context) = project_context.as_ref() {
         Some(TakoToml::load_from_file(&context.config_path)?)
     } else {
@@ -59,6 +59,7 @@ async fn run_async(
     };
 
     let servers = super::env_network::servers_for_target(
+        ctx.ui,
         project_context
             .as_ref()
             .map(|context| context.config_path.as_path()),
@@ -97,7 +98,7 @@ async fn run_async(
             server_name: server_name.to_string(),
         }
     } else {
-        let deployments = discover_remote_deployments_with_progress(&servers).await?;
+        let deployments = discover_remote_deployments_with_progress(interactive, &servers).await?;
         if deployments.is_empty() {
             return Err("No deployed apps found on configured servers.".into());
         }
@@ -127,14 +128,13 @@ async fn run_async(
 
     output::section("Delete");
 
-    if output::is_dry_run() {
-        output::dry_run_skip(&format!(
+    if ctx.is_dry_run() {
+        return ctx.preview([format!(
             "Delete {} from {} on {}",
             output::strong(&target.app),
             output::strong(&target.env),
             output::strong(&target.server_name)
-        ));
-        return Ok(());
+        )]);
     }
 
     output::info(&format!(
@@ -228,9 +228,10 @@ async fn discover_remote_deployments(
 }
 
 async fn discover_remote_deployments_with_progress(
+    interactive: bool,
     servers: &ServerInventory,
 ) -> Result<Vec<RemoteDeployment>, Box<dyn std::error::Error>> {
-    if output::is_interactive() {
+    if interactive {
         let deployments = output::with_spinner_async(
             "Getting deployment information",
             "Deployment information loaded",

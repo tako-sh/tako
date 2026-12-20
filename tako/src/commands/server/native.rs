@@ -11,6 +11,7 @@ use tako_network::{
 };
 
 use crate::config::LocalNetwork;
+use crate::context::Ui;
 use crate::network::{self, Profile, Result};
 use crate::output;
 use tako_network::invitation::InvitationToken;
@@ -55,7 +56,7 @@ struct Claim {
     resume: Option<InvitationToken>,
 }
 
-fn read_token(from_stdin: bool) -> Result<PairingToken> {
+fn read_token(ui: Ui, from_stdin: bool) -> Result<PairingToken> {
     let encoded = if from_stdin {
         if std::io::stdin().is_terminal() {
             return Err("Pipe the pairing token to --token-stdin, or use the protected prompt without this flag".into());
@@ -66,7 +67,7 @@ fn read_token(from_stdin: bool) -> Result<PairingToken> {
             .read_to_string(&mut value)?;
         value
     } else {
-        if !output::is_interactive() {
+        if !ui.mode.interactive {
             return Err("Pipe the installer-issued pairing token to --token-stdin".into());
         }
         Zeroizing::new(output::password_field("One-time pairing token")?)
@@ -78,6 +79,7 @@ fn read_token(from_stdin: bool) -> Result<PairingToken> {
 }
 
 pub(super) async fn add(
+    ui: Ui,
     alias: &LocalNetwork,
     requested_name: Option<DeviceName>,
     token_stdin: bool,
@@ -86,11 +88,11 @@ pub(super) async fn add(
     let token = if resume {
         None
     } else {
-        Some(read_token(token_stdin)?)
+        Some(read_token(ui, token_stdin)?)
     };
     let name = match requested_name {
         Some(name) => name,
-        None if output::is_interactive() => {
+        None if ui.mode.interactive => {
             let history = crate::config::CliHistoryToml::load().unwrap_or_default();
             output::TextField::new("Server name")
                 .with_placeholder("edge")
@@ -101,7 +103,7 @@ pub(super) async fn add(
         None => return Err("Pass --name when pairing noninteractively".into()),
     };
     // All native network and pinned pairing transports in this procedure are blocking.
-    tokio::task::block_in_place(|| enroll(alias, name, token.as_ref()))
+    tokio::task::block_in_place(|| enroll(ui, alias, name, token.as_ref()))
 }
 
 /// A Created profile has no online authority to serialize independent roots.
@@ -248,7 +250,12 @@ fn check_server_name(snapshot: &RegistrySnapshot, claim: &Claim, fresh: bool) ->
     Ok(())
 }
 
-fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) -> Result<()> {
+fn enroll(
+    ui: Ui,
+    alias: &LocalNetwork,
+    name: DeviceName,
+    token: Option<&PairingToken>,
+) -> Result<()> {
     let directory = alias.profile_path()?.with_file_name("server-enrollments");
     network::private_directory(&directory)?;
     // Serialize the decision to use the offline creator or an online issuer.
@@ -276,7 +283,7 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
             "This token was already used to pair {} with {}",
             claim.name, alias.alias
         ));
-        return report_ready(alias, &profile, device, &claim.name);
+        return report_ready(ui, alias, &profile, device, &claim.name);
     }
     // A lost install response may leave the new server as the only reachable
     // authority. Its pinned management endpoint can certify the committed result
@@ -291,7 +298,7 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
                     network::save_profile(&active)?;
                     claim.resume = None;
                     network::write_json(&claim_path, &claim, true)?;
-                    return report_ready(alias, &active, device, &claim.name);
+                    return report_ready(ui, alias, &active, device, &claim.name);
                 }
             }
         }
@@ -653,7 +660,7 @@ fn enroll(alias: &LocalNetwork, name: DeviceName, token: Option<&PairingToken>) 
     // The membership and its endpoint are durable before retiring the resume secret.
     claim.resume = None;
     network::write_json(&claim_path, &claim, true)?;
-    report_ready(alias, &active, &device, &claim.name)
+    report_ready(ui, alias, &active, &device, &claim.name)
 }
 
 fn wait_ready(profile: &Profile, device: &DeviceId) -> Result<()> {
@@ -668,6 +675,7 @@ fn wait_ready(profile: &Profile, device: &DeviceId) -> Result<()> {
 }
 
 fn report_ready(
+    ui: Ui,
     alias: &LocalNetwork,
     profile: &Profile,
     device: &DeviceId,
@@ -695,8 +703,8 @@ fn report_ready(
         "Paired {name} with {}. Server is ready.",
         alias.alias
     ));
-    if output::is_json() {
-        output::json_result(
+    if ui.mode.json {
+        ui.json_result(
             serde_json::json!({"network": alias.alias, "id": profile.snapshot().network.id, "server": device, "name": name, "ready": true}),
         )?;
     }

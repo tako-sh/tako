@@ -12,6 +12,7 @@ use std::path::Path;
 
 use crate::build::{BuildAdapter, PresetGroup, resolve_build_adapter};
 use crate::config::TakoToml;
+use crate::context::Ctx;
 use crate::output;
 use generated::write_init_generated_file;
 use non_interactive::run_non_interactive;
@@ -20,10 +21,10 @@ use scaffold::{TemplateParams, generate_template, sanitize_route};
 use ssl::prompt_init_ssl_token;
 use wizard::{InteractiveInitSelection, prompt_interactive_config};
 
-pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(ctx: &Ctx) -> Result<(), Box<dyn std::error::Error>> {
     output::logo_header();
     let cwd = std::env::current_dir()?;
-    let context = crate::commands::project_context::resolve(config_path)?;
+    let context = crate::commands::project_context::resolve(ctx.config())?;
     let project_dir = context.project_dir;
     let mut tako_toml_path = context.config_path;
 
@@ -37,7 +38,7 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
     };
 
     if file_exists {
-        if !output::is_interactive() {
+        if !ctx.ui.mode.interactive {
             output::operation_cancelled();
             return Ok(());
         }
@@ -59,7 +60,7 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
     }
 
     let detected_adapter = init_adapter(&project_dir, existing.as_ref())?;
-    if !output::is_interactive() {
+    if !ctx.ui.mode.interactive {
         return run_non_interactive(
             &project_dir,
             &tako_toml_path,
@@ -113,6 +114,7 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
     let configured_init_ssl = init_ssl_token.is_some();
     if let Some((token, expires_on)) = init_ssl_token {
         crate::commands::credentials::set_ssl_cloudflare_credential(
+            ctx.ui,
             &project_dir,
             "production",
             &token,
@@ -146,7 +148,8 @@ pub fn run(config_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>>
             "Install project-local Tako skills and MCP configuration. Run tako agents anytime to refresh them.",
         ),
         true,
-    )? && let Err(error) = crate::commands::agents::run(Vec::new(), true, Some(&tako_toml_path))
+    )? && let Err(error) =
+        crate::commands::agents::run_with_config(ctx, Vec::new(), true, Some(&tako_toml_path))
     {
         output::warning(&format!("Could not configure coding agents: {error}"));
         output::hint("Your project is initialized. Run tako agents to try agent setup again.");

@@ -49,7 +49,10 @@ impl ConfigWatcher {
         })
     }
 
-    pub fn start(self) -> Result<WatcherHandle, Box<dyn std::error::Error>> {
+    pub fn start(
+        self,
+        ui: crate::context::Ui,
+    ) -> Result<WatcherHandle, Box<dyn std::error::Error>> {
         let (tx, rx) = std_mpsc::channel();
         // The default event mask excludes access events, so reading the config
         // during a reload cannot trigger another reload.
@@ -187,7 +190,7 @@ impl ConfigWatcher {
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        eprintln!("Watch error: {:?}", e);
+                        ui.diagnostic(&format!("Watch error: {e:?}"));
                     }
                 }
             }
@@ -323,7 +326,7 @@ mod tests {
         let _watcher =
             ConfigWatcher::new(project_dir.clone(), project_dir, config_path.clone(), tx)
                 .unwrap()
-                .start()
+                .start(crate::context::Ui::default())
                 .unwrap();
 
         // Loading the config during a reload must not schedule another reload.
@@ -447,7 +450,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let _watcher = ConfigWatcher::new(project_dir.clone(), app_root.clone(), config_path, tx)
             .unwrap()
-            .start()
+            .start(crate::context::Ui::default())
             .unwrap();
         let channels = app_root.join("channels");
         std::fs::rename(staged, &channels).unwrap();
@@ -499,7 +502,7 @@ mod tests {
         let _watcher =
             ConfigWatcher::new(project_dir.clone(), project_dir.clone(), config_path, tx)
                 .unwrap()
-                .start()
+                .start(crate::context::Ui::default())
                 .unwrap();
         // The folder appears after `tako dev` started.
         let migrations = project_dir.join("migrations");
