@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"strconv"
@@ -812,7 +813,7 @@ func parseWorkerConcurrency() (int, error) {
 		return 10, nil
 	}
 	value, err := strconv.ParseUint(raw, 10, 32)
-	if err != nil || int(value) <= 0 {
+	if err != nil || value == 0 || value > math.MaxInt {
 		return 0, errors.New("tako: TAKO_WORKER_CONCURRENCY must be a positive 32-bit integer")
 	}
 	return int(value), nil

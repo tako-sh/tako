@@ -3,6 +3,8 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,19 @@ func TestWorkerRejectsInvalidConcurrency(t *testing.T) {
 		if err := RunWorker(context.Background()); err == nil || !strings.Contains(err.Error(), "TAKO_WORKER_CONCURRENCY") {
 			t.Fatalf("concurrency %q: expected configuration error, got %v", invalid, err)
 		}
+	}
+}
+
+func TestWorkerConcurrencyFitsHostInt(t *testing.T) {
+	const limit = min(math.MaxUint32, math.MaxInt)
+	t.Setenv("TAKO_WORKER_CONCURRENCY", strconv.Itoa(limit))
+	if got, err := parseWorkerConcurrency(); err != nil || got != limit {
+		t.Fatalf("concurrency %d: got %d, %v", limit, got, err)
+	}
+
+	t.Setenv("TAKO_WORKER_CONCURRENCY", strconv.FormatUint(limit+1, 10))
+	if _, err := parseWorkerConcurrency(); err == nil {
+		t.Errorf("accepted concurrency above %d", limit)
 	}
 }
 
