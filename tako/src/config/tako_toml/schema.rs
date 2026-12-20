@@ -394,7 +394,7 @@ fn default_workers() -> u32 {
 }
 
 fn default_concurrency() -> u32 {
-    10
+    tako_workflows::DEFAULT_WORKER_CONCURRENCY
 }
 
 /// [servers] section — per-server overrides.

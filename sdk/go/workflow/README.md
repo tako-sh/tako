@@ -7,9 +7,10 @@ enqueue, signal, and worker APIs. The HTTP SDK lives in the parent module
 HTTP apps.
 
 Register workflow handlers before calling `RunWorker(ctx)`. The worker reads
-`TAKO_WORKER_CONCURRENCY` (default 500) and runs at most that many handlers
-concurrently. Cancellation stops new claims and waits for active handlers to
-finish; heartbeats and completion RPCs continue during this drain. Handlers must
+`TAKO_WORKER_CONCURRENCY` (default 10) and runs at most that many handlers
+concurrently. Set it to a positive integer. Cancellation stops new claims
+and waits for active handlers to finish. Heartbeats and completion RPCs
+continue during this drain. Handlers must
 eventually return for graceful shutdown to finish.
 
 `TAKO_WORKER_IDLE_TIMEOUT_MS` applies only when there are no active handlers.

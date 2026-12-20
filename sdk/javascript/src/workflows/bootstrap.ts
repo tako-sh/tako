@@ -12,7 +12,7 @@
  *   TAKO_APP_NAME              — app name the worker belongs to
  *   TAKO_APP_ROOT              — JS app root for workflows discovery
  *   TAKO_WORKFLOW_WORKER       — optional worker group to load
- *   TAKO_WORKER_CONCURRENCY    — max parallel tasks per worker (default 500)
+ *   TAKO_WORKER_CONCURRENCY    — max parallel tasks per worker (default 10)
  *   TAKO_WORKER_IDLE_TIMEOUT_MS — scale-to-zero idle timeout; 0 = never
  *
  * Process IDs include a random component so restarts and separate hosts do
@@ -35,6 +35,7 @@ import {
 } from "./discovery";
 import { workflowsEngine } from "./engine";
 import { WorkflowsClient } from "./rpc-client";
+import { workerConcurrency } from "./worker";
 import { resolveAppRootDir } from "../tako/app-root";
 
 export interface WorkerBootstrapOptions {
@@ -69,9 +70,9 @@ export async function bootstrapWorker(
     };
   }
 
+  const concurrency = workerConcurrency(process.env["TAKO_WORKER_CONCURRENCY"]);
   installChannelSocketPublisherFromEnv();
 
-  const concurrency = parseIntEnv("TAKO_WORKER_CONCURRENCY", 500);
   const idleTimeoutMs = parseIntEnv("TAKO_WORKER_IDLE_TIMEOUT_MS", 0);
   const workflowWorker = process.env[WORKFLOW_WORKER_ENV]?.trim() || DEFAULT_WORKER_GROUP;
   const workerId = `worker-${workflowWorker}-${process.pid}-${randomUUID()}`;

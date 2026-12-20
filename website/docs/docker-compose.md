@@ -175,7 +175,9 @@ SDK services are replaced on every deploy and every secret change, which keeps `
 
 Publish and close channels from any SDK service. Subscribers connect through the route of an SDK HTTP app, which authorizes them; a `/_tako/channels` request on a plain service's route returns 404 with an explanation. Presence and stores build on channels and follow the same rule.
 
-Workflow workers are always-on Compose services running the SDK worker entrypoint: the JavaScript Bun or Node worker, or a Go program that calls `RunWorker`. Tako never spawns workers for a Compose group, so `[workflows]` `run`, `workers`, `concurrency` and worker groups are rejected; `[workflows].retention` is still honored. Scale workers with `deploy.replicas` or `tako scale --service worker`, and set `TAKO_WORKFLOW_WORKER` and `TAKO_WORKER_CONCURRENCY` in their Compose `environment`. Any SDK service can enqueue, even before a worker runs; the queue is durable.
+Workflow workers are always-on Compose services running the JavaScript Bun or Node worker, or a Go program that calls `RunWorker`. Tako never spawns workers for a Compose group, so it rejects `run`, `workers`, `concurrency` and worker groups under `[workflows]`. It still honors `[workflows].retention`. Any SDK service can enqueue work before a worker starts because the queue is durable.
+
+Scale workers with `deploy.replicas` or `tako scale --service worker`. In the worker service's Compose `environment`, set `TAKO_WORKFLOW_WORKER` to select a group and `TAKO_WORKER_CONCURRENCY` to a positive integer to override the default of 10 concurrent runs per process. To keep the previous SDK default, set `TAKO_WORKER_CONCURRENCY: "500"` explicitly.
 
 Tako installs the new release's workflow runtime before it starts the release's SDK containers, and stops old workers before their replacements start. The first worker of the current build registers the group's schedules; registrations from other builds are ignored. After a server restart, stored schedules stay current. A group's workflows come from one codebase: with two different codebases, the first registration wins. `tako workflow` commands work against the group.
 

@@ -76,7 +76,7 @@ pub(super) fn resolve(
     let workflow_dir = js::js_app_root_dir(app, config.js_app_root()).join("workflows");
     let fallback = if javascript && workflow_dir.is_dir() {
         groups.extend(
-            tako_workflows::workflow_lanes_from_dir(&workflow_dir, 0, 10)
+            tako_workflows::workflow_lanes_from_dir(&workflow_dir)
                 .into_iter()
                 .map(|lane| lane.name),
         );

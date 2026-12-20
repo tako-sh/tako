@@ -3,17 +3,32 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
 
+func TestWorkerRejectsInvalidConcurrency(t *testing.T) {
+	for _, invalid := range []string{"0", "-1", "1.5", "2tasks", "4294967296"} {
+		t.Setenv("TAKO_WORKER_CONCURRENCY", invalid)
+		if err := RunWorker(context.Background()); err == nil || !strings.Contains(err.Error(), "TAKO_WORKER_CONCURRENCY") {
+			t.Fatalf("concurrency %q: expected configuration error, got %v", invalid, err)
+		}
+	}
+}
+
 func TestWorkerHonorsConcurrencyAndDrains(t *testing.T) {
+	t.Run("default", func(t *testing.T) { checkWorkerConcurrency(t, "", 10) })
+	t.Run("override", func(t *testing.T) { checkWorkerConcurrency(t, "2", 2) })
+}
+
+func checkWorkerConcurrency(t *testing.T, raw string, limit int) {
 	resetRegistry()
 	s := startMockServer(t)
 	t.Setenv("TAKO_INTERNAL_SOCKET", s.path)
 	t.Setenv("TAKO_APP_NAME", "test-app")
-	t.Setenv("TAKO_WORKER_CONCURRENCY", "2")
-	started := make(chan struct{}, 3)
+	t.Setenv("TAKO_WORKER_CONCURRENCY", raw)
+	started := make(chan struct{}, limit+1)
 	release := make(chan struct{})
 	defer close(release)
 	RegisterWorkflow("work", func(_ *WorkflowContext, _ json.RawMessage) error {
@@ -21,14 +36,14 @@ func TestWorkerHonorsConcurrencyAndDrains(t *testing.T) {
 		<-release
 		return nil
 	})
-	for range 3 {
+	for range limit + 1 {
 		s.seed("work", 3)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- RunWorker(ctx) }()
-	for range 2 {
+	for range limit {
 		select {
 		case <-started:
 		case <-time.After(3 * time.Second):
@@ -46,8 +61,9 @@ func TestWorkerHonorsConcurrencyAndDrains(t *testing.T) {
 		t.Fatal("worker returned before active handlers drained")
 	case <-time.After(50 * time.Millisecond):
 	}
-	release <- struct{}{}
-	release <- struct{}{}
+	for range limit {
+		release <- struct{}{}
+	}
 	select {
 	case err := <-done:
 		if err != nil {
@@ -67,7 +83,7 @@ func TestWorkerHonorsConcurrencyAndDrains(t *testing.T) {
 			pending++
 		}
 	}
-	if completed != 2 || pending != 1 {
+	if completed != limit || pending != 1 {
 		t.Fatalf("drain: completed=%d pending=%d", completed, pending)
 	}
 }

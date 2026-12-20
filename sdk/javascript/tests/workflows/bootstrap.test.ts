@@ -34,6 +34,8 @@ describe("bootstrapWorker", () => {
   let previousSocket: string | undefined;
   let previousApp: string | undefined;
   let previousGroup: string | undefined;
+  let previousConcurrency: string | undefined;
+  let concurrency: number | undefined;
   let previousStartWorker: typeof workflowsEngine.startWorker;
 
   beforeEach(async () => {
@@ -45,10 +47,15 @@ describe("bootstrapWorker", () => {
     previousApp = process.env["TAKO_APP_NAME"];
     previousGroup = process.env["TAKO_WORKFLOW_WORKER"];
     delete process.env["TAKO_WORKFLOW_WORKER"];
+    previousConcurrency = process.env["TAKO_WORKER_CONCURRENCY"];
+    delete process.env["TAKO_WORKER_CONCURRENCY"];
     process.env["TAKO_INTERNAL_SOCKET"] = sock;
     process.env["TAKO_APP_NAME"] = "test-app";
     previousStartWorker = workflowsEngine.startWorker.bind(workflowsEngine);
-    workflowsEngine.startWorker = (() => {}) as typeof workflowsEngine.startWorker;
+    concurrency = undefined;
+    workflowsEngine.startWorker = (opts) => {
+      concurrency = opts.concurrency;
+    };
   });
 
   afterEach(async () => {
@@ -63,8 +70,18 @@ describe("bootstrapWorker", () => {
     else process.env["TAKO_APP_NAME"] = previousApp;
     if (previousGroup === undefined) delete process.env["TAKO_WORKFLOW_WORKER"];
     else process.env["TAKO_WORKFLOW_WORKER"] = previousGroup;
+    if (previousConcurrency === undefined) delete process.env["TAKO_WORKER_CONCURRENCY"];
+    else process.env["TAKO_WORKER_CONCURRENCY"] = previousConcurrency;
     await rm(dir, { recursive: true, force: true });
   });
+
+  test.each(["0", "-1", "1.5", "2tasks", "4294967296"])(
+    "rejects invalid concurrency %s before registering schedules",
+    async (value) => {
+      process.env["TAKO_WORKER_CONCURRENCY"] = value;
+      await expect(bootstrapWorker({ appDir: dir })).rejects.toThrow("TAKO_WORKER_CONCURRENCY");
+    },
+  );
 
   test("registers an empty schedule set when discovered workflows have no cron", async () => {
     const workflowsDir = join(dir, "workflows");
@@ -84,6 +101,7 @@ export default defineWorkflow("manual", { handler: async () => {} });
     const result = await bootstrapWorker({ appDir: dir, appRoot: "." });
 
     expect(result).toEqual({ started: true, workflowCount: 1 });
+    expect(concurrency).toBe(10);
     expect(commands).toEqual([
       {
         command: "register_schedules",
@@ -115,8 +133,10 @@ export default defineWorkflow("hourly", { schedule: "0 * * * *", handler: async 
     const commands: Array<{ schedules?: unknown[] }> = [];
     server = await startRpcCaptureServer(sock, commands);
 
+    process.env["TAKO_WORKER_CONCURRENCY"] = "24";
     await bootstrapWorker({ appDir: dir, appRoot: "." });
 
+    expect(concurrency).toBe(24);
     expect(commands[0]?.schedules).toHaveLength(2);
     expect(commands[0]?.schedules).toContainEqual({
       name: "nightly",
