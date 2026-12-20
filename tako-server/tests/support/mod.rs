@@ -160,7 +160,6 @@ impl TestServer {
             "--no-acme",
         ])
         .env("RUST_LOG", "warn")
-        .env("TAKO_TEST_SKIP_CLOUDFLARE_IP_REFRESH", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());

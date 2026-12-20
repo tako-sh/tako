@@ -41,9 +41,6 @@ pub(crate) struct Databases {
     /// KV stores, which share the databases' names, bindings and grants.
     pub(crate) kv: tako_kv::KvHost,
     root: PathBuf,
-    app_port: u16,
-    peer_port: u16,
-    kv_peer_port: u16,
     /// This server's device ID on a native network.
     server_id: RwLock<Option<String>>,
     /// Resolves other servers' private addresses, once the network is up.
@@ -127,9 +124,6 @@ impl Databases {
             host: DatabaseHost::new(HostConfig::default()),
             kv: tako_kv::KvHost::new(tako_kv::HostConfig::default()),
             root: data_dir.join("databases"),
-            app_port: app_port(),
-            peer_port: env_port("TAKO_DATABASE_PEER_PORT", tako_core::DATABASE_PEER_PORT),
-            kv_peer_port: env_port("TAKO_KV_PEER_PORT", tako_core::KV_PEER_PORT),
             server_id: RwLock::new(None),
             proxy: RwLock::new(None),
             opened: std::sync::atomic::AtomicBool::new(false),
@@ -286,8 +280,8 @@ impl Databases {
     fn home(&self, binding: &DatabaseBinding) -> Home {
         let server_id = self.server_id();
         let peer_port = match binding.engine {
-            DatabaseEngine::Sql => self.peer_port,
-            DatabaseEngine::Kv => self.kv_peer_port,
+            DatabaseEngine::Sql => tako_core::DATABASE_PEER_PORT,
+            DatabaseEngine::Kv => tako_core::KV_PEER_PORT,
         };
         match server_id {
             Some(own) if own == binding.server => Home::Local,
@@ -578,7 +572,12 @@ fn report(report: tako_db::MigrationReport) -> tako_core::DatabaseMigrationRepor
 /// The loopback port used by server-side SQL clients.
 pub(crate) fn app_port() -> u16 {
     static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
-    *PORT.get_or_init(|| env_port("TAKO_DATABASE_PORT", tako_core::DATABASE_APP_PORT))
+    *PORT.get_or_init(|| {
+        std::env::var("TAKO_DATABASE_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(tako_core::DATABASE_APP_PORT)
+    })
 }
 
 /// The connections app processes receive for their SQL bindings.
@@ -642,13 +641,6 @@ pub(crate) fn kv_connections(
         .filter(|(_, binding)| binding.binding.engine == DatabaseEngine::Kv)
         .map(|(name, binding)| (name.clone(), KvConnection::new(&binding.token)))
         .collect()
-}
-
-fn env_port(name: &str, default: u16) -> u16 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
 }
 
 impl ServerState {
@@ -823,8 +815,7 @@ impl ServerState {
     fn spawn_database_app_listener(self: &Arc<Self>) {
         let state = self.clone();
         let task = tokio::spawn(async move {
-            let address =
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), state.databases.app_port);
+            let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), app_port());
             loop {
                 match bind_reuseport(address) {
                     Ok(listener) => {
@@ -850,13 +841,11 @@ impl ServerState {
         let Some(proxy) = self.databases.proxy.read().clone() else {
             return;
         };
-        let port = self.databases.peer_port;
         let host = self.databases.host.clone();
-        let kv_port = self.databases.kv_peer_port;
         let kv = self.databases.kv.clone();
         let kv_proxy = proxy.clone();
         let task = tokio::spawn(async move {
-            let address = SocketAddr::new(IpAddr::V6(kv_proxy.address), kv_port);
+            let address = SocketAddr::new(IpAddr::V6(kv_proxy.address), tako_core::KV_PEER_PORT);
             loop {
                 match bind_reuseport(address) {
                     Ok(listener) => {
@@ -879,7 +868,7 @@ impl ServerState {
         });
         self.databases.tasks.lock().push(task.abort_handle());
         let task = tokio::spawn(async move {
-            let address = SocketAddr::new(IpAddr::V6(proxy.address), port);
+            let address = SocketAddr::new(IpAddr::V6(proxy.address), tako_core::DATABASE_PEER_PORT);
             loop {
                 match bind_reuseport(address) {
                     Ok(listener) => {
