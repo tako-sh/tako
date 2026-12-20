@@ -1,7 +1,6 @@
 use super::schema::*;
 use crate::config::BUILTIN_LOCAL_STORAGE_RESOURCE_NAME;
 use std::collections::HashMap;
-use std::path::Path;
 
 const RESERVED_DERIVED_ENV_VARS: &[&str] = &["ENV"];
 
@@ -144,16 +143,6 @@ impl TakoToml {
         }
 
         warnings
-    }
-
-    /// Check if tako.toml exists in a directory
-    pub fn exists_in_dir<P: AsRef<Path>>(dir: P) -> bool {
-        dir.as_ref().join("tako.toml").exists()
-    }
-
-    /// Check if a config file exists at an explicit path.
-    pub fn exists_in_file<P: AsRef<Path>>(path: P) -> bool {
-        path.as_ref().is_file()
     }
 
     /// Get routes for an environment

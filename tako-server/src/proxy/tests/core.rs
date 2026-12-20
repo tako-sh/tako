@@ -1,4 +1,5 @@
 use super::*;
+use crate::tls::{CertManager, CertManagerConfig};
 
 #[test]
 fn test_tako_proxy_creation() {
@@ -167,7 +168,6 @@ fn test_proxy_config_default() {
     assert_eq!(config.http_port, 80);
     assert_eq!(config.https_port, 443);
     assert!(config.enable_https);
-    assert!(!config.dev_mode);
     assert!(config.redirect_http_to_https);
     assert!(config.response_cache.is_none());
     assert!(!config.trusted_proxy.proxy_protocol);
@@ -263,27 +263,52 @@ fn public_listener_endpoints_bind_ipv4_and_ipv6_only() {
 }
 
 #[test]
-fn test_create_tls_settings_dev_mode() {
+fn tls_listeners_load_default_certificate_files() {
     let temp = TempDir::new().unwrap();
     let config = ProxyConfig {
         cert_dir: temp.path().to_path_buf(),
-        dev_mode: true,
         ..Default::default()
     };
+    let manager = CertManager::new(CertManagerConfig {
+        cert_dir: config.cert_dir.clone(),
+        ..Default::default()
+    });
+    manager.get_or_create_self_signed_cert("default").unwrap();
 
-    let settings = create_tls_settings(&config, None).unwrap();
-    assert!(settings.is_some());
+    assert!(create_tls_settings(&config, None).unwrap().is_some());
+    assert!(
+        create_proxy_protocol_tls_acceptor(&config, None)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
-fn test_create_tls_settings_no_cert() {
+fn tls_listeners_require_a_manager_when_default_files_are_missing() {
     let temp = TempDir::new().unwrap();
     let config = ProxyConfig {
         cert_dir: temp.path().to_path_buf(),
-        dev_mode: false, // Not dev mode, requires real certs
         ..Default::default()
     };
+    assert!(create_tls_settings(&config, None).unwrap().is_none());
+    assert!(
+        create_proxy_protocol_tls_acceptor(&config, None)
+            .unwrap()
+            .is_none()
+    );
 
-    let settings = create_tls_settings(&config, None).unwrap();
-    assert!(settings.is_none()); // No default cert exists
+    let manager = Arc::new(CertManager::new(CertManagerConfig {
+        cert_dir: config.cert_dir.clone(),
+        ..Default::default()
+    }));
+    assert!(
+        create_tls_settings(&config, Some(manager.clone()))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        create_proxy_protocol_tls_acceptor(&config, Some(manager))
+            .unwrap()
+            .is_some()
+    );
 }

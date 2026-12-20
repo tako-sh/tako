@@ -44,11 +44,6 @@ impl SelfSignedGenerator {
         }
     }
 
-    /// Get or create a self-signed certificate for localhost
-    pub fn get_or_create_localhost(&self) -> Result<SelfSignedCert, SelfSignedError> {
-        self.get_or_create_for_domain("localhost")
-    }
-
     /// Get or create a self-signed certificate for an arbitrary hostname.
     pub fn get_or_create_for_domain(
         &self,
@@ -92,7 +87,7 @@ impl SelfSignedGenerator {
         }
     }
 
-    /// Generate a self-signed certificate for localhost
+    /// Generate a self-signed certificate for the requested domain.
     fn generate_for_domain(
         &self,
         cert: &SelfSignedCert,
@@ -203,7 +198,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let generator = SelfSignedGenerator::new(temp.path());
 
-        let cert = generator.get_or_create_localhost().unwrap();
+        let cert = generator.get_or_create_for_domain("localhost").unwrap();
         assert!(cert.exists());
 
         // Verify files have content
@@ -220,11 +215,11 @@ mod tests {
         let generator = SelfSignedGenerator::new(temp.path());
 
         // Generate first time
-        let cert1 = generator.get_or_create_localhost().unwrap();
+        let cert1 = generator.get_or_create_for_domain("localhost").unwrap();
         let content1 = std::fs::read_to_string(&cert1.cert_path).unwrap();
 
         // Get second time (should reuse)
-        let cert2 = generator.get_or_create_localhost().unwrap();
+        let cert2 = generator.get_or_create_for_domain("localhost").unwrap();
         let content2 = std::fs::read_to_string(&cert2.cert_path).unwrap();
 
         // Should be the same certificate
