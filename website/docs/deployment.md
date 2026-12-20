@@ -26,7 +26,7 @@ Set `[envs.production].network` to the stable ID from `tako network list --json`
 
 The CLI resolves current trusted server members and uses per-device signed HTTPS. No local WireGuard interface or SSH agent is needed. A deploy client sends no secrets and needs no local keys; servers apply the environment's values from the network state. A route already claimed by another app or environment is rejected. See [sandbox enrollment](/networks/#enroll-another-laptop-or-sandbox).
 
-Set `servers = ["edge-a", "edge-b"]` to deploy this app to those two members of the environment's network. Omit `servers` to deploy to the entire network. When the network has no servers yet, an interactive deploy offers to add one. Other applications can choose other members and communicate over the same private network. See [re-enrollment](/servers/#choose-the-vpn-provider) when replacing an external VPN installation.
+Set `servers = ["edge-a", "edge-b"]` to deploy this app to those two members of the environment's network. Omit `servers` to deploy to the entire network. When the network has no servers yet, an interactive deploy offers to add one. Other applications can choose other members and communicate over the same private network. See [re-enrollment](/servers/#re-enroll-after-using-an-external-vpn) when replacing an external VPN installation.
 
 ## Deploy
 

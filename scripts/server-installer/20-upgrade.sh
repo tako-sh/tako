@@ -21,9 +21,8 @@ EOF
   chown root:root "$helper_dir/install-settings"
   chmod 0644 "$helper_dir/install-settings"
   printf '%s\n' "$TAKO_REGISTRY_PULLS" > "$helper_dir/registry-pulls"
-  printf '%s\n' "$TAKO_VPN" > "$helper_dir/vpn-provider"
-  chown root:root "$helper_dir/vpn-provider" "$helper_dir/registry-pulls"
-  chmod 0644 "$helper_dir/vpn-provider" "$helper_dir/registry-pulls"
+  chown root:root "$helper_dir/registry-pulls"
+  chmod 0644 "$helper_dir/registry-pulls"
   cat > "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new" <<'EOF'
 #!/bin/sh
 set -eu
@@ -50,11 +49,7 @@ esac
   IFS= read -r TAKO_HOME
   IFS= read -r TAKO_SOCKET
 } < /usr/local/libexec/tako/install-settings
-TAKO_VPN=native
-if [ -r /usr/local/libexec/tako/vpn-provider ]; then
-  IFS= read -r TAKO_VPN < /usr/local/libexec/tako/vpn-provider
-fi
-export TAKO_USER TAKO_HOME TAKO_SOCKET TAKO_VPN
+export TAKO_USER TAKO_HOME TAKO_SOCKET
 
 temporary_dir="$(mktemp -d)"
 installer="$temporary_dir/install-server.sh"
@@ -106,11 +101,7 @@ case "$action" in
     [ "$#" -eq 1 ] || { echo "error: expected one maintenance action" >&2; exit 1; }
     ;;
   configure)
-    [ "$#" -eq 4 ] || { echo "error: configure requires HTTP and HTTPS ports and a VPN provider" >&2; exit 1; }
-    case "$4" in
-      native) ;;
-      *) echo "error: only native Tako networking is supported" >&2; exit 1 ;;
-    esac
+    [ "$#" -eq 3 ] || { echo "error: configure requires HTTP and HTTPS ports" >&2; exit 1; }
     for port in "$2" "$3"; do
       case "$port" in
         ''|*[!0-9]*) echo "error: ports must be between 1 and 65535" >&2; exit 1 ;;
@@ -126,11 +117,6 @@ case "$action" in
     exit 1
     ;;
 esac
-
-saved_vpn=native
-if [ -r /usr/local/libexec/tako/vpn-provider ]; then
-  IFS= read -r saved_vpn < /usr/local/libexec/tako/vpn-provider
-fi
 
 backup=/usr/local/libexec/tako/upgrade.prev.tar
 was_active() {
@@ -213,7 +199,6 @@ case "$action" in
     exit 0
     ;;
   configure)
-    [ "$saved_vpn" = native ] && [ "$saved_vpn" = "$4" ] || { echo "error: server uses $saved_vpn; reinstall as administrator to change its VPN provider" >&2; exit 1; }
     for service_file in /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service; do
       [ -f "$service_file" ] || continue
       sed -i "s/--http-port [0-9][0-9]*/--http-port $2/g; s/--https-port [0-9][0-9]*/--https-port $3/g" "$service_file"

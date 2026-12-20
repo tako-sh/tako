@@ -1,6 +1,5 @@
 
 install_native_network() {
-  [ "$TAKO_VPN" = native ] || { echo "error: only native Tako networking is supported" >&2; return 1; }
   # The verified server archive supplies both binaries. Use rename so an
   # active socket service can finish with its current executable.
   helper=/usr/local/libexec/tako/tako-network-helper

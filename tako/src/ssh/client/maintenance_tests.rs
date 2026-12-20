@@ -20,10 +20,10 @@ fn maintenance_helpers_reject_extra_arguments_before_touching_host() {
         ("service", vec!["configure", "80", "443", "unexpected"]),
         (
             "service",
-            vec!["configure", "80;touch /tmp/unwanted", "443", "native"],
+            vec!["configure", "80;touch /tmp/unwanted", "443"],
         ),
-        ("service", vec!["configure", "0", "443", "native"]),
-        ("service", vec!["configure", "80", "80", "native"]),
+        ("service", vec!["configure", "0", "443"]),
+        ("service", vec!["configure", "80", "80"]),
     ] {
         let output = std::process::Command::new("sh")
             .args(["-c", helper_body(name), name])
@@ -40,12 +40,6 @@ fn executable(path: &std::path::Path, contents: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, contents).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn configure_helper_updates_ports_enables_and_restarts_existing_service() {
-    check_configure_helper("native", true);
 }
 
 #[test]
@@ -92,12 +86,7 @@ fn service_maintenance_fails_without_restarting_when_boot_startup_cannot_be_enab
 
 #[cfg(unix)]
 #[test]
-fn configure_helper_rejects_removed_providers() {
-    check_configure_helper("tailscale", false);
-}
-
-#[cfg(unix)]
-fn check_configure_helper(vpn: &str, succeeds: bool) {
+fn configure_helper_updates_ports_enables_and_restarts_existing_service() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let service = root.join("service");
@@ -107,8 +96,6 @@ fn check_configure_helper(vpn: &str, succeeds: bool) {
     )
     .unwrap();
     let log = root.join("calls");
-    let native_address = root.join("native-address");
-    executable(&native_address, "#!/bin/sh\necho fd00::2\n");
     executable(
         &root.join("systemctl"),
         &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()),
@@ -118,17 +105,7 @@ fn check_configure_helper(vpn: &str, succeeds: bool) {
         &root.join("sed"),
         "#!/bin/sh\nshift\nexec /usr/bin/sed -i '' \"$@\"\n",
     );
-    let vpn_provider = root.join("vpn-provider");
-    std::fs::write(&vpn_provider, format!("{vpn}\n")).unwrap();
     let command = helper_body("service")
-        .replace(
-            "/usr/local/libexec/tako/tako-network-helper --native-address",
-            native_address.to_str().unwrap(),
-        )
-        .replace(
-            "/usr/local/libexec/tako/vpn-provider",
-            vpn_provider.to_str().unwrap(),
-        )
         .replace(
             "/etc/systemd/system/tako-server.service",
             service.to_str().unwrap(),
@@ -138,24 +115,11 @@ fn check_configure_helper(vpn: &str, succeeds: bool) {
             root.join("absent-standby").to_str().unwrap(),
         );
     let output = std::process::Command::new("sh")
-        .args(["-c", &command, "service", "configure", "8080", "8443", vpn])
+        .args(["-c", &command, "service", "configure", "8080", "8443"])
         .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
         .output()
         .unwrap();
-    assert_eq!(
-        output.status.success(),
-        succeeds,
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if !succeeds {
-        assert!(!log.exists());
-        assert_eq!(
-            std::fs::read_to_string(service).unwrap(),
-            "ExecStart=tako-server --http-port 80 --https-port 443\n"
-        );
-        return;
-    }
+    assert!(output.status.success(), "{output:?}");
     assert_eq!(
         std::fs::read_to_string(service).unwrap(),
         "ExecStart=tako-server --http-port 8080 --https-port 8443\n"
@@ -177,8 +141,6 @@ fn refresh_helper_binds_download_to_verified_hash_before_installing() {
         "custom-user\n/srv/custom-tako\n/run/custom-tako/server.sock\n",
     )
     .unwrap();
-    let vpn_provider = root.join("vpn-provider");
-    std::fs::write(&vpn_provider, "native\n").unwrap();
     let binary = root.join("tako-server");
     std::fs::write(&binary, "old binary").unwrap();
     let backups = [
@@ -191,7 +153,7 @@ fn refresh_helper_binds_download_to_verified_hash_before_installing() {
     let archive = root.join("payload");
     let installer = root.join("installer");
     let installed = root.join("installed");
-    std::fs::write(&installer, format!("#!/bin/sh\nset -eu\nprintf '%s\\n' \"$TAKO_USER\" \"$TAKO_HOME\" \"$TAKO_SOCKET\" \"$TAKO_RESTART_SERVICE\" \"$TAKO_VPN\" > '{}'\ncp \"${{TAKO_SERVER_URL#file://}}\" '{}'\n", installed.display(), binary.display())).unwrap();
+    std::fs::write(&installer, format!("#!/bin/sh\nset -eu\nprintf '%s\\n' \"$TAKO_USER\" \"$TAKO_HOME\" \"$TAKO_SOCKET\" \"$TAKO_RESTART_SERVICE\" > '{}'\ncp \"${{TAKO_SERVER_URL#file://}}\" '{}'\n", installed.display(), binary.display())).unwrap();
     let mut package = tar::Builder::new(Vec::new());
     package
         .append_path_with_name(&installer, "scripts/install-tako-server.sh")
@@ -257,6 +219,6 @@ fn refresh_helper_binds_download_to_verified_hash_before_installing() {
     );
     assert_eq!(
         std::fs::read_to_string(installed).unwrap(),
-        "custom-user\n/srv/custom-tako\n/run/custom-tako/server.sock\n0\nnative\n"
+        "custom-user\n/srv/custom-tako\n/run/custom-tako/server.sock\n0\n"
     );
 }

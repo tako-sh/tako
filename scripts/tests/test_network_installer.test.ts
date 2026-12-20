@@ -26,6 +26,10 @@ import {
 } from "./helpers.ts";
 
 const SOURCE = readFile(join(SCRIPTS, "install-tako-server.sh"));
+const BOOTSTRAP = SOURCE.slice(
+  SOURCE.indexOf('TAKO_USER="'),
+  SOURCE.indexOf("github_auth_header() {"),
+);
 const hostKeyStart = SOURCE.indexOf("ensure_pairing_host_key() (");
 const hostKeyEnd = SOURCE.indexOf("install_systemd_pairing_units() {");
 const HOST_KEY = SOURCE.slice(hostKeyStart, hostKeyEnd);
@@ -215,7 +219,6 @@ describe("ImageHostKeyTests", () => {
 });
 
 function install(options: {
-  provider?: string;
   manager?: string;
   restart?: string;
   prepared?: boolean;
@@ -256,7 +259,6 @@ install_native_network
 `,
     env: {
       TEST_ROOT: root,
-      TAKO_VPN: options.provider ?? "native",
       TAKO_USER: "tako",
       TAKO_HOME: "/opt/tako",
       SERVICE_MANAGER: options.manager ?? "none",
@@ -446,11 +448,7 @@ ldd() { if [ "\${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fo
   });
 
   test("unsupported paths fail during bootstrap", () => {
-    const bootstrap = SOURCE.slice(
-      SOURCE.indexOf('TAKO_USER="'),
-      SOURCE.indexOf("github_auth_header() {"),
-    );
-    const check = (env: Record<string, string>) => run("sh", ["-eu"], { input: bootstrap, env });
+    const check = (env: Record<string, string>) => run("sh", ["-eu"], { input: BOOTSTRAP, env });
     expect(check({ TAKO_USER: "custom" }).status).toBe(1);
     expect(check({ TAKO_HOME: "/srv/tako" }).status).toBe(1);
     for (const path of [
@@ -481,12 +479,8 @@ ldd() { if [ "\${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fo
     try {
       const directory = join(tmp, "tako");
       symlinkSync(tmp, directory);
-      const bootstrap = SOURCE.slice(
-        SOURCE.indexOf('TAKO_USER="'),
-        SOURCE.indexOf("github_auth_header() {"),
-      );
       const result = run("sh", ["-eu"], {
-        input: bootstrap.replaceAll("/run/tako", directory),
+        input: BOOTSTRAP.replaceAll("/run/tako", directory),
         env: { TAKO_SOCKET: join(directory, "tako.sock") },
       });
       expect(result.status).toBe(1);
@@ -496,21 +490,36 @@ ldd() { if [ "\${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fo
     }
   });
 
-  test("removed providers fail before installing dependencies", () => {
-    for (const provider of ["netbird", "tailscale"]) {
-      const { root, result } = install({
-        provider,
-        manager: "systemd",
-        restart: "1",
-        prepared: true,
-      });
-      expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain("only native Tako networking");
-      expect(result.stdout).not.toContain("packages");
-      expect(existsSync(join(root, "usr/local/libexec/tako/tako-network-helper"))).toBe(false);
-      expect(existsSync(join(root, "etc/systemd/system/tako-network-agent.service"))).toBe(false);
-      expect(existsSync(join(root, "systemctl.log"))).toBe(false);
-      removeTemp(root);
+  test("bootstrap rejects legacy VPN settings before modifying the host", () => {
+    const tmp = tempDir();
+    try {
+      const marker = join(tmp, "vpn-provider");
+      const input = BOOTSTRAP.replaceAll("/usr/local/libexec/tako/vpn-provider", marker);
+      const check = (env: Record<string, string> = {}) =>
+        run("sh", ["-eu"], { input, env: { TAKO_VPN: "", TAKO_VPN_PROVIDER: "", ...env } });
+
+      expect(check().status).toBe(0);
+      for (const env of [
+        { TAKO_VPN: "netbird", TAKO_VPN_PROVIDER: "native" },
+        { TAKO_VPN: "native", TAKO_VPN_PROVIDER: "tailscale" },
+      ]) {
+        const result = check(env);
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("only native Tako networking");
+        expect(result.stderr).toContain("tako network server add");
+      }
+      expect(existsSync(marker)).toBe(false);
+
+      writeFile(marker, "native\n");
+      expect(check({ TAKO_VPN: "native" }).status).toBe(0);
+      writeFile(marker, "netbird\n");
+      const result = check({ TAKO_VPN: "native" });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(marker);
+      expect(result.stderr).toContain("tako network server add");
+      expect(readFile(marker)).toBe("netbird\n");
+    } finally {
+      removeTemp(tmp);
     }
   });
 

@@ -74,7 +74,6 @@ describe("NativeAgentLifecycleTests", () => {
 
   function maintenance(options: {
     action: string;
-    provider?: string;
     standby?: boolean;
     failAgent?: boolean;
     resetState?: string;
@@ -98,10 +97,6 @@ describe("NativeAgentLifecycleTests", () => {
       const { layer } = retainedLayer(join(root, "opt/tako"));
       linkSync(layer, join(root, "probe"));
     }
-    writeFile(
-      join(root, "usr/local/libexec/tako/vpn-provider"),
-      `${options.provider ?? "native"}\n`,
-    );
     writeFile(
       join(root, "usr/local/libexec/tako/install-settings"),
       `tako\n${root}/opt/tako\n${root}/run/tako/tako.sock\n`,
@@ -161,7 +156,7 @@ ${script}`,
   });
 
   test("native rollback preserves capability-free executable", () => {
-    const { root, result } = maintenance({ action: "rollback", provider: "native" });
+    const { root, result } = maintenance({ action: "rollback" });
     try {
       expectOk(result, result.stderr);
       expect(readFile(join(root, "usr/local/bin/tako-server"))).toBe("previous binary\n");
