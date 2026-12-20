@@ -115,6 +115,10 @@ fn init_template_includes_reference_link_and_option_examples() {
         rendered.contains("# include = [\"dist/**\", \".output/**\"]"),
         "expected build include example in commented options"
     );
+    let (_, stage) = rendered.split_once("# [[build_stages]]\n").unwrap();
+    let stage = stage.split("\n\n").next().unwrap();
+    assert!(stage.contains("# run = "));
+    assert!(!stage.contains("# name = "));
     assert!(
         rendered.contains("# API_BASE_URL = \"https://api.example.com\""),
         "expected example for environment variables"

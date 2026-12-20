@@ -163,6 +163,10 @@ fn tako_toml_json_schema_rejects_common_mistakes_the_parser_rejects() {
             "[envs.production]\nroute = \"app.example.com\"\nvars = { A = \"1\" }\n".to_string(),
         ),
         ("wrong type", format!("name = 1\n{route}")),
+        (
+            "declaring the built-in local storage provider",
+            format!("[storages.cache]\nprovider = 'local'\n{route}"),
+        ),
         ("invalid app name", format!("name = \"My App\"\n{route}")),
         ("unknown runtime", format!("runtime = \"python\"\n{route}")),
         ("nonboolean compile", format!("compile = 'yes'\n{route}")),

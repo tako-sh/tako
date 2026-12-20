@@ -408,7 +408,7 @@
       "type": "string"
     },
     "StorageProvider": {
-      "enum": ["local", "s3"],
+      "enum": ["s3"],
       "type": "string"
     },
     "StorageResourceConfig": {

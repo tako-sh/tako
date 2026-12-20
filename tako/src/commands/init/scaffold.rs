@@ -226,7 +226,6 @@ name = "{app_name}"
 
 # Multi-stage build (mutually exclusive with [build].run).
 # [[build_stages]]
-# name = "frontend-assets"
 # cwd = "frontend"
 # install = "./scripts/install-build-dependencies"
 # run = "./scripts/build"

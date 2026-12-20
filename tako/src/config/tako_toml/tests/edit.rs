@@ -32,6 +32,32 @@ fn edits_keep_the_schema_directive_once_at_the_top() {
 }
 
 #[test]
+fn storage_edits_write_the_s3_provider_explicitly() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("tako.toml");
+    std::fs::write(&path, "[envs.production]\nroute = 'demo.example.com'\n").unwrap();
+    let resource = StorageResourceConfig {
+        provider: tako_core::StorageProvider::S3,
+        bucket: Some("demo".into()),
+        endpoint: Some("https://s3.example.com".into()),
+        region: Some("auto".into()),
+        ..Default::default()
+    };
+    TakoToml::upsert_storage_binding_in_file(
+        &path,
+        "production",
+        "uploads",
+        "prod_uploads",
+        Some(&resource),
+    )
+    .unwrap();
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains(r#"provider = "s3""#), "{content}");
+    TakoToml::parse(&content).unwrap();
+}
+
+#[test]
 fn edits_add_the_schema_directive_only_to_new_files() {
     let temp = tempfile::TempDir::new().unwrap();
     let new_path = temp.path().join("new/tako.toml");
