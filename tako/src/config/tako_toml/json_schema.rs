@@ -49,6 +49,12 @@ pub(super) fn generate() -> Value {
         "Deploy environment from `[envs.<name>]`. Use either `route` or `routes`, not both. Put environment variables in `[vars.<name>]`.".into(),
     );
     env_definition.insert("not".into(), json!({ "required": ["route", "routes"] }));
+    // The runtime also supports local storage, selected through a built-in binding.
+    let storage_provider = definitions
+        .get_mut("StorageProvider")
+        .expect("StorageProvider definition");
+    storage_provider["enum"] = json!([tako_core::StorageProvider::S3]);
+
     let worker_definition = definitions
         .get_mut("WorkflowWorkerConfig")
         .expect("WorkflowWorkerConfig definition");
