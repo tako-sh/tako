@@ -221,6 +221,48 @@ async fn signed_upload_reuses_older_releases_only_within_the_same_app_and_enviro
 }
 
 #[tokio::test]
+async fn disk_pressure_prunes_one_global_oldest_and_collects_only_unshared_layers() {
+    let (dir, state) = state();
+    let store = dir.path().join("image-store");
+    let shared = Image::new(17, "shared");
+    let unique = Image::new(18, "unique");
+    let other = "other/staging";
+    let now = std::time::SystemTime::now();
+    let mut archives = Vec::new();
+    for (app, image, age) in [(APP, &shared, 60), (other, &unique, 120)] {
+        let old = image.publish(&state, app, "v1", &Inventory::new()).await;
+        fs::File::open(old.join("image-release"))
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(age))
+            .unwrap();
+        archives.push(old);
+        for version in ["v2", "v3", "v4"] {
+            shared
+                .publish(&state, app, version, &Inventory::new())
+                .await;
+        }
+    }
+    let blob = store.join(unique.layer_pin(&archives[1]).file_name().unwrap());
+    state.compact_inactive_releases(false).await;
+    assert!(blob.exists());
+    assert!(archives.iter().all(|archive| archive.exists()));
+
+    state.compact_inactive_releases(true).await;
+    assert!(!archives[1].exists());
+    assert!(!blob.exists());
+    shared.assert_reconstructs(&archives[0]);
+
+    state.compact_inactive_releases(true).await;
+    assert!(!archives[0].exists());
+    state.compact_inactive_releases(true).await;
+    for archive in archives {
+        for version in ["v2", "v3", "v4"] {
+            shared.assert_reconstructs(&archive.with_file_name(version));
+        }
+    }
+}
+
+#[tokio::test]
 async fn collecting_one_apps_layers_preserves_another_apps_shared_pin() {
     let (dir, state) = state();
     let store = dir.path().join("image-store");

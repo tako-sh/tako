@@ -137,7 +137,7 @@ Replace `<release-id>` with the version from your history. Interactive productio
 
 On multiple servers, the release listing merges versions across the mapped hosts. Its current marker can be set when a version is current on any responding server. It doesn't establish that every server runs the same version, or that every host answered successfully. Read warnings and inspect server state when reconciling a partial rollout.
 
-Release history also has retention boundaries. After a successful deployment, Tako keeps the active release and prunes non-active releases older than 30 days or beyond 50 total releases. Files still referenced by Compose containers remain protected until those containers are replaced or removed. Treat the list as the releases available for operations, rather than a permanent deployment audit archive.
+Release history also has retention boundaries. Tako normally keeps up to 10 finalized releases per app and environment, including the active release. Inactive releases expire after 30 days, and [disk pressure](/docs/deployment/#rolling-updates) can shorten that history. Files still referenced by Compose containers remain protected until those containers are replaced or removed. Treat the list as the releases available for operations, rather than a permanent deployment audit archive.
 
 Finally, rollback restores release code. Database changes and persistent files need their own recovery plan; [backups](/docs/backups/) cover app data, and [release commands](/blog/the-release-command-database-migrations-during-deploy/) cover deploy-time migrations. Check schema compatibility before selecting older code.
 

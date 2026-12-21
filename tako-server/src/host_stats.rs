@@ -44,7 +44,7 @@ fn online_cpus() -> Option<u32> {
         })
 }
 
-fn disk_stats(path: &Path) -> Option<DiskStats> {
+pub(crate) fn disk_stats(path: &Path) -> Option<DiskStats> {
     let stat = rustix::fs::statvfs(path).ok()?;
     let block = if stat.f_frsize > 0 {
         stat.f_frsize

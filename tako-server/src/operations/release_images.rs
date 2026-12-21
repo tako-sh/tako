@@ -13,7 +13,28 @@ use crate::release::{
 use crate::socket::Response;
 
 const OLD_RELEASE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-const MAX_RELEASE_RETENTION_COUNT: usize = 50;
+const MAX_RELEASE_RETENTION_COUNT: usize = 10;
+const MIN_RELEASES_UNDER_PRESSURE: usize = 3;
+
+pub(crate) fn release_disk_pressure(disk: Option<tako_core::DiskStats>, previous: bool) -> bool {
+    // Use blocks available to the server user, excluding filesystem reserves.
+    let threshold = if previous { 20 } else { 15 };
+    disk.is_some_and(|disk| {
+        u128::from(disk.available_bytes) * 100 < u128::from(disk.total_bytes) * threshold
+    })
+}
+
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Candidate {
+    modified: SystemTime,
+    path: PathBuf,
+}
+
+#[derive(Default)]
+struct Pruning {
+    changed: bool,
+    oldest: Option<Candidate>,
+}
 
 struct ReleasePaths {
     app_root: PathBuf,
@@ -321,7 +342,9 @@ impl crate::ServerState {
             let gc = self.image_gc_pending.clone();
             tokio::task::spawn_blocking(move || {
                 let _lease = lease;
-                if prune_old_releases(&paths.releases_root, Some(&paths.release_path), &protected) {
+                if prune_old_releases(&paths.releases_root, Some(&paths.release_path), &protected)
+                    .changed
+                {
                     gc.store(true, Ordering::Release);
                 }
                 compact_releases(&paths.releases_root, Some(&paths.release_path), &protected)
@@ -340,7 +363,7 @@ impl crate::ServerState {
         self.image_gc_pending.store(true, Ordering::Release);
     }
 
-    pub(crate) async fn compact_inactive_releases(&self) {
+    pub(crate) async fn compact_inactive_releases(&self, disk_pressure: bool) {
         let data_dir = self.runtime.data_dir.clone();
         let apps = tokio::task::spawn_blocking(move || {
             let mut apps = Vec::new();
@@ -369,10 +392,31 @@ impl crate::ServerState {
                 return;
             }
         };
+        let mut oldest = None;
         for app in apps {
-            if let Err(error) = self.compact_app_releases(&app).await {
-                tracing::warn!(%app, %error, "Could not clean up inactive release files");
+            match self.compact_app_releases(&app).await {
+                Ok(Some(candidate)) if disk_pressure => {
+                    if oldest
+                        .as_ref()
+                        .is_none_or(|(current, _)| candidate < *current)
+                    {
+                        oldest = Some((candidate, app));
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%app, %error, "Could not clean up inactive release files")
+                }
             }
+        }
+        // Reclaim ordinary deletions first. Limit pressure pruning to one
+        // release per sweep so shared layers and runtime images are collected
+        // before we measure free space and give up another rollback target.
+        if let Some((candidate, app)) = oldest
+            && !self.image_gc_pending.load(Ordering::Acquire)
+            && let Err(error) = self.maintain_app_releases(&app, Some(candidate)).await
+        {
+            tracing::warn!(%app, %error, "Could not prune release under disk pressure");
         }
         // Recover abandoned preparations after restarts too. A concurrent
         // release deletion sets the flag for another blob collection pass.
@@ -426,19 +470,30 @@ impl crate::ServerState {
         tako_oci::client::gc(&pins.images).await
     }
 
-    pub(crate) async fn compact_app_releases(&self, app_name: &str) -> Result<(), String> {
+    pub(crate) async fn compact_app_releases(
+        &self,
+        app_name: &str,
+    ) -> Result<Option<Candidate>, String> {
+        self.maintain_app_releases(app_name, None).await
+    }
+
+    async fn maintain_app_releases(
+        &self,
+        app_name: &str,
+        pressure_target: Option<Candidate>,
+    ) -> Result<Option<Candidate>, String> {
         validate_app_name(app_name)?;
         let Some(lease) = self.release_cleanup_lease().await? else {
-            return Ok(());
+            return Ok(None);
         };
         // Housekeeping yields to operators and bounds the entire Docker inspection,
         // rather than allowing a separate timeout for every container.
         let Ok(management) = self.management_lock.clone().try_lock_owned() else {
-            return Ok(());
+            return Ok(None);
         };
         let lock = self.get_deploy_lock(app_name).await;
         let Ok(guard) = lock.try_lock_owned() else {
-            return Ok(());
+            return Ok(None);
         };
         let relative = Path::new("apps").join(app_name);
         for tree in ["archives", "releases"] {
@@ -482,10 +537,22 @@ impl crate::ServerState {
         let gc = self.image_gc_pending.clone();
         tokio::task::spawn_blocking(move || {
             let _guards = (lease, management, guard);
-            if prune_old_releases(&releases_root, active.as_deref(), &protected) {
+            let pruning = prune_old_releases(&releases_root, active.as_deref(), &protected);
+            if pruning.changed {
                 gc.store(true, Ordering::Release);
             }
-            compact_releases(&releases_root, active.as_deref(), &protected)
+            if let Some(target) = pressure_target {
+                // The app lock was dropped during global selection. Recheck
+                // the timestamp, current references and rollback floor.
+                if !pruning.changed && pruning.oldest.as_ref() == Some(&target) {
+                    remove_retained_release(&target.path)?;
+                    gc.store(true, Ordering::Release);
+                    tracing::info!(release = %target.path.display(), "Pruned release under disk pressure");
+                }
+                return Ok(None);
+            }
+            compact_releases(&releases_root, active.as_deref(), &protected)?;
+            Ok(pruning.oldest)
         })
         .await
         .map_err(|error| error.to_string())?
@@ -1005,55 +1072,59 @@ fn prune_old_releases(
     releases_root: &Path,
     active_release: Option<&Path>,
     protected: &std::collections::BTreeSet<PathBuf>,
-) -> bool {
+) -> Pruning {
+    let mut pruning = Pruning::default();
     let Ok(entries) = release_entries(releases_root) else {
-        return false;
+        return pruning;
     };
-    let mut changed = false;
     let now = SystemTime::now();
+    let expired = |time| {
+        now.duration_since(time)
+            .is_ok_and(|age| age > OLD_RELEASE_RETENTION)
+    };
     let mut retained = Vec::new();
     for (version, metadata_root) in entries {
         let path = releases_root.join(version);
-        if active_release == Some(path.as_path())
-            || protected.iter().any(|used| used.starts_with(&path))
-            || std::fs::metadata(metadata_root.join("pending"))
-                .and_then(|metadata| metadata.modified())
-                .is_ok_and(|modified| {
-                    now.duration_since(modified)
-                        .map_or(true, |age| age <= OLD_RELEASE_RETENTION)
-                })
-        {
-            continue;
+        let in_use = active_release == Some(path.as_path())
+            || protected.iter().any(|used| used.starts_with(&path));
+        match metadata_root.join("pending").symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(marker) if marker.is_file() && marker.modified().is_ok_and(expired) && !in_use => {
+                pruning.changed |= remove_retained_release(&path).is_ok();
+                continue;
+            }
+            _ => continue,
         }
-        let Ok(metadata) = std::fs::metadata(metadata_root.join("image-release")) else {
+        let Some(modified) = image_marker_time(&metadata_root) else {
             continue;
         };
-        let Ok(modified) = metadata.modified() else {
-            continue;
-        };
-        if now
-            .duration_since(modified)
-            .is_ok_and(|age| age > OLD_RELEASE_RETENTION)
-        {
-            changed |= remove_retained_release(&path).is_ok();
+        if !in_use && expired(modified) {
+            pruning.changed |= remove_retained_release(&path).is_ok();
         } else {
-            retained.push((path, modified));
+            retained.push((Candidate { modified, path }, in_use));
         }
     }
 
-    retained.sort_by(|(a_path, a_modified), (b_path, b_modified)| {
-        b_modified.cmp(a_modified).then_with(|| b_path.cmp(a_path))
-    });
-
-    let non_active_limit = if active_release.is_some_and(Path::is_dir) {
-        MAX_RELEASE_RETENTION_COUNT.saturating_sub(1)
-    } else {
-        MAX_RELEASE_RETENTION_COUNT
-    };
-    for (path, _) in retained.into_iter().skip(non_active_limit) {
-        changed |= remove_retained_release(&path).is_ok();
+    // Rank finalized releases including the active version. A rollback can
+    // leave the current version older than the three newest successful ones.
+    retained.sort_unstable();
+    let mut remaining = retained.len();
+    retained.truncate(remaining.saturating_sub(MIN_RELEASES_UNDER_PRESSURE));
+    for (candidate, in_use) in retained {
+        if in_use {
+            continue;
+        }
+        if remaining > MAX_RELEASE_RETENTION_COUNT {
+            if remove_retained_release(&candidate.path).is_ok() {
+                remaining -= 1;
+                pruning.changed = true;
+            }
+        } else {
+            pruning.oldest = Some(candidate);
+            break;
+        }
     }
-    changed
+    pruning
 }
 
 fn remove_retained_release(path: &Path) -> Result<(), String> {
@@ -1150,9 +1221,52 @@ mod tests {
         let release = create_release(root, name, modified);
         let archive_root = create_release(&root.with_file_name("archives"), name, modified);
         let archive = archive_root.join("image-release");
-        std::fs::write(&archive, b"original").unwrap();
+        std::fs::write(&archive, b"oci").unwrap();
         filetime::set_file_mtime(archive, FileTime::from_system_time(modified)).unwrap();
         release
+    }
+
+    #[test]
+    fn disk_pressure_starts_below_fifteen_and_stops_at_twenty_percent() {
+        let disk = |available_bytes| {
+            Some(tako_core::DiskStats {
+                path: String::new(),
+                total_bytes: 1_000,
+                used_bytes: 1_000 - available_bytes,
+                available_bytes,
+            })
+        };
+        assert!(!release_disk_pressure(disk(150), false));
+        assert!(release_disk_pressure(disk(149), false));
+        assert!(release_disk_pressure(disk(199), true));
+        assert!(!release_disk_pressure(disk(200), true));
+        assert!(!release_disk_pressure(disk(199), false));
+        assert!(!release_disk_pressure(None, true));
+    }
+
+    #[test]
+    fn pressure_excludes_pending_and_in_use_releases_from_deletion() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("releases");
+        let now = SystemTime::now();
+        for (index, version) in ["pending", "one", "two", "three", "old", "worker", "active"]
+            .into_iter()
+            .enumerate()
+        {
+            create_retained_release(&root, version, now - Duration::from_secs(index as u64));
+        }
+        let archives = root.with_file_name("archives");
+        std::fs::write(archives.join("pending/pending"), b"rollback").unwrap();
+        let active = root.join("active");
+        let protected = std::collections::BTreeSet::from([root.join("worker/app")]);
+        let prune = || prune_old_releases(&root, Some(&active), &protected);
+        let candidate = prune().oldest.unwrap();
+        assert_eq!(candidate.path, root.join("old"));
+        // A rollback starts after selection. Rechecking must protect both
+        // pending releases without counting either toward the rollback floor.
+        std::fs::write(archives.join("old/pending"), b"rollback").unwrap();
+        assert!(prune().oldest.is_none());
+        assert_eq!(release_entries(&root).unwrap().len(), 7);
     }
 
     #[test]
@@ -1162,11 +1276,11 @@ mod tests {
         let archives = temp.path().join("archives");
         let now = SystemTime::now();
         let active = create_retained_release(&root, "active", now);
-        for index in 0..55 {
+        for index in 0..15 {
             let version = format!("r{index:03}");
             let archive_root = create_release(&archives, &version, now);
             let archive = archive_root.join("image-release");
-            std::fs::write(&archive, b"original").unwrap();
+            std::fs::write(&archive, b"oci").unwrap();
             filetime::set_file_mtime(
                 &archive,
                 FileTime::from_system_time(now - Duration::from_secs(index)),
@@ -1177,7 +1291,7 @@ mod tests {
             }
         }
         let expired = create_release(&archives, "expired", now);
-        std::fs::write(expired.join("image-release"), b"expired").unwrap();
+        std::fs::write(expired.join("image-release"), b"oci").unwrap();
         filetime::set_file_mtime(
             expired.join("image-release"),
             FileTime::from_system_time(now - OLD_RELEASE_RETENTION * 2),
@@ -1189,9 +1303,9 @@ mod tests {
             MAX_RELEASE_RETENTION_COUNT
         );
         assert!(!expired.exists());
-        assert!(archives.join("r048/image-release").is_file());
-        assert!(!archives.join("r049").exists());
-        assert!(!root.join("r050").exists());
+        assert!(archives.join("r008/image-release").is_file());
+        assert!(!archives.join("r009").exists());
+        assert!(!root.join("r010").exists());
     }
 
     #[test]
@@ -1385,9 +1499,9 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = &temp.path().join("releases");
         let now = SystemTime::now();
-        let active = create_retained_release(root, "r054", now - Duration::from_secs(54));
+        let active = create_retained_release(root, "r014", now - Duration::from_secs(14));
 
-        for index in 0..54 {
+        for index in 0..14 {
             create_retained_release(
                 root,
                 &format!("r{index:03}"),
@@ -1399,9 +1513,9 @@ mod tests {
 
         assert_eq!(release_dirs(root), MAX_RELEASE_RETENTION_COUNT);
         assert!(active.is_dir());
-        assert!(root.join("r048").is_dir());
-        assert!(!root.join("r049").exists());
-        assert!(!root.join("r053").exists());
+        assert!(root.join("r008").is_dir());
+        assert!(!root.join("r009").exists());
+        assert!(!root.join("r013").exists());
     }
 
     #[test]

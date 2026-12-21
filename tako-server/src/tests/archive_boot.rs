@@ -244,7 +244,7 @@ async fn periodic_cleanup_expires_archives_without_another_deployment() {
     let draining = app.allocate_instance();
     app.config.write().version = "current".into();
 
-    state.compact_inactive_releases().await;
+    state.compact_inactive_releases(false).await;
 
     for version in ["archived", "abandoned"] {
         assert!(!root.join("archives").join(version).exists(), "{version}");
@@ -264,7 +264,7 @@ async fn periodic_cleanup_expires_archives_without_another_deployment() {
     }
     assert!(root.join("archives/pending/pending").is_file());
     app.remove_instance(&draining.id);
-    state.compact_inactive_releases().await;
+    state.compact_inactive_releases(false).await;
     assert!(!root.join("archives/referenced").exists());
     assert!(!root.join("releases/referenced").exists());
 }
@@ -310,10 +310,10 @@ async fn periodic_cleanup_finds_interrupted_first_deployments() {
     assert!(state.app_manager.list_apps().is_empty());
 
     let management = state.management_lock.lock().await;
-    state.compact_inactive_releases().await;
+    state.compact_inactive_releases(false).await;
     assert!(root.join("archives/abandoned/pending").is_file());
     drop(management);
-    state.compact_inactive_releases().await;
+    state.compact_inactive_releases(false).await;
 
     assert!(!root.join("archives/abandoned").exists());
     assert!(!root.join("releases/abandoned").exists());
@@ -328,7 +328,7 @@ async fn periodic_cleanup_finds_interrupted_first_deployments() {
 
     // A finalized release stays protected if recovery has not registered its app.
     assert!(state.finalize_release(app, "pending").await.is_ok());
-    state.compact_inactive_releases().await;
+    state.compact_inactive_releases(false).await;
     assert!(root.join("releases/pending/app.json").is_file());
     assert!(root.join("archives/pending/image-release").is_file());
 }
@@ -500,7 +500,7 @@ fn release_finalization_and_compaction_use_the_blocking_pool() {
             let blocker = tokio::task::spawn_blocking(move || wait.recv().unwrap());
             let cleanup = async {
                 if periodic {
-                    state.compact_app_releases(app).await
+                    state.compact_app_releases(app).await.map(|_| ())
                 } else {
                     state.finalize_release_inner(app, "v2").await
                 }
