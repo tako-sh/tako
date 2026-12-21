@@ -16,21 +16,6 @@ use crate::{BuildError, Result};
 
 const BLOCK: usize = 512;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IdMap {
-    uids: u64,
-    gids: u64,
-}
-
-impl IdMap {
-    pub fn detect() -> Self {
-        Self {
-            uids: mapped_ids("/proc/self/uid_map"),
-            gids: mapped_ids("/proc/self/gid_map"),
-        }
-    }
-}
-
 fn mapped_ids(path: &str) -> u64 {
     let Ok(text) = fs::read_to_string(path) else {
         return 1;
@@ -180,18 +165,26 @@ pub struct IdMap2 {
     pub gids: u64,
 }
 
-impl From<IdMap> for IdMap2 {
-    fn from(value: IdMap) -> Self {
-        Self {
-            uids: value.uids,
-            gids: value.gids,
-        }
-    }
-}
-
 impl IdMap2 {
     pub fn detect() -> Self {
-        IdMap::detect().into()
+        Self::for_parent(unsafe { libc::getuid() }, unsafe { libc::getgid() })
+    }
+
+    pub(crate) fn for_parent(uid: u32, gid: u32) -> Self {
+        // A direct, unprivileged build can map only its own IDs. The host's
+        // /proc maps describe visible IDs, not the ranges delegated to it.
+        // The rootless helper runs as 0:0 inside its allocated ranges.
+        if uid != 0 {
+            return Self { uids: 1, gids: 1 };
+        }
+        Self {
+            uids: mapped_ids("/proc/self/uid_map"),
+            gids: if gid == 0 {
+                mapped_ids("/proc/self/gid_map")
+            } else {
+                1
+            },
+        }
     }
 }
 
@@ -1175,6 +1168,16 @@ mod tests {
         let layer = store.store_layer_from_tar(&path, &diff_id).unwrap();
         fs::remove_file(path).unwrap();
         layer
+    }
+
+    #[test]
+    fn unprivileged_builds_only_map_the_callers_ids() {
+        let ids = IdMap2::for_parent(1001, 1001);
+        assert_eq!((ids.uids, ids.gids), (1, 1));
+        assert_eq!(IdMap2::for_parent(0, 1001).gids, 1);
+        let root = IdMap2::for_parent(0, 0);
+        assert_eq!(root.uids, mapped_ids("/proc/self/uid_map"));
+        assert_eq!(root.gids, mapped_ids("/proc/self/gid_map"));
     }
 
     #[test]
