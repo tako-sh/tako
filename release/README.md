@@ -12,7 +12,11 @@ keys before signing any asset and fails if either key is absent or mismatched.
 
 Run `sh scripts/build-server-installer.sh` after changing the verifier.
 `bun test scripts/tests` checks installer embedding and signature enforcement.
-Both installed installers verify releases with OpenSSL 3.5+ before extraction;
-the Rust verifier checks the same fixture signatures with its OpenSSL dependency.
+Both standalone installers verify official releases with OpenSSL 3.5+ before
+extraction. The Rust verifier checks the same fixture signatures with its
+OpenSSL dependency. Server upgrades use the installer from the verified
+archive. Operators who explicitly supply a local `file://` build are responsible
+for its provenance.
+
 `test-fixtures/` contains independent public test roots and signatures, never
 production private material.

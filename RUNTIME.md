@@ -120,5 +120,5 @@ namespace anchor requires cold recovery. A host reboot creates fresh
 processes from committed release state. Persist application data in named
 volumes or approved data mounts. Container writable layers are disposable.
 
-See the [measurements](BENCHMARKS.md#tako-runtime-measurements-and-migration-decision),
-[image analysis](RUNTIME_STORAGE.md) and [network analysis](RUNTIME_NETWORKING.md).
+See the [runtime measurements](BENCHMARKS.md#tako-runtime-measurements-and-migration-decision)
+and [benchmark reproduction guide](benchmarks/runtime/README.md).

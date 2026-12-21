@@ -709,7 +709,6 @@ async fn run_async(
     });
     let target_by_server: HashMap<String, String> = server_targets.into_iter().collect();
 
-    // Build per-server deploy targets (includes per-server scaling settings)
     let mut targets = Vec::new();
     for server_name in &server_names {
         let server = servers.get(server_name).unwrap().clone();

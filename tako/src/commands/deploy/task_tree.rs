@@ -458,13 +458,10 @@ pub(super) fn deploy_task_step_id(server_name: &str, step: &str) -> String {
     format!("deploy:{server_name}:{step}")
 }
 
-/// Build the render tree from deploy state. This replaces the old UiNode-based
-/// `build_deploy_task_tree_root`. Controllers call this via `refresh_locked()`.
 pub(super) fn build_deploy_tree(state: &DeployTaskTreeState) -> Vec<TreeNode> {
     let mut tree = Vec::new();
     let has_deploys = !state.deploys.is_empty();
 
-    // Build reporter
     match state.builds.as_slice() {
         [] => {}
         [build] => {
@@ -514,7 +511,6 @@ pub(super) fn build_deploy_tree(state: &DeployTaskTreeState) -> Vec<TreeNode> {
         }
     }
 
-    // Deploy groups
     for (index, deploy) in state.deploys.iter().enumerate() {
         let label = match &deploy.state {
             TaskState::Succeeded { .. } => format!("Deployed to {}", deploy.label),

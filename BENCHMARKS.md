@@ -205,7 +205,7 @@ density experiments isolate individual costs and exclude parts of the
 deployed path. Measure deployed applications separately before making
 latency or capacity commitments.
 
-The [reproduction guide](benchmarks/runtime/README.md) describes the harness. [Raw measurements](benchmarks/runtime/results/) include failures and limitations where relevant. See the separate [storage analysis](RUNTIME_STORAGE.md) and [networking analysis](RUNTIME_NETWORKING.md).
+The [reproduction guide](benchmarks/runtime/README.md) describes the harness. [Raw measurements](benchmarks/runtime/results/) include failures and limitations where relevant.
 
 ### Installed tako-run and scale to zero
 

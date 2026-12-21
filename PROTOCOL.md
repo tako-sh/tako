@@ -17,7 +17,11 @@ independent decompression bound preserve the keys and active profile without
 unbounded expansion.
 Native management requires pinned ML-DSA-65 certificates and TLS 1.3 with
 X25519MLKEM768 and 256-bit traffic ciphers. Classical-only peers fail closed.
-See [Post-quantum security](POST_QUANTUM.md) for native transport and release verification.
+WireGuard peers use short-lived, recipient-sealed preshared keys that live only
+in memory. See [transport leases](tako-network/src/transport.rs),
+[network cryptography coverage](website/docs/networks.md#cryptography-coverage),
+and [release verification](release/README.md).
+
 The network agent stores membership, revocations, and shared records in its redb
 journal. Full servers periodically fetch changes from peers through signed
 `POST /v0/network/replicate` requests over pinned HTTPS. A known snapshot digest
@@ -32,6 +36,13 @@ Database directory records are plaintext. A server that cannot open a record
 yet returns it without the reader's key, and the client asks another server for
 it. The issuing server consumes each single-use invitation. Only full members
 can read or publish secret records.
+
+Secret deletion publishes a tombstone. Publication retries reuse the original
+revision and ciphertext from the durable outbox until the request expires.
+See [shared-record publication](tako-network/src/runtime/shared.rs) and the
+[secrets guide](website/docs/secrets.mdx). Host recovery uses
+[`sudo tako-server admin invite`](website/docs/networks.md#recover-access),
+which requires host root access and a surviving network agent with intact state.
 
 A member's `permissions` is `"full"` or `{"deploy": ["app/env", ...]}`. Full
 members (every server, and clients added without `--deploy`) may do everything,
