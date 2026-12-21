@@ -19,7 +19,7 @@ routes = ["demo.test", "*.demo.test"]
 db = { mission = "mission" }
 
 [envs.production]
-network = "833562df20b8527c2dbb65684b424545"
+network = "53eff50e98639ef5aa6377ae50f360f0"
 db = { mission = "demo" }
 routes = ["demo.tako.sh", "*.demo.tako.sh"]
 source_ip = "direct"
