@@ -1,10 +1,19 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { TakoTerminal } from "../helpers/terminal";
 
-const tako = process.env.TAKO_BIN ?? resolve(import.meta.dirname, "../../../target/debug/tako");
+const tako = process.env["TAKO_BIN"] ?? resolve(import.meta.dirname, "../../../target/debug/tako");
 
 const imageId = "sha256:" + "a".repeat(64);
 
@@ -19,6 +28,11 @@ function fixture(config: string, docker: string, imageConfig: object = {}) {
 set -e
 test -z "$TAKO_CLIENT_IDENTITY$CI_SECRET" || exit 99
 echo "$*" >> "$HOME/calls"
+if [ "$1" = info ]; then
+  test "$2 $3" = "--format {{.ID}}"
+  if test -f "$HOME/daemon"; then cat "$HOME/daemon"; else echo "daemon-a"; fi
+  exit 0
+fi
 if [ "$1 $2" = "image inspect" ]; then
   cat <<'JSON'
 ${JSON.stringify({ Id: imageId, Config: imageConfig })}
@@ -38,6 +52,9 @@ ${docker}
         HOME: home,
         PATH: home + ":/usr/bin:/bin",
         TAKO_TELEMETRY: "0",
+        TAKO_HOME: join(home, ".tako"),
+        TAKO_BUILDER: "docker",
+        BUILDX_BUILDER: "fixture",
         TAKO_CLIENT_IDENTITY: "not-an-identity",
         CI_SECRET: "private",
       },
@@ -96,6 +113,168 @@ fi`,
   }
 });
 
+for (const [source, config, builder] of [
+  ["custom Dockerfile", 'container="Dockerfile"\n', ""],
+  ["local builder image", 'runtime="go"\n[build]\nbuilder_image="local-builder:dev"\n', ""],
+  ["local runtime image", 'runtime="go"\n[build]\nruntime_image="local-runtime:dev"\n', ""],
+  ["explicit Buildx builder", 'runtime="go"\n', "chosen"],
+  ["current Buildx builder", 'runtime="go"\n', ""],
+] as const) {
+  test(`preview preserves Docker selection for ${source} on native hosts`, () => {
+    const f = fixture(
+      config,
+      `case "$1 $2" in
+  "buildx ls") echo '{"Name":"chosen","Driver":"docker-container","Current":true}' ;;
+  "buildx build") test "$BUILDX_BUILDER" = "${builder}" ;;
+esac`,
+    );
+    try {
+      const env: NodeJS.ProcessEnv = { ...f.options.env, BUILDX_BUILDER: builder };
+      delete env["TAKO_BUILDER"];
+      writeFileSync(join(f.home, "unshare"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      writeFileSync(join(f.cwd, "Dockerfile"), "FROM local-only:dev\n");
+      writeFileSync(join(f.cwd, "main.go"), "package main\nfunc main() {}\n");
+      const result = Bun.spawnSync([tako, "preview"], { cwd: f.cwd, env });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      const calls = f.calls();
+      expect(calls.join("\n")).toContain("buildx build --load");
+      expect(calls.join("\n")).not.toMatch(/buildx create|image load/);
+      if (source !== "current Buildx builder") {
+        expect(calls[0]).toStartWith("buildx build");
+      }
+    } finally {
+      f.remove();
+    }
+  });
+}
+
+test.skipIf(process.platform !== "linux")(
+  "forced native previews report unsupported features without retrying Docker",
+  () => {
+    const f = fixture('container="Dockerfile"\n', "");
+    try {
+      f.options.env.TAKO_BUILDER = "native";
+      writeFileSync(join(f.home, "unshare"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      writeFileSync(join(f.cwd, "Dockerfile"), "FROM scratch\nCOPY --link marker /marker\n");
+      writeFileSync(join(f.cwd, "marker"), "fixture");
+      const result = Bun.spawnSync([tako, "preview"], f.options);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr.toString()).toContain("--link");
+      expect(f.calls().join("\n")).not.toMatch(/buildx|image load/);
+    } finally {
+      f.remove();
+    }
+  },
+);
+
+test("generated Docker previews share one isolated BuildKit worker", () => {
+  const f = fixture(
+    'runtime="go"\n',
+    `case "$1 $2" in
+  "buildx ls")
+    echo '{"Name":"default","Driver":"docker","Current":true}'
+    if test -s "$HOME/worker"; then
+      printf '{"Name":"%s","Driver":"docker-container","Current":false}\\n' "$(cat "$HOME/worker")"
+    fi ;;
+  "buildx create")
+    test "$3" = --name
+    test "$6" = docker-container
+    grep -q 'maxUsedSpace = "4GiB"' "$8"
+    echo "$4" > "$HOME/worker" ;;
+  "buildx build")
+    test "$BUILDX_BUILDER" = "$(cat "$HOME/worker")" ;;
+esac`,
+  );
+  try {
+    f.options.env.BUILDX_BUILDER = "";
+    writeFileSync(join(f.cwd, "main.go"), "package main\nfunc main() {}\n");
+    for (let run = 0; run < 2; run++) {
+      const result = Bun.spawnSync([tako, "preview"], f.options);
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+    }
+    expect(f.calls().filter((line) => line.startsWith("buildx create "))).toHaveLength(1);
+    expect(f.calls().join("\n")).not.toMatch(/--use|prune/);
+  } finally {
+    f.remove();
+  }
+});
+
+test("Docker builds retain the daemon's configured registry proxy", () => {
+  const f = fixture(
+    'runtime="go"\n',
+    `if test "$1 $2" = "buildx ls"; then
+      echo '{"Name":"default","Driver":"docker","Current":true,"Nodes":[{"ProxyConfig":{"HTTPS_PROXY":"http://example.test"}}]}'
+    fi`,
+  );
+  try {
+    f.options.env.BUILDX_BUILDER = "";
+    writeFileSync(join(f.cwd, "main.go"), "package main\nfunc main() {}\n");
+    const result = Bun.spawnSync([tako, "preview"], f.options);
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(f.calls().join("\n")).toContain("buildx build");
+    expect(f.calls().join("\n")).not.toContain("buildx create");
+  } finally {
+    f.remove();
+  }
+});
+
+test("preview pressure removes only tracked package downloads", () => {
+  const f = fixture(
+    'image="example.test/app:1"\ninstall=["setup"]\n',
+    `if [ "$1 $2" = "system df" ]; then
+  echo "tako-preview-cache-$(cat "$HOME/key") 5GB"
+  echo "unrelated 9GB"
+fi`,
+    { Cmd: ["start"] },
+  );
+  try {
+    const run = () => {
+      const result = Bun.spawnSync([tako, "preview"], f.options);
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+    };
+    run();
+    const root = join(f.home, ".tako", "preview-volumes");
+    const dir = join(root, readdirSync(root)[0]!);
+    const key = readdirSync(dir).find((file) => /^[a-f0-9]{64}$/.test(file))!;
+    writeFileSync(join(f.home, "key"), key);
+    utimesSync(join(dir, ".sweep"), 1, 1);
+    run();
+    const removed = f.calls().filter((line) => line.startsWith("volume rm"));
+    expect(removed).toEqual(["volume rm tako-preview-cache-" + key]);
+    expect(existsSync(join(dir, key))).toBe(true);
+  } finally {
+    f.remove();
+  }
+});
+
+test("switching Docker contexts keeps each daemon's preview volumes tracked", () => {
+  const f = fixture('image="example.test/app:1"\ninstall=["setup"]\n', "", { Cmd: ["start"] });
+  try {
+    const run = (id: string) => {
+      writeFileSync(join(f.home, "daemon"), id);
+      const result = Bun.spawnSync([tako, "preview"], f.options);
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+    };
+    run("first");
+    const root = join(f.home, ".tako", "preview-volumes");
+    const dir = join(root, readdirSync(root)[0]!);
+    const marker = join(
+      dir,
+      readdirSync(dir).find((file) => /^[a-f0-9]{64}$/.test(file))!,
+    );
+    utimesSync(marker, 1, 1);
+    utimesSync(join(dir, ".sweep"), 1, 1);
+    run("second");
+    expect(readdirSync(root)).toHaveLength(2);
+    expect(f.calls().join("\n")).not.toContain("volume rm");
+    expect(existsSync(marker)).toBe(true);
+    run("first");
+    expect(f.calls().filter((line) => line.startsWith("volume rm"))).toHaveLength(1);
+  } finally {
+    f.remove();
+  }
+});
+
 test("preview runs an existing image with its command and cleans up on failure", () => {
   const f = fixture(
     `image="example.test/app:1"
@@ -147,13 +326,14 @@ APP_ONLY="yes"
 `,
     `
 if [ "$1" = buildx ]; then
-  grep -q 'LABEL sh.tako.install=' Tako.generated.Dockerfile
+  grep -Fq '["nub","ci","--prod"]' Tako.generated.Dockerfile
+  grep -Fq 'FROM tako-nub-tools AS runtime' Tako.generated.Dockerfile
   test ! -e node_modules
   test ! -e nested/node_modules
   test ! -e nested/.npmrc
 fi`,
     {
-      Labels: { "sh.tako.install": JSON.stringify(["npm", "ci", "--omit=dev"]) },
+      Labels: { "sh.tako.install": JSON.stringify(["nub", "ci", "--prod"]) },
       Entrypoint: ["/bin/dispatcher", "-v"],
       Cmd: ["node", "index.js"],
       Env: ["npm_config_cache=/app-cache"],
@@ -168,14 +348,16 @@ fi`,
     writeFileSync(join(f.cwd, "nested/.npmrc"), "private");
     const result = Bun.spawnSync([tako, "preview"], f.options);
     expect(result.exitCode, result.stderr.toString()).toBe(0);
-    const calls = f.calls();
+    const calls = f.calls().filter((line) => !line.startsWith("info "));
     const name = calls[0]!.match(/--tag (tako-preview-[a-f0-9]+):local/)![1]!;
     expect(calls).toHaveLength(9);
     expect(calls[2]).toStartWith("run --no-healthcheck --name " + name + "-install ");
     expect(calls[2]).toContain("src=tako-preview-cache-");
     expect(calls[2]).toContain("dst=/tako/cache,volume-nocopy");
     expect(calls[2]).toContain("npm_config_cache=/tako/cache/npm");
-    expect(calls[2]).toEndWith(imageId + " ci --omit=dev");
+    expect(calls[2]).toContain("XDG_CACHE_HOME=/tako/cache/xdg");
+    expect(calls[2]).toContain("--entrypoint nub");
+    expect(calls[2]).toEndWith(imageId + " ci --prod");
     expect(calls[2]).not.toMatch(/node_modules|APP_ONLY|TAKO_DATA_DIR|--publish/);
     expect(calls[3]).toBe(`commit ${name}-install ${name}:prepared`);
     expect(calls[4]).toBe("rm --force --volumes " + name + "-install");
@@ -206,7 +388,7 @@ fi`,
     const result = Bun.spawnSync([tako, "preview"], f.options);
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain("bad lockfile");
-    const calls = f.calls();
+    const calls = f.calls().filter((line) => !line.startsWith("info "));
     expect(calls[1]).toContain("--entrypoint custom");
     expect(calls[2]).toStartWith("rm --force --volumes tako-preview-");
     expect(calls.join("\n")).not.toMatch(/commit|--publish|ignored/);

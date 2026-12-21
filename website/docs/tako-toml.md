@@ -75,7 +75,7 @@ A bare runtime like `bun` uses the stable version bundled with your Tako CLI. Bu
 
 The top-level `install` applies to standalone images. For Bun and Node.js source apps, omitting it selects a frozen production install. Compiled Bun, Next.js standalone, Go and Rust skip this step by default. For a Dockerfile or registry image, an explicit `install` overrides the `sh.tako.install` image label (a JSON argument array). An unlabeled image skips installation by default. Use `install = false` for a self-contained image. `true` is invalid. The generated Bun launcher disables Bun’s automatic downloads at startup.
 
-To override both install commands, put the production argument array before the first TOML table and the build shell command under `[build]`.
+To override both install commands, put the production argument array before the first TOML table and the build shell command under `[build]`. For the pnpm example below, pin pnpm in the lockfile root’s `package.json`, for example `"packageManager": "pnpm@10.34.10"`.
 
 ```toml
 runtime = "node"
@@ -178,15 +178,20 @@ Use `[build]` for a simple build or `[[build_stages]]` for multiple stages. Buil
 
 For compiled apps and Next.js, set `[build].include` in either build mode to package extra runtime files such as `migrations/**`. Bun and Node.js source images already contain the filtered workspace, so `include` does not restrict which files they ship. Include globs are relative to the project root and apply after all stages run. With `[[build_stages]]`, set commands and exclusions on the individual stages. Each stage accepts `name`, `cwd`, `install`, `run`, and `exclude`, and requires a non-empty `run`.
 
-For JavaScript, the nearest lockfile selects the package manager. The runtime selects how to start the app. For example, a Node.js app can use Bun to install packages. In a source workspace, both the default production install and an explicit top-level `install` run at the lockfile root. Without a lockfile, an explicit command runs in the app directory. The default build install also uses the lockfile root. The app starts in its own directory.
+Tako searches upward from the app for the nearest JavaScript lockfile. The default build install, the default production install and an explicit top-level `install` run at the lockfile root. Without a lockfile, an explicit command runs in the app directory. The app starts in its own directory.
 
-| Lockfile                                     | Default build install            | Default production install for source apps   |
-| -------------------------------------------- | -------------------------------- | -------------------------------------------- |
-| `bun.lock` or `bun.lockb`                    | `bun install --frozen-lockfile`  | `bun install --production --frozen-lockfile` |
-| `package-lock.json` or `npm-shrinkwrap.json` | `npm ci --include=dev`           | `npm ci --omit=dev --prefer-offline`         |
-| `pnpm-lock.yaml`                             | `pnpm install --frozen-lockfile` | `pnpm install --prod --frozen-lockfile`      |
+| Runtime | Lockfile | Default build install | Default production install for source apps |
+| --- | --- | --- | --- |
+| Node.js | `package-lock.json`, `npm-shrinkwrap.json` or `pnpm-lock.yaml` | `nub ci` | `nub ci --prod` |
+| Node.js or Bun | `bun.lock` or `bun.lockb` | `bun install --frozen-lockfile` | `bun install --production --frozen-lockfile` |
+| Bun | `package-lock.json` or `npm-shrinkwrap.json` | `npm ci --include=dev` | `npm ci --omit=dev --prefer-offline` |
+| Bun | `pnpm-lock.yaml` | `pnpm install --frozen-lockfile` | `pnpm install --prod --frozen-lockfile` |
 
-Tako also passes `--no-audit --no-fund --prefix .` to npm so it uses the selected lockfile even inside another workspace. If the same directory has lockfiles for multiple package managers, remove the unused ones or specify the matching `packageManager` in that directory’s `package.json`. For pnpm, pin the version in the `package.json` beside the lockfile with a value such as `"packageManager": "pnpm@10.34.10"`. Tako installs that version in the image stages that need it.
+For Node.js projects using npm or pnpm lockfiles, Tako bundles [Nub](https://github.com/nubjs/nub) in the stages that need it. Keep your existing lockfile. With automatic build installation, the default build command is `nub run --node build`, which runs the package script using the configured Node.js runtime. The application still starts with Node.js. Neither the developer nor the server needs a separate Nub installation.
+
+**Dependency scripts need approval.** If Nub reports `ERR_NUB_IGNORED_BUILDS`, review each named package and approve only the scripts you trust. For an npm project, add an entry such as `"allowScripts": { "esbuild": true }` in the lockfile root’s `package.json`. For a pnpm project, add `allowBuilds: { esbuild: true }` in `pnpm-workspace.yaml` beside the lockfile. Commit the approval and rerun `tako preview`. An unapproved dependency can stop installation. Project lifecycle scripts such as your own `postinstall` can still run.
+
+If the same directory has multiple lockfiles, remove the unused ones or select the matching `packageManager` in that directory’s `package.json`. Automatic Node.js installs with Nub do not require a pnpm version pin. For Bun with a pnpm lockfile, or when a build, startup or lifecycle script calls pnpm, set an exact version such as `"packageManager": "pnpm@10.34.10"`. Tako makes the pinned pnpm executable available to scripts even when Nub handles installation.
 
 When you omit `[build].install`, a source app installs dependencies during the build if it has a build script, a `run` command, or build stages. Compiled Bun and Next.js install build dependencies by default. Set `install = false` under `[build]` to skip that step or supply a shell command there.
 

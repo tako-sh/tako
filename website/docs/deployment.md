@@ -131,13 +131,40 @@ Bun’s experimental AOT compiler checks application types and resolves bundled 
 
 Custom runtime base images need `/bin/sh` for the launcher and libraries compatible with the selected Bun binary. The final image omits the source tree and `node_modules`. Use `[build].include` for files the app opens at runtime. For example, `include = ["migrations/**"]` preserves files under `/app/migrations`. Tako sets `TAKO_RELEASE_ROLE` to `http`, `worker` or `hook` to select the code to run.
 
-The default final image for Go and Rust uses `debian:bookworm-slim` and the CA certificate bundle from the build stage. Tako installs `libssl3` when a Go or Rust executable links to `libssl.so.3` or `libcrypto.so.3`. BuildKit caches Cargo registry and Git downloads on the builder, excluding the compiled `target/` directory.
+The default final image for Go and Rust uses `debian:bookworm-slim` and the CA certificate bundle from the build stage. Tako installs `libssl3` when a Go or Rust executable links to `libssl.so.3` or `libcrypto.so.3`. Tako caches Cargo registry and Git downloads on the builder, excluding the compiled `target/` directory.
+
+### Build cache
+
+Local builds, previews and deploys can share the native builder cache across Git worktrees. For automatic JavaScript build installs, Tako uses the nearest lockfile. Generated Node.js images use [Nub for npm and pnpm lockfiles](/tako-toml/#build), including the project’s dependency script approvals. In a workspace, Tako copies the root manifest, lockfile, pnpm workspace configuration when applicable, and member manifests at their original paths before installing dependencies. The full source follows the install.
+
+For example, editing `packages/ui/src/button.ts` can reuse the install for `apps/web`. Changing the lockfile or any workspace member’s `package.json` invalidates it. A frozen install can check sibling manifests even when the app never imports them.
+
+Tako copies the full source first when the install needs it or the workspace layout is uncertain. Examples include install scripts, workspace executables (`bin`), local file dependencies, patches and injected pnpm packages. Custom build install commands also get the full source. For a project with special installation inputs, use a [Dockerfile](/dockerfile/).
+
+The native cache budget defaults to 5 GiB. Set `TAKO_BUILDER_CACHE_MAX_BYTES` in the build client's environment to change it. Tako measures allocated disk space. Collection starts at 80% of the budget and aims for 60%. Each finished build or export can release unused layers while other worktrees keep building. Active builds protect the layers and directories they use. Exports protect only the final image layers. Active work can temporarily exceed the budget. When space is tight, Tako evicts entries in the following order, oldest use first within each group.
+
+| Native cache entry | Idle lifetime |
+| --- | --- |
+| Ordinary build step | 1 hour |
+| Compilation cache | 6 hours |
+| Dependency install step | 12 hours |
+| Package downloads | 48 hours |
+| Extracted runtime base | 12 hours |
+| Extracted builder base | 24 hours |
+| Compressed runtime base layers | 7 days |
+| Compressed builder base layers | 14 days |
+
+Both forms of the base image share the same disk budget. When the extracted files expire, Tako can unpack the original layers again without a download. A base used for both building and running gets builder priority. Each concurrent build gets its own writable filesystem. Linux uses OverlayFS where available and otherwise creates a private disk copy or unpacks the layers directly.
+
+An unchanged build can reuse cached steps without preparing a writable base. To check this, run the same build twice with `TAKO_BUILDER_TRACE=1` and compare the extraction, copy and command timings.
+
+On Docker's default driver, generated recipes with standard base images use a dedicated Tako Buildx worker when available. BuildKit manages this worker's cache with a 4 GiB collection threshold, 3 GiB reservation and 1 GiB free-space target. Custom Dockerfiles, custom bases, Compose previews, explicit builders and daemons with a registry proxy use the selected Docker builder's own policy. Run `docker buildx ls` to see the workers and `docker buildx du --builder NAME` to check usage.
 
 ### Installing production dependencies
 
 On each target server, Tako runs the install command once inside the release image before starting the new version. The host needs no Bun, Node.js or package manager. The installer has no app secrets, SDK bindings or persistent app data. Keep database migrations in the leader-only [release command](/deployment/#release-commands).
 
-HTTP replicas, workers and the release command start from the installed filesystem. Starting another replica or waking an idle app reuses that installation. BuildKit caches package downloads by app name and target architecture. Each server keeps a separate cache for the deployed app and mounts it only during installation. A cache becomes eligible for cleanup after 30 days without use. Tako never mounts a shared `node_modules` directory. Local `tako dev` uses your local dependencies and package manager cache.
+HTTP replicas, workers and the release command start from the installed filesystem. Starting another replica or waking an idle app reuses that installation. Each server keeps its own package downloads for each app and environment and mounts them only during installation. Server cleanup retires idle downloads after 48 hours and evicts older caches under a separate 5 GiB budget. Active installs and retained release files stay protected. Tako never mounts a shared `node_modules` directory. Local `tako dev` uses your local dependencies and package manager cache.
 
 Rollback selects a retained image and runs its install step again. For both deploys and rollbacks, the CLI waits for every target server to finish installation before any server switches traffic. If an install fails, the current release keeps serving. The previous installation can be removed after its processes drain.
 
@@ -145,7 +172,7 @@ Allow registry access on each server for cache misses, even on rollback. Keep cr
 
 ### Preview locally
 
-Run `tako preview` to test the production start command before deploying. Use a local Docker engine with Buildx. Tako builds the generated Dockerfile or your own Dockerfile for the local engine, or runs the registry image configured in `image`. It uses the same filtered build inputs and production install command as a release. Docker keeps the package download cache in a local volume for the next preview. Preview skips the runtime dev command, release hooks, standalone workers, registry pushes and server connections.
+Run `tako preview` to test the production start command before deploying. Use a local Docker engine. In automatic mode, generated previews with standard bases use the native builder when available and load the result into Docker. Previews with custom Dockerfiles, custom base images or an explicitly selected Buildx builder default to Docker. This lets Docker resolve local image tags. Tako can also run the registry image configured in `image`. It uses the same filtered build inputs and production install command as a release. Docker keeps the package download cache in a local volume for the next preview. Preview skips the runtime dev command, release hooks, standalone workers, registry pushes and server connections.
 
 ```bash
 tako preview --port 8080
@@ -157,7 +184,7 @@ The standalone container receives the selected environment's variables, `HOST=0.
 
 For a Compose group, install Docker Compose and declare the HTTP port with `expose` or `ports` (SDK HTTP services default to 3000). Tako starts the group in a separate project and publishes only the selected HTTP service on loopback. Use `tako preview --service web` when several services handle HTTP. Compose uses the selected variables for interpolation. Specify each service's environment in the Compose file. Preview uses the production restrictions on bind mounts and external resources.
 
-Press Ctrl+C to stop the containers and remove temporary data volumes and locally built preview tags. The package cache survives. Run the command again to include source changes. For live reload, local SDK bindings and managed HTTPS routes, use `tako dev`.
+Press Ctrl+C to stop the containers and remove temporary data volumes and locally built preview tags. Worktrees of the same app share a Docker package volume for the same daemon, architecture and container user. Switching Docker contexts keeps each daemon’s cleanup records separate. Preview installs serialize access to that volume. At most once every five minutes, they check for volumes idle for 48 hours. If Docker reports at least 4 GiB of tracked package downloads, Tako removes the oldest idle volumes until usage falls to 3 GiB. Run the command again to include source changes. For live reload, local SDK bindings and managed HTTPS routes, use `tako dev`.
 
 ### Upgrade an existing application
 

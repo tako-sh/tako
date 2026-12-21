@@ -38,7 +38,7 @@ mod prepared;
 mod production;
 pub use prepared::{remove_release_preparations, retained_image_aliases};
 mod process_output;
-pub use process_output::with_cancellation as with_command_cancellation;
+pub use process_output::{check_cancellation, with_cancellation as with_command_cancellation};
 mod rollout;
 mod service;
 pub mod service_env;
@@ -112,8 +112,11 @@ pub const REGISTRY_OUTPUT: &str =
     "type=registry,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true";
 
 /// Run a client-side build with the Docker environment and bounded command output.
-pub async fn buildx(context: &Path, args: &[&str]) -> Result<(), String> {
+pub async fn buildx(context: &Path, builder: Option<&str>, args: &[&str]) -> Result<(), String> {
     let mut command = docker_command();
+    if let Some(name) = builder {
+        command.env("BUILDX_BUILDER", name);
+    }
     command
         .current_dir(context)
         .arg("buildx")

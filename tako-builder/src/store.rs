@@ -1,6 +1,9 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::sync::Arc;
+
+mod cache;
+pub(crate) use cache::{BaseRecord, CacheKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -119,6 +122,8 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Store {
     root: PathBuf,
+    #[serde(skip)]
+    lease: Option<Arc<cache::BuildLease>>,
 }
 
 impl Store {
@@ -144,15 +149,16 @@ impl Store {
         } else {
             std::env::current_dir()?.join(root)
         };
-        let store = Self { root };
+        let store = Self { root, lease: None };
         for dir in [
             "blobs/sha256",
             "refs",
-            "runs",
+            "steps",
             "lower",
             "tmp",
             "cache-mounts",
             "locks",
+            "leases",
         ] {
             fs::create_dir_all(store.root.join(dir))?;
         }
@@ -209,6 +215,7 @@ impl Store {
 
     pub fn put_blob_bytes(&self, bytes: &[u8]) -> Result<(String, u64)> {
         let digest = format!("sha256:{}", sha256_hex(bytes));
+        self.pin_blob(&digest)?;
         let hex = validate_digest(&digest)?.to_string();
         let target = self.blobs_dir().join(&hex);
         if fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64) {
@@ -269,10 +276,14 @@ impl Store {
     }
 
     pub fn workdir(&self) -> Result<tempfile::TempDir> {
-        tempfile::Builder::new()
+        let _guard = self.guard_gc()?;
+        let workspace = tempfile::Builder::new()
             .prefix("build-")
-            .tempdir_in(self.root.join("tmp"))
-            .map_err(Into::into)
+            .tempdir_in(self.root.join("tmp"))?;
+        if let Some(lease) = &self.lease {
+            lease.record(workspace.path())?;
+        }
+        Ok(workspace)
     }
 
     pub fn scratch_file(&self, prefix: &str) -> Result<(PathBuf, File)> {
@@ -287,67 +298,32 @@ impl Store {
     /// Compress a raw layer tar into the blob store with Zstandard level 3.
     pub fn store_layer_from_tar(&self, tar_path: &Path, diff_id: &str) -> Result<Layer> {
         validate_digest(diff_id)?;
-        let mut temp = NamedTempFile::new_in(self.blobs_dir())?;
-        {
-            let writer = HashingWriter::new(temp.as_file().try_clone()?);
-            let mut encoder = zstd::stream::write::Encoder::new(writer, 3)?;
-            let mut source = File::open(tar_path)?;
-            io::copy(&mut source, &mut encoder)?;
-            let writer = encoder.finish()?;
-            let (mut file, digest, _) = writer.finish();
-            file.flush()?;
-            file.sync_all()?;
-            let hex = hex::encode(digest);
-            let size = fs::metadata(temp.path())?.len();
-            let digest = format!("sha256:{hex}");
-            let target = self.blobs_dir().join(&hex);
-            if !fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == size) {
-                match temp.persist_noclobber(&target) {
-                    Ok(_) => {}
-                    Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-                        let _ = e.file.close();
-                        temp = NamedTempFile::new_in(self.blobs_dir())?;
-                        temp.path(); // keep variable live
-                    }
-                    Err(e) => return Err(e.error.into()),
-                }
-            } else {
-                drop(temp);
-            }
-            // temp may have been moved into the store; no further use.
-            return Ok(Layer {
-                diff_id: diff_id.to_string(),
-                digest,
-                size,
-                media_type: MEDIA_TAR_ZSTD.to_string(),
-            });
-        }
+        let temp = NamedTempFile::new_in(self.blobs_dir())?;
+        let writer = HashingWriter::new(temp.as_file().try_clone()?);
+        let mut encoder = zstd::stream::write::Encoder::new(writer, 3)?;
+        let mut source = File::open(tar_path)?;
+        io::copy(&mut source, &mut encoder)?;
+        let (mut file, digest, _) = encoder.finish()?.finish();
+        file.flush()?;
+        file.sync_all()?;
+        let size = file.metadata()?.len();
+        let digest = format!("sha256:{}", hex::encode(digest));
+        self.pin_blob(&digest)?;
+        self.install_blob_file(temp, &digest, size)?;
+        Ok(Layer {
+            diff_id: diff_id.to_string(),
+            digest,
+            size,
+            media_type: MEDIA_TAR_ZSTD.to_string(),
+        })
     }
 
     pub fn ref_path(&self, key: &str) -> PathBuf {
         self.root.join("refs").join(format!("{key}.json"))
     }
 
-    pub fn read_ref<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
-        let bytes = fs::read(self.ref_path(key)).ok()?;
-        serde_json::from_slice(&bytes).ok()
-    }
-
-    pub fn write_ref<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
-        write_json_atomic(&self.ref_path(key), value)
-    }
-
-    pub fn run_path(&self, key: &str) -> PathBuf {
-        self.root.join("runs").join(format!("{key}.json"))
-    }
-
-    pub fn read_run(&self, key: &str) -> Option<Option<Layer>> {
-        let bytes = fs::read(self.run_path(key)).ok()?;
-        serde_json::from_slice(&bytes).ok()
-    }
-
-    pub fn write_run(&self, key: &str, layer: Option<&Layer>) -> Result<()> {
-        write_json_atomic(&self.run_path(key), &layer)
+    pub fn step_path(&self, key: &str) -> PathBuf {
+        self.root.join("steps").join(format!("{key}.json"))
     }
 
     pub fn lower_path(&self, key: &str) -> PathBuf {
@@ -366,304 +342,12 @@ impl Store {
         self.root.join(kind).join(format!("{key}.used"))
     }
 
-    pub fn touch_lower_usage(&self, key: &str) {
-        let _ = fs::write(self.usage_marker("lower", key), b"");
-    }
-
-    pub fn touch_cache_usage(&self, key: &str) {
-        let _ = fs::write(self.usage_marker("cache-mounts", key), b"");
-    }
-
-    /// Shared lock held for the whole build so maintenance never deletes
-    /// blobs, lower trees, or cache mounts an active build is reading.
-    pub fn lock_build(&self) -> Result<File> {
-        let path = self.root.join(".lock");
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        loop {
-            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
-            if result == 0 {
-                return Ok(file);
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EINTR) {
-                return Err(error.into());
-            }
+    pub fn root_size(&self) -> Result<u64> {
+        let mut total = tree_size(&self.blobs_dir())?;
+        for kind in ["refs", "steps", "lower", "cache-mounts"] {
+            total = total.saturating_add(tree_size(&self.root.join(kind))?);
         }
-    }
-
-    fn try_maintenance_lock(&self) -> Option<File> {
-        let path = self.root.join(".lock");
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .ok()?;
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        (result == 0).then_some(file)
-    }
-
-    /// Run cache maintenance at most once per hour when a build completes.
-    pub fn maybe_maintenance(&self) {
-        self.maybe_maintenance_protected(&std::collections::HashSet::new());
-    }
-
-    /// Run cache maintenance while retaining blobs for the listed digest hex
-    /// values (for example layers of an image about to be exported).
-    pub fn maybe_maintenance_protected(&self, protected: &std::collections::HashSet<String>) {
-        let stamp = self.root.join(".maintenance");
-        if let Ok(meta) = fs::metadata(&stamp)
-            && let Ok(modified) = meta.modified()
-            && modified
-                .elapsed()
-                .is_ok_and(|elapsed| elapsed.as_secs() < 3600)
-        {
-            return;
-        }
-        let Some(_lock) = self.try_maintenance_lock() else {
-            return;
-        };
-        let limit = std::env::var("TAKO_BUILDER_CACHE_MAX_BYTES")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(10 * 1024 * 1024 * 1024);
-        let _ = self.maintenance_protected(limit, protected);
-        let _ = fs::write(&stamp, b"");
-    }
-
-    /// Drop stale temporary data, old run receipts, and unreferenced blobs;
-    /// then evict the least-recently-used base trees and mount caches until
-    /// total cache size fits `max_bytes`.
-    pub fn maintenance(&self, max_bytes: u64) -> Result<()> {
-        self.maintenance_protected(max_bytes, &std::collections::HashSet::new())
-    }
-
-    fn maintenance_protected(
-        &self,
-        max_bytes: u64,
-        protected: &std::collections::HashSet<String>,
-    ) -> Result<()> {
-        use std::collections::HashMap;
-        use std::time::SystemTime;
-        let now = SystemTime::now();
-        let age = |path: &Path| -> u64 {
-            fs::metadata(path)
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|time| now.duration_since(time).ok())
-                .map_or(0, |duration| duration.as_secs())
-        };
-
-        // No active build holds the shared lock, so every temporary workspace
-        // entry is abandoned.
-        if let Ok(entries) = fs::read_dir(self.root.join("tmp")) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    let _ = fs::remove_dir_all(path);
-                } else {
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
-
-        // Expire run receipts after 30 idle days.
-        if let Ok(entries) = fs::read_dir(self.root.join("runs")) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if age(&path) > 30 * 24 * 3600 {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
-
-        // Collect blobs referenced by registry refs, live run receipts and
-        // protected in-flight outputs. Protected digests stay alive even when
-        // their old run receipts are expired below.
-        let mut referenced: std::collections::HashSet<String> = protected.clone();
-        let add_digest = |set: &mut std::collections::HashSet<String>, digest: &str| {
-            if let Some(hex) = digest.strip_prefix("sha256:")
-                && hex.len() == 64
-            {
-                set.insert(hex.to_string());
-            }
-        };
-        if let Ok(entries) = fs::read_dir(self.root.join("refs")) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(bytes) = fs::read(&path) else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                    continue;
-                };
-                let Some(manifest_digest) = value.get("manifest_digest").and_then(|v| v.as_str())
-                else {
-                    continue;
-                };
-                add_digest(&mut referenced, manifest_digest);
-                if let Ok(manifest) = self.read_blob_limited(manifest_digest, 16 * 1024 * 1024) {
-                    if let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&manifest) {
-                        if let Some(config) =
-                            manifest.pointer("/config/digest").and_then(|v| v.as_str())
-                        {
-                            add_digest(&mut referenced, config);
-                        }
-                        for layer in manifest
-                            .get("layers")
-                            .and_then(|v| v.as_array())
-                            .into_iter()
-                            .flatten()
-                        {
-                            if let Some(digest) = layer.get("digest").and_then(|v| v.as_str()) {
-                                add_digest(&mut referenced, digest);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let fixed_references = referenced.clone();
-        // (receipt file stem, modified age seconds, blob digest hex)
-        let mut run_blobs: Vec<(String, u64, String)> = Vec::new();
-        if let Ok(entries) = fs::read_dir(self.root.join("runs")) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(bytes) = fs::read(&path) else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                    continue;
-                };
-                let Some(digest) = value.get("digest").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                add_digest(&mut referenced, digest);
-                if let Some(hex) = digest.strip_prefix("sha256:") {
-                    if let Some(name) = path.file_stem().and_then(|v| v.to_str()) {
-                        run_blobs.push((name.to_string(), age(&path), hex.to_string()));
-                    }
-                }
-            }
-        }
-
-        // Remove unreferenced blobs after a one-day grace period (in-flight
-        // outputs from an interrupted build).
-        let mut total = 0u64;
-        if let Ok(entries) = fs::read_dir(self.blobs_dir()) {
-            let mut stale = Vec::new();
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
-                let Some(hex) = entry.file_name().to_str().map(str::to_string) else {
-                    continue;
-                };
-                total = total.saturating_add(meta.len());
-                if !referenced.contains(&hex) && age(&path) > 24 * 3600 {
-                    stale.push((path, meta.len()));
-                }
-            }
-            for (path, len) in stale {
-                if fs::remove_file(&path).is_ok() {
-                    total = total.saturating_sub(len);
-                }
-            }
-        }
-
-        let mut dir_sizes = |kind: &str| -> Vec<(String, PathBuf, u64, u64)> {
-            let mut items = Vec::new();
-            if let Ok(entries) = fs::read_dir(self.root.join(kind)) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                        continue;
-                    };
-                    if name.ends_with(".used") || !path.is_dir() {
-                        continue;
-                    }
-                    let marker = self.usage_marker(kind, &name);
-                    let used = if marker.exists() {
-                        age(&marker)
-                    } else {
-                        age(&path)
-                    };
-                    let size = tree_size(&path);
-                    total = total.saturating_add(size);
-                    items.push((name, path, size, used));
-                }
-            }
-            items
-        };
-        let mut lowers = dir_sizes("lower");
-        let mut mounts = dir_sizes("cache-mounts");
-
-        if total > max_bytes {
-            let target = max_bytes / 4 * 3;
-            lowers.sort_by_key(|(_, _, _, used)| std::cmp::Reverse(*used));
-            for (name, path, size, _) in lowers {
-                if total <= target {
-                    break;
-                }
-                if fs::remove_dir_all(&path).is_ok() {
-                    let _ = fs::remove_file(self.usage_marker("lower", &name));
-                    total = total.saturating_sub(size);
-                }
-            }
-            mounts.sort_by_key(|(_, _, _, used)| std::cmp::Reverse(*used));
-            for (name, path, size, _) in mounts {
-                if total <= target {
-                    break;
-                }
-                if fs::remove_dir_all(&path).is_ok() {
-                    let _ = fs::remove_file(self.usage_marker("cache-mounts", &name));
-                    total = total.saturating_sub(size);
-                }
-            }
-            let mut run_counts: HashMap<String, usize> = HashMap::new();
-            for (_, _, hex) in &run_blobs {
-                *run_counts.entry(hex.clone()).or_default() += 1;
-            }
-            run_blobs.sort_by_key(|(_, age, _)| std::cmp::Reverse(*age));
-            for (receipt, _age, hex) in run_blobs {
-                if total <= target {
-                    break;
-                }
-                let receipt_path = self.root.join("runs").join(format!("{receipt}.json"));
-                if fs::remove_file(&receipt_path).is_err() {
-                    continue;
-                }
-                let remaining = run_counts.entry(hex.clone()).or_default();
-                *remaining = remaining.saturating_sub(1);
-                if *remaining > 0 || fixed_references.contains(&hex) {
-                    continue;
-                }
-                let blob = self.blobs_dir().join(&hex);
-                let size = fs::metadata(&blob).map(|meta| meta.len()).unwrap_or(0);
-                if fs::remove_file(&blob).is_ok() {
-                    total = total.saturating_sub(size);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn root_size(&self) -> u64 {
-        let mut total = tree_size(&self.blobs_dir());
-        for kind in ["runs", "lower", "cache-mounts"] {
-            total = total.saturating_add(tree_size(&self.root.join(kind)));
-        }
-        total
+        Ok(total)
     }
     pub fn json_cache_key(parts: &serde_json::Value) -> String {
         sha256_hex(&serde_json::to_vec(parts).unwrap_or_default())
@@ -688,23 +372,29 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
-fn tree_size(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.is_file() {
-        return meta.len();
-    }
-    if !meta.is_dir() {
-        return 0;
-    }
+fn allocated(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.blocks().saturating_mul(512)
+}
+
+fn tree_size(path: &Path) -> io::Result<u64> {
+    use std::collections::HashSet;
+    use std::os::unix::fs::MetadataExt;
+    let mut seen = HashSet::new();
+    let mut pending = vec![path.to_owned()];
     let mut total = 0u64;
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            total = total.saturating_add(tree_size(&entry.path()));
+    while let Some(path) = pending.pop() {
+        let meta = path.symlink_metadata()?;
+        if meta.is_dir() {
+            for entry in fs::read_dir(path)? {
+                pending.push(entry?.path());
+            }
+        } else if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) {
+            continue;
         }
+        total = total.saturating_add(allocated(&meta));
     }
-    total
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -741,6 +431,26 @@ mod tests {
     }
 
     #[test]
+    fn tree_usage_counts_allocated_blocks_once_for_hard_links_and_sparse_files() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("nested");
+        fs::create_dir(&dir).unwrap();
+        let small = dir.join("one");
+        fs::write(&small, b"x").unwrap();
+        fs::hard_link(&small, dir.join("two")).unwrap();
+        let sparse = dir.join("sparse");
+        File::create(&sparse).unwrap().set_len(1 << 30).unwrap();
+        let link = dir.join("link");
+        symlink(&small, &link).unwrap();
+        let expected: u64 = [root.path(), &dir, &small, &sparse, &link]
+            .iter()
+            .map(|p| p.symlink_metadata().unwrap().blocks() * 512)
+            .sum();
+        assert_eq!(tree_size(root.path()).unwrap(), expected);
+    }
+
+    #[test]
     fn maintenance_prunes_stale_workspaces_and_lru_trees_over_budget() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("store")).unwrap();
@@ -754,7 +464,7 @@ mod tests {
         fs::create_dir_all(&lower_b).unwrap();
         fs::write(lower_a.join("blob"), vec![1u8; 60_000]).unwrap();
         fs::write(lower_b.join("blob"), vec![2u8; 60_000]).unwrap();
-        store.touch_lower_usage("a");
+        store.touch_lower_usage("a", CacheKind::Builder, None);
         // Age a's marker by making b the most recently used tree.
         let marker = store.root().join("lower/a.used");
         let old = unsafe { libc::time(std::ptr::null_mut()) } - 100;
@@ -772,59 +482,31 @@ mod tests {
         unsafe {
             libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0);
         }
-        store.touch_lower_usage("b");
+        store.touch_lower_usage("b", CacheKind::Builder, None);
 
-        store.maintenance(100_000).unwrap();
+        store.maintenance(125_000).unwrap();
         assert!(!tmp.exists(), "stale workspace should be gone");
         assert!(!lower_a.exists(), "oldest lower tree should be evicted");
         assert!(lower_b.exists(), "recent lower tree should stay");
-        assert!(store.root_size() < 100_000);
+        assert!(store.root_size().unwrap() < 125_000);
     }
 
     #[test]
-    fn maintenance_protected_retains_returned_run_layers() {
-        let dir = tempfile::tempdir().unwrap();
-        let raw = dir.path().join("layer.tar");
-        fs::write(&raw, b"payload".repeat(100)).unwrap();
-        let diff_id = format!("sha256:{}", sha256_hex(&fs::read(&raw).unwrap()));
-        let make = |name: &str| {
-            let store = Store::new(dir.path().join(name)).unwrap();
-            let layer = store.store_layer_from_tar(&raw, &diff_id).unwrap();
-            store.write_run("run-key", Some(&layer)).unwrap();
-            (store, layer)
-        };
-        let (store, layer) = make("protected");
-        let hex = layer.digest.strip_prefix("sha256:").unwrap().to_string();
-        let mut protected = std::collections::HashSet::new();
-        protected.insert(hex);
-        store.maintenance_protected(1, &protected).unwrap();
-        assert!(
-            store.blob_exists(&layer),
-            "protected layer blob was evicted"
-        );
-
-        let (store, layer) = make("unprotected");
-        store.maintenance(1).unwrap();
-        assert!(
-            !store.blob_exists(&layer),
-            "unprotected layer blob should be evicted"
-        );
-    }
-
-    #[test]
-    fn run_receipts_distinguish_empty_and_cached_layers() {
+    fn step_receipts_distinguish_empty_and_cached_layers() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().into()).unwrap();
-        assert_eq!(store.read_run("a"), None);
-        store.write_run("a", None).unwrap();
-        assert_eq!(store.read_run("a"), Some(None));
+        assert_eq!(store.read_step("a"), None);
+        store.write_step("a", None, CacheKind::Application).unwrap();
+        assert_eq!(store.read_step("a"), Some(None));
         let layer = Layer {
             diff_id: format!("sha256:{}", "a".repeat(64)),
             digest: format!("sha256:{}", "b".repeat(64)),
             size: 7,
             media_type: MEDIA_TAR_ZSTD.into(),
         };
-        store.write_run("b", Some(&layer)).unwrap();
-        assert_eq!(store.read_run("b"), Some(Some(layer)));
+        store
+            .write_step("b", Some(&layer), CacheKind::Application)
+            .unwrap();
+        assert_eq!(store.read_step("b"), Some(Some(layer)));
     }
 }

@@ -124,6 +124,7 @@ impl BuildOptions {
             let metadata = workspace.path().join("metadata.json");
             tako_compose::buildx(
                 &context,
+                super::buildkit::select(config).await.as_deref(),
                 &[
                     "build",
                     "--output",

@@ -53,9 +53,37 @@ to skip the native builder entirely. Other values are rejected.
   seccomp syscall deny-list, and optional RUN output capture with failure tails.
 - Resource limits: best-effort cgroup v2 memory (75% of host RAM) and PID
   count (4096) for RUN steps on hosts with writable cgroup controllers.
-- Cache maintenance: stale workspaces and unreferenced blobs are pruned, and
-  base lower trees/cache mounts are evicted least-recently-used under a size
-  budget (`TAKO_BUILDER_CACHE_MAX_BYTES`, default 10 GiB).
+- The native store defaults to a 5 GiB budget. Set
+  `TAKO_BUILDER_CACHE_MAX_BYTES` to override it. Usage counts allocated
+  blocks, including directories and one copy of hard-linked files within
+  each tree. At 80% usage the collector
+  aims for 60%, evicting the oldest items within each priority class first.
+  Idle limits in eviction order are 1 hour for ordinary step results, 6 hours
+  for compilation mounts, 12 hours for marked dependency steps, 48 hours for
+  package downloads, 12 hours for extracted runtime bases, 24 hours for
+  extracted builder bases, 7 days for registry runtime layers and 14 days
+  for registry builder layers.
+  The generated Dockerfile comment `# tako:dependencies` marks the following
+  install step. All RUN inputs still participate in cache lookup.
+- Matching RUN steps and identical base extractions share locks across
+  processes. The builder keeps one read-only extraction per base layer chain
+  and ID mapping. Stages derived from earlier stages share the original base.
+  Each writable stage uses OverlayFS when possible. On other Linux hosts GNU
+  `cp` tries a reflink and falls back to a private disk copy. Plain extraction
+  remains available when copying fails or space is tight. Both cache tiers
+  use the same budget. Evicting a tree leaves the original registry blobs
+  available for local extraction.
+- Cached WORKDIR and stage-to-stage COPY results can skip preparing either
+  filesystem. Local COPY inputs are always read with current ignore rules.
+  The builder can defer applying a previously validated layer until a command
+  needs it. Set `TAKO_BUILDER_TRACE=1` to see extraction, copy and mount times.
+- Keep the returned `BuiltImage` alive through export and any dependent builds.
+  Each build pins its blobs, extracted trees and cache mounts until it
+  finishes. The returned image pins only its final layers. Collection can
+  reclaim unrelated work while builds or exports overlap. Active builds and
+  outputs can temporarily exceed the budget.
+  `--no-cache` skips lookup and publication of step results. Base images
+  remain reusable.
 - Disk guard: builds fail clearly when free space on the builder store or RUN
   workspace drops below 512 MiB.
 - Default selection: a Linux host whose user/mount namespace probe succeeds

@@ -162,7 +162,13 @@ impl Pins {
     // Rename while the daemon excludes new mounts. The caller removes the
     // detached trees after releasing that lock. Recovery sweeps interrupted GC.
     pub fn retire(&self, root: &Path) -> Result<tempfile::TempDir> {
-        const CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+        self.retire_with_budget(root, 5 * 1024 * 1024 * 1024)
+    }
+
+    fn retire_with_budget(&self, root: &Path, budget: u64) -> Result<tempfile::TempDir> {
+        const CACHE_TTL: Duration = Duration::from_secs(48 * 3600);
+        let mut idle = Vec::new();
+        let mut total = 0u64;
         if self.prepared.iter().any(|id| !valid_id(id)) {
             return Err("Invalid installation pin".into());
         }
@@ -184,20 +190,30 @@ impl Pins {
                 if keep.contains(&id) || !entry.file_type().map_err(error)?.is_dir() {
                     continue;
                 }
-                if kind == "install-cache"
-                    && entry
-                        .metadata()
-                        .map_err(error)?
-                        .modified()
-                        .map_err(error)?
-                        .elapsed()
-                        .unwrap_or_default()
-                        < CACHE_TTL
-                {
-                    continue;
+                if kind == "install-cache" {
+                    let used = entry.metadata().map_err(error)?.modified().map_err(error)?;
+                    if used.elapsed().unwrap_or_default() < CACHE_TTL {
+                        // Measure only unmounted caches. Install jobs may still
+                        // be mutating the pinned scopes skipped above.
+                        let size = crate::images::allocated(&entry.path()).unwrap_or_default();
+                        total = total.saturating_add(size);
+                        idle.push((used, size, entry.path(), id));
+                        continue;
+                    }
                 }
                 fs::rename(entry.path(), trash.path().join(format!("{kind}-{id}")))
                     .map_err(error)?;
+            }
+        }
+        if total >= budget * 4 / 5 {
+            idle.sort_by_key(|(used, ..)| *used);
+            for (_, size, path, id) in idle {
+                if total <= budget * 3 / 5 {
+                    break;
+                }
+                fs::rename(path, trash.path().join(format!("install-cache-{id}")))
+                    .map_err(error)?;
+                total = total.saturating_sub(size);
             }
         }
         Ok(trash)
@@ -270,6 +286,22 @@ mod tests {
         name.set_modified(SystemTime::UNIX_EPOCH).unwrap();
         assert!(abandoned(dir.path(), &spec));
         assert!(!abandoned(dir.path(), &Spec::default()));
+    }
+
+    #[test]
+    fn pressure_can_evict_recent_downloads_but_never_an_active_install() {
+        let dir = storage();
+        let root = dir.path();
+        let user = json!({"uid":rustix::process::geteuid().as_raw(), "gid":rustix::process::getegid().as_raw()});
+        let active = install_scope("/active");
+        let pinned = cache(root, &active, &user).unwrap();
+        let idle = cache(root, &install_scope("/idle"), &user).unwrap();
+        fs::write(idle.join("tarball"), [0u8; 8192]).unwrap();
+        let mut pins = Pins::default();
+        pins.caches.insert(active);
+        pins.retire_with_budget(root, 100).unwrap().close().unwrap();
+        assert!(pinned.exists());
+        assert!(!idle.exists());
     }
 
     #[test]

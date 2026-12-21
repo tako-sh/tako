@@ -57,13 +57,22 @@ async fn build_native_image(
 }
 
 async fn build_dockerfile_image(
+    config: &TakoToml,
     context: &Path,
     file: &str,
     platform: &str,
     staging: &Path,
 ) -> Result<String, String> {
     tako_compose::image_bundle::check_export_support().await?;
-    tako_compose::image_bundle::build_dockerfile(context, file, platform, staging).await
+    let builder = super::buildkit::select(config).await;
+    tako_compose::image_bundle::build_dockerfile(
+        context,
+        builder.as_deref(),
+        file,
+        platform,
+        staging,
+    )
+    .await
 }
 
 pub(super) fn prepare_context(
@@ -149,7 +158,7 @@ pub(super) async fn build_images(
                             output::warning(&format!(
                                 "Native image builder does not support this Dockerfile; falling back to Docker: {error}"
                             ));
-                            build_dockerfile_image(&context, file, platform, stage.path())
+                            build_dockerfile_image(config, &context, file, platform, stage.path())
                                 .await
                                 .map_err(|docker_error| {
                                     format!(
@@ -160,7 +169,7 @@ pub(super) async fn build_images(
                         Err(error) => Err(error.to_string()),
                     }
                 } else {
-                    build_dockerfile_image(&context, file, platform, stage.path()).await
+                    build_dockerfile_image(config, &context, file, platform, stage.path()).await
                 };
                 target.container_image_id = Some(image?);
             }
@@ -268,6 +277,7 @@ mod tests {
         let context = inputs.path().join("context");
         let config = TakoToml::parse("runtime='go'\n[build]\ninclude=['**']").unwrap();
         let plan = Plan::Generated(ImageRecipe {
+            cache_scope: "example".into(),
             runtime: BuildAdapter::Go,
             main: "app".into(),
             assets: vec![],

@@ -69,13 +69,23 @@ pub(super) struct Toolchain {
 }
 
 impl Toolchain {
-    pub fn stage(&self, file: &mut Dockerfile, stage: &str, base: Option<&str>) {
+    pub fn stage(&self, file: &mut Dockerfile, stage: &str, base: Option<&str>, nub: bool) {
         // Reuse a ready-made stage when no override is requested. Avoid
         // shipping a second runtime underneath the selected version.
         let base = base.unwrap_or(&self.image);
+        if nub {
+            self.nub_base(file);
+            if base == self.image {
+                file.line(&format!("FROM tako-nub-tools AS {stage}"));
+                return;
+            }
+        }
         file.line(&format!("FROM {base} AS {stage}"));
         if base != self.image {
             self.install(file);
+            if nub {
+                file.line("COPY --from=tako-nub-tools /usr/local/bin/nub /usr/local/bin/nub");
+            }
         } else if self.pinned && self.adapter == BuildAdapter::Rust {
             file.line("ENV RUSTUP_TOOLCHAIN=$RUST_VERSION");
         }
@@ -84,13 +94,25 @@ impl Toolchain {
         }
     }
 
+    // The build and runtime stages share one verified, target-native binary.
+    fn nub_base(&self, file: &mut Dockerfile) {
+        file.helper_stages.entry("nub").or_insert_with(|| {
+            let mut tools = Dockerfile::default();
+            tools.line(&format!("FROM {} AS tako-nub-tools", self.image));
+            tools.line("ARG TARGETARCH");
+            tools.line("# tako:dependencies");
+            tools.run(&["sh", "-ec", include_str!("javascript/nub.sh")]);
+            tools.body
+        });
+    }
+
     // Assemble just the requested executables in the provider image. This
     // keeps absolute symlinks and entrypoint scripts from leaking into a
     // custom base, and works when the destination runs as a non-root user.
     fn install_js(&self, file: &mut Dockerfile, prepare: &str) {
         let id = self.adapter.id();
         let stage = format!("tako-{id}-tools");
-        file.tools.entry(id).or_insert_with(|| {
+        file.helper_stages.entry(id).or_insert_with(|| {
             format!(
                 "FROM {} AS {stage}\nRUN mkdir -p /tools/bin && {prepare}\n",
                 self.image

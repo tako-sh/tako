@@ -1,4 +1,6 @@
 //! Frozen installs and the files shared by JavaScript release roles.
+mod inputs;
+
 use std::path::Path;
 
 use super::{BuildAdapter, Dockerfile, ImageRecipe, Install, JS_ENTRY, TakoToml, workdir};
@@ -68,6 +70,7 @@ impl ImageRecipe {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Stage {
     Builder,
     Runtime { installing: bool },
@@ -80,14 +83,21 @@ pub(super) struct Plan {
     patches: Vec<String>,
     manager: Option<Manager>,
     pnpm: Option<String>,
+    nub: bool,
     auto_install: bool,
+    inputs: Option<inputs::InstallInputs>,
     default_build: bool,
     pub next: bool,
     builds: bool,
 }
 
 impl Plan {
-    pub fn resolve(context: &Path, app: &Path, config: &TakoToml) -> Result<Self, String> {
+    pub fn resolve(
+        context: &Path,
+        app: &Path,
+        runtime: BuildAdapter,
+        config: &TakoToml,
+    ) -> Result<Self, String> {
         let (root, managers) = app
             .ancestors()
             .take_while(|p| p.starts_with(context))
@@ -108,6 +118,10 @@ impl Plan {
                 )?)
             }
         };
+        // Keep lockfile detection independent of the installer. In particular,
+        // pnpm workspaces still need their YAML and their member manifests.
+        let nub =
+            runtime == BuildAdapter::Node && matches!(manager, Some(Manager::Npm | Manager::Pnpm));
         let pnpm = pin
             .and_then(|id| id.strip_prefix("pnpm@"))
             .map(|version| version.split('+').next().unwrap().to_owned());
@@ -144,7 +158,7 @@ impl Plan {
                         .into(),
                 );
             }
-            if manager == Some(Manager::Pnpm) && pnpm.is_none() {
+            if !nub && manager == Some(Manager::Pnpm) && pnpm.is_none() {
                 return Err(
                     "Pin packageManager to pnpm@X.Y.Z in the package.json beside pnpm-lock.yaml"
                         .into(),
@@ -156,16 +170,31 @@ impl Plan {
         } else {
             vec![]
         };
+        let inputs = if auto_install {
+            inputs::InstallInputs::resolve(context, root, app, manager.unwrap())
+        } else {
+            None
+        };
         Ok(Self {
+            inputs,
             root: workdir(root.strip_prefix(context).unwrap(), None)?,
             patches,
             manager,
             pnpm,
+            nub,
             auto_install,
             default_build,
             next,
             builds,
         })
+    }
+
+    pub fn uses_nub(&self, stage: Stage, config: &TakoToml) -> bool {
+        self.nub
+            && match stage {
+                Stage::Builder => self.auto_install,
+                Stage::Runtime { installing } => installing && config.install.is_none(),
+            }
     }
 
     pub fn setup(
@@ -199,10 +228,6 @@ impl Plan {
             }
         }
         file.line("ARG TARGETARCH");
-        file.line(&format!(
-            "ARG TAKO_PACKAGE_CACHE={}",
-            config.name.as_deref().unwrap_or("default")
-        ));
         if matches!(stage, Stage::Builder) && !self.builds && config.build.builder_setup.is_none() {
             return Ok(());
         }
@@ -216,7 +241,10 @@ impl Plan {
         {
             BuildAdapter::Node.toolchain(None)?.install(file);
         }
+        // Build and lifecycle scripts can invoke pnpm indirectly, including
+        // when Nub runs the top-level script or production install.
         if let Some(version) = &self.pnpm {
+            file.line("# tako:dependencies");
             file.exec(
                 CACHE_RUN,
                 &[
@@ -271,13 +299,43 @@ impl Plan {
         ));
     }
 
-    pub fn dependency_layer(&self, file: &mut Dockerfile, context: &Path) -> bool {
-        self.auto_install && self.manager == Some(Manager::Bun) && dependency_layer(file, context)
+    pub fn dependency_layer(&self, file: &mut Dockerfile) -> bool {
+        let Some(inputs) = &self.inputs else {
+            return false;
+        };
+        inputs.copy(file);
+        true
+    }
+
+    fn install_command(&self, production: bool) -> &'static str {
+        if self.nub {
+            if production {
+                "nub ci --prod"
+            } else {
+                "nub ci"
+            }
+        } else {
+            self.manager.unwrap().install(production)
+        }
     }
 
     pub fn install(&self, file: &mut Dockerfile, runtime: BuildAdapter) {
         if self.auto_install {
-            file.stage(runtime, &self.root, self.manager.unwrap().install(false));
+            file.line("# tako:dependencies");
+            if self.nub && self.inputs.is_none() && self.root != "/app" {
+                file.exec(
+                    CACHE_RUN,
+                    &[
+                        "node",
+                        "-e",
+                        include_str!("javascript/nested-install.ts"),
+                        "/app",
+                        &self.root,
+                    ],
+                );
+            } else {
+                file.stage(runtime, &self.root, self.install_command(false));
+            }
         }
     }
 
@@ -287,9 +345,7 @@ impl Plan {
             Some(Install::Command(args)) => args.clone(),
             None if self.next => return vec![],
             None => self
-                .manager
-                .unwrap()
-                .install(true)
+                .install_command(true)
                 .split_ascii_whitespace()
                 .map(String::from)
                 .collect(),
@@ -310,6 +366,11 @@ impl Plan {
 
     pub fn build(&self, file: &mut Dockerfile, runtime: BuildAdapter) {
         if self.default_build {
+            if self.nub && self.auto_install {
+                // Keep the configured Node runtime and its normal semantics.
+                file.exec(CACHE_RUN, &["nub", "run", "--node", "build"]);
+                return;
+            }
             let program = self.manager.map_or(
                 if runtime == BuildAdapter::Bun {
                     "bun"
@@ -408,37 +469,6 @@ fn package(app: &Path) -> Option<serde_json::Value> {
     jsonc_parser::parse_to_serde_value(&raw, &Default::default())
         .ok()
         .flatten()
-}
-
-/// Source-free installation is safe for a standalone package without
-/// workspace, local file, patch, or lifecycle script dependencies.
-fn dependency_layer(file: &mut Dockerfile, context: &Path) -> bool {
-    let Some(package) = package(context) else {
-        return false;
-    };
-    if !context.join("bun.lock").is_file()
-        || context.join("bunfig.toml").exists()
-        || context.join("binding.gyp").is_file()
-        || package.get("workspaces").is_some()
-        || package.get("patchedDependencies").is_some()
-        || package.to_string().contains("file:")
-        || package.to_string().contains("link:")
-        || [
-            "prepare",
-            "preinstall",
-            "install",
-            "postinstall",
-            "prepublish",
-            "postprepare",
-            "preprepare",
-        ]
-        .iter()
-        .any(|key| package["scripts"].get(key).is_some())
-    {
-        return false;
-    }
-    file.line("COPY package.json bun.lock ./");
-    true
 }
 
 pub(super) fn entry(

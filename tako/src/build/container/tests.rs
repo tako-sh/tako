@@ -4,6 +4,7 @@ use tempfile::TempDir;
 
 fn recipe(runtime: BuildAdapter, main: &str) -> ImageRecipe {
     ImageRecipe {
+        cache_scope: "example".into(),
         bun_hook: None,
         runtime,
         main: main.into(),
@@ -116,7 +117,7 @@ fn go_builds_http_and_worker_in_linux_and_copies_assets_and_selected_files() {
     assert!(dockerfile.contains(r#""/out/worker","./cmd/worker""#));
     assert!(dockerfile.contains(r#""/out/migrate","./cmd/migrate""#));
     assert_eq!(
-        dockerfile.matches(r#"RUN --mount=type=cache,target=/root/.cache/go-build ["go","build","-trimpath","-buildvcs=false""#).count(),
+        dockerfile.matches(r#"RUN --mount=type=cache,target=/root/.cache/go-build,id=tako-go-example ["go","build","-trimpath","-buildvcs=false""#).count(),
         3
     );
     assert!(dockerfile.contains("private/**"));
@@ -489,7 +490,9 @@ fn rust_binary_output_path_is_a_positional_argument() {
         .unwrap();
     let step = file
         .lines()
-        .find_map(|line| line.strip_prefix(rust::CARGO_RUN))
+        .find_map(|line| {
+            line.strip_prefix(&rust::CARGO_RUN.replace("${TAKO_PACKAGE_CACHE}", "example"))
+        })
         .unwrap();
     let args: Vec<String> = serde_json::from_str(step).unwrap();
     assert_eq!(&args[4..], &[output, "--bin", "web"]);
@@ -522,16 +525,7 @@ fn source_apps_install_only_at_activation_by_default() {
         (
             BuildAdapter::Node,
             "package-lock.json",
-            vec![
-                "npm",
-                "ci",
-                "--omit=dev",
-                "--no-audit",
-                "--no-fund",
-                "--prefer-offline",
-                "--prefix",
-                ".",
-            ],
+            vec!["nub", "ci", "--prod"],
         ),
     ] {
         let root = TempDir::new().unwrap();
@@ -548,7 +542,12 @@ fn source_apps_install_only_at_activation_by_default() {
         let (build, release) = file.split_once(" AS runtime\n").unwrap();
         assert!(!build.contains("--compile"));
         assert!(!build.contains("--frozen-lockfile"));
-        assert!(!build.contains(r#""npm ci "#));
+        assert!(!build.contains("nub ci"));
+        assert!(!file.contains("FROM tako-nub-tools AS build"));
+        assert_eq!(
+            file.contains("FROM tako-nub-tools AS runtime"),
+            runtime == BuildAdapter::Node
+        );
         assert!(build.contains(r#""/app/services/api","/out/services/api""#));
         assert!(release.contains("WORKDIR /app/services/api"));
         assert!(!build.contains("apt-get"));
@@ -569,28 +568,37 @@ fn pnpm_preserves_workspace_install_and_service_directory() {
     let root = TempDir::new().unwrap();
     let app = root.path().join("apps/web");
     fs::create_dir_all(&app).unwrap();
-    fs::write(app.join("package.json"), r#"{"scripts":{"build":"build"}}"#).unwrap();
+    fs::write(
+        app.join("package.json"),
+        r#"{"scripts":{"build":"pnpm run compile","compile":"echo compiled"}}"#,
+    )
+    .unwrap();
     fs::write(root.path().join("pnpm-lock.yaml"), "").unwrap();
     let recipe = recipe(BuildAdapter::Node, "server.mjs");
     let render = || recipe.render(root.path(), Path::new("apps/web"), &TakoToml::default());
-    assert!(render().unwrap_err().contains("packageManager"));
+    let unpinned = render().unwrap();
+    assert!(unpinned.contains("nub ci"));
+    assert!(!unpinned.contains("pnpm@"));
     fs::write(
         root.path().join("package.json"),
         r#"{"packageManager":"pnpm@10.34.10+sha512.abcd"}"#,
     )
     .unwrap();
     let file = render().unwrap();
-    assert_eq!(file.matches("pnpm@10.34.10").count(), 2);
+    let (builder, runtime) = file.split_once(" AS runtime\n").unwrap();
+    let pin = r#""--global","--no-audit","--no-fund","pnpm@10.34.10""#;
+    assert!(builder.find(pin).unwrap() < builder.find("nub ci").unwrap());
+    assert!(runtime.contains(pin));
+    assert_eq!(file.matches(" AS tako-nub-tools\n").count(), 1);
+    assert_eq!(file.matches("FROM tako-nub-tools AS ").count(), 2);
+    assert!(file.contains("XDG_CACHE_HOME=/tako/cache/xdg"));
     assert!(file.contains("npm_config_store_dir=/tako/cache/pnpm"));
-    assert!(file.contains(r#""stage","/app","pnpm install --frozen-lockfile""#));
-    assert!(file.contains(r#"["pnpm","run","build"]"#));
+    assert!(file.contains(r#""stage","/app","nub ci""#));
+    assert!(file.contains(r#"["nub","run","--node","build"]"#));
     assert!(file.contains("type=cache,target=/tako/cache"));
     assert!(file.contains(r#""/app","/out""#));
     assert!(file.contains("WORKDIR /app/apps/web"));
-    assert_eq!(
-        image_install(&file)[4..],
-        ["/app", "pnpm", "install", "--prod", "--frozen-lockfile"]
-    );
+    assert_eq!(image_install(&file)[4..], ["/app", "nub", "ci", "--prod"]);
 }
 
 #[test]
@@ -692,7 +700,7 @@ run = "echo building"
     assert!(build.find("echo builder").unwrap() < build.find("echo building").unwrap());
     assert!(!build.contains("echo runtime"));
     assert!(release.contains("echo runtime"));
-    assert!(!build.contains(r#""npm ci "#));
+    assert!(!build.contains("tako-nub-tools"));
     assert_eq!(
         file.lines()
             .filter(|line| line.starts_with("FROM "))
@@ -739,31 +747,112 @@ fn npm_build_stays_with_the_app_lockfile_inside_a_bun_workspace() {
         .unwrap();
     let args = file
         .lines()
-        .filter_map(|line| line.strip_prefix(javascript::CACHE_RUN))
+        .filter_map(|line| {
+            line.strip_prefix(&javascript::CACHE_RUN.replace("${TAKO_PACKAGE_CACHE}", "example"))
+        })
         .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
-        .find(|args| args.last().is_some_and(|arg| arg.starts_with("npm ci ")))
+        .find(|args| args.last().is_some_and(|arg| arg == "nub ci"))
         .unwrap();
+    let install = file.find("nub ci").unwrap();
+    assert!(file[..install].contains(
+        r#"COPY ["examples/web/package.json","examples/web/package-lock.json","examples/web/"]"#
+    ));
+    assert!(!file[..install].contains("bun.lock"));
+    assert!(file[install..].contains("COPY . /app/"));
     assert_eq!(args[4], "/app/examples/web");
-    assert!(args[5].contains("--prefix ."));
-    // Run the generated command against a real npm when available. This
-    // fixture has no dependencies and must never contact the registry.
-    let output = std::process::Command::new("npm")
-        .args(args[5].split_whitespace().skip(1))
-        .arg("--offline")
-        .env("npm_config_cache", root.path().join(".npm"))
-        .current_dir(&app)
-        .output();
-    match output {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        other => {
-            let output = other.unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+    assert_eq!(args[5], "nub ci");
+    // The parent Bun workspace hasn't been copied into the image at install time.
+    assert!(!file[..install].contains("COPY . ."));
+    assert!(image_install(&file).is_empty());
+}
+
+#[test]
+fn nested_nub_install_uses_its_own_lockfile_with_lifecycle_scripts() {
+    let root = TempDir::new().unwrap();
+    let app = root.path().join("examples/web");
+    fs::create_dir_all(&app).unwrap();
+    let outer = r#"{"private":true,"workspaces":["examples/*"]}"#;
+    fs::write(root.path().join("package.json"), outer).unwrap();
+    fs::write(root.path().join("bun.lock"), "not the app lockfile").unwrap();
+    fs::write(
+        app.join("package.json"),
+        r#"{"name":"web","scripts":{"postinstall":"node setup.js","build":"echo build"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("setup.js"),
+        "require('fs').writeFileSync('installed','ok')",
+    )
+    .unwrap();
+    fs::write(
+        app.join("package-lock.json"),
+        r#"{"name":"web","lockfileVersion":3,"packages":{"":{"name":"web"}}}"#,
+    )
+    .unwrap();
+    let file = recipe(BuildAdapter::Node, "index.js")
+        .render(root.path(), Path::new("examples/web"), &TakoToml::default())
+        .unwrap();
+    let script = include_str!("javascript/nested-install.ts");
+    assert!(file.contains(&serde_json::to_string(script).unwrap()));
+    assert_eq!(image_install(&file), ["nub", "ci", "--prod"]);
+    // Exercise the actual runner when both tools are installed locally.
+    if !std::process::Command::new("nub")
+        .arg("--version")
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        return;
     }
+    let result = std::process::Command::new("node")
+        .args(["-e", script])
+        .arg(root.path())
+        .arg(&app)
+        .current_dir(&app)
+        .env("HOME", root.path())
+        .env("XDG_CACHE_HOME", root.path().join(".cache"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.path().join("package.json")).unwrap(),
+        outer
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read_to_string(app.join("installed")).unwrap(), "ok");
+}
+
+#[test]
+fn explicit_node_installs_keep_the_pinned_package_manager() {
+    let root = TempDir::new().unwrap();
+    fs::write(
+        root.path().join("package.json"),
+        r#"{"packageManager":"pnpm@10.34.10"}"#,
+    )
+    .unwrap();
+    fs::write(root.path().join("pnpm-lock.yaml"), "").unwrap();
+    let config = TakoToml::parse(
+        r#"
+        runtime = "node"
+        install = ["pnpm","install","--prod","--frozen-lockfile"]
+        [build]
+        install = "pnpm install --frozen-lockfile"
+        run = "pnpm run build"
+    "#,
+    )
+    .unwrap();
+    let file = recipe(BuildAdapter::Node, "index.js")
+        .render(root.path(), Path::new(""), &config)
+        .unwrap();
+    assert!(!file.contains("tako-nub-tools"));
+    assert_eq!(file.matches("pnpm@10.34.10").count(), 2);
+    assert!(file.contains("pnpm install --frozen-lockfile"));
+    assert_eq!(
+        image_install(&file),
+        ["pnpm", "install", "--prod", "--frozen-lockfile"]
+    );
 }
 
 #[test]
@@ -780,8 +869,13 @@ fn next_build_traces_sdk_alongside_standalone_server() {
         .render(root.path(), Path::new(""), &config)
         .unwrap();
     assert!(image_install(&file).is_empty());
-    assert!(file.contains("npm ci --include=dev"));
-    assert!(file.find(r#"["npm","run","build"]"#).unwrap() < file.find("nodeFileTrace").unwrap());
+    assert!(file.contains("nub ci"));
+    assert!(file.contains("FROM tako-nub-tools AS build"));
+    assert!(!file.contains("FROM tako-nub-tools AS runtime"));
+    assert!(
+        file.find(r#"["nub","run","--node","build"]"#).unwrap()
+            < file.find("nodeFileTrace").unwrap()
+    );
     assert!(file.contains(r#""/app","/out",".next/tako-entry.mjs"]"#));
     assert!(file.contains("node-server.mjs"));
     assert!(!file.contains("find . -name node_modules"));
@@ -844,7 +938,7 @@ fn ambiguous_workspace_requires_explicit_package_manager() {
         r#"{"packageManager":"npm@11.9.0"}"#,
     )
     .unwrap();
-    assert_eq!(image_install(&render().unwrap())[0], "npm");
+    assert_eq!(image_install(&render().unwrap())[0], "nub");
 }
 
 #[test]
@@ -1024,4 +1118,154 @@ fn node_version_is_independent_of_bun_lockfile_and_base_image() {
     assert!(file.contains("FROM oven/bun:1.5.0@sha256:"));
     assert!(release.contains("COPY --from=tako-bun-tools "));
     assert_eq!(image_install(&file)[0], "bun");
+}
+
+#[test]
+fn node_installs_before_source_only_with_self_contained_inputs() {
+    for (lock, manager) in [
+        ("package-lock.json", "npm@10.5.0"),
+        ("npm-shrinkwrap.json", "npm@10.5.0"),
+        ("pnpm-lock.yaml", "pnpm@10.34.10"),
+    ] {
+        let root = TempDir::new().unwrap();
+        let manifest = root.path().join("package.json");
+        let mut package =
+            serde_json::json!({"packageManager": manager, "scripts":{"build":"echo ok"}});
+        fs::write(&manifest, package.to_string()).unwrap();
+        fs::write(root.path().join(lock), "{}").unwrap();
+        let render = || {
+            recipe(BuildAdapter::Node, "index.js")
+                .render(root.path(), Path::new(""), &TakoToml::default())
+                .unwrap()
+        };
+        let file = render();
+        let install = file.find("nub ci").unwrap();
+        assert!(file.find(&format!("COPY package.json {lock} ./")).unwrap() < install);
+        assert!(install < file.find("COPY . .").unwrap());
+        package["scripts"]["postinstall"] = "node setup.js".into();
+        fs::write(&manifest, package.to_string()).unwrap();
+        let file = render();
+        assert!(file.find("COPY . .").unwrap() < file.find("nub ci").unwrap());
+    }
+}
+
+#[test]
+fn frozen_workspace_install_uses_member_manifests_before_source() {
+    for (runtime, lock, contents, install) in [
+        (
+            BuildAdapter::Bun,
+            "bun.lock",
+            r#"{"packages":{"ui":["ui@workspace:packages/ui"]}}"#,
+            "bun install --frozen-lockfile",
+        ),
+        (
+            BuildAdapter::Node,
+            "package-lock.json",
+            r#"{"packages":{"node_modules/ui":{"link": true,"resolved":"packages/ui"}}}"#,
+            "nub ci",
+        ),
+        (
+            BuildAdapter::Node,
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\nsettings:\n  excludeLinksFromLockfile: false\nimporters:\n  apps/web:\n    dependencies:\n      ui:\n        version: link:../../packages/ui",
+            "nub ci",
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let yaml = lock == "pnpm-lock.yaml";
+        let manifest = if yaml {
+            fs::write(
+                root.join("pnpm-workspace.yaml"),
+                "packages: ['apps/*', 'packages/*']",
+            )
+            .unwrap();
+            r#"{"packageManager":"pnpm@10.34.10"}"#
+        } else if runtime == BuildAdapter::Bun {
+            r#"{"workspaces":{"packages":["apps/*","packages/*"]}}"#
+        } else {
+            r#"{"workspaces":["apps/*","packages/*"]}"#
+        };
+        fs::write(root.join("package.json"), manifest).unwrap();
+        fs::write(root.join(lock), contents).unwrap();
+        for name in [
+            "apps/web",
+            "packages/ui",
+            "packages/other",
+            "fixtures/unused",
+        ] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("package.json"), "{}").unwrap();
+        }
+        let version = if lock == "package-lock.json" {
+            "*"
+        } else {
+            "workspace:*"
+        };
+        fs::write(
+            root.join("apps/web/package.json"),
+            serde_json::json!({
+                "name":"web", "scripts":{"build":"echo building"}, "dependencies":{"ui":version}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("fixtures/unused/package.json"),
+            r#"{"scripts":{"prepare":"ignored"}}"#,
+        )
+        .unwrap();
+        let render = || {
+            recipe(runtime, "main.js")
+                .render(root, Path::new("apps/web"), &TakoToml::default())
+                .unwrap()
+        };
+        let file = render();
+        let (before, after) = file.split_once(install).unwrap();
+        let (manifests, build) = before.split_once(" AS build\n").unwrap();
+        assert!(manifests.contains("FROM scratch AS tako-manifests"));
+        assert!(manifests.contains(&format!("COPY package.json {lock} ")));
+        assert!(build.contains("COPY --from=tako-manifests /inputs/ /app/"));
+        assert_eq!(
+            build
+                .lines()
+                .filter(|l| l.starts_with("COPY --from=tako-manifests "))
+                .count(),
+            1
+        );
+        assert_eq!(before.contains("pnpm-workspace.yaml"), yaml);
+        assert!(!before.contains("COPY . "));
+        assert!(!before.contains("fixtures/unused"));
+        for name in ["apps/web", "packages/ui", "packages/other"] {
+            assert!(manifests.contains(&format!(r#"COPY ["{name}/package.json","{name}/"]"#)));
+        }
+        assert!(after.contains("COPY . /app/"));
+        fs::write(root.join("packages/ui/index.js"), "new source").unwrap();
+        assert_eq!(file, render());
+        fs::create_dir(root.join("packages/new")).unwrap();
+        fs::write(root.join("packages/new/package.json"), "{}").unwrap();
+        assert!(
+            render()
+                .split_once(install)
+                .unwrap()
+                .0
+                .contains("packages/new/package.json")
+        );
+
+        for unsafe_member in [
+            r#"{"scripts":{"prepare":"node build.js"}}"#,
+            r#"{"dependencies":{"asset":"file:./assets"}}"#,
+            r#"{"dependenciesMeta":{"ui":{"injected":true}}}"#,
+            r#"{"bin":{"ui":"cli.js"}}"#,
+        ] {
+            fs::write(root.join("packages/ui/package.json"), unsafe_member).unwrap();
+            let fallback = render();
+            let before = fallback.split_once(install).unwrap().0;
+            assert!(before.contains("COPY . ."));
+            assert!(!before.contains("packages/ui/package.json"));
+        }
+        fs::write(root.join("packages/ui/package.json"), "{}").unwrap();
+        fs::write(root.join(".dockerignore"), "packages/other/").unwrap();
+        assert!(render().split_once(install).unwrap().0.contains("COPY . ."));
+    }
 }

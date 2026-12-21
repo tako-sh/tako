@@ -1,3 +1,4 @@
+mod buildkit;
 mod container;
 mod preview;
 mod publish;
@@ -68,6 +69,30 @@ async fn generated_preset(
     Ok(preset)
 }
 
+/// Namespace mutable downloads by checkout family and app. Git worktrees
+/// share a common dir and a repository-relative prefix. Staging paths vary
+/// on every invocation and must never participate in this key.
+fn package_cache_scope(project: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let identity = std::process::Command::new("git")
+        .current_dir(project)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--show-prefix",
+        ])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .output()
+        .ok()
+        .filter(|out| out.status.success() && !out.stdout.is_empty())
+        .map(|out| out.stdout)
+        .unwrap_or_else(|| project.as_os_str().as_encoded_bytes().to_vec());
+    hex::encode(Sha256::digest(identity))
+}
+
 async fn generated_recipe(
     tako_config: &TakoToml,
     eff_app_dir: &Path,
@@ -99,6 +124,7 @@ async fn generated_recipe(
         )?,
     };
     Ok(ImageRecipe {
+        cache_scope: package_cache_scope(eff_app_dir),
         runtime: runtime_adapter,
         main,
         assets: preset.assets,

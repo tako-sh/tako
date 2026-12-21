@@ -4,7 +4,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tako_compose::{docker_command, engine_output};
 use tako_core::container::{INSTALL_CACHE_ENV, image_install};
 use tokio::process::Command;
@@ -95,15 +94,15 @@ pub(super) async fn prepare(
         .map(|u| format!("{}:{}", u.uid, u.gid))
         .or_else(|| metadata["Config"]["User"].as_str().map(str::to_owned))
         .unwrap_or_default();
-    let cache = Sha256::new()
-        .chain_update(project.as_os_str().as_encoded_bytes())
-        .chain_update([0])
-        .chain_update(&user)
-        .finalize();
-    let mount = format!(
-        "type=volume,src=tako-preview-cache-{},dst=/tako/cache,volume-nocopy",
-        hex::encode(cache)
-    );
+    let cache = super::cache::acquire(
+        project,
+        &user,
+        metadata["Architecture"]
+            .as_str()
+            .unwrap_or(std::env::consts::ARCH),
+    )
+    .await?;
+    let mount = cache.mount.as_str();
     if !matches!(user.as_str(), "" | "0" | "0:0" | "root" | "root:root") {
         // A new Docker volume belongs to root. Change only the mount root,
         // without following links or traversing any downloaded package data.
@@ -121,7 +120,7 @@ pub(super) async fn prepare(
             "--cap-add=CHOWN",
             "--user=0:0",
             "--mount",
-            &mount,
+            mount,
             "--entrypoint=chown",
             id,
             "--",
@@ -144,7 +143,7 @@ pub(super) async fn prepare(
         &installer,
         "--pull=never",
         "--mount",
-        &mount,
+        mount,
         "--entrypoint",
         program,
     ]);

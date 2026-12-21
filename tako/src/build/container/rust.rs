@@ -1,8 +1,8 @@
 // Cache downloaded dependencies only. Build and install all selected
 // binaries in one layer so the intermediate target directory is never saved.
 pub(super) const CARGO_RUN: &str = concat!(
-    "RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked ",
-    "--mount=type=cache,target=/usr/local/cargo/git,sharing=locked",
+    "RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked,id=tako-cargo-registry-${TAKO_PACKAGE_CACHE} ",
+    "--mount=type=cache,target=/usr/local/cargo/git,sharing=locked,id=tako-cargo-git-${TAKO_PACKAGE_CACHE}",
 );
 
 pub(super) fn compile(file: &mut super::Dockerfile, names: &[String], executable: &str) {

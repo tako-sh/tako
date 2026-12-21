@@ -108,6 +108,7 @@ fn validate_export_versions(output: &str) -> Result<(), String> {
 /// Docker tar directly from the default Buildx driver.
 pub async fn build_dockerfile(
     context: &Path,
+    builder: Option<&str>,
     file: &str,
     platform: &str,
     staging: &Path,
@@ -117,28 +118,25 @@ pub async fn build_dockerfile(
         "tako-build:{}",
         crate::digest(&attempt.path().to_string_lossy())
     );
-    let mut build = crate::docker_command();
-    build
-        .current_dir(context)
-        .args([
-            "buildx",
-            "build",
-            "--platform",
-            platform,
-            "--provenance=false",
-            "--load",
-            "--tag",
-            &tag,
-            "--file",
-            file,
-            ".",
-        ])
-        .process_group(0)
-        .kill_on_drop(true);
     let result = async {
-        crate::engine_output(build, Duration::from_secs(1800))
-            .await
-            .map_err(|error| format!("Build Dockerfile for {platform}: {error}"))?;
+        crate::buildx(
+            context,
+            builder,
+            &[
+                "build",
+                "--platform",
+                platform,
+                "--provenance=false",
+                "--load",
+                "--tag",
+                &tag,
+                "--file",
+                file,
+                ".",
+            ],
+        )
+        .await
+        .map_err(|error| format!("Build Dockerfile for {platform}: {error}"))?;
         let id = local_image_id(&tag).await?;
         export_image_by_id(&id, platform, staging).await
     }

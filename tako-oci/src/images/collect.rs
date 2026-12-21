@@ -166,7 +166,7 @@ impl Store {
 
 // Charge each inode once, including directory blocks. Publication computes
 // this only for the immutable lower. Writable task storage is separate.
-pub(super) fn allocated(root: &Path) -> Result<u64> {
+pub(crate) fn allocated(root: &Path) -> Result<u64> {
     use std::os::unix::fs::MetadataExt;
     let mut links = HashSet::new();
     let mut total = 0u64;
