@@ -544,12 +544,17 @@ a 128 KiB byte credit window. Each chunk consumes `max(length, 1024)` credits to
 bound tiny-frame overhead; the relay sends `ResponseCredit { id, bytes }` for
 that amount when its downstream body is consumed. Both peers enforce the budget.
 Chunks are at most 64 KiB and are flushed without batching SSE events.
-Response headers have a 30-second deadline; body streaming has no total timeout.
-Each session allows 32 HTTP requests and 32 WebSockets concurrently. Request
-bodies remain buffered with a 2 MiB limit; WebSocket messages are limited to 1 MiB.
-The relay admits requests before reading uploads, which must finish within 15
-seconds. A relay-wide limit of 128 public HTTP requests and WebSockets also covers
-pending uploads and streamed responses; unavailable capacity returns HTTP 503.
+Each session allows 256 concurrent HTTP requests and 32 WebSockets. When a
+session runs out of HTTP slots, bodyless GET and HEAD requests can wait up to
+5 seconds in a queue capped at 256 waiters across the relay. The wait counts
+toward the 30-second header deadline. Response bodies have no total timeout.
+
+The relay admits requests before reading uploads. Uploads must finish within
+15 seconds and fit in 2 MiB. WebSocket messages are limited to 1 MiB. Bodyless
+GET and HEAD requests bypass the 128 shared slots for pending uploads, other
+HTTP requests awaiting headers and WebSocket handshakes. Active streams are
+limited to 512 per SSH key and 2,048 across the relay, including up to 256
+WebSockets. Exhausted capacity or an expired queue wait returns HTTP 503.
 
 Registration challenges are opaque authenticated tokens with a five-minute
 expiry. Clients sign the returned nonce unchanged. Only a successfully signed

@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const TUNNEL_PROTOCOL: &str = "tako-tunnel-v0";
-pub const MAX_IN_FLIGHT: usize = 32;
+pub const MAX_HTTP_IN_FLIGHT: usize = 256;
+pub const MAX_WEBSOCKETS: usize = 32;
 pub const CHUNK_SIZE: usize = 64 * 1024;
 // A byte budget, with a minimum charge to bound tiny-frame metadata/queue costs.
 pub const RESPONSE_WINDOW: usize = 128 * 1024;

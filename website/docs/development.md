@@ -223,7 +223,11 @@ One Tako Identity can have up to five active tunnel URLs connected at the same t
 
 When a tunnel URL is inactive or disconnected, browser requests get a Tako-styled error page. Clients that send `Accept: application/json` get JSON, and other clients get plain text.
 
-Tunnel mode supports concurrent HTTP requests, streaming responses including SSE, and WebSockets. Each tunnel allows 32 concurrent HTTP requests and 32 WebSockets. HTTP uploads are buffered up to 2 MiB; WebSocket messages are limited to 1 MiB. Response headers must arrive within 30 seconds, but response bodies have no total duration limit. SSE apps should send periodic events or comments to stay within intermediary idle timeouts. Slow HTTP consumers pause their own upstream response; slow WebSockets close without blocking other requests. WebSocket upgrades wait for local app acceptance and use the subprotocol it selects. If the app rejects the handshake, the public URL returns its HTTP status and response headers with an empty body.
+Each tunnel supports 256 concurrent HTTP requests and 32 WebSockets. When all HTTP slots are busy, GET and HEAD requests without a body can wait up to 5 seconds for a slot. The relay queues up to 256 such requests across all tunnels. A full queue or an expired wait returns HTTP 503.
+
+Uploads are limited to 2 MiB. Large downloads stream in chunks of up to 64 KiB with a 128 KiB window per response. The 30-second response header deadline includes queueing. Once headers arrive, downloads and SSE streams have no total time limit. SSE apps should send periodic events or comments to stay within intermediary idle timeouts.
+
+WebSocket messages are limited to 1 MiB. Slow WebSockets close without blocking other requests. WebSocket upgrades wait for local app acceptance and use the subprotocol it selects. If the app rejects the handshake, the public URL returns its HTTP status and response headers with an empty body.
 
 `tako dev list` shows the current tunnel URL for apps with tunnel mode enabled.
 

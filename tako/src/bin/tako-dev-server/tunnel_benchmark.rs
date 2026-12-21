@@ -1,4 +1,4 @@
-//! Manual transport benchmark. See scripts/benchmark-tunnel.md.
+//! Manual transport benchmark. See scripts/tunnel-benchmark/README.md.
 use super::*;
 use openssl::{
     pkey::PKey,
@@ -16,7 +16,8 @@ async fn concurrent_transport() {
         .unwrap_or_else(|_| "8".into())
         .parse()
         .unwrap();
-    assert!((1..=24).contains(&concurrency));
+    // Reserve four in-flight slots for the latency probes below.
+    assert!((1..=MAX_HTTP_IN_FLIGHT - 4).contains(&concurrency));
     let body_size: usize = std::env::var("TUNNEL_BENCH_BODY_BYTES")
         .unwrap_or_else(|_| "2097152".into())
         .parse()
@@ -72,8 +73,11 @@ async fn concurrent_transport() {
                 )
                 .unwrap();
                 // TLS fragments are intentionally smaller than a tunnel chunk.
-                for data in vec![42; size].chunks(write_size) {
-                    stream.write_all(data).unwrap();
+                let data = vec![42; write_size.min(size)];
+                for offset in (0..size).step_by(write_size) {
+                    stream
+                        .write_all(&data[..data.len().min(size - offset)])
+                        .unwrap();
                 }
                 stream.flush().unwrap();
             });

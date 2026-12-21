@@ -327,7 +327,7 @@ where
                     ServerMessage::Request(request) => {
                         let id = request.id.clone();
                         if requests.contains_key(&id) { return Err("duplicate tunnel request".to_string().into()); }
-                        if requests.len() >= MAX_IN_FLIGHT {
+                        if requests.len() >= MAX_HTTP_IN_FLIGHT {
                             send_error_response(&outbound_tx, &id, 503, "Too many concurrent tunnel requests", None).await?;
                             continue;
                         }
@@ -354,7 +354,7 @@ where
                     ServerMessage::WebSocketOpen(open) => {
                         let id = open.id.clone();
                         if web_sockets.contains_key(&id) { return Err("duplicate tunnel websocket".to_string().into()); }
-                        if web_sockets.len() >= MAX_IN_FLIGHT {
+                        if web_sockets.len() >= MAX_WEBSOCKETS {
                             send_websocket_response(&outbound_tx, id, 503, vec![]).await?;
                             continue;
                         }

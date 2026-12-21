@@ -4,6 +4,9 @@
 use super::*;
 use tokio::net::TcpListener;
 
+const LARGE_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MODULES: usize = 48;
+
 #[tokio::test]
 #[ignore = "run tunnel/scripts/test-conformance.py with both checkouts"]
 async fn real_relay_contract() {
@@ -74,9 +77,25 @@ async fn check_contract() {
         .unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.bytes().await.unwrap().as_ref(), upload);
-    let response = request("/large").send().await.unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.bytes().await.unwrap().as_ref(), vec![42; 600_000]);
+    // Leave a large asset unread while the browser fetches modules, then
+    // resume it and verify the entire stream without collecting it in memory.
+    let mut large = request("/large").send().await.unwrap();
+    assert_eq!(large.status(), 200);
+    let modules = (0..MODULES).map(|_| {
+        let module = request("/fast");
+        async move {
+            let response = module.send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.text().await.unwrap(), "fast");
+        }
+    });
+    futures_util::future::join_all(modules).await;
+    let mut received = 0;
+    while let Some(chunk) = large.chunk().await.unwrap() {
+        assert!(chunk.iter().all(|&byte| byte == 42));
+        received += chunk.len();
+    }
+    assert_eq!(received, LARGE_FILE_BYTES);
 
     // A live SSE must deliver immediately, leave other requests usable, and
     // close the local HTTP connection when the downstream consumer disappears.
@@ -296,7 +315,7 @@ async fn http_fixture() -> (
     let (closed_tx, closed_rx) = mpsc::channel(2);
     let task = tokio::spawn(async move {
         let mut requests = tokio::task::JoinSet::new();
-        for _ in 0..8 {
+        for _ in 0..8 + MODULES {
             let (stream, _) = listener.accept().await.unwrap();
             let stream = stream.into_std().unwrap();
             stream.set_nonblocking(false).unwrap();
@@ -330,6 +349,12 @@ async fn http_fixture() -> (
                         if message.is_close() { let _ = socket.flush(); break; }
                         if socket.send(message).is_err() { break; }
                     }
+                } else if path == "/large" {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {LARGE_FILE_BYTES}\r\nConnection: close\r\n\r\n").unwrap();
+                    let chunk = [42; CHUNK_SIZE];
+                    for _ in 0..LARGE_FILE_BYTES / CHUNK_SIZE {
+                        stream.write_all(&chunk).unwrap();
+                    }
                 } else if path == "/sse" {
                     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nd\r\ndata: first\n\n\r\n").unwrap();
                     stream.flush().unwrap();
@@ -347,7 +372,6 @@ async fn http_fixture() -> (
                             stream.read_exact(&mut body).unwrap();
                             body
                         },
-                        "/large" => vec![42; 600_000],
                         "/fast" => b"fast".to_vec(),
                         _ => panic!("unexpected local path: {path}"),
                     };
