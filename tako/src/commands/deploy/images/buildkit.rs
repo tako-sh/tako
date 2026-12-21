@@ -44,6 +44,19 @@ struct Node {
     proxy_config: Option<std::collections::HashMap<String, String>>,
 }
 
+impl Builder {
+    // Neither the native builder nor a separate BuildKit worker inherits
+    // registry proxy settings from the selected Docker daemon.
+    fn requires_docker(&self) -> bool {
+        self.driver != "docker"
+            || self.nodes.iter().any(|node| {
+                node.proxy_config
+                    .as_ref()
+                    .is_some_and(|proxy| proxy.values().any(|value| !value.is_empty()))
+            })
+    }
+}
+
 async fn builders() -> Option<Vec<Builder>> {
     let mut list = docker_command();
     list.args(["buildx", "ls", "--format", "{{json .}}"]);
@@ -74,7 +87,7 @@ pub(super) async fn prefers_docker(config: &TakoToml) -> bool {
     }
     builders()
         .await
-        .is_some_and(|items| items.iter().any(|b| b.current && b.driver != "docker"))
+        .is_some_and(|items| items.iter().any(|b| b.current && b.requires_docker()))
 }
 
 pub(super) async fn select(config: &TakoToml) -> Option<String> {
@@ -86,15 +99,7 @@ pub(super) async fn select(config: &TakoToml) -> Option<String> {
     }
     let all = builders().await?;
     let current = all.iter().find(|b| b.current)?;
-    // The container driver does not inherit the daemon's registry proxy
-    // or its trusted certificates. Keep those requests on the daemon.
-    if current.driver != "docker"
-        || current.nodes.iter().any(|node| {
-            node.proxy_config
-                .as_ref()
-                .is_some_and(|proxy| proxy.values().any(|value| !value.is_empty()))
-        })
-    {
+    if current.requires_docker() {
         return None;
     }
     let digest = Sha256::new()

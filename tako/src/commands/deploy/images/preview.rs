@@ -11,6 +11,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use tako_builder::Platform;
 use tako_compose::{BuilderChoice, docker_command};
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
@@ -51,6 +52,12 @@ impl PreviewOptions {
         let mut args = std::env::args_os().skip(2);
         let mut options = tako_builder::BuildOptions::new(args.next().ok_or("Missing context")?);
         options.dockerfile = Some(args.next().ok_or("Missing Dockerfile")?.into());
+        options.platform = Platform::parse(
+            &args
+                .next()
+                .and_then(|arg| arg.into_string().ok())
+                .ok_or("Missing preview platform")?,
+        )?;
         options.capture_output = true;
         let archive = args.next().ok_or("Missing preview archive")?;
         let tag = args
@@ -220,21 +227,48 @@ impl PreviewOptions {
     }
 }
 
+async fn native_preview(config: &TakoToml) -> Result<Option<(BuilderChoice, Platform)>, String> {
+    let builder = BuilderChoice::select([])?;
+    if builder == BuilderChoice::Docker
+        || (builder == BuilderChoice::AutoNative && super::buildkit::prefers_docker(config).await)
+    {
+        return Ok(None);
+    }
+
+    // The selected daemon runs the installer and the preview. It may be on
+    // another machine, with no support for binaries built for this host.
+    let mut version = docker_command();
+    version.args(["version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"]);
+    let target = tako_compose::engine_output(version, Duration::from_secs(15))
+        .await
+        .and_then(|bytes| {
+            Platform::parse(String::from_utf8_lossy(&bytes).trim()).map_err(|e| e.to_string())
+        });
+    if builder == BuilderChoice::AutoNative {
+        return Ok(target
+            .ok()
+            .filter(|p| *p == Platform::host())
+            .map(|p| (builder, p)));
+    }
+    let platform = target.map_err(|e| format!("Determine Docker preview platform: {e}"))?;
+    // Explicit native builds must have binfmt support for a foreign target.
+    BuilderChoice::select([platform.to_string().as_str()])?;
+    Ok(Some((builder, platform)))
+}
+
 async fn build_preview(
     staged: &super::StagedImage,
     tag: &str,
     config: &TakoToml,
 ) -> Result<(), String> {
-    let builder = BuilderChoice::select([])?;
-    if builder == BuilderChoice::Native
-        || (builder == BuilderChoice::AutoNative && !super::buildkit::prefers_docker(config).await)
-    {
+    if let Some((builder, platform)) = native_preview(config).await? {
         let archive = staged.workspace.path().join("preview.tar");
         let mut build = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
         build
             .arg(PreviewOptions::BUILD_HELPER)
             .arg(&staged.context)
             .arg(&staged.file)
+            .arg(platform.to_string())
             .arg(&archive)
             .arg(tag)
             .process_group(0)

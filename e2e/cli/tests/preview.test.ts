@@ -28,6 +28,11 @@ function fixture(config: string, docker: string, imageConfig: object = {}) {
 set -e
 test -z "$TAKO_CLIENT_IDENTITY$CI_SECRET" || exit 99
 echo "$*" >> "$HOME/calls"
+if [ "$1" = version ]; then
+  test "$2 $3" = "--format {{.Server.Os}}/{{.Server.Arch}}"
+  if test -f "$HOME/platform"; then cat "$HOME/platform"; else echo "linux/${process.arch === "arm64" ? "arm64" : "amd64"}"; fi
+  exit 0
+fi
 if [ "$1" = info ]; then
   test "$2 $3" = "--format {{.ID}}"
   if test -f "$HOME/daemon"; then cat "$HOME/daemon"; else echo "daemon-a"; fi
@@ -62,6 +67,13 @@ ${docker}
     calls: () => readFileSync(join(home, "calls"), "utf8").trim().split("\n"),
     remove: () => rmSync(home, { recursive: true, force: true }),
   };
+}
+
+function automaticBuilder(f: ReturnType<typeof fixture>, builder = "") {
+  const env: NodeJS.ProcessEnv = { ...f.options.env, BUILDX_BUILDER: builder };
+  delete env["TAKO_BUILDER"];
+  writeFileSync(join(f.home, "unshare"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  return { cwd: f.cwd, env };
 }
 
 test("preview builds the generated production image locally and tears it down", () => {
@@ -129,12 +141,10 @@ for (const [source, config, builder] of [
 esac`,
     );
     try {
-      const env: NodeJS.ProcessEnv = { ...f.options.env, BUILDX_BUILDER: builder };
-      delete env["TAKO_BUILDER"];
-      writeFileSync(join(f.home, "unshare"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const options = automaticBuilder(f, builder);
       writeFileSync(join(f.cwd, "Dockerfile"), "FROM local-only:dev\n");
       writeFileSync(join(f.cwd, "main.go"), "package main\nfunc main() {}\n");
-      const result = Bun.spawnSync([tako, "preview"], { cwd: f.cwd, env });
+      const result = Bun.spawnSync([tako, "preview"], options);
       expect(result.exitCode, result.stderr.toString()).toBe(0);
       const calls = f.calls();
       expect(calls.join("\n")).toContain("buildx build --load");
@@ -199,24 +209,55 @@ esac`,
   }
 });
 
-test("Docker builds retain the daemon's configured registry proxy", () => {
-  const f = fixture(
-    'runtime="go"\n',
-    `if test "$1 $2" = "buildx ls"; then
-      echo '{"Name":"default","Driver":"docker","Current":true,"Nodes":[{"ProxyConfig":{"HTTPS_PROXY":"http://example.test"}}]}'
-    fi`,
+for (const selection of ["automatic", "docker"]) {
+  test(`${selection} previews retain the daemon's configured registry proxy`, () => {
+    const f = fixture(
+      'runtime="go"\n',
+      `if test "$1 $2" = "buildx ls"; then
+        echo '{"Name":"default","Driver":"docker","Current":true,"Nodes":[{"ProxyConfig":{"HTTPS_PROXY":"http://example.test"}}]}'
+      fi`,
+    );
+    try {
+      f.options.env.BUILDX_BUILDER = "";
+      const options = selection === "automatic" ? automaticBuilder(f) : f.options;
+      writeFileSync(join(f.cwd, "main.go"), "package main\nfunc main() {}\n");
+      const result = Bun.spawnSync([tako, "preview"], options);
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      const calls = f.calls().join("\n");
+      expect(calls).toContain("buildx build --load");
+      expect(calls).not.toMatch(/buildx create|image load|version --format/);
+    } finally {
+      f.remove();
+    }
+  });
+}
+
+for (const platform of [process.arch === "arm64" ? "linux/amd64" : "linux/arm64", "unknown"]) {
+  test.skipIf(process.platform !== "linux")(
+    `automatic previews defer to Docker when the daemon platform is ${platform}`,
+    () => {
+      const f = fixture(
+        'runtime="go"\n',
+        `if test "$1 $2" = "buildx ls"; then
+        echo '{"Name":"default","Driver":"docker","Current":true}'
+      fi`,
+      );
+      try {
+        const options = automaticBuilder(f);
+        writeFileSync(join(f.home, "platform"), platform);
+        writeFileSync(join(f.cwd, "main.go"), "package main\nfunc main() {}\n");
+        const result = Bun.spawnSync([tako, "preview"], options);
+        expect(result.exitCode, result.stderr.toString()).toBe(0);
+        const calls = f.calls().join("\n");
+        expect(calls).toContain("version --format {{.Server.Os}}/{{.Server.Arch}}");
+        expect(calls).toContain("buildx build --load");
+        expect(calls).not.toContain("image load");
+      } finally {
+        f.remove();
+      }
+    },
   );
-  try {
-    f.options.env.BUILDX_BUILDER = "";
-    writeFileSync(join(f.cwd, "main.go"), "package main\nfunc main() {}\n");
-    const result = Bun.spawnSync([tako, "preview"], f.options);
-    expect(result.exitCode, result.stderr.toString()).toBe(0);
-    expect(f.calls().join("\n")).toContain("buildx build");
-    expect(f.calls().join("\n")).not.toContain("buildx create");
-  } finally {
-    f.remove();
-  }
-});
+}
 
 test("preview pressure removes only tracked package downloads", () => {
   const f = fixture(
