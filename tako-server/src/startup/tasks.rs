@@ -76,13 +76,16 @@ pub(super) fn spawn_health_monitoring(rt: &Runtime, state: Arc<ServerState>) {
 pub(super) fn spawn_instance_reconcile(rt: &Runtime, state: Arc<ServerState>) {
     let cleanup_state = state.clone();
     rt.spawn(async move {
+        let mut pressure = false;
         let mut ticks = tokio::time::interval(Duration::from_secs(60));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticks.tick().await;
             // Preparation spans several RPCs; its persistent pending marker pins
             // staged releases between commands and across server restarts.
-            cleanup_state.compact_inactive_releases().await;
+            let disk = crate::host_stats::disk_stats(&cleanup_state.runtime_config().data_dir);
+            pressure = crate::operations::release_disk_pressure(disk, pressure);
+            cleanup_state.compact_inactive_releases(pressure).await;
         }
     });
     rt.spawn(async move {

@@ -14,7 +14,9 @@ mod lifecycle;
 pub(crate) mod logs;
 mod queries;
 mod release_images;
-pub(crate) use release_images::{RecoveryMode, available_bytes, sweep_release_staging_dirs};
+pub(crate) use release_images::{
+    RecoveryMode, available_bytes, release_disk_pressure, sweep_release_staging_dirs,
+};
 mod releases;
 mod retired_archives;
 #[cfg(test)]

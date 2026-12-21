@@ -233,7 +233,11 @@ After finalize, inactive working directories are removed once no HTTP instances,
 
 Cleanup moves a directory out of the reusable release path before deleting its contents, so an interruption cannot leave a partially deleted release that a later rollback reuses. Cold-start recovery sweeps abandoned extraction, upload, and deletion staging directories.
 
-Non-active releases older than 30 days or beyond 50 total releases are pruned, including their retained image files. Referenced releases and pending candidates are protected; an abandoned preparation becomes eligible for pruning after 30 days. The periodic sweep also finds interrupted first deployments that never registered an app, so expiration does not require another deployment. Release history and rollback require retained image metadata. Directory-only releases are unsupported, and their inactive working directories are eligible for cleanup.
+Tako normally keeps up to 10 finalized releases per app and environment, including the active release. Inactive releases expire after 30 days. Active releases and releases still in use stay protected. Pending preparations do not count toward the limit. An abandoned preparation becomes eligible for cleanup after 30 days, even if the first deployment never registered the app.
+
+When the filesystem holding the server data directory falls below 15% available space, Tako prunes the oldest eligible release across all apps and environments. Each minute it removes at most one extra release, collects unused layers and checks space again on the next sweep. It stops at 20% available space or when no eligible releases remain. This extra cleanup preserves the three newest finalized releases per app and environment. The usual 30-day expiration still applies.
+
+Run `tako release list --env production` to check which versions remain available for rollback. Rollback requires retained image metadata. Directory-only releases are unsupported, and their inactive working directories are eligible for cleanup.
 
 If desired instances are `0`, deploy still starts one warm instance for the new build so traffic works immediately. It can later idle out.
 
