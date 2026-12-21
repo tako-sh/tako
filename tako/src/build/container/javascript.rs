@@ -329,7 +329,6 @@ impl Plan {
                         "node",
                         "-e",
                         include_str!("javascript/nested-install.ts"),
-                        "/app",
                         &self.root,
                     ],
                 );

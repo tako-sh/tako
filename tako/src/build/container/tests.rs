@@ -771,17 +771,14 @@ fn nested_nub_install_uses_its_own_lockfile_with_lifecycle_scripts() {
     let root = TempDir::new().unwrap();
     let app = root.path().join("examples/web");
     fs::create_dir_all(&app).unwrap();
-    let outer = r#"{"private":true,"workspaces":["examples/*"]}"#;
+    let outer = r#"{"private":true,"version":"1.2.3","workspaces":["examples/*"]}"#;
     fs::write(root.path().join("package.json"), outer).unwrap();
     fs::write(root.path().join("bun.lock"), "not the app lockfile").unwrap();
-    fs::write(
-        app.join("package.json"),
-        r#"{"name":"web","scripts":{"postinstall":"node setup.js","build":"echo build"}}"#,
-    )
-    .unwrap();
+    let inner = r#"{"name":"web","scripts":{"postinstall":"node setup.js","build":"echo build"}}"#;
+    fs::write(app.join("package.json"), inner).unwrap();
     fs::write(
         app.join("setup.js"),
-        "require('fs').writeFileSync('installed','ok')",
+        "require('fs').writeFileSync('installed', require('../../package.json').version)",
     )
     .unwrap();
     fs::write(
@@ -805,7 +802,6 @@ fn nested_nub_install_uses_its_own_lockfile_with_lifecycle_scripts() {
     }
     let result = std::process::Command::new("node")
         .args(["-e", script])
-        .arg(root.path())
         .arg(&app)
         .current_dir(&app)
         .env("HOME", root.path())
@@ -821,7 +817,8 @@ fn nested_nub_install_uses_its_own_lockfile_with_lifecycle_scripts() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert_eq!(fs::read_to_string(app.join("installed")).unwrap(), "ok");
+    assert_eq!(fs::read_to_string(app.join("package.json")).unwrap(), inner);
+    assert_eq!(fs::read_to_string(app.join("installed")).unwrap(), "1.2.3");
 }
 
 #[test]
