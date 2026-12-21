@@ -64,6 +64,8 @@ jobs:
             cargo build --locked --release -p tako-server --bin tako-server
           else
             cargo build --locked -p tako-server --bin tako-server
+            # Compose tests re-exec this helper through the installed unshare wrapper.
+            cargo build --locked -p tako-builder --bin tako-builder
           fi
       - name: Verify the default runtime on fresh and upgraded hosts
         run: |
