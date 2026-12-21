@@ -283,37 +283,6 @@ mod imp {
     use super::{MountSpec, PreparedRoot, prepare_root_fs};
     use crate::{BuildError, Result};
 
-    pub fn id_capacity() -> (u64, u64) {
-        (
-            mapped_ids("/proc/self/uid_map"),
-            mapped_ids("/proc/self/gid_map"),
-        )
-    }
-
-    fn mapped_ids(path: &str) -> u64 {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return 1;
-        };
-        let mut count = 0u64;
-        for row in text.lines() {
-            let cols: Vec<&str> = row.split_whitespace().collect();
-            if cols.len() != 3 {
-                break;
-            }
-            let (Ok(start), Ok(len)) = (cols[0].parse::<u64>(), cols[2].parse::<u64>()) else {
-                break;
-            };
-            if start != count {
-                break;
-            }
-            count = count.saturating_add(len);
-            if count >= 65536 {
-                return 65536;
-            }
-        }
-        if count == 0 { 1 } else { count }
-    }
-
     pub(super) struct RunCgroup {
         pub(super) path: std::path::PathBuf,
     }
@@ -651,9 +620,9 @@ mod imp {
         attach_run_cgroup(&cgroup, pid);
         let parent_uid = unsafe { libc::getuid() };
         let parent_gid = unsafe { libc::getgid() };
-        let (uids, gids) = id_capacity();
+        let ids = crate::unpack::IdMap2::for_parent(parent_uid, parent_gid);
         let map_result =
-            configure_user_namespace(pid, sync_fds[0], parent_uid, parent_gid, uids, gids);
+            configure_user_namespace(pid, sync_fds[0], parent_uid, parent_gid, ids.uids, ids.gids);
         unsafe {
             libc::close(sync_fds[0]);
         }

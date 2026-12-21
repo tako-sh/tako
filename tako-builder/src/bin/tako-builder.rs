@@ -47,7 +47,7 @@ struct BuildArgs {
     #[arg(long = "build-arg")]
     build_arg: Vec<String>,
 
-    /// Execute RUN steps without a build cache
+    /// Skip reading and saving cached step results, keeping base images available
     #[arg(long)]
     no_cache: bool,
 

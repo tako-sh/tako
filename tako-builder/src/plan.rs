@@ -4,6 +4,7 @@ use crate::builder::{BuildOptions, NamedBaseImage};
 use crate::dockerfile::{self, Instruction};
 use crate::platform::Platform;
 use crate::reference::ImageRef;
+use crate::store::CacheKind;
 use crate::{BuildError, Result};
 
 #[derive(Clone, Debug)]
@@ -177,6 +178,22 @@ impl Plan {
         let mut required = HashSet::new();
         visit(self, self.target, &mut required)?;
         Ok(required)
+    }
+
+    pub fn base_kind(&self, reference: &ImageRef) -> CacheKind {
+        // A single reference can supply both stages. Keep the higher priority.
+        let mut kind = CacheKind::Builder;
+        for stage in self.stages.iter().take(self.target + 1) {
+            if let BaseSpec::Registry(base) = &stage.base
+                && base.canonical_name() == reference.canonical_name()
+            {
+                if stage.index != self.target {
+                    return CacheKind::Builder;
+                }
+                kind = CacheKind::Runtime;
+            }
+        }
+        kind
     }
 
     pub fn registry_bases(&self) -> Vec<ImageRef> {

@@ -81,8 +81,13 @@ fn helper_preserves_feature_errors_and_honors_trace_setting() {
     let context = dir.path().join("project");
     fs::create_dir_all(&context).unwrap();
     let request = dir.path().join("request.json");
-    let opts = options(&context, &dir.path().join("store"));
-    fs::write(&request, serde_json::to_vec(&opts).unwrap()).unwrap();
+    let store = dir.path().join("store");
+    let opts = options(&context, &store);
+    // Keep the parent's lease alive across helper invocations.
+    fs::create_dir_all(store.join("leases")).unwrap();
+    let lease = File::create(store.join("leases/parent")).unwrap();
+    lease.lock_shared().unwrap();
+    fs::write(&request, serde_json::to_vec(&(opts, "parent")).unwrap()).unwrap();
 
     for (instruction, trace, unsupported) in [
         ("COPY --link marker /marker", "0", true),
@@ -704,4 +709,106 @@ async fn named_context_dockerignore_filters_resolved_symlink_logical_path() {
         error.contains("no source files were copied") || error.contains("matched no files"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn repeated_multistage_build_skips_extraction_and_rechecks_context_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let context = dir.path().join("src");
+    fs::create_dir(&context).unwrap();
+    let recipe = context.join("Dockerfile");
+    fs::write(&recipe, "FROM scratch\nCOPY original /original\n").unwrap();
+    fs::write(context.join("original"), "base").unwrap();
+    let base = build(options(&context, &store)).await.unwrap();
+    let mut opts = options(&context, &store);
+    opts.named_contexts.insert("base".into(), context.clone());
+    opts.named_context_bases.insert(
+        "base".into(),
+        tako_builder::NamedBaseImage {
+            config: base.config.clone(),
+            layers: base.layers.clone(),
+        },
+    );
+    let dockerfile = "FROM base AS tools\n\
+                      COPY tool /tool\n\
+                      FROM tools AS build\n\
+                      WORKDIR /app\n\
+                      COPY value ./\n\
+                      FROM tools\n\
+                      WORKDIR /result\n\
+                      COPY --from=build --chmod=644 /app/value ./\n";
+    fs::write(&recipe, dockerfile).unwrap();
+    fs::write(context.join("tool"), "tool").unwrap();
+    fs::write(context.join("value"), "one").unwrap();
+    let first = build(opts.clone()).await.unwrap();
+    let mut trees = fs::read_dir(store.join("lower"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir());
+    let lower = trees.next().unwrap();
+    assert!(trees.next().is_none());
+    assert!(lower.join("original").exists());
+    assert!(!lower.join("tool").exists());
+    assert!(!lower.join("app").exists());
+    let marker = File::open(lower.with_extension("used")).unwrap();
+    marker
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let repeat = build(opts.clone()).await.unwrap();
+    assert_eq!(first.config_id, repeat.config_id);
+    assert_eq!(first.layers, repeat.layers);
+    // No writable stage requested a base on this build.
+    assert_eq!(
+        marker.metadata().unwrap().modified().unwrap(),
+        std::time::SystemTime::UNIX_EPOCH
+    );
+
+    fs::write(context.join("value"), "two").unwrap();
+    let changed = build(opts.clone()).await.unwrap();
+    assert_ne!(changed.config_id, first.config_id);
+    let output = dir.path().join("out");
+    changed.materialize_rootfs(&output).unwrap();
+    assert_eq!(
+        fs::read_to_string(output.join("result/value")).unwrap(),
+        "two"
+    );
+    assert!(!lower.join("result").exists());
+
+    fs::write(&recipe, dockerfile.replace("--chmod=644", "--chmod=755")).unwrap();
+    let executable = build(opts.clone()).await.unwrap();
+    assert_ne!(changed.config_id, executable.config_id);
+    opts.no_cache = true;
+    assert_eq!(
+        build(opts.clone()).await.unwrap().config_id,
+        executable.config_id
+    );
+    opts.no_cache = false;
+    fs::write(context.join(".dockerignore"), "value\n").unwrap();
+    assert!(build(opts).await.is_err());
+}
+
+#[tokio::test]
+async fn copy_only_rebuilds_release_unreferenced_layers_during_another_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let context = dir.path().join("context");
+    fs::create_dir(&context).unwrap();
+    fs::write(context.join("Dockerfile"), "FROM scratch\nCOPY app /app\n").unwrap();
+    fs::write(context.join("app"), "first").unwrap();
+    let first = build(options(&context, &store)).await.unwrap();
+    let path = first.blob_path(&first.layers[0].digest);
+    for n in 0..12 {
+        fs::write(context.join("app"), format!("worktree change {n}")).unwrap();
+        let second = build(options(&context, &store)).await.unwrap();
+        assert_ne!(first.config_id, second.config_id);
+        let finished = second.blob_path(&second.layers[0].digest);
+        drop(second);
+        assert!(!finished.exists());
+        assert!(path.exists());
+    }
+    export_tako_bundle(&first, &dir.path().join("export")).unwrap();
+    assert!(path.exists());
+    drop(first);
+    assert_eq!(fs::read_dir(store.join("blobs/sha256")).unwrap().count(), 0);
 }

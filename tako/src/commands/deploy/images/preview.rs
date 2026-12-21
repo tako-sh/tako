@@ -1,4 +1,5 @@
 //! Run a production image on the local Docker client without a deployment.
+mod cache;
 mod compose;
 mod install;
 
@@ -10,7 +11,8 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use tako_compose::docker_command;
+use tako_builder::Platform;
+use tako_compose::{BuilderChoice, docker_command};
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
@@ -42,6 +44,31 @@ struct PreviewSession<'a> {
 }
 
 impl PreviewOptions {
+    pub(crate) const BUILD_HELPER: &str = "__tako-preview-build";
+
+    // A native RUN may block in a namespace helper. Let the same process
+    // group cancellation as Buildx cover the complete build and export.
+    pub(crate) fn build_archive() -> tako_builder::Result<()> {
+        let mut args = std::env::args_os().skip(2);
+        let mut options = tako_builder::BuildOptions::new(args.next().ok_or("Missing context")?);
+        options.dockerfile = Some(args.next().ok_or("Missing Dockerfile")?.into());
+        options.platform = Platform::parse(
+            &args
+                .next()
+                .and_then(|arg| arg.into_string().ok())
+                .ok_or("Missing preview platform")?,
+        )?;
+        options.capture_output = true;
+        let archive = args.next().ok_or("Missing preview archive")?;
+        let tag = args
+            .next()
+            .and_then(|arg| arg.into_string().ok())
+            .ok_or("Missing preview tag")?;
+        let image = tokio::runtime::Runtime::new()?.block_on(tako_builder::build(options))?;
+        tako_builder::export_docker_archive(&image, Path::new(&archive), &[tag])
+            .map_err(|e| e.context("Package preview image"))
+    }
+
     pub(crate) fn run(self, ctx: &Ctx) -> Result<(), Box<dyn std::error::Error>> {
         let project = project_context::resolve_existing(ctx.config())?;
         let config = TakoToml::load_from_file(&project.config_path)?;
@@ -112,21 +139,9 @@ impl PreviewOptions {
         } else {
             output::hint("Building production image locally…");
             let staged = super::stage_image(project, config, &self.env).await?;
-            let built = tako_compose::buildx(
-                &staged.context,
-                &[
-                    "build",
-                    "--load",
-                    "--tag",
-                    &tag,
-                    "--file",
-                    &staged.file,
-                    ".",
-                ],
-            )
-            .await;
+            let built = build_preview(&staged, &tag, config).await;
             if let Err(error) = built {
-                // Buildx may already have loaded the tag when its client exits.
+                // Docker may already have loaded the tag when its client exits.
                 // Check this attempt's exact tag before removing anything.
                 return Err(failed_build_error(&tag, error).await);
             }
@@ -210,6 +225,77 @@ impl PreviewOptions {
             result
         }
     }
+}
+
+async fn native_preview(config: &TakoToml) -> Result<Option<(BuilderChoice, Platform)>, String> {
+    let builder = BuilderChoice::select([])?;
+    if builder == BuilderChoice::Docker
+        || (builder == BuilderChoice::AutoNative && super::buildkit::prefers_docker(config).await)
+    {
+        return Ok(None);
+    }
+
+    // The selected daemon runs the installer and the preview. It may be on
+    // another machine, with no support for binaries built for this host.
+    let mut version = docker_command();
+    version.args(["version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"]);
+    let target = tako_compose::engine_output(version, Duration::from_secs(15))
+        .await
+        .and_then(|bytes| {
+            Platform::parse(String::from_utf8_lossy(&bytes).trim()).map_err(|e| e.to_string())
+        });
+    if builder == BuilderChoice::AutoNative {
+        return Ok(target
+            .ok()
+            .filter(|p| *p == Platform::host())
+            .map(|p| (builder, p)));
+    }
+    let platform = target.map_err(|e| format!("Determine Docker preview platform: {e}"))?;
+    // Explicit native builds must have binfmt support for a foreign target.
+    BuilderChoice::select([platform.to_string().as_str()])?;
+    Ok(Some((builder, platform)))
+}
+
+async fn build_preview(
+    staged: &super::StagedImage,
+    tag: &str,
+    config: &TakoToml,
+) -> Result<(), String> {
+    if let Some((builder, platform)) = native_preview(config).await? {
+        let archive = staged.workspace.path().join("preview.tar");
+        let mut build = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        build
+            .arg(PreviewOptions::BUILD_HELPER)
+            .arg(&staged.context)
+            .arg(&staged.file)
+            .arg(platform.to_string())
+            .arg(&archive)
+            .arg(tag)
+            .process_group(0)
+            .kill_on_drop(true);
+        // Keep typed build errors separate from process errors and command output.
+        let response = tako_compose::engine_output(build, Duration::from_secs(1800)).await?;
+        match serde_json::from_slice::<tako_builder::Result<()>>(&response)
+            .map_err(|e| format!("Read preview build result: {e}"))?
+        {
+            Ok(()) => {
+                let mut load = docker_command();
+                load.args(["image", "load", "--input"]).arg(archive);
+                tako_compose::engine_output(load, Duration::from_secs(600)).await?;
+                return Ok(());
+            }
+            Err(error) if builder.can_fallback(&error) => {
+                output::warning(&format!("Falling back to Docker for this preview: {error}"));
+            }
+            Err(error) => return Err(format!("Build preview image: {error}")),
+        }
+    }
+    tako_compose::buildx(
+        &staged.context,
+        super::buildkit::select(config).await.as_deref(),
+        &["build", "--load", "--tag", tag, "--file", &staged.file, "."],
+    )
+    .await
 }
 
 async fn failed_build_error(tag: &str, error: String) -> String {

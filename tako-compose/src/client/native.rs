@@ -281,6 +281,9 @@ pub(super) async fn package_native_compose(
     }
     let mut service_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut service_bases: BTreeMap<String, tako_builder::NamedBaseImage> = BTreeMap::new();
+    // Named bases contain only descriptors. Keep their backing store leased
+    // until all dependent services have finished reading those layers.
+    let mut base_stores = Vec::new();
     for index in plan.order {
         let (spec, names) = &plan.groups[index];
         let representative = names.first().cloned().unwrap_or_default();
@@ -318,6 +321,7 @@ pub(super) async fn package_native_compose(
             image.materialize_rootfs(&dest).map_err(|e| {
                 format!("Materialize Compose service '{representative}' build context: {e}")
             })?;
+            base_stores.push(image.store.clone());
             let base = tako_builder::NamedBaseImage {
                 config: image.config.clone(),
                 layers: image.layers.clone(),

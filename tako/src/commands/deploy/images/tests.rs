@@ -408,3 +408,42 @@ async fn dockerfile_archives_use_each_target_image_and_omit_the_context() {
 }
 
 mod benchmark;
+
+#[test]
+fn package_downloads_follow_the_app_across_git_worktrees() {
+    let dir = TempDir::new().unwrap();
+    let main = dir.path().join("repo");
+    let linked = dir.path().join("linked");
+    std::fs::create_dir_all(main.join("web")).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&main)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.test",
+        "commit",
+        "--no-gpg-sign",
+        "--allow-empty",
+        "-m",
+        "fixture",
+    ]);
+    git(&["worktree", "add", "--detach", linked.to_str().unwrap()]);
+    std::fs::create_dir(linked.join("web")).unwrap();
+    std::fs::write(linked.join("web/package.json"), "{}").unwrap();
+    let scope = package_cache_scope(&main.join("web"));
+    assert_eq!(scope, package_cache_scope(&linked.join("web")));
+    assert_ne!(scope, package_cache_scope(&main));
+    assert_ne!(scope, package_cache_scope(dir.path()));
+}

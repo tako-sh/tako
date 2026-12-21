@@ -10,7 +10,6 @@ use base64::Engine;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use reqwest::{Client, Method, Response, StatusCode};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -21,8 +20,8 @@ use crate::output::oci_layer_media_type;
 use crate::platform::Platform;
 use crate::reference::ImageRef;
 use crate::store::{
-    Layer, MEDIA_DOCKER_TAR, MEDIA_DOCKER_TAR_GZIP, MEDIA_TAR, MEDIA_TAR_GZIP, MEDIA_TAR_ZSTD,
-    Store, sha256_hex, validate_digest,
+    BaseRecord, CacheKind, Layer, MEDIA_DOCKER_TAR, MEDIA_DOCKER_TAR_GZIP, MEDIA_TAR,
+    MEDIA_TAR_GZIP, MEDIA_TAR_ZSTD, Store, sha256_hex, validate_digest,
 };
 use crate::{BuildError, Result};
 
@@ -37,12 +36,6 @@ pub struct BaseImage {
     pub reference: ImageRef,
     pub config: Value,
     pub layers: Vec<Layer>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct RefCache {
-    manifest_digest: String,
-    media_type: String,
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +227,7 @@ impl RegistryClient {
         reference: &ImageRef,
         platform: Platform,
         pull: bool,
+        kind: CacheKind,
     ) -> Result<BaseImage> {
         let canonical = reference.canonical_name();
         let cache_key = Store::json_cache_key(&serde_json::json!({
@@ -241,34 +235,21 @@ impl RegistryClient {
             "reference": canonical,
             "platform": platform.to_string(),
         }));
-        let mut manifest_bytes: Option<Vec<u8>> = None;
-        let mut media_type: Option<String> = None;
-        if !pull {
-            if let Some(cache) = self.store.read_ref::<RefCache>(&cache_key) {
-                if let Ok(bytes) = self
-                    .store
-                    .read_blob_limited(&cache.manifest_digest, MAX_MANIFEST_BYTES)
-                {
-                    manifest_bytes = Some(bytes);
-                    media_type = Some(cache.media_type);
-                }
-            }
-        }
-        let (manifest_bytes, _manifest_digest, _media_type) = match (manifest_bytes, media_type) {
-            (Some(bytes), Some(media_type)) => {
-                let digest = format!("sha256:{}", sha256_hex(&bytes));
-                (bytes, digest, media_type)
-            }
+        let cached = if pull {
+            None
+        } else {
+            self.store.read_base(&cache_key)
+        };
+        let manifest = cached.as_ref().and_then(|record| {
+            self.store
+                .read_blob_limited(&record.manifest_digest, MAX_MANIFEST_BYTES)
+                .ok()
+        });
+        let (manifest_bytes, digest, save) = match (cached, manifest) {
+            (Some(record), Some(bytes)) => (bytes, record.manifest_digest, kind > record.kind),
             _ => {
-                let (bytes, digest, media_type) = self.fetch_manifest(reference, &platform).await?;
-                self.store.write_ref(
-                    &cache_key,
-                    &RefCache {
-                        manifest_digest: digest.clone(),
-                        media_type: media_type.clone(),
-                    },
-                )?;
-                (bytes, digest, media_type)
+                let (bytes, digest, _) = self.fetch_manifest(reference, &platform).await?;
+                (bytes, digest, true)
             }
         };
         let manifest: Value = serde_json::from_slice(&manifest_bytes)
@@ -356,6 +337,16 @@ impl RegistryClient {
                 size: desc.size,
                 media_type,
             });
+        }
+        if save {
+            self.store.write_base(
+                &cache_key,
+                &BaseRecord {
+                    kind,
+                    manifest_digest: digest,
+                    blobs: work.into_iter().map(|desc| desc.digest).collect(),
+                },
+            )?;
         }
         Ok(BaseImage {
             reference: reference.clone(),
@@ -498,7 +489,7 @@ impl RegistryClient {
                     descriptor.digest
                 )));
             }
-            validate_digest(&descriptor.digest)?;
+            self.store.pin_blob(&descriptor.digest)?;
             let path = self.store.blob_path(&descriptor.digest);
             let present = fs::metadata(&path)
                 .is_ok_and(|meta| meta.is_file() && meta.len() == descriptor.size);

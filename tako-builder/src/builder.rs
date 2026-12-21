@@ -19,7 +19,7 @@ use crate::layer::{self, LinkTracker, TarBuilder};
 use crate::plan::{BaseSpec, Plan, parse_arg};
 use crate::platform::Platform;
 use crate::registry::{BaseImage, RegistryClient};
-use crate::store::{Layer, Store};
+use crate::store::{CacheKind, Layer, Store};
 use crate::unpack::{self, IdMap2};
 use crate::{BuildError, Result};
 
@@ -137,13 +137,33 @@ impl BuiltImage {
     }
 }
 
+fn build_store(opts: &BuildOptions) -> Result<Store> {
+    match &opts.store {
+        Some(root) => Store::new(root.clone()),
+        None => Store::from_env(),
+    }
+}
+
 pub async fn build(opts: BuildOptions) -> Result<BuiltImage> {
-    if should_wrap_in_unshare() {
-        if let Some(result) = build_via_unshare_helper(&opts).await {
-            return result;
+    // Hold a parent lease across the rootless helper's exit and the transfer
+    // of its serialized image. File locks don't survive serialization.
+    let store = build_store(&opts)?.begin_build()?;
+    for base in opts.named_context_bases.values() {
+        for layer in &base.layers {
+            store.pin_blob(&layer.digest)?;
         }
     }
-    build_core(opts).await
+    let image = if should_wrap_in_unshare()
+        && let Some(result) = build_via_unshare_helper(&opts, store.lease_name()).await
+    {
+        let mut image = result?;
+        image.store = store;
+        image
+    } else {
+        build_core(opts, store).await?
+    };
+    image.store.retain_output(&image.layers)?;
+    Ok(image)
 }
 
 fn should_wrap_in_unshare() -> bool {
@@ -180,7 +200,7 @@ fn helper_executable_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-async fn build_via_unshare_helper(opts: &BuildOptions) -> Option<Result<BuiltImage>> {
+async fn build_via_unshare_helper(opts: &BuildOptions, lease: &str) -> Option<Result<BuiltImage>> {
     use std::process::Command;
     let candidates = helper_executable_candidates();
     if candidates.is_empty() {
@@ -192,7 +212,7 @@ async fn build_via_unshare_helper(opts: &BuildOptions) -> Option<Result<BuiltIma
         .ok()?;
     let request_path = dir.path().join("request.json");
     let response_path = dir.path().join("response.json");
-    let bytes = serde_json::to_vec(opts).ok()?;
+    let bytes = serde_json::to_vec(&(opts, lease)).ok()?;
     std::fs::write(&request_path, bytes).ok()?;
     for executable in candidates {
         let _ = std::fs::remove_file(&response_path);
@@ -255,10 +275,12 @@ pub fn helper_main() -> ! {
     let response = (|| -> Result<BuiltImage> {
         let bytes =
             std::fs::read(&request_path).map_err(|e| format!("read helper request: {e}"))?;
-        let opts: BuildOptions =
+        let (opts, lease): (BuildOptions, String) =
             serde_json::from_slice(&bytes).map_err(|e| format!("parse helper request: {e}"))?;
         let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("start runtime: {e}"))?;
-        runtime.block_on(build_core(opts))
+        let store = build_store(&opts)?.join_build(lease)?;
+        store.retry_retired();
+        runtime.block_on(build_core(opts, store))
     })();
     let exit = if response.is_ok() { 0 } else { 1 };
     if let Ok(bytes) = serde_json::to_vec(&response) {
@@ -267,7 +289,7 @@ pub fn helper_main() -> ! {
     std::process::exit(exit);
 }
 
-async fn build_core(mut opts: BuildOptions) -> Result<BuiltImage> {
+async fn build_core(mut opts: BuildOptions, store: Store) -> Result<BuiltImage> {
     let context = fs::canonicalize(&opts.context).map_err(|e| {
         BuildError::new(format!(
             "open build context {}: {e}",
@@ -294,21 +316,16 @@ async fn build_core(mut opts: BuildOptions) -> Result<BuiltImage> {
     let instructions = dockerfile::parse(&text)?;
     let plan = Plan::parse(instructions, &opts)?;
 
-    let store = match &opts.store {
-        Some(root) => Store::new(root.clone())?,
-        None => Store::from_env()?,
-    };
     crate::store::ensure_free_space(store.root(), "image builder cache")?;
-    let build_lock = store.lock_build()?;
-    let maintenance_store = store.clone();
     let mut bases: HashMap<String, BaseImage> = HashMap::new();
     let references = plan.all_registry_bases(&opts.named_contexts);
     if !references.is_empty() {
         let registry = RegistryClient::new(store.clone())?;
         for reference in references {
             let started = std::time::Instant::now();
+            let kind = plan.base_kind(&reference);
             let base = registry
-                .pull(&reference, plan.platform.clone(), opts.pull)
+                .pull(&reference, plan.platform.clone(), opts.pull, kind)
                 .await
                 .map_err(|e| {
                     BuildError::new(format!("pull {}: {e}", reference.canonical_name()))
@@ -322,7 +339,7 @@ async fn build_core(mut opts: BuildOptions) -> Result<BuiltImage> {
         }
     }
     let dockerfile_path = dockerfile.clone();
-    let join = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let handle = std::thread::Builder::new()
             .name("tako-builder".into())
             .spawn(move || run_build(opts, plan, store, context, dockerfile_path, bases))
@@ -332,23 +349,7 @@ async fn build_core(mut opts: BuildOptions) -> Result<BuiltImage> {
             .map_err(|_| BuildError::new("image builder thread panicked"))?
     })
     .await
-    .map_err(|e| BuildError::new(format!("image builder task failed: {e}")))?;
-    drop(build_lock);
-    match join {
-        Ok(image) => {
-            let protected: std::collections::HashSet<String> = image
-                .layers
-                .iter()
-                .filter_map(|layer| layer.digest.strip_prefix("sha256:").map(str::to_string))
-                .collect();
-            maintenance_store.maybe_maintenance_protected(&protected);
-            Ok(image)
-        }
-        Err(error) => {
-            maintenance_store.maybe_maintenance();
-            Err(error)
-        }
-    }
+    .map_err(|e| BuildError::new(format!("image builder task failed: {e}")))?
 }
 
 fn trace_enabled() -> bool {
@@ -400,7 +401,8 @@ fn load_context_ignore(context: &Path) -> Result<IgnoreRules> {
     IgnoreRules::parse(&text)
 }
 
-fn load_ignore(dockerfile: &Path, context: &Path) -> Result<IgnoreRules> {
+/// Resolve the ignore rules used for COPY instructions in this build.
+pub fn load_ignore(dockerfile: &Path, context: &Path) -> Result<IgnoreRules> {
     let mut specific = dockerfile.as_os_str().to_os_string();
     specific.push(".dockerignore");
     let specific = PathBuf::from(specific);
@@ -418,6 +420,21 @@ fn load_ignore(dockerfile: &Path, context: &Path) -> Result<IgnoreRules> {
     IgnoreRules::parse(&text)
 }
 
+// A private extraction stays inside the build workspace. Only shared
+// extractions can outlive the build, and must never be writable by a RUN.
+enum ExtractedBase {
+    Shared(PathBuf),
+    Private(PathBuf),
+}
+
+impl ExtractedBase {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Shared(path) | Self::Private(path) => path,
+        }
+    }
+}
+
 struct StageTree {
     root: PathBuf,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -430,11 +447,20 @@ impl StageTree {
     }
 
     #[cfg(target_os = "linux")]
-    fn overlay(root: PathBuf) -> Self {
-        Self {
-            mount: Some(root.clone()),
-            root,
+    fn overlay(base: &Path, lower: &Path) -> Result<Option<Self>> {
+        let merged = base.join("merged");
+        let upper = base.join("upper");
+        let work = base.join("work");
+        fs::create_dir_all(&merged)?;
+        fs::create_dir_all(&upper)?;
+        fs::create_dir_all(&work)?;
+        if !mount_overlay(lower, &upper, &work, &merged) {
+            return Ok(None);
         }
+        Ok(Some(Self {
+            mount: Some(merged.clone()),
+            root: merged,
+        }))
     }
 }
 
@@ -454,6 +480,7 @@ impl Drop for StageTree {
 struct StageState {
     index: usize,
     base_count: usize,
+    base_kind: CacheKind,
     layers: Vec<Layer>,
     config: Map<String, Value>,
     history: Vec<Value>,
@@ -461,7 +488,12 @@ struct StageState {
     cmd_set: bool,
     onbuild: Vec<Instruction>,
     tree: Option<StageTree>,
-    applied_layers: usize,
+}
+
+impl StageState {
+    fn ancestry(&self) -> Vec<&str> {
+        self.layers.iter().map(|l| l.diff_id.as_str()).collect()
+    }
 }
 
 struct Engine<'a> {
@@ -522,6 +554,7 @@ fn run_build(
             stages.push(StageState {
                 index: plan_stage.index,
                 base_count: 0,
+                base_kind: CacheKind::Application,
                 layers: Vec::new(),
                 config: Map::new(),
                 history: Vec::new(),
@@ -529,11 +562,13 @@ fn run_build(
                 cmd_set: false,
                 onbuild: Vec::new(),
                 tree: None,
-                applied_layers: 0,
             });
             continue;
         }
         let mut stage = engine.initial_stage(plan_stage, &stages)?;
+        if let BaseSpec::Registry(reference) = &plan_stage.base {
+            stage.base_kind = plan.base_kind(reference);
+        }
         let mut instructions = stage.onbuild.clone();
         instructions.extend(plan_stage.instructions.iter().cloned());
         for instruction in &instructions {
@@ -636,6 +671,7 @@ fn take_onbuild(config: &mut Map<String, Value>) -> Result<Vec<Instruction>> {
         }
         triggers.push(Instruction {
             line: 0,
+            dependency_step: false,
             keyword: trigger.keyword.clone(),
             args: trigger.args.clone(),
             heredocs: Vec::new(),
@@ -723,6 +759,7 @@ impl<'a> Engine<'a> {
         let mut state = StageState {
             index: plan_stage.index,
             base_count: 0,
+            base_kind: CacheKind::Application,
             layers: Vec::new(),
             config: Map::new(),
             history: Vec::new(),
@@ -730,7 +767,6 @@ impl<'a> Engine<'a> {
             cmd_set: false,
             onbuild: Vec::new(),
             tree: None,
-            applied_layers: 0,
         };
         match &plan_stage.base {
             BaseSpec::Scratch => {
@@ -745,7 +781,10 @@ impl<'a> Engine<'a> {
                     .get(*source)
                     .ok_or_else(|| BuildError::new(format!("unknown parent stage {source}")))?;
                 state.layers = previous.layers.clone();
-                state.base_count = state.layers.len();
+                // Share only the original image. A FROM of a build stage can
+                // include application files that change on every rebuild.
+                state.base_count = previous.base_count;
+                state.base_kind = previous.base_kind;
                 state.config = previous.config.clone();
                 state.history = previous.history.clone();
                 state.args = previous.args.clone();
@@ -1296,6 +1335,36 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    fn filesystem_key(&self, stage: &StageState, input: Value) -> String {
+        Store::json_cache_key(&json!([
+            self.opts.platform.to_string(),
+            self.ids.uids,
+            self.ids.gids,
+            stage.ancestry(),
+            input,
+        ]))
+    }
+
+    // A cached instruction can append its layer without unpacking any of
+    // its ancestors. A later miss will materialize the full chain once.
+    fn reuse_step(&self, stage: &mut StageState, key: &str, keyword: &str) -> Result<bool> {
+        let Some(receipt) = self.store.read_step(key) else {
+            return Ok(false);
+        };
+        let produced = receipt.is_some();
+        if let Some(layer) = receipt {
+            if !self.store.verify_blob(&layer) {
+                if layer.digest_hex().is_ok() {
+                    let _ = fs::remove_file(self.store.blob_path(&layer.digest));
+                }
+                return Ok(false);
+            }
+            self.append_layer(stage, layer, false, None)?;
+        }
+        self.record_history(stage, keyword, produced);
+        Ok(true)
+    }
+
     fn exec_workdir(&self, stage: &mut StageState, instruction: &Instruction) -> Result<()> {
         let vars = self.vars(stage);
         let words = dockerfile::expand_words(&instruction.args, &vars)?;
@@ -1309,9 +1378,6 @@ impl<'a> Engine<'a> {
         };
         let cwd = self.workdir(stage);
         let path = exec::join_image_path(&cwd, &raw)?;
-        let mut produced = false;
-        self.materialize_stage(stage)?;
-        let root = stage.tree.as_ref().expect("materialized").root.clone();
         let user_setting = stage
             .config
             .get("User")
@@ -1319,6 +1385,16 @@ impl<'a> Engine<'a> {
             .unwrap_or_default()
             .trim()
             .to_string();
+        let key = (!self.opts.no_cache && !stage.layers.is_empty())
+            .then(|| self.filesystem_key(stage, json!(["workdir-v0", path, user_setting])));
+        if let Some(key) = &key
+            && self.reuse_step(stage, key, "workdir")?
+        {
+            stage.config.insert("WorkingDir".into(), json!(path));
+            return Ok(());
+        }
+        self.materialize_stage(stage)?;
+        let root = stage.tree.as_ref().expect("materialized").root.clone();
         let workdir_user = self.resolve_run_user_unmapped(stage, &user_setting)?;
         let (workdir_uid, workdir_gid) = workdir_user
             .as_ref()
@@ -1379,7 +1455,11 @@ impl<'a> Engine<'a> {
             let layer = self.store.store_layer_from_tar(&tar_path, &diff_id)?;
             self.append_layer(stage, layer, false, Some(&tar_path))?;
             drop(temp);
-            produced = true;
+        }
+        let produced = !missing_rels.is_empty();
+        if let Some(key) = &key {
+            let layer = if produced { stage.layers.last() } else { None };
+            self.store.write_step(key, layer, CacheKind::Application)?;
         }
         stage.config.insert("WorkingDir".into(), json!(path));
         self.record_history(stage, "workdir", produced);
@@ -1429,21 +1509,35 @@ impl<'a> Engine<'a> {
             || dest_raw == "./"
             || joined == cwd
             || joined == "/";
-        self.materialize_stage(stage)?;
-        let root = stage.tree.as_ref().expect("materialized").root.clone();
-        let base_rel = copy::resolve_path_below(&root, joined.trim_start_matches('/'), true, true)?
-            .unwrap_or_default();
-        let target = if base_rel.is_empty() {
-            root
+        // Only an earlier stage has immutable source layers. Always walk
+        // local and named contexts using their current ignore rules.
+        let copy_key = if !self.opts.no_cache
+            && instruction.heredocs.is_empty()
+            && let Some(from) = &flags.from
+            && let Ok(index) = plan.find_stage(from)
+            && let Some(source) = stages.get(index)
+        {
+            Some(self.filesystem_key(
+                stage,
+                json!([
+                    "copy-stage-v0",
+                    source.ancestry(),
+                    sources,
+                    joined,
+                    as_dir,
+                    flags.chown,
+                    flags.chmod,
+                ]),
+            ))
         } else {
-            root.join(&base_rel)
+            None
         };
-        match fs::symlink_metadata(&target) {
-            Ok(meta) if !as_dir && meta.is_dir() => as_dir = true,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        if let Some(key) = &copy_key
+            && self.reuse_step(stage, key, "copy")?
+        {
+            return Ok(());
         }
+        let base_rel = self.copy_destination(stage, &joined, &mut as_dir)?;
         let (source_root, preserve_owner, context_mode, source_ignore): (
             PathBuf,
             bool,
@@ -1479,7 +1573,10 @@ impl<'a> Engine<'a> {
                                 "COPY --from '{from}' refers to an image that was not prepared: {stage_error}"
                             ))
                         })?;
-                        let root = self.materialize_base_image(base)?;
+                        let root = self
+                            .extracted_base(&base.layers, plan.base_kind(&reference))?
+                            .path()
+                            .to_owned();
                         (root, true, false, None)
                     } else {
                         return Err(BuildError::new(format!(
@@ -1664,11 +1761,63 @@ impl<'a> Engine<'a> {
             ));
         }
         let diff_id = builder.finish()?;
+        // A new tar can conflict with existing paths even if the COPY
+        // destination hasn't changed. Only defer a previously validated merge.
+        let validation = (!self.opts.no_cache && stage.base_count > 0 && copy_key.is_none())
+            .then(|| self.filesystem_key(stage, json!(["copy-merge-v0", diff_id])));
+        let validated = validation
+            .as_ref()
+            .is_some_and(|key| self.store.read_step(key) == Some(None));
+        if !validated {
+            self.materialize_stage(stage)?;
+        }
         let layer = self.store.store_layer_from_tar(&tar_path, &diff_id)?;
         self.append_layer(stage, layer, false, Some(&tar_path))?;
+        if let Some(key) = &copy_key {
+            self.store
+                .write_step(key, stage.layers.last(), CacheKind::Application)?;
+        } else if !validated && let Some(key) = &validation {
+            self.store.write_step(key, None, CacheKind::Application)?;
+        }
         drop(temp);
         self.record_history(stage, if is_add { "add" } else { "copy" }, true);
         Ok(())
+    }
+
+    fn copy_destination(
+        &self,
+        stage: &mut StageState,
+        joined: &str,
+        as_dir: &mut bool,
+    ) -> Result<String> {
+        // An empty receipt certifies that this exact parent tree needed no
+        // symlink resolution or implicit directory adjustment. It says
+        // nothing about the source, which is still read on every build.
+        let key = (!self.opts.no_cache && stage.base_count > 0)
+            .then(|| self.filesystem_key(stage, json!(["copy-dest-v0", joined, *as_dir])));
+        let rel = joined.trim_start_matches('/');
+        if let Some(key) = &key
+            && self.store.read_step(key) == Some(None)
+        {
+            return Ok(rel.to_owned());
+        }
+        self.materialize_stage(stage)?;
+        let root = &stage.tree.as_ref().expect("materialized").root;
+        let resolved = copy::resolve_path_below(root, rel, true, true)?.unwrap_or_default();
+        let was_dir = *as_dir;
+        match fs::symlink_metadata(root.join(&resolved)) {
+            Ok(meta) if meta.is_dir() => *as_dir = true,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if let Some(key) = &key
+            && was_dir == *as_dir
+            && resolved == rel
+        {
+            self.store.write_step(key, None, CacheKind::Application)?;
+        }
+        Ok(resolved)
     }
 
     fn resolve_chown(&self, stage: &mut StageState, raw: &str) -> Result<(u64, u64)> {
@@ -1746,154 +1895,105 @@ impl<'a> Engine<'a> {
         Ok((uid, gid))
     }
 
-    fn materialize_base_image(&self, base: &BaseImage) -> Result<PathBuf> {
-        let cache_key = crate::store::sha256_hex(base.reference.canonical_name().as_bytes());
-        let dir = self
-            .workspace_path
-            .join(format!("context-image-{cache_key}"));
-        let marker = dir.with_extension("ready");
-        let temp = self
-            .workspace_path
-            .join(format!("context-image-{cache_key}.tmp"));
-        if marker.is_file() && dir.is_dir() {
-            return Ok(dir);
-        }
-        if temp.exists() {
-            fs::remove_dir_all(&temp)?;
-        }
-        fs::create_dir_all(&temp)?;
-        let extract = (|| -> Result<()> {
-            for layer in &base.layers {
-                unpack::unpack_blob(&self.store, layer, &temp, self.ids, false).map_err(|e| {
-                    BuildError::new(format!(
-                        "extract image context {}: {e}",
-                        base.reference.canonical_name()
-                    ))
-                })?;
+    fn extracted_base(&self, layers: &[Layer], kind: CacheKind) -> Result<ExtractedBase> {
+        let key = Store::json_cache_key(&json!([
+            "lower-v0",
+            self.ids.uids,
+            self.ids.gids,
+            layers.iter().map(|l| &l.digest).collect::<Vec<_>>(),
+        ]));
+        let lower = self.store.lower_path(&key);
+        let _lock = self.store.lock_entry("lower", &key)?;
+        self.store.pin(&lower)?;
+        if lower.is_dir() {
+            self.store.touch_lower_usage(&key, kind, None);
+        } else {
+            let started = std::time::Instant::now();
+            let temp = tempfile::tempdir_in(&self.workspace_path)?;
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))?;
+            for layer in layers {
+                unpack::unpack_blob(&self.store, layer, temp.path(), self.ids, false)?;
             }
-            Ok(())
-        })();
-        if let Err(error) = extract {
-            let _ = fs::remove_dir_all(&temp);
-            return Err(error);
+            trace(format!(
+                "extracted base {} in {:?}",
+                &key[..12],
+                started.elapsed()
+            ));
+            if !self.store.publish_lower(&key, kind, temp.path())? {
+                return Ok(ExtractedBase::Private(temp.keep()));
+            }
         }
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
-        fs::rename(&temp, &dir)?;
-        fs::write(&marker, b"ready")?;
-        Ok(dir)
+        Ok(ExtractedBase::Shared(lower))
     }
 
     fn materialize_stage(&self, stage: &mut StageState) -> Result<()> {
         if stage.tree.is_some() {
             return Ok(());
         }
-        if self.overlay && stage.base_count > 0 {
-            if let Some(tree) = self.try_overlay(stage)? {
-                stage.tree = Some(tree);
-                stage.applied_layers = stage.layers.len();
-                return Ok(());
-            }
-        }
         let dir = self
             .workspace_path
             .join(format!("stage-{}-plain", stage.index));
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+        let (tree, applied) = if stage.base_count == 0 {
+            fs::create_dir(&dir)?;
+            (StageTree::plain(dir), 0)
+        } else {
+            let base = self.extracted_base(&stage.layers[..stage.base_count], stage.base_kind)?;
+            match base {
+                ExtractedBase::Private(path) => (StageTree::plain(path), stage.base_count),
+                ExtractedBase::Shared(lower) => {
+                    let tree = self.writable_base(stage.index, &lower, &dir)?;
+                    match tree {
+                        Some(tree) => (tree, stage.base_count),
+                        None => {
+                            // Plain extraction works even on minimal hosts without GNU cp.
+                            fs::create_dir(&dir)?;
+                            (StageTree::plain(dir), 0)
+                        }
+                    }
+                }
+            }
+        };
+        for layer in &stage.layers[applied..] {
+            unpack::unpack_blob(&self.store, layer, &tree.root, self.ids, false)?;
         }
-        fs::create_dir_all(&dir)?;
-        for layer in &stage.layers {
-            unpack::unpack_blob(&self.store, layer, &dir, self.ids, false)?;
-        }
-        stage.tree = Some(StageTree::plain(dir));
-        stage.applied_layers = stage.layers.len();
+        stage.tree = Some(tree);
         Ok(())
     }
 
-    fn try_overlay(&self, stage: &StageState) -> Result<Option<StageTree>> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = stage;
-            return Ok(None);
-        }
+    fn writable_base(&self, index: usize, lower: &Path, dir: &Path) -> Result<Option<StageTree>> {
         #[cfg(target_os = "linux")]
         {
-            if self.workspace_path.to_string_lossy().contains(',') {
-                return Ok(None);
-            }
-            let lower_key = {
-                let mut parts: Vec<String> = vec![
-                    "lower-v0".into(),
-                    self.ids.uids.to_string(),
-                    self.ids.gids.to_string(),
-                ];
-                for layer in &stage.layers[..stage.base_count] {
-                    parts.push(layer.diff_id.clone());
-                }
-                crate::store::sha256_hex(
-                    &serde_json::to_vec(&parts).map_err(|e| BuildError::new(e.to_string()))?,
-                )
-            };
-            let lower = self.store.lower_path(&lower_key);
-            if !lower.is_dir() {
-                let lower_started = std::time::Instant::now();
-                let temp = self
+            if self.overlay
+                && !self
                     .workspace_path
-                    .join(format!("lower-{}", &lower_key[..16]));
-                if temp.exists() {
-                    fs::remove_dir_all(&temp)?;
+                    .to_string_lossy()
+                    .contains([',', ':', '\\'])
+            {
+                let base = self.workspace_path.join(format!("stage-{index}-overlay"));
+                if let Some(tree) = StageTree::overlay(&base, lower)? {
+                    trace("mounted cached base");
+                    return Ok(Some(tree));
                 }
-                fs::create_dir_all(&temp)?;
-                let extract = (|| -> Result<()> {
-                    for layer in &stage.layers[..stage.base_count] {
-                        unpack::unpack_blob(&self.store, layer, &temp, self.ids, false)?;
-                    }
-                    Ok(())
-                })();
-                if let Err(error) = extract {
-                    let _ = fs::remove_dir_all(&temp);
-                    return Err(error);
-                }
-                match fs::rename(&temp, &lower) {
-                    Ok(()) => {}
-                    Err(_) if lower.is_dir() => {
-                        let _ = fs::remove_dir_all(&temp);
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_dir_all(&temp);
-                        return Err(e.into());
-                    }
-                }
-                trace(format!(
-                    "built lower tree {} in {:?}",
-                    &lower_key[..12],
-                    lower_started.elapsed()
-                ));
             }
-            self.store.touch_lower_usage(&lower_key);
-            let base = self
-                .workspace_path
-                .join(format!("stage-{}-overlay", stage.index));
-            let merged = base.join("merged");
-            let upper = base.join("upper");
-            let work = base.join("work");
-            if base.exists() {
-                fs::remove_dir_all(&base)?;
+            // Nested containers often cannot host an overlay upper. Preserve
+            // metadata and links *within* the image, never link writable files
+            // back to the cache. GNU cp tries CoW first, then a disk copy.
+            let started = std::time::Instant::now();
+            let result = std::process::Command::new("/bin/cp")
+                .args(["--archive", "--preserve=xattr", "--reflink=auto", "--"])
+                .arg(lower)
+                .arg(dir)
+                .stderr(std::process::Stdio::null())
+                .status();
+            if result.is_ok_and(|s| s.success()) {
+                trace(format!("copied cached base in {:?}", started.elapsed()));
+                return Ok(Some(StageTree::plain(dir.to_owned())));
             }
-            fs::create_dir_all(&merged)?;
-            fs::create_dir_all(&upper)?;
-            fs::create_dir_all(&work)?;
-            if !mount_overlay(&lower, &upper, &work, &merged) {
-                let _ = fs::remove_dir_all(&base);
-                return Ok(None);
+            if dir.exists() {
+                fs::remove_dir_all(dir)?;
             }
-            let tree = StageTree::overlay(merged.clone());
-            for layer in &stage.layers[stage.base_count..] {
-                unpack::unpack_blob(&self.store, layer, &merged, self.ids, false)?;
-            }
-            Ok(Some(tree))
         }
+        Ok(None)
     }
 
     fn append_layer(
@@ -1911,11 +2011,8 @@ impl<'a> Engine<'a> {
                     unpack::unpack_blob(&self.store, &layer, &tree.root, self.ids, false)?;
                 }
             }
-            stage.layers.push(layer);
-            stage.applied_layers = stage.layers.len();
-        } else {
-            stage.layers.push(layer);
         }
+        stage.layers.push(layer);
         Ok(())
     }
 
@@ -2005,7 +2102,7 @@ impl<'a> Engine<'a> {
         };
         let mounts = self.parse_run_mounts(&parsed.mounts, stage, &cwd, plan, stages)?;
         let mut mount_key = Vec::new();
-        let mut cacheable = true;
+        let mut cacheable = !self.opts.no_cache;
         for mount in &mounts {
             match &mount.kind {
                 RunMountKind::Secret { id, required, mode } => {
@@ -2050,13 +2147,12 @@ impl<'a> Engine<'a> {
         }
         let cache_env = self.env_for_run(stage, None, false);
         let cache_key = cacheable.then(|| {
-            let ancestry: Vec<&str> = stage.layers.iter().map(|l| l.diff_id.as_str()).collect();
             let input = json!([
                 "run-v0",
                 plan.platform.to_string(),
                 self.ids.uids,
                 self.ids.gids,
-                ancestry,
+                stage.ancestry(),
                 argv,
                 cache_env,
                 cwd,
@@ -2066,24 +2162,21 @@ impl<'a> Engine<'a> {
             ]);
             Store::json_cache_key(&input)
         });
+        let kind = if instruction.dependency_step {
+            CacheKind::Dependencies
+        } else {
+            CacheKind::Application
+        };
+        // Recheck the receipt after acquiring the lock. A concurrent build
+        // may have completed the same step while we waited.
+        let _run_lock = cache_key
+            .as_deref()
+            .map(|key| self.store.lock_entry("run", key))
+            .transpose()?;
         if let Some(key) = &cache_key
-            && !self.opts.no_cache
-            && let Some(receipt) = self.store.read_run(key)
+            && self.reuse_step(stage, key, "run")?
         {
-            match receipt {
-                None => {
-                    self.record_history(stage, "run", false);
-                    return Ok(());
-                }
-                Some(layer) if self.store.verify_blob(&layer) => {
-                    self.append_layer(stage, layer, false, None)?;
-                    self.record_history(stage, "run", true);
-                    return Ok(());
-                }
-                Some(layer) => {
-                    let _ = fs::remove_file(self.store.blob_path(&layer.digest));
-                }
-            }
+            return Ok(());
         }
 
         self.materialize_stage(stage)?;
@@ -2152,12 +2245,12 @@ impl<'a> Engine<'a> {
             trace(format!("store delta layer {:?}", store_started.elapsed()));
             self.append_layer(stage, layer.clone(), true, None)?;
             if let Some(key) = &cache_key {
-                self.store.write_run(key, Some(&layer))?;
+                self.store.write_step(key, Some(&layer), kind)?;
             }
             self.record_history(stage, "run", true);
         } else {
             if let Some(key) = &cache_key {
-                self.store.write_run(key, None)?;
+                self.store.write_step(key, None, kind)?;
             }
             self.record_history(stage, "run", false);
         }
@@ -2605,11 +2698,18 @@ impl<'a> Engine<'a> {
                             .as_bytes(),
                         );
                         let path = self.store.cache_mount_path(&key);
+                        self.store.pin(&path)?;
                         if !path.is_dir() {
                             fs::create_dir_all(&path)?;
                             let _ = apply_owner(&path);
                         }
-                        self.store.touch_cache_usage(&key);
+                        let kind = match mount.target.as_str() {
+                            "/tako/cache"
+                            | "/usr/local/cargo/registry"
+                            | "/usr/local/cargo/git" => CacheKind::Downloads,
+                            _ => CacheKind::Compilation,
+                        };
+                        self.store.touch_cache_usage(&key, kind);
                         let lock_path = self.store.lock_path(&key);
                         if let Some(parent) = lock_path.parent() {
                             fs::create_dir_all(parent)?;

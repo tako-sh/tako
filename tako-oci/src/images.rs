@@ -7,6 +7,7 @@ mod admission;
 mod archive;
 mod assets;
 mod collect;
+pub(crate) use collect::allocated;
 mod registry;
 mod unpack;
 

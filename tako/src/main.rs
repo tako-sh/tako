@@ -37,6 +37,18 @@ fn main() {
     {
         tako_builder::helper_main();
     }
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            commands::deploy::PreviewOptions::BUILD_HELPER,
+        ))
+    {
+        let result = commands::deploy::PreviewOptions::build_archive();
+        if let Err(error) = serde_json::to_writer(std::io::stdout().lock(), &result) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // SAFETY: nothing else runs yet, so no other thread reads the environment.
     unsafe { network::identity::take_from_env() };
     #[cfg(any(target_os = "linux", target_os = "macos"))]

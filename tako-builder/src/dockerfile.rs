@@ -14,6 +14,7 @@ pub struct Heredoc {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {
     pub line: usize,
+    pub dependency_step: bool,
     pub keyword: String,
     pub args: String,
     pub heredocs: Vec<Heredoc>,
@@ -115,6 +116,7 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
     let mut instructions = Vec::new();
     let mut pending = String::new();
     let mut pending_line = 0usize;
+    let mut dependency_step = false;
     let lines: Vec<&str> = text.lines().collect();
     let mut index = 0usize;
 
@@ -124,6 +126,10 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
         let line_no = index;
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let trimmed = line.trim();
+        if pending.is_empty() && trimmed == "# tako:dependencies" {
+            dependency_step = true;
+            continue;
+        }
         if !saw_instruction && pending.is_empty() && trimmed.starts_with('#') {
             let directive = trimmed[1..].trim();
             if let Some(value) = directive.strip_prefix("escape=") {
@@ -232,6 +238,7 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
         }
         instructions.push(Instruction {
             line: pending_line,
+            dependency_step: std::mem::take(&mut dependency_step),
             keyword,
             args,
             heredocs,
