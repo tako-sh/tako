@@ -10,7 +10,7 @@ export default defineConfig({
   content: { root: "../docs" },
   lastModified: "git",
   deployment: { site: "https://tako.sh", base: "/docs" },
-  logo: { image: "../public/assets/logo.svg", text: "tako", href: "https://tako.sh" },
+  logo: { image: "../public/assets/logo_small.svg", text: "tako", href: "https://tako.sh" },
   github: { owner: "tako-sh", repo: "tako", branch: "master", dir: "website/documentation" },
   navigation: {
     sidebar: docsNavigation.map((group) => ({

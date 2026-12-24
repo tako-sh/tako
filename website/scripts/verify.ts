@@ -88,7 +88,7 @@ for (const file of htmlFiles) {
     return values[0]!;
   };
   for (const [rel, asset, type] of [
-    ["icon", "logo.svg", "image/svg+xml"],
+    ["icon", "logo_small.svg", "image/svg+xml"],
     ["apple-touch-icon", "apple-touch-icon.png", undefined],
   ] as const) {
     const links = head.links.filter((link) => link.rel === rel);
