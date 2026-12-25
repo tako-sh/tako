@@ -61,7 +61,7 @@ export const llmsProjectSection: LlmsSection = {
     {
       title: "Agent Discovery",
       url: "/agent-readability.json",
-      description: "Machine-readable documentation, API, skills, and feed entry points.",
+      description: "Machine-readable documentation, API, and skill entry points.",
     },
     {
       title: "Documentation JSON API",

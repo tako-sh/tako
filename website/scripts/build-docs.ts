@@ -41,10 +41,7 @@ for (const file of await readdir(destination, { recursive: true })) {
     await writeFile(
       url,
       html
-        .replace(
-          /<head\b[^>]*>/,
-          `$&${context7VerificationTag}<link rel="alternate" type="application/rss+xml" title="Tako Blog" href="/rss.xml">`,
-        )
+        .replace(/<head\b[^>]*>/, `$&${context7VerificationTag}`)
         .replace(/<body\b[^>]*>/, `$&${context7AskNote}`),
     );
   } else if (/\.mdx?$/.test(file) && !file.startsWith(".well-known/")) {
@@ -100,7 +97,6 @@ const rootManifest = {
     agentSkills: `${siteUrl}/.well-known/agent-skills/index.json`,
     httpMessageSignaturesDirectory: `${siteUrl}/.well-known/http-message-signatures-directory`,
     sitemap: `${siteUrl}/sitemap-index.xml`,
-    feeds: [`${siteUrl}/rss.xml`],
   },
 };
 await writeFile(

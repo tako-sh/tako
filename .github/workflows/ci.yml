@@ -489,15 +489,6 @@ jobs:
         if: steps.changes.outputs.website == 'true'
         run: bun install --frozen-lockfile
 
-      - name: Install D2
-        if: steps.changes.outputs.website == 'true'
-        env:
-          D2_VERSION: v0.7.1
-        run: |
-          curl -fsSLO "https://github.com/terrastruct/d2/releases/download/${D2_VERSION}/d2-${D2_VERSION}-linux-amd64.tar.gz"
-          tar -xzf "d2-${D2_VERSION}-linux-amd64.tar.gz"
-          sudo make -sC "d2-${D2_VERSION}" install
-
       - name: Typecheck website
         if: steps.changes.outputs.website == 'true'
         run: bun run --filter website check

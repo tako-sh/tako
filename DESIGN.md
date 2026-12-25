@@ -207,7 +207,7 @@ The site is still a technical document on dark brand ink: real copy, commands, c
 
 The rhythm is long and even: generous band padding, one subject per band, text measures held to roughly 44 to 62 characters, and the figures allowed to run large. Headlines are lowercase or sentence case and say a plain thing plainly. Each band carries one accent (coral, mint or gold), and that accent colors the band's whole heading and the marks inside it, so the bands read apart without changing their grounds.
 
-Color stays reserved. Coral is the one solid action, the focus ring and the prompt, and owns exactly one full-bleed field: the closing band. Mint is Tako's result wherever a benchmark is charted, and with gold lives in data, diagrams and code, and as a band accent in headings and marks. The painted brand art, the hero peek, the chill octopus and the painted blog and footer illustrations are the only pictorial material, and they share the four brand colors. Japan appears as a quiet detail (the "built in Japan" footer note, the Tokyo server in the deploy run), never as a theme.
+Color stays reserved. Coral is the one solid action, the focus ring and the prompt, and owns exactly one full-bleed field: the closing band. Mint is Tako's result wherever a benchmark is charted, and with gold lives in data, diagrams and code, and as a band accent in headings and marks. The painted brand art, the hero peek, the chill octopus and the painted footer illustrations are the only pictorial material, and they share the four brand colors. Japan appears as a quiet detail (the "built in Japan" footer note, the Tokyo server in the deploy run), never as a theme.
 
 **Key Characteristics:**
 
@@ -245,7 +245,7 @@ Four binding brand colors (coral, mint, gold and the brand ink) on a deeper ink 
 - **Dim Lavender** (#8e879c): the second competitor grey: Envoy on the performance social card, and nginx as the dashed line in the performance charts.
 - **Comment Lavender** (#a39db0): code comments (italic) and editor line numbers only.
 - **Hairline** (14% off-white): every border, row rule and divider. **Strong Hairline** (32% off-white): the dashed VPS outline and the tako-server box in the request trace, the outer edges of the four shaded panels, the pending and waiting bars in the deploy run.
-- **Zebra** (3.5% off-white): the even rows of data tables on the performance page and in blog posts.
+- **Zebra** (3.5% off-white): the even rows of data tables on the performance page.
 
 ### Named Rules
 
@@ -255,7 +255,7 @@ Four binding brand colors (coral, mint, gold and the brand ink) on a deeper ink 
 
 **The Tako Leads in Mint Rule.** Tako's result is mint wherever it is charted: the home bar chart, the performance line charts (at a heavier 3px stroke) and the performance social card. On bar charts every competitor is grey (muted lavender, then dim lavender). Line charts give competitors distinct hues only so each line can be followed (HAProxy coral, Envoy gold, Caddy muted lavender, nginx dashed dim lavender). Green reads as more; coral next to Tako's number would read as a warning.
 
-**The Binding Palette Rule.** Coral, mint, gold and brand ink are fixed because the painted brand art, the blog and footer illustrations and the diagrams use them. Do not tune, tint or replace them.
+**The Binding Palette Rule.** Coral, mint, gold and brand ink are fixed because the painted brand art, the footer illustrations and the diagrams use them. Do not tune, tint or replace them.
 
 ## Typography
 
@@ -293,7 +293,7 @@ Four binding brand colors (coral, mint, gold and the brand ink) on a deeper ink 
 
 ## Layout
 
-The page is a stack of full-bleed bands with no outer container. Each band pads clamp(72px, 9vw, 128px) top and bottom (56px under 640px) and the side gutter clamp(20px, 5vw, 80px); its content sits in an inner column of at most 1520px. A compact band, for blocks that carry little text, pads clamp(48px, 6vw, 80px); the commands band uses it. Bands alternate the ground and brand ink so each block reads as its own stretch of the scroll; the closing band is coral. The header and footer span the same gutter-to-gutter frame, so the header runs full width. Document pages (blog, performance, 404) keep the centered column of min(1100px, 100vw - 32px).
+The page is a stack of full-bleed bands with no outer container. Each band pads clamp(72px, 9vw, 128px) top and bottom (56px under 640px) and the side gutter clamp(20px, 5vw, 80px); its content sits in an inner column of at most 1520px. A compact band, for blocks that carry little text, pads clamp(48px, 6vw, 80px); the commands band uses it. Bands alternate the ground and brand ink so each block reads as its own stretch of the scroll; the closing band is coral. The header and footer span the same gutter-to-gutter frame, so the header runs full width. Document pages (performance, 404) keep the centered column of min(1100px, 100vw - 32px).
 
 The home bands run in a fixed order, each with its ground and accent: hero (ground, coral), why (raised, mint), Takosophy (ground, gold), commands (raised, compact, coral), dev (ground, mint), deploy (raised, coral), platform (ground, gold), defaults (raised, coral), benchmark (ground, mint), who-it's-for (raised, gold), then the coral closing band.
 
@@ -419,7 +419,7 @@ The section title and a 17px muted lead on the left, a hairline-ruled list of 16
 
 ### Data Tables and Line Charts
 
-The performance page and blog posts share one table: 1px hairline borders, 14px text with tabular figures, a header row in 600 paper text on the tone its surface does not take (brand ink on the performance page, the ground inside blog articles), zebra even rows, numbers right-aligned. On the performance page, tables and charts sit in hairline frames with the 3px radius. Chart series follow the Tako Leads in Mint Rule: Tako mint at a heavier 3px stroke, HAProxy coral, Envoy gold, Caddy muted lavender, nginx a dashed dim-lavender line; ticks and axis labels are 12px muted tabular figures, and the legend uses short 2px swatches.
+The performance page uses this table style with 1px hairline borders, 14px text with tabular figures, a header row in 600 paper text on brand ink, zebra even rows, numbers right-aligned. On the performance page, tables and charts sit in hairline frames with the 3px radius. Chart series follow the Tako Leads in Mint Rule: Tako mint at a heavier 3px stroke, HAProxy coral, Envoy gold, Caddy muted lavender, nginx a dashed dim-lavender line; ticks and axis labels are 12px muted tabular figures, and the legend uses short 2px swatches.
 
 ### Diagram Motion
 
@@ -445,7 +445,6 @@ The self-hosted tako dev recording under a single "tako dev" file tab carrying t
 
 All cards are 1200 by 630 on the deep ink ground in JetBrains Mono.
 
-- **Post cards:** the post's painting as a 462px band across the top, then an ink caption strip under a hairline with the title in paper text at 700 (sized to fit two lines, 28 to 44px) and the logo mark with a muted "tako.sh/blog" label. Posts without a painting fall back to the plain card.
 - **Page cards:** logo and muted label at the top, the title at 700 (38 to 52px) with a muted description; the performance card adds a brand-ink panel with the real benchmark bars: Tako mint, Caddy muted lavender, Envoy dim lavender.
 - **Brand art cards:** the painted master (the tako carrying a boxed app to a glowing server rack at night) carries the home OG image, the repository social preview and the README banner: logo and wordmark top left, the lowercase headline "your app belongs on your servers" in paper text on the painting's own dark ground at left, "tako.sh" in muted text at the bottom, the painting on the right.
 

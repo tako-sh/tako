@@ -10,13 +10,6 @@ export type PageOgImage = {
 
 export const pageOgImages = [
   {
-    path: "/blog/",
-    slug: "blog",
-    label: "tako.sh/blog",
-    title: "Tako Blog: Self-Hosted App Notes",
-    description: "Updates, ideas, and progress from the Tako project.",
-  },
-  {
     path: "/performance/",
     slug: "performance",
     label: "tako.sh/performance",

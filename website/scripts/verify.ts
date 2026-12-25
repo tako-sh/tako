@@ -220,7 +220,6 @@ for (const group of docsNavigation) {
     const image = await readFile(new URL(`docs/og/${page}.png`, dist));
     assert.equal(image.readUInt32BE(16), 1200, `${page}: OG width`);
     assert.equal(image.readUInt32BE(20), 630, `${page}: OG height`);
-    assert.ok(html.includes('title="Tako Blog" href="/rss.xml"'), `${page}: blog feed discovery`);
     const apiPage = await readJson(`docs/api/docs/pages/${page}.json`);
     assert.equal(apiPage.title, frontmatter["title"], `${page}: JSON API title`);
     assert.equal(apiPage.url, url, `${page}: JSON API URL`);
@@ -279,10 +278,6 @@ assert.deepEqual(
   docsNavigation.flatMap((group) => group.pages.map((page) => `docs/${page}.md`)).sort(),
   "Every documentation page appears in navigation",
 );
-
-for (const file of markdownFiles.filter((file) => file.startsWith("blog/"))) {
-  assert.ok(llms.includes(`(https://tako.sh/${file})`), `llms.txt: blog Markdown ${file}`);
-}
 
 const skillIndex: { skills: Array<{ name: string; sha256: string; url: string }> } = JSON.parse(
   await readFile(new URL(".well-known/agent-skills/index.json", dist), "utf8"),

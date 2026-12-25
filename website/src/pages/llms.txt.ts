@@ -1,4 +1,3 @@
-import { getCollection } from "astro:content";
 import type { APIContext } from "astro";
 import { parseFrontmatter } from "@astrojs/markdown-remark";
 import { docsNavigation } from "../config/docs-navigation.ts";
@@ -11,7 +10,6 @@ const docsSources = import.meta.glob<string>("/docs/**/*.{md,mdx}", {
 });
 
 export async function GET(context: APIContext) {
-  const posts = await getCollection("blog");
   const site = context.site ?? new URL("https://tako.sh");
 
   const docsSections: LlmsSection[] = docsNavigation.map((group) => ({
@@ -35,27 +33,13 @@ export async function GET(context: APIContext) {
     }),
   }));
 
-  const coreSections = [...docsSections, llmsProjectSection].map((section) => ({
+  const sections = [...docsSections, llmsProjectSection].map((section) => ({
     ...section,
     links: section.links.map((link) => ({
       ...link,
       url: new URL(link.url, site).toString(),
     })),
   }));
-
-  const optionalLinks = posts
-    .filter((post) => post.data.title && post.data.date)
-    .sort((a, b) => new Date(b.data.date).getTime() - new Date(a.data.date).getTime())
-    .map((post) => ({
-      title: post.data.title,
-      url: new URL(`/blog/${post.id}.md`, site).toString(),
-      description: post.data.description,
-    }));
-
-  const sections: LlmsSection[] =
-    optionalLinks.length > 0
-      ? [...coreSections, { title: "Optional", links: optionalLinks }]
-      : coreSections;
 
   return new Response(renderLlmsTxt("Tako", sections), {
     headers: {

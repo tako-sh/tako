@@ -52,7 +52,7 @@ Provisioning, autoscaling servers and automatic server updates are candidates fo
 
 ## Operating Context
 
-- Brand surfaces: the website (landing, docs, blog, performance), the blog's painted illustrations, generated OG images, the GitHub repo's README banner and social preview, and the `tako` CLI's terminal output colors. A visual identity change applies to all of them, not only the website.
+- Brand surfaces: the website (landing, docs, performance), generated OG images, the GitHub repo's README banner and social preview, and the `tako` CLI's terminal output colors. A visual identity change applies to all of them, not only the website.
 - The docs are moving to autogeneration (in progress as of October 2026). Hand-written pitch content, such as the former docs Intro (why Tako exists, what it does well, who it is for), belongs on the landing page.
 - Installable agent skills in `.agents/skills/` and `sdk/javascript/skills/` are user-facing product surfaces.
 
@@ -64,8 +64,8 @@ The brand voice is practical and opinionated, with enough playfulness to feel hu
 
 ## Brand Commitments
 
-- **The octopus mascot.** Tako (タコ) is octopus, and the octopus character stays in the logo and the blog illustrations. Its exact color is not binding.
-- **Original accent colors.** Coral `#E88783` (text variant `#C4605C`), mint `#9BC4B6`, gold `#D6A63E`, and ink `#2F2A44` stay. The 77 blog illustrations and the D2 diagrams use them, so they must not need regenerating. The old warm-cream background is not part of this commitment.
+- **The octopus mascot.** Tako (タコ) is octopus, and the octopus character stays in the logo. Its exact color is not binding.
+- **Original accent colors.** Coral `#E88783` (text variant `#C4605C`), mint `#9BC4B6`, gold `#D6A63E`, and ink `#2F2A44` stay. The old warm-cream background is not part of this commitment.
 - **Japanese roots, kept quiet.** "Built in Japan" and small Japanese touches stay as details. Japan is never the visual theme: the user rejected a noren-and-kamon direction (October 2026) as "too much Japanese screaming".
 - **Open source.** "Open source will win" and the MIT license are part of the visible identity. Some dependencies, such as Pingora, are Apache-2.0.
 - **Takosophy.** The three principles are binding: full control, unapologetically opinionated, and built for the impatient.
@@ -75,7 +75,6 @@ The brand voice is practical and opinionated, with enough playfulness to feel hu
 - **Public benchmark:** `/performance/` and `website/src/data/performance.ts`. One small VM served 12.5k clean HTTPS 200 RPS at 5k concurrency, with zero client errors up to 20k concurrency. The same run compares Tako with Caddy and Envoy.
 - **Live demo:** https://demo.tako.sh.
 - **Recording:** an asciinema recording of `tako dev` (`RXUo8Wh5i1FQIo2x`).
-- **Blog:** 77 posts in `website/src/content/blog/`, with painted octopus illustrations in `website/src/assets/blog/` and D2 diagrams.
 - **For agents:** `llms.txt`, `SKILLS.md`, and the agent skills.
 - **Absent:** there are no customer testimonials, logos, case studies, or pricing. Do not fabricate them.
 

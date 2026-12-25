@@ -38,7 +38,7 @@ export default defineConfig({
     },
   },
   seo: {
-    // The parent Astro site owns the domain's robots policy and blog feed.
+    // The parent Astro site owns the domain's robots policy.
     robots: false,
     rss: { enabled: false },
     sitemap: true,

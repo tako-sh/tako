@@ -7,7 +7,6 @@
   Link: </.well-known/api-catalog>; rel="api-catalog"; type="application/linkset+json"
   Link: </.well-known/ai-catalog.json>; rel="ai-catalog"; type="application/ai-catalog+json"
   Link: </.well-known/ard.json>; rel="ard"; type="application/json"
-  Link: </rss.xml>; rel="alternate"; type="application/rss+xml"
 
 /.well-known/api-catalog
   Content-Type: application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"
@@ -33,17 +32,8 @@
 /.well-known/agent-skills/*/SKILL.md
   Content-Type: text/markdown; charset=utf-8
 
-/blog/*.md
-  Content-Type: text/markdown; charset=utf-8
-
 /skills.md
   Content-Type: text/markdown; charset=utf-8
-
-/blog/*.json
-  Content-Type: application/json; charset=utf-8
-
-/assets/blog/og/*
-  Cache-Control: public, max-age=604800
 
 /schemas/*
   Content-Type: application/schema+json; charset=utf-8
