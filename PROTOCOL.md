@@ -44,7 +44,8 @@ See [shared-record publication](tako-network/src/runtime/shared.rs) and the
 [`sudo tako-server admin invite`](website/docs/networks.md#recover-access),
 which requires host root access and a surviving network agent with intact state.
 
-A member's `permissions` is `"full"` or `{"deploy": ["app/env", ...]}`. Full
+A member's `permissions` is `"full"`, `{"deploy": ["app/env", ...]}` or
+`{"platform":{"workspace":"…","member":"…"}}`. Full
 members (every server, and clients added without `--deploy`) may do everything,
 including SSH to the `tako` account and WireGuard peering. Deploy clients may
 only release to their scopes using `prepare_release`, `prepare_image_upload`,
@@ -64,6 +65,26 @@ Revocation applies only to the revoked device: an approval stays valid when its
 approver was live, unrevoked and validly approved at the approval's
 `created_at`. A device cannot revoke itself, and the last full client cannot be
 revoked.
+
+### Platform authorization
+
+A full client sets or clears local trust on each server with
+`POST /v0/network/platform/configure`. This redb policy is outside the replica.
+It binds a workspace, the Platform signing public key and an explicit maximum
+set of deploy, application secret read and application secret write scopes.
+Write scopes must also be readable.
+
+`POST /v0/network/platform/join` admits a new laptop to the native challenge
+flow with a device-bound grant. The resulting membership has no standing
+authority. The signed native request includes the optional Platform grant in
+its transcript. A grant contains the exact JSON payload string and a hex Ed25519
+signature over `tako-platform-access-v0.` followed by the payload bytes.
+[Verification](tako-network/src/platform.rs) checks the network, device,
+workspace, member, lifetime (at most 900 seconds) and policy bounds.
+Management operations use the grant's deployment scopes with the existing
+native checks. Servers wrap application secret keys only for the authorized
+read response and never replicate those transient wrappers. This additional
+issuer signature does not replace native device signatures or pinned TLS.
 
 ### Production image releases
 

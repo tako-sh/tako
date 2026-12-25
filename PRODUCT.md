@@ -44,7 +44,9 @@ A complete application platform for solo builders, on your own VPS. Full runtime
 
 **Tako Open Source** is the CLI, SDKs and server runtime. Operators own their servers, network identities and deployment keys. They can use multiple servers and enroll collaborators directly without a Tako account.
 
-**Tako Platform** adds team workspaces, access management, inventory and monitoring through **Tako Console**. Both offerings run workloads on the user's infrastructure. A workspace represents one native network. The browser can review a snapshot from a trusted CLI without receiving private keys or secret values. Importing inventory gives Console no authority to control a host. Deployments, native access and running workloads must remain independent of Console availability.
+**Tako Platform** adds team workspaces, access management, inventory and monitoring through **Tako Console**. Both offerings run workloads on the user's infrastructure. A workspace represents one native network. The browser can review a snapshot from a trusted CLI without receiving private keys or secret values. Importing inventory gives Console no authority to control a host. Native deployments, recovery and running workloads remain independent of Console availability.
+
+An owner can explicitly delegate scoped access to Platform. Each server enforces its own maximum policy. Console can then authorize a contributor’s device for deployment or application secret sync in selected environments. Short-lived grants require a local device signature and expire after 15 minutes. Operators can withdraw trust directly without Console. Treat deployment rights as sensitive because deployed code can read runtime secrets.
 
 Provisioning, autoscaling servers and automatic server updates are candidates for Tako Platform. Each needs explicit, revocable authority and an offline recovery path. Keep native application scale-to-zero available in Open Source. Design recovery, revocation and key ownership before promising encrypted secret sync across machines.
 

@@ -56,6 +56,18 @@ Console sign-in is optional. **Tako Open Source** runs on your infrastructure wi
 
 `status` lists workspaces and roles for the current session. The token is stored in a private file under the CLI configuration directory, scoped to the Console origin. Set `TAKO_CONSOLE_URL` to an HTTPS origin for a separate Console installation. The default is `https://app.tako.sh`. Local tests can use loopback HTTP. When offline, `logout` removes local credentials. Revoke the session in **My account** once reconnected.
 
+For [delegated CLI access](/networks/#delegate-cli-access-with-tako-platform), an owner configures the network policy, then grants permissions in Console.
+
+```bash
+# Owner on a full client
+tako auth enable studio-OAaEq --network fleet --deploy website/staging
+
+# Teammate on a separate device
+tako auth login --workspace studio-OAaEq
+```
+
+Repeat `--deploy APP/ENV`, `--read-secrets APP/ENV` or `--write-secrets APP/ENV` for each permission. Write includes read. Each enable command replaces the network policy. Use `tako auth disable --network fleet` from a full client to withdraw trust locally on reachable servers. The normal login and inventory flows never enable delegation.
+
 ## Project Setup
 
 ```bash

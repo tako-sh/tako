@@ -133,9 +133,9 @@ tako deploy --env production --ci
 
 The clone brings `tako.toml`, so `tako deploy --env production` uses the network configured for production, whatever this machine calls it. `join` prompts for the invitation and this machine's [alias](#name-networks-on-this-machine) for the network; automation can supply the invitation on stdin with `--invitation-stdin` and the alias with `--alias`. Each joining device generates its own signing, WireGuard, and encryption keys. An invitation is a one-use enrollment credential, not a reusable device key. It expires after one hour by default; `client add --expires-in` accepts 60–86400 seconds. The issuing server must be reachable to redeem it. Retrying the same join on the same machine can recover a lost response; another machine cannot reuse the invitation.
 
-A client has one of two access levels. A **full** client, the default, can do everything in the network: decrypt shared app secrets, provider credentials, storage credentials, and database keys, deploy any app, invite and revoke clients, add servers, open the `tako` shell, and join the private network with `tako connect`. A **deploy** client, created with one or more `--deploy app/env` scopes, can only release code to those environments: deploy, run the release command, roll back, and read status and releases. It cannot read or change secrets or credentials, read logs, scale, stop, delete, or manage databases, backups, and workflows. It manages over pinned HTTPS and never becomes a WireGuard peer, so `tako connect` and `tako ssh` refuse it. Treat a network as the trust boundary: put people or environments you do not fully trust on a separate network. Network access does not replace application authentication.
+Native invitations offer two access levels. A **full** client, the default, can do everything in the network: decrypt shared app secrets, provider credentials, storage credentials, and database keys, deploy any app, invite and revoke clients, add servers, open the `tako` shell, and join the private network with `tako connect`. A **deploy** client, created with one or more `--deploy app/env` scopes, can only release code to those environments: deploy, run the release command, roll back, and read status and releases. It cannot read or change secrets or credentials, read logs, scale, stop, delete, or manage databases, backups, and workflows. It manages over pinned HTTPS and never becomes a WireGuard peer, so `tako connect` and `tako ssh` refuse it. Treat a network as the trust boundary: put people or environments you do not fully trust on a separate network. Network access does not replace application authentication.
 
-Clients contact servers only. Each server persists membership, revocations, and shared records such as encrypted secrets and database locations in its local redb state. Servers pull updates with signed requests over pinned HTTPS, so a server that was down can catch up from a reachable peer. A join and membership changes refresh the local client cache. `network sync` pulls the network state without publishing worktree drafts. `deploy` and `secret sync` also publish that worktree's changes for the selected environment. No background client connection is required.
+Native clients contact servers directly. [Platform devices](#delegate-cli-access-with-tako-platform) also contact Console to renew delegated access. Each server persists membership, revocations, and shared records such as encrypted secrets and database locations in its local redb state. Servers pull updates with signed requests over pinned HTTPS, so a server that was down can catch up from a reachable peer. A join and membership changes refresh the local client cache. `network sync` pulls the network state without publishing worktree drafts. `deploy` and `secret sync` also publish that worktree's changes for the selected environment. No background client connection is required.
 
 For a machine that keeps no state between runs, such as a CI runner, create a client identity instead of an invitation:
 
@@ -192,6 +192,44 @@ The inventory includes the network ID, active server device IDs and names, and d
 Network membership grants access according to the device's access level; published secrets are encrypted to authorized device keys. Keep `tako.toml`, including each environment's network ID, in Git. Keep `.tako/` local and ignored. An invitation restores access to the network state, but cannot recover another machine's unpublished drafts. Back up server state and the keys of at least one full client.
 
 See [Secrets](/secrets/) for worktree isolation, publication, and key recovery for local drafts.
+
+### Delegate CLI access with Tako Platform
+
+A workspace owner with a full client can set a maximum set of permissions for one network. Import the network first and keep a separate full client for recovery. Upgrade every server and CLI before enabling this experimental protocol. The Console operator must configure a dedicated Platform signing key.
+
+In **Applications → Access → Configure**, choose permissions for the application and copy the command. For example, to allow deployment and secret reads for staging only, run the following from a full client. Replace the example slug and network alias.
+
+```bash
+tako auth enable studio-OAaEq --network fleet --deploy website/staging --read-secrets website/staging
+```
+
+Match the browser code and check the workspace, public signing key, enrollment endpoint and permissions before confirming. The CLI shares a server’s public identity and contacts each current server directly. Each server stores the signing public key, workspace and allowed scopes locally. Setup **replaces the whole network policy**. Include every desired scope, including other apps. Repeat flags as needed. Changing an environment’s policy clears saved CLI grants for it. Repeat setup after adding a server, changing enrollment endpoints or rotating the signing key. If only some servers accepted the change, retry with every server reachable.
+
+Invite a teammate as a workspace **Member**. An owner or admin can assign the **Contributor** role in **Applications → Access** or **People**. Select environments and explicitly grant CLI permissions. Selecting all future environments never grants them CLI access automatically.
+
+- `--deploy` allows the [scoped deployment operations](#enroll-another-laptop-or-sandbox), including rollback. Direct deployments bypass Console release reviews. **Deployed code can read the environment’s secrets.** Only grant deployment to people trusted with those values.
+- `--read-secrets` lets a teammate sync published application secrets to their own device. `--write-secrets` includes reads and permits publishing changes with `tako secret sync --env staging`. Deployments use server-side values and skip local secret drafts. Browser drafts, provider credentials, storage keys and database backup keys stay separate.
+- Platform grants give no shell, WireGuard membership, server administration or permission to invite devices. Teammates need HTTPS connectivity to the enrolled servers. A Console role alone never grants runtime permissions.
+
+On their own machine, the teammate runs the following commands.
+
+```bash
+tako auth login --workspace studio-OAaEq
+tako auth status
+tako network sync fleet
+```
+
+The browser asks for explicit approval for this workspace. The CLI creates its own key locally, enrolls with a pinned server and signs native requests. No private key passes through Console. A login replaces the current Console session for that origin. Use a separate `TAKO_HOME` if the machine already has a full or deployment identity for that network.
+
+A device renews its signed grant on demand. The approval lasts up to seven days. Removing a grant, removing a member or revoking a device session stops renewal. Each issued grant lasts up to **15 minutes**, including during Console outages. Rotate secrets the device may already have copied. Running workloads, native full clients and ordinary deploy clients remain independent of Console.
+
+For a workspace-wide cutoff, use **Settings → Network access → Revoke all CLI access** to clear saved grants and stop issuance. To reject outstanding grants immediately, run the following from a full client, even if Console is down.
+
+```bash
+tako auth disable --network fleet
+```
+
+This removes trust on the servers you can reach. Retry for any unavailable hosts. It leaves Console records intact, so use both controls before enabling access again.
 
 ## Recover access
 
