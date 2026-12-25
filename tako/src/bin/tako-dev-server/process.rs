@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 
 use crate::control::State;
 use crate::protocol::{DevEvent, Response};
@@ -376,22 +376,8 @@ async fn spawn_and_monitor_app_locked(
 /// to receive the bound port written by the SDK.
 #[cfg(unix)]
 pub(crate) fn create_readiness_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0i32; 2];
-    // SAFETY: pipe() is a standard POSIX call; fds is a valid 2-element array.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: pipe() returned 0, so both fds are valid.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
-#[cfg(unix)]
-fn create_bootstrap_pipe(
-    token: &str,
-    bindings: tako_core::bootstrap::Bindings<'_>,
-) -> std::io::Result<(OwnedFd, std::thread::JoinHandle<std::io::Result<()>>)> {
-    let bytes = tako_core::bootstrap::envelope_bytes(token, bindings);
-    tako_spawn::create_payload_pipe(bytes)
+    let (read, write) = std::io::pipe()?;
+    Ok((read.into(), write.into()))
 }
 
 /// Read the bound port from the app's readiness pipe (fd 4).
@@ -541,8 +527,9 @@ async fn spawn_app(
     let readiness_pipe = create_readiness_pipe().ok();
     #[cfg(unix)]
     let write_raw: Option<std::os::fd::RawFd> = readiness_pipe.as_ref().map(|(_, w)| w.as_raw_fd());
-    #[cfg(unix)]
-    let (bootstrap_read, bootstrap_writer) = create_bootstrap_pipe(
+    let mut env = build_spawn_env(app, internal_socket);
+    tako_core::bootstrap::apply(
+        &mut env,
         &app.bootstrap_token,
         tako_core::bootstrap::Bindings {
             secrets: &app.secrets,
@@ -551,9 +538,6 @@ async fn spawn_app(
             kv: &app.kv,
         },
     )?;
-    #[cfg(unix)]
-    let bootstrap_raw: std::os::fd::RawFd = bootstrap_read.as_raw_fd();
-
     let mut cmd = tokio::process::Command::new(&app.command[0]);
     if app.command.len() > 1 {
         cmd.args(&app.command[1..]);
@@ -571,16 +555,9 @@ async fn spawn_app(
         cmd.pre_exec(move || {
             #[cfg(target_os = "linux")]
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            // Expose the read end of the bootstrap pipe as fd 3 in the child.
-            tako_spawn::inherit_fd(bootstrap_raw, 3)?;
             // Expose the write end of the readiness pipe as fd 4 in the child.
             if let Some(fd) = write_raw {
-                if fd != 4 {
-                    if libc::dup2(fd, 4) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    libc::close(fd);
-                }
+                tako_spawn::inherit_fd(fd, 4)?;
             } else {
                 // No readiness pipe; close fd 4 so the SDK fails silently.
                 libc::close(4);
@@ -595,25 +572,7 @@ async fn spawn_app(
         cmd.env("PATH", format!("{}:{current_path}", bin_dir.display()));
     }
 
-    for (k, v) in build_spawn_env(app, internal_socket) {
-        cmd.env(k, v);
-    }
-
-    let mut child = cmd.spawn()?;
-    #[cfg(unix)]
-    {
-        drop(bootstrap_read);
-        // An app may read its bootstrap only when first needed (the Rust SDK
-        // reads it on first use), after it is ready; the spawn does not wait
-        // for the whole payload to be taken.
-        std::thread::spawn(move || match bootstrap_writer.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "app stopped before reading its bootstrap");
-            }
-            Err(_) => tracing::warn!("bootstrap writer thread panicked"),
-        });
-    }
+    let mut child = cmd.envs(env).spawn()?;
 
     // Keep the read end; dropping the write end (OwnedFd) closes it in the parent
     // so the parent gets EOF when the child closes its copy.

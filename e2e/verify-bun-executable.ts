@@ -11,7 +11,6 @@ import {
   rmSync,
   symlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer as createNetServer } from "node:net";
@@ -113,7 +112,7 @@ const baseEnv: Record<string, string> = {
 };
 const bootstrap = JSON.stringify({
   token: "proof-token",
-  secrets: { PROOF: "binding" },
+  secretNames: ["PROOF"],
 });
 
 function spawnChild(
@@ -122,24 +121,22 @@ function spawnChild(
   args: string[] = [],
 ): { child: Bun.Subprocess; readyFd: number; readyPath: string } {
   const control = mkdtempSync(join(root, "spawn-"));
-  const bootstrapPath = join(control, "bootstrap.fifo");
   const readyPath = join(control, "ready.fifo");
-  for (const path of [bootstrapPath, readyPath]) {
-    const fifo = Bun.spawnSync({ cmd: ["mkfifo", path] });
-    if (fifo.exitCode !== 0) fail(`mkfifo failed: ${fifo.stderr.toString()}`);
-  }
+  const fifo = Bun.spawnSync({ cmd: ["mkfifo", readyPath] });
+  if (fifo.exitCode !== 0) fail(`mkfifo failed: ${fifo.stderr.toString()}`);
   const env = {
     ...baseEnv,
     ...extraEnv,
     TAKO_RELEASE_ROLE: role,
+    TAKO_BOOTSTRAP_DATA: bootstrap,
+    PROOF: "binding",
   };
   const child = Bun.spawn(
     [
       "/bin/sh",
       "-c",
-      'exec 3<"$1" 4>"$2"; shift 2; exec "$@"',
+      'exec 4>"$1"; shift; exec "$@"',
       "proof",
-      bootstrapPath,
       readyPath,
       process.execPath,
       "--aot-program-file",
@@ -154,11 +151,6 @@ function spawnChild(
       stderr: "inherit",
     },
   );
-  // The child shell opens the inherited ABI descriptors as FIFOs, matching
-  // the pipe type expected by the compiled runtime entrypoints.
-  const bootstrapFd = openSync(bootstrapPath, "w");
-  writeSync(bootstrapFd, bootstrap);
-  closeSync(bootstrapFd);
   const readyFd = openSync(readyPath, "r");
   return { child, readyFd, readyPath };
 }

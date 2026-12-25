@@ -3,17 +3,10 @@
  * browser bundles can import the SDK. Only a mounted bootstrap marker
  * triggers a runtime lookup of the server's filesystem API.
  *
- * Tako spawns each app process with a pipe on fd 3 containing a JSON
- * envelope `{"token": ..., "secrets": {...}, "storages": {...}, "databases": {...}, "kv": {...}}`.
- * Server/worker entrypoints read the envelope and call `injectBootstrap(...)`
- * before the user's module is imported. Processes without an entrypoint, such
- * as scripts under `tako run`, consume `TAKO_BOOTSTRAP_DATA` on first access.
- * Containers receive either inline JSON or a marker for a read-only mount.
- *
- * The token is kept in module scope and used by the SDK to authenticate
- * server-issued `Host: <app>.tako` requests — it is not exposed to
- * user code, and it does NOT leak to processes the app spawns (unlike
- * an env var would).
+ * SDK entrypoints consume TAKO_BOOTSTRAP_DATA before user code. Plain
+ * scripts do so on first access. The envelope lists app secret names and
+ * holds internal credentials and service bindings. Only the named process
+ * variables are available through the typed secret bag.
  *
  * Secrets are exposed through the `tako.secrets` proxy exported from
  * `tako.sh`. Its `toString`/`toJSON`/inspect return
@@ -26,8 +19,8 @@
 export interface BootstrapEnvelope {
   /** Internal request token; null outside a managed Tako process. */
   token: string | null;
-  /** Secret values keyed by configured secret name. */
-  secrets: Record<string, string>;
+  /** App environment variables available through the typed secret bag. */
+  secretNames: string[];
   /** Storage binding metadata keyed by binding name. */
   storages?: Record<string, unknown> | undefined;
   /** Database connections keyed by binding name. */
@@ -55,12 +48,24 @@ let injected = false;
 let mounted = false;
 
 /** Consume the container or script bootstrap before running application code. */
-export function readViaBootstrapEnv(): string | null {
+function readViaBootstrapEnv(): string | null {
   const env = typeof process !== "undefined" ? process.env : undefined;
   const data = env?.[BOOTSTRAP_ENV];
   if (!env || !data) return null;
   delete env[BOOTSTRAP_ENV];
   return data;
+}
+
+/** Consume SDK metadata before importing app code. */
+export function initBootstrap(data = readViaBootstrapEnv()): boolean {
+  if (data === null) return false;
+  try {
+    injectBootstrap(data);
+    return true;
+  } catch (error) {
+    console.error((error as Error).message);
+    process.exit(1);
+  }
 }
 
 /** Replace the bootstrap state from an entrypoint, a direct import or a test. */
@@ -72,11 +77,16 @@ export function injectBootstrap(data: BootstrapEnvelope | string): void {
     data = process.getBuiltinModule("node:fs").readFileSync(BOOTSTRAP_FILE, "utf8");
   }
   const next = typeof data === "string" ? parseBootstrapEnvelope(data) : data;
+  const secrets: Record<string, string> = Object.create(null);
+  for (const name of next.secretNames) {
+    const value = process.env[name];
+    if (value !== undefined) secrets[name] = value;
+  }
   injected = true;
   mounted = fromMount;
   bootstrap = {
     token: next.token,
-    secrets: Object.assign(Object.create(null), next.secrets ?? {}),
+    secrets,
     storages: Object.assign(Object.create(null), next.storages ?? {}),
     databases: Object.assign(Object.create(null), next.databases ?? {}),
     kv: Object.assign(Object.create(null), next.kv ?? {}),
@@ -97,18 +107,19 @@ export function parseBootstrapEnvelope(data: string): BootstrapEnvelope {
   if (
     !isObject(parsed) ||
     typeof parsed["token"] !== "string" ||
-    !isObject(parsed["secrets"]) ||
+    !Array.isArray(parsed["secretNames"]) ||
+    !parsed["secretNames"].every((name: unknown) => typeof name === "string") ||
     !optionalObject(parsed, "storages") ||
     !optionalObject(parsed, "databases") ||
     !optionalObject(parsed, "kv")
   ) {
     throw new Error(
-      "Tako: bootstrap must be {token: string, secrets: object, storages?: object, databases?: object, kv?: object}",
+      "Tako: bootstrap must be {token: string, secretNames: string[], storages?: object, databases?: object, kv?: object}",
     );
   }
   return {
     token: parsed["token"],
-    secrets: parsed["secrets"] as Record<string, string>,
+    secretNames: parsed["secretNames"],
     storages: parsed["storages"] as Record<string, unknown> | undefined,
     databases: parsed["databases"] as Record<string, unknown> | undefined,
     kv: parsed["kv"] as Record<string, unknown> | undefined,
@@ -162,7 +173,9 @@ export function bootstrapEnvData(): string | null {
   const state = current();
   if (state.token === null) return null;
   // Next runs in the same container. Keep large envelopes out of its env too.
-  return mounted ? BOOTSTRAP_FILE_MARKER : JSON.stringify(state);
+  if (mounted) return BOOTSTRAP_FILE_MARKER;
+  const { secrets, ...bindings } = state;
+  return JSON.stringify({ ...bindings, secretNames: Object.keys(secrets) });
 }
 
 /** Returns the internal auth token, or `null` when running outside Tako. */

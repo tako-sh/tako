@@ -3,9 +3,7 @@ use super::super::logger::noop_log_handle;
 use super::readiness::{
     format_startup_exit_error, format_startup_timeout_error, truncate_chars, wait_for_ready,
 };
-use super::spawn_command::{
-    build_container_env, build_instance_env, create_bootstrap_pipe, spawn_child_process,
-};
+use super::spawn_command::{build_container_env, build_instance_env, spawn_child_process};
 use super::*;
 use crate::instances::INTERNAL_TOKEN_HEADER;
 use std::collections::HashMap;
@@ -45,11 +43,10 @@ async fn service_spawner_executes_app_in_its_cgroup() {
         }),
         ..Default::default()
     };
-    let (child, readiness, bootstrap) =
+    let (child, readiness) =
         spawn_child_process(&config, &HashMap::new(), policy, "test", &HashMap::new())
             .expect("service spawner should finish after child isolation succeeds");
     drop(readiness);
-    drop(bootstrap);
     let output = child.wait_with_output().await.unwrap();
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
@@ -65,90 +62,28 @@ async fn service_spawner_executes_app_in_its_cgroup() {
 }
 
 #[tokio::test]
-async fn bootstrap_backpressure_respects_startup_timeout() {
-    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
-    let (tx, _rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
-            name: "bootstrap-timeout".into(),
-            path: dir.path().into(),
-            // Keep fd 3 open without reading; exec avoids a grandchild holding it.
-            command: vec!["/bin/sh".into(), "-c".into(), "exec sleep 2".into()],
-            secrets: HashMap::from([("LARGE".into(), "x".repeat(1024 * 1024))]),
-            startup_timeout: Duration::from_millis(100),
-            ..Default::default()
-        },
-        tx,
-        noop_log_handle(),
-    );
-    let instance = app.allocate_instance();
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        Spawner::new()
-            .with_data_dir(dir.path().to_path_buf())
-            .spawn(&app, instance.clone()),
+async fn app_and_subprocess_receive_env_secrets_and_metadata_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = AppConfig {
+        path: dir.path().into(),
+        command: vec!["/bin/sh".into(), "-c".into(),
+            r#"test "$API_KEY" = private && sh -c 'test "$API_KEY" = private' && printf '%s' "$TAKO_BOOTSTRAP_DATA""#.into()],
+        ..Default::default()
+    };
+    let (child, _) = spawn_child_process(
+        &config,
+        &HashMap::new(),
+        Default::default(),
+        "token",
+        &HashMap::from([("API_KEY".into(), "private".into())]),
     )
-    .await
-    .expect("bootstrap blocked the async runtime");
-    assert!(matches!(
-        result,
-        Err(InstanceError::StartupTimeoutWithDetail(_))
-    ));
-    assert!(!instance.is_alive().await);
-}
-
-#[tokio::test]
-async fn apps_that_read_their_bootstrap_after_becoming_ready_start() {
-    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
-    let received = dir.path().join("received");
-    let (tx, _rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
-            name: "lazy-bootstrap".into(),
-            path: dir.path().into(),
-            // Ready first, then read the bootstrap only after the startup
-            // deadline, as an app reading it on its first request would.
-            command: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                format!(
-                    "echo 8080 >&4; sleep 1; wc -c <&3 > {}; exec sleep 5",
-                    received.display()
-                ),
-            ],
-            secrets: HashMap::from([("LARGE".into(), "x".repeat(1024 * 1024))]),
-            startup_timeout: Duration::from_millis(500),
-            ..Default::default()
-        },
-        tx,
-        noop_log_handle(),
-    );
-    let instance = app.allocate_instance();
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        Spawner::new()
-            .with_data_dir(dir.path().to_path_buf())
-            .spawn(&app, instance.clone()),
-    )
-    .await
-    .expect("spawn returns")
-    .expect("the instance becomes ready before it reads its bootstrap");
-    // The rest of the bootstrap still arrives.
-    let mut bytes = 0u64;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Ok(text) = std::fs::read_to_string(&received)
-            && let Ok(count) = text.trim().parse::<u64>()
-        {
-            bytes = count;
-            break;
-        }
-    }
-    assert!(
-        bytes > 1024 * 1024,
-        "the whole bootstrap was delivered: {bytes}"
-    );
-    let _ = instance.kill().await;
+    .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success());
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(metadata["secretNames"], serde_json::json!(["API_KEY"]));
+    assert_eq!(metadata["token"], "token");
+    assert!(!metadata.to_string().contains("private"));
 }
 
 #[test]
@@ -202,7 +137,7 @@ fn spawn_child_process_returns_permission_denied_when_app_user_switch_fails() {
     );
 
     match result {
-        Ok((mut child, _, _)) => {
+        Ok((mut child, _)) => {
             let _ = child.start_kill();
             panic!("spawn unexpectedly retried as the service user");
         }
@@ -224,7 +159,7 @@ async fn spawn_child_process_does_not_inherit_server_env() {
         ],
         ..Default::default()
     };
-    let (child, readiness_fd, bootstrap) = spawn_child_process(
+    let (child, readiness_fd) = spawn_child_process(
         &config,
         &HashMap::new(),
         tako_spawn::ProcessIsolation {
@@ -240,7 +175,6 @@ async fn spawn_child_process_does_not_inherit_server_env() {
     )
     .unwrap();
     drop(readiness_fd);
-    drop(bootstrap);
 
     let output = child.wait_with_output().await.unwrap();
 
@@ -389,90 +323,8 @@ fn build_instance_env_only_has_app_vars() {
     assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
     assert_eq!(env.get("HOST").map(String::as_str), Some("127.0.0.1"));
     assert!(env.contains_key("PORT"));
-    // Secrets + internal token travel on fd 3, not env. Guard the secret
-    // case so `tako.secrets.FOO` can't be accidentally
-    // replaced by `process.env.FOO` from a leaked var.
+    // Secrets are applied at spawn time, after the base variables.
     assert!(!env.contains_key("SECRET"));
-}
-
-#[tokio::test]
-#[cfg(unix)]
-async fn bootstrap_pipe_envelope_has_token_and_secrets() {
-    use std::io::Read;
-
-    let secrets = HashMap::from([
-        ("DATABASE_URL".to_string(), "libsql://x".to_string()),
-        ("API_KEY".to_string(), "sk-123".to_string()),
-    ]);
-    let token = "test-token-abc";
-
-    let storages = HashMap::new();
-    let (read_end, writer) = create_bootstrap_pipe(
-        token,
-        tako_core::bootstrap::Bindings {
-            secrets: &secrets,
-            storages: &storages,
-            databases: &HashMap::new(),
-            kv: &HashMap::new(),
-        },
-    )
-    .expect("create pipe");
-
-    let reader = tokio::task::spawn_blocking(move || {
-        let mut buf = String::new();
-        std::fs::File::from(read_end)
-            .read_to_string(&mut buf)
-            .expect("read pipe");
-        buf
-    });
-    writer.write().await.expect("write ok");
-    let buf = reader.await.unwrap();
-
-    let parsed: serde_json::Value = serde_json::from_str(&buf).expect("valid JSON");
-    assert_eq!(parsed["token"].as_str(), Some(token));
-    assert_eq!(
-        parsed["secrets"]["DATABASE_URL"].as_str(),
-        Some("libsql://x")
-    );
-    assert_eq!(parsed["secrets"]["API_KEY"].as_str(), Some("sk-123"));
-    assert_eq!(parsed["storages"].as_object().unwrap().len(), 0);
-}
-
-#[tokio::test]
-#[cfg(unix)]
-async fn bootstrap_pipe_is_created_even_with_empty_secrets() {
-    use std::io::Read;
-
-    let secrets: HashMap<String, String> = HashMap::new();
-    let token = "still-has-a-token";
-
-    let storages = HashMap::new();
-    let (read_end, writer) = create_bootstrap_pipe(
-        token,
-        tako_core::bootstrap::Bindings {
-            secrets: &secrets,
-            storages: &storages,
-            databases: &HashMap::new(),
-            kv: &HashMap::new(),
-        },
-    )
-    .expect("create pipe");
-
-    let reader = tokio::task::spawn_blocking(move || {
-        let mut buf = String::new();
-        std::fs::File::from(read_end)
-            .read_to_string(&mut buf)
-            .expect("read pipe");
-        buf
-    });
-    writer.write().await.expect("write ok");
-    let buf = reader.await.unwrap();
-
-    let parsed: serde_json::Value = serde_json::from_str(&buf).expect("valid JSON");
-    assert_eq!(parsed["token"].as_str(), Some(token));
-    assert!(parsed["secrets"].is_object());
-    assert_eq!(parsed["secrets"].as_object().unwrap().len(), 0);
-    assert_eq!(parsed["storages"].as_object().unwrap().len(), 0);
 }
 
 #[test]
@@ -840,8 +692,10 @@ async fn health_check_reads_response_headers_across_multiple_chunks() {
 #[tokio::test]
 #[cfg(unix)]
 async fn wait_for_ready_reads_port_from_fd4_pipe() {
-    let (read_end, writer) =
-        tako_spawn::create_payload_pipe(b"43123\n".to_vec()).expect("create pipe");
+    use std::io::Write;
+    let (read_end, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"43123\n").unwrap();
+    drop(writer);
 
     let (instance_tx, _instance_rx) = mpsc::channel(4);
     let app = App::new(
@@ -861,10 +715,9 @@ async fn wait_for_ready_reads_port_from_fd4_pipe() {
         .expect("spawn test child");
     instance.set_process(child);
 
-    wait_for_ready(instance.clone(), Some(read_end))
+    wait_for_ready(instance.clone(), Some(read_end.into()))
         .await
         .unwrap();
-    writer.join().expect("writer thread").expect("write ok");
 
     assert_eq!(instance.port(), Some(43123));
     assert_eq!(instance.state(), InstanceState::Ready);
@@ -874,8 +727,10 @@ async fn wait_for_ready_reads_port_from_fd4_pipe() {
 #[tokio::test]
 #[cfg(unix)]
 async fn wait_for_ready_rejects_invalid_fd4_payload() {
-    let (read_end, writer) =
-        tako_spawn::create_payload_pipe(b"not-a-port\n".to_vec()).expect("create pipe");
+    use std::io::Write;
+    let (read_end, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"not-a-port\n").unwrap();
+    drop(writer);
 
     let (instance_tx, _instance_rx) = mpsc::channel(4);
     let app = App::new(
@@ -895,10 +750,9 @@ async fn wait_for_ready_rejects_invalid_fd4_payload() {
         .expect("spawn test child");
     instance.set_process(child);
 
-    let err = wait_for_ready(instance.clone(), Some(read_end))
+    let err = wait_for_ready(instance.clone(), Some(read_end.into()))
         .await
         .unwrap_err();
-    writer.join().expect("writer thread").expect("write ok");
     assert!(err.to_string().contains("invalid port"));
     let _ = instance.kill().await;
 }

@@ -18,7 +18,7 @@ sources:
 
 Runtime SDK for Go apps deployed with Tako.
 
-> **CRITICAL**: The Go SDK is **required** — your app must call `tako.ListenAndServe()` or use `tako.Listener()` to speak the Tako protocol (health checks, graceful shutdown). Secrets are loaded from the Tako bootstrap envelope at init time: fd 3 first for native processes, then `TAKO_BOOTSTRAP_DATA` for containers.
+> **CRITICAL**: The Go SDK is **required** — your app must call `tako.ListenAndServe()` or use `tako.Listener()` to speak the Tako protocol (health checks, graceful shutdown). At startup the SDK reads declared secrets from the environment.
 
 > **CRITICAL**: Any framework that implements `http.Handler` works directly with `ListenAndServe`. Use `Listener` for frameworks that own their server loop, such as Fiber (fasthttp), and retain authenticated Tako protocol handling.
 
@@ -332,7 +332,7 @@ The SDK transparently handles these — you don't interact with them directly:
 - `GET /channels/registry` on `Host: <app>.tako` — channel, presence, and Store discovery metadata
 - `POST /stores/load` on `Host: <app>.tako` — trusted, already authorized Store reads; a nonempty internal token is required
 - Token authentication via `x-tako-internal-token` whenever bootstrap supplies a token, including managed development
-- Secrets are read from the Tako bootstrap envelope at process startup, not via HTTP. Native processes use fd 3; containers use `TAKO_BOOTSTRAP_DATA`.
+- App secrets are accessible through `os.Getenv` and generated accessors. Child processes inherit them unless you set `cmd.Env` explicitly.
 
 ## Common Mistakes
 

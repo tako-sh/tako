@@ -1,7 +1,7 @@
 import { startBunServer } from "../bun-server";
 import type { EntrypointOptions } from "../create-entrypoint";
 import { startWorker } from "../worker";
-import { initBootstrapFromFd, readBootstrapData } from "../secrets-fd";
+import { initBootstrap } from "../secrets";
 import { initServerRuntime } from "../init";
 import type { ModuleLoader } from "../module-loaders";
 
@@ -25,7 +25,7 @@ export async function startBunRelease(options: BunReleaseOptions): Promise<void>
       return;
     case "hook": {
       if (!options.hook) throw new Error("This release has no JavaScript release hook");
-      initBootstrapFromFd(readBootstrapData);
+      initBootstrap();
       initServerRuntime();
       const { default: hook } = await options.hook();
       if (typeof hook !== "function") {

@@ -298,17 +298,17 @@ async fn background_reaper_collects_clean_idle_exit_without_poll() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn wake_accepts_clean_exit_when_worker_closes_bootstrap_pipe() {
+async fn worker_and_child_receive_the_same_secret() {
     let dir = tempdir().unwrap();
     let spec = WorkerSpec {
         app: "test".into(),
         workers: 0,
         concurrency: 1,
         idle_timeout_ms: 0,
-        command: vec!["sh".into(), "-c".into(), "exec 3<&-; true".into()],
+        command: vec!["sh".into(), "-c".into(), "test \"$API_KEY\" = private && sh -c 'test \"$API_KEY\" = private' && printf %s \"$TAKO_BOOTSTRAP_DATA\" > metadata".into()],
         cwd: dir.path().into(),
         env: HashMap::new(),
-        secrets: HashMap::from([("BIG_SECRET".to_string(), "x".repeat(1024 * 1024))]),
+        secrets: HashMap::from([("API_KEY".to_string(), "private".into())]),
         storages: HashMap::new(),
         databases: HashMap::new(),
         kv: HashMap::new(),
@@ -323,97 +323,11 @@ async fn wake_accepts_clean_exit_when_worker_closes_bootstrap_pipe() {
     wait_for_exit(&sup).await;
 
     assert!(sup.check_startup_health().is_ok());
-}
-
-#[cfg(unix)]
-#[test]
-fn bootstrap_pipe_envelope_has_token_and_secrets() {
-    use std::io::Read;
-
-    let secrets = HashMap::from([
-        ("DATABASE_URL".to_string(), "libsql://x".to_string()),
-        ("API_KEY".to_string(), "sk-123".to_string()),
-    ]);
-    let storages = HashMap::from([(
-        "uploads".to_string(),
-        tako_core::StorageBinding {
-            provider: tako_core::StorageProvider::Local,
-            resource: None,
-            bucket: None,
-            endpoint: None,
-            region: None,
-            access_key_id: None,
-            secret_access_key: None,
-            force_path_style: false,
-            public_base_url: None,
-            path: Some("storage/uploads".to_string()),
-            signing_key: Some("local-signing-key".to_string()),
-        },
-    )]);
-    let token = "worker-token-abc";
-
-    let (read_end, writer) = create_bootstrap_pipe(
-        token,
-        tako_core::bootstrap::Bindings {
-            secrets: &secrets,
-            storages: &storages,
-            databases: &HashMap::new(),
-            kv: &HashMap::new(),
-        },
-    )
-    .expect("create pipe");
-
-    let mut buf = String::new();
-    let mut file = std::fs::File::from(read_end);
-    file.read_to_string(&mut buf).expect("read pipe");
-    writer.join().expect("writer thread").expect("write ok");
-
-    let parsed: serde_json::Value = serde_json::from_str(&buf).expect("valid JSON");
-    assert_eq!(parsed["token"].as_str(), Some(token));
-    assert_eq!(
-        parsed["secrets"]["DATABASE_URL"].as_str(),
-        Some("libsql://x")
-    );
-    assert_eq!(parsed["secrets"]["API_KEY"].as_str(), Some("sk-123"));
-    assert_eq!(
-        parsed["storages"]["uploads"]["provider"].as_str(),
-        Some("local")
-    );
-    assert_eq!(
-        parsed["storages"]["uploads"]["path"].as_str(),
-        Some("storage/uploads")
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn bootstrap_pipe_is_always_created_even_with_empty_secrets() {
-    use std::io::Read;
-
-    let secrets: HashMap<String, String> = HashMap::new();
-    let token = "still-has-a-token";
-
-    let storages = HashMap::new();
-    let (read_end, writer) = create_bootstrap_pipe(
-        token,
-        tako_core::bootstrap::Bindings {
-            secrets: &secrets,
-            storages: &storages,
-            databases: &HashMap::new(),
-            kv: &HashMap::new(),
-        },
-    )
-    .expect("create pipe");
-
-    let mut buf = String::new();
-    let mut file = std::fs::File::from(read_end);
-    file.read_to_string(&mut buf).expect("read pipe");
-    writer.join().expect("writer thread").expect("write ok");
-
-    let parsed: serde_json::Value = serde_json::from_str(&buf).expect("valid JSON");
-    assert_eq!(parsed["token"].as_str(), Some(token));
-    assert!(parsed["secrets"].is_object());
-    assert_eq!(parsed["secrets"].as_object().unwrap().len(), 0);
+    let raw = std::fs::read_to_string(dir.path().join("metadata")).unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(metadata["secretNames"], serde_json::json!(["API_KEY"]));
+    assert!(!raw.contains("private"));
+    assert!(metadata["token"].as_str().is_some_and(|v| !v.is_empty()));
 }
 
 #[tokio::test]

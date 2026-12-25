@@ -1,6 +1,6 @@
 ---
 title: Go net/http
-description: "Serve a Go http.Handler with Tako's listener, authenticated status endpoint, bootstrap secrets, and native build configuration for deployment."
+description: "Serve a Go http.Handler with Tako's listener, authenticated status endpoint, runtime environment variables, and native build configuration for deployment."
 ---
 
 The Go module is `tako.sh`. Its `ListenAndServe` accepts any `http.Handler`, including the standard library router and [Gin](/gin/), [Echo](/echo/), or [Chi](/chi/) routers.

@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::bootstrap::{Bindings, envelope_bytes};
+use crate::bootstrap::{Bindings, envelope_string};
 use crate::database::{DatabaseConnection, KvConnection};
 use crate::network::NetworkRequest;
 use crate::{
@@ -615,7 +615,7 @@ fn bootstrap() -> Fixture {
         "sessions".to_string(),
         KvConnection::new("kv-token-example"),
     )]);
-    let json = serde_json::from_slice(&envelope_bytes(
+    let json = serde_json::from_str(&envelope_string(
         "tok-abc",
         Bindings {
             secrets: &secrets,
@@ -630,15 +630,18 @@ fn bootstrap() -> Fixture {
         json,
         round_trip: Box::new(|file| {
             let token = file["token"].as_str().expect("token is a string");
-            let secrets: HashMap<String, String> =
-                serde_json::from_value(file["secrets"].clone()).unwrap();
+            let names: Vec<String> = serde_json::from_value(file["secretNames"].clone()).unwrap();
+            let secrets = names
+                .into_iter()
+                .map(|name| (name, String::new()))
+                .collect();
             let storages: HashMap<String, StorageBinding> =
                 serde_json::from_value(file["storages"].clone()).unwrap();
             let databases: HashMap<String, DatabaseConnection> =
                 serde_json::from_value(file["databases"].clone()).unwrap();
             let kv: HashMap<String, KvConnection> =
                 serde_json::from_value(file["kv"].clone()).unwrap();
-            let rebuilt: Value = serde_json::from_slice(&envelope_bytes(
+            let rebuilt: Value = serde_json::from_str(&envelope_string(
                 token,
                 Bindings {
                     secrets: &secrets,

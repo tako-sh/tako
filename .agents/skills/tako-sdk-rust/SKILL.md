@@ -1,7 +1,7 @@
 ---
 name: tako-sdk-rust
 description: >-
-  tako.sh Rust SDK: bootstrap secrets, listener binding, Axum entry serving and
+  tako.sh Rust SDK: runtime secrets, listener binding, Axum entry serving and
   direct network handlers with Tako internal status handling, authenticated
   presence, and live Stores with cached offline reads.
 type: framework
@@ -137,7 +137,7 @@ composes with the presence and Stores adapters. Rust has no framework preset
 catalog. By default, `tako dev` runs `cargo run --bin <name>` for the configured
 or inferred binary. Set `main` in `tako.toml` to choose the same binary for
 development and production. Tako supplies `HOST`, `PORT`,
-bootstrap, and readiness pipes. Pass `tako dev -- cargo run --bin <name>` or set
+app variables, SDK metadata and a readiness pipe. Pass `tako dev -- cargo run --bin <name>` or set
 `dev` in `tako.toml` to override the command. See
 [Network Primitives](https://tako.sh/docs/network-primitives).
 

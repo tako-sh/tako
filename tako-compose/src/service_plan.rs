@@ -644,6 +644,7 @@ services:
             .with_sdk(crate::SdkRuntime {
                 app_name: "demo/production".into(),
                 token: "secret-auth".into(),
+                secrets: Default::default(),
                 envelope: "private-envelope".into(),
                 build: "build".into(),
                 environment: "production".into(),

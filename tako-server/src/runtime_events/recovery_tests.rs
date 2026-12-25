@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// Drains the fd-3 bootstrap, reports a port on fd 4, then stays up.
-const READY: &str = "cat <&3 >/dev/null; echo 43210 >&4; exec sleep 30";
+/// Reports a port on fd 4, then stays up.
+const READY: &str = "echo 43210 >&4; exec sleep 30";
 
 fn sh(script: &str) -> Vec<String> {
     vec!["/bin/sh".into(), "-c".into(), script.into()]
@@ -326,7 +326,7 @@ async fn status_reports_restarts_the_real_exit_and_the_next_attempt() {
     let gate = dir.path().join("exit-gate");
     std::fs::create_dir_all(&gate).unwrap();
     let held = format!(
-        "cat <&3 >/dev/null; echo 43210 >&4; while [ ! -e {}/$$ ]; do sleep 0.01; done",
+        "echo 43210 >&4; while [ ! -e {}/$$ ]; do sleep 0.01; done",
         gate.display()
     );
     let release = |pid: Option<u32>| {

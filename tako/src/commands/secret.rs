@@ -731,6 +731,7 @@ fn set_secret(
         ref value,
         expires_on,
     } = input;
+    tako_core::bootstrap::validate_secret(name, value)?;
     secrets.ensure_env_key_id(env)?;
 
     let exists = secrets.contains(env, name);

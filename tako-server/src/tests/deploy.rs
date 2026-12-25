@@ -63,7 +63,7 @@ async fn exercise_deployment() {
             temp.path(),
             app_id,
             crate::secret_snapshot::test_file::TestScope {
-                app: [("secret".into(), version.into())].into(),
+                app: [("SECRET".into(), version.into())].into(),
                 ..Default::default()
             },
         )),
@@ -75,7 +75,14 @@ async fn exercise_deployment() {
         let path = release(version);
         std::fs::create_dir_all(path.join("public")).unwrap();
         std::fs::write(path.join("public/build.txt"), version).unwrap();
-        write_release_manifest(&path, "go", "", &[fixture], None, 300);
+        write_release_manifest(
+            &path,
+            "go",
+            "",
+            &[fixture, "--report-secret-generation"],
+            None,
+            300,
+        );
         retain_test_release(&path);
         std::fs::write(
             temp.path()
@@ -109,7 +116,7 @@ async fn exercise_deployment() {
     let app = state.app_manager.get_app(app_id).unwrap();
     let backend = state.load_balancer.get_backend(app_id).unwrap();
     let predecessor = app.get_instance(backend.instance_id()).unwrap();
-    assert_eq!(served_build(&backend).await, "v1");
+    assert_eq!(served_build(&backend).await, "v1:original");
 
     // A declared but incomplete worker must reject the new release even when
     // the HTTP executable is healthy. The active supervisor and metadata stay put.
@@ -141,9 +148,9 @@ async fn exercise_deployment() {
         );
         let active = state.load_balancer.get_backend(app_id).unwrap();
         assert_eq!(active.instance_id(), predecessor.id);
-        assert_eq!(served_build(&active).await, "v1");
+        assert_eq!(served_build(&active).await, "v1:original");
         assert_eq!(
-            state.state_store.get_secrets(app_id).unwrap()["secret"],
+            state.state_store.get_secrets(app_id).unwrap()["SECRET"],
             "v1"
         );
     };
@@ -167,7 +174,7 @@ async fn exercise_deployment() {
     );
     assert_eq!(app.version(), "v1");
     let expected =
-        tako_core::compute_secrets_hash(&HashMap::from([("secret".into(), "v1".into())]));
+        tako_core::compute_secrets_hash(&HashMap::from([("SECRET".into(), "v1".into())]));
     let saved = state
         .handle_command(Command::GetSecretsHash { app: app_id.into() })
         .await;
@@ -179,21 +186,21 @@ async fn exercise_deployment() {
 
     assert_eq!(
         served_build(&state.load_balancer.get_backend(app_id).unwrap()).await,
-        "v1"
+        "v1:original"
     );
     // A request accepted during SIGUSR1 must still reach the old proxy's
     // healthy upstream until Pingora has finished draining its listeners.
     state.shutdown_runtime().await;
     let handover = state.load_balancer.get_backend(app_id).unwrap();
     assert_eq!(handover.instance_id(), predecessor.id);
-    assert_eq!(served_build(&handover).await, "v1");
+    assert_eq!(served_build(&handover).await, "v1:original");
     state.app_manager.shutdown_all().await;
     drop(state);
     let restarted = open_server();
     restarted.resume_apps_from_state_store().await.unwrap();
     let restored = restarted.app_manager.get_app(app_id).unwrap();
     assert_eq!(restored.version(), "v1");
-    assert_eq!(restored.config.read().secrets["secret"], "v1");
+    assert_eq!(restored.config.read().secrets["SECRET"], "v1");
     assert_eq!(
         restarted.routes.read().routes_for_app(app_id),
         ["v1.localhost"]
@@ -201,7 +208,7 @@ async fn exercise_deployment() {
     let backend = restarted.load_balancer.get_backend(app_id).unwrap();
     let process = restored.get_instance(backend.instance_id()).unwrap();
     assert_eq!(process.build_version(), "v1");
-    assert_eq!(served_build(&backend).await, "v1");
+    assert_eq!(served_build(&backend).await, "v1:original");
 
     // Once scaled to zero, a request can cold-start v1 while v2 is preparing.
     // The late v1 process must be included in the final cutover and drain.
@@ -244,7 +251,7 @@ async fn exercise_deployment() {
         let crate::proxy::BackendResolution::Ready { backend, .. } = resolution else {
             panic!("idle predecessor should serve requests during deployment");
         };
-        assert_eq!(served_build(&backend).await, "v1");
+        assert_eq!(served_build(&backend).await, "v1:original");
         std::fs::write(
             crate::release::app_runtime_data_paths(temp.path(), app_id)
                 .app
@@ -262,7 +269,7 @@ async fn exercise_deployment() {
     assert_eq!(restored.get_instances()[0].build_version(), "v2");
     assert_eq!(
         served_build(&restarted.load_balancer.get_backend(app_id).unwrap()).await,
-        "v2"
+        "v2:rotated"
     );
     assert!(
         restarted
@@ -301,7 +308,7 @@ async fn exercise_deployment() {
     assert!(!restored.config.read().stopped);
     assert_eq!(
         served_build(&restarted.load_balancer.get_backend(app_id).unwrap()).await,
-        "v2"
+        "v2:rotated"
     );
     let ids: Vec<_> = restored
         .get_instances()
@@ -336,6 +343,11 @@ async fn exercise_deployment() {
     restarted.state_store.upsert_app(&config, &[]).unwrap();
     assert!(restarted.rollback_app(app_id, "v1").await.is_ok());
     assert_eq!(restored.version(), "v1");
+    // A code rollback must not resurrect an old credential.
+    assert_eq!(
+        served_build(&restarted.load_balancer.get_backend(app_id).unwrap()).await,
+        "v1:rotated"
+    );
     assert_eq!(
         restarted.routes.read().routes_for_app(app_id),
         ["v1.localhost"]

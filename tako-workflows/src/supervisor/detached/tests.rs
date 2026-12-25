@@ -16,10 +16,11 @@ fn spec(token: &str, secret: &str) -> WorkerSpec {
         command: Some(WorkerCommand::Container(Arc::new(service))),
     }];
     spec.workers = 1;
+    spec.env.insert("SECRET".into(), secret.into());
     spec.env.insert(
         TAKO_BOOTSTRAP_DATA_ENV.into(),
         json!({
-            "token": token, "secrets": {"SECRET": secret},
+            "token": token, "secretNames": ["SECRET"],
             "databases": {"db":{"url":"unix:///run/tako/db.sock","auth_token":"db-token"}}
         })
         .to_string(),

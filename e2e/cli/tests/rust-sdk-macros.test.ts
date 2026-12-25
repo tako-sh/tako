@@ -273,7 +273,7 @@ test.skipIf(!cargo || !bash)(
           .map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n")),
       ).toEqual([]);
 
-      // Run the built app the way Tako does: bootstrap on fd 3 and readiness on fd 4.
+      // Run the built app the way Tako does: bootstrap via env and readiness on fd 4.
       const build = command(
         app,
         [cargo!, "build", "--message-format=json", "--quiet", "--bin", "users"],
@@ -281,18 +281,19 @@ test.skipIf(!cargo || !bash)(
       );
       must(build, "build users binary");
       const usersBinary = executable(build.stdout, "users");
-      // Bash creates anonymous pipes for the SDK's inherited descriptors.
       // Forward one readiness line because macOS Bash can keep its pipe open across exec.
-      const launcher = `exec 3< <(printf '%s' "$1") 4> >(IFS= read -r port && printf '%s\\n' "$port") >&2
-exec "$2"`;
-      const child = Bun.spawn(
-        [bash!, "-ec", launcher, "bash", '{"token":"secret","secrets":{}}', usersBinary],
-        {
-          env: { ...process.env, HOST: "127.0.0.1", PORT: "0" },
-          stdout: "pipe",
-          stderr: "pipe",
+      const launcher = `exec 4> >(IFS= read -r port && printf '%s\\n' "$port") >&2
+exec "$1"`;
+      const child = Bun.spawn([bash!, "-ec", launcher, "bash", usersBinary], {
+        env: {
+          ...process.env,
+          HOST: "127.0.0.1",
+          PORT: "0",
+          TAKO_BOOTSTRAP_DATA: JSON.stringify({ token: "secret", secretNames: [] }),
         },
-      );
+        stdout: "pipe",
+        stderr: "pipe",
+      });
       server = child;
       const stderr = new Response(child.stderr).text();
       const startupTimeout = setTimeout(() => child.kill("SIGKILL"), 10_000);

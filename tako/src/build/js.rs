@@ -223,7 +223,7 @@ fn build_secrets_block(names: &[String]) -> String {
 
     let example_name = names.first().map(String::as_str).unwrap_or("MY_SECRET");
     let mut out = format!(
-        "  /**\n   * Project-specific secret keys from the local network cache and worktree drafts.\n   *\n   * Values are injected by Tako at runtime and redacted during bulk serialization.\n   * App code reads individual values from `tako.secrets` imported from `tako.sh`.\n   *\n   * @example\n   * ```ts\n   * import {{ tako }} from \"tako.sh\";\n   *\n   * const {} = {};\n   * ```\n   */\n",
+        "  /**\n   * Project-specific secret keys from the local network cache and worktree drafts.\n   *\n   * The SDK redacts the secret bag during bulk serialization. The process environment contains plain strings.\n   * App code reads individual values from `tako.secrets` imported from `tako.sh`.\n   *\n   * @example\n   * ```ts\n   * import {{ tako }} from \"tako.sh\";\n   *\n   * const {} = {};\n   * ```\n   */\n",
         secret_example_binding(example_name),
         ts_secret_accessor(example_name)
     );
@@ -376,7 +376,7 @@ fn build_user_env_block(var_names: &[String]) -> String {
     out
 }
 
-fn build_global_augmentations(var_names: &[String]) -> String {
+fn build_global_augmentations(var_names: &[String], secret_names: &[String]) -> String {
     let mut out = build_user_env_block(var_names);
     out.push_str(
         r#"/**
@@ -386,7 +386,19 @@ fn build_global_augmentations(var_names: &[String]) -> String {
  */
 declare global {
   namespace NodeJS {
-    interface ProcessEnv extends TakoUserEnv {}
+    interface ProcessEnv extends TakoUserEnv {"#,
+    );
+    for name in secret_names {
+        out.push_str(&format!(
+            "\n      readonly {}?: string;",
+            ts_property_name(name)
+        ));
+    }
+    if !secret_names.is_empty() {
+        out.push_str("\n    ");
+    }
+    out.push_str(
+        r#"}
   }
   interface ImportMetaEnv extends TakoUserEnv {}
 }
@@ -418,7 +430,7 @@ fn build_declarations(
         out.push('\n');
     }
     out.push_str("}\n\n");
-    out.push_str(&build_global_augmentations(var_names));
+    out.push_str(&build_global_augmentations(var_names, secret_names));
     out
 }
 
@@ -504,7 +516,7 @@ fn write_tako_declarations_with_network_options(
     let storage_names = read_storage_names(project_dir, config);
     let database_names = read_database_names(project_dir, config);
     let kv_names = read_kv_names(project_dir, config);
-    let (env_names, var_names) = if let Some(config) = config {
+    let (env_names, mut var_names) = if let Some(config) = config {
         use std::collections::BTreeSet;
         let envs: BTreeSet<_> = ["development", "production"]
             .into_iter()
@@ -524,6 +536,9 @@ fn write_tako_declarations_with_network_options(
     } else {
         (read_env_names(project_dir), read_var_names(project_dir))
     };
+    // A public default can share a name with a secret in another environment.
+    // Keep that name off the shared interface inherited by import.meta.env.
+    var_names.retain(|name| !secret_names.contains(name));
     let output_dir = generated_output_dir(project_dir, &js_app_root_dir(project_dir, app_root));
     let path = resolve_declaration_path(&output_dir);
     let mut channel_types = generate_channel_types_with_command(

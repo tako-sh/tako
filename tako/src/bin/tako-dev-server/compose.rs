@@ -132,6 +132,11 @@ pub(crate) fn with_sdk(
         app_name: sdk.app_name.to_string(),
         token: sdk.token.to_string(),
         envelope,
+        secrets: sdk
+            .secrets
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         build: value("TAKO_BUILD", "dev"),
         environment: value("ENV", "development"),
         socket_dir,

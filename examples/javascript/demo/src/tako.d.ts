@@ -35,7 +35,7 @@ declare module "tako.sh" {
   /**
    * Project-specific secret keys from `local secret state and published cache`.
    *
-   * Values are injected by Tako at runtime and redacted during bulk serialization.
+   * The SDK redacts the secret bag during bulk serialization. The process environment contains plain strings.
    * App code reads individual values from `tako.secrets` imported from `tako.sh`.
    *
    * @example
@@ -89,7 +89,9 @@ interface TakoUserEnv {}
  */
 declare global {
   namespace NodeJS {
-    interface ProcessEnv extends TakoUserEnv {}
+    interface ProcessEnv extends TakoUserEnv {
+      readonly FOO?: string;
+    }
   }
   interface ImportMetaEnv extends TakoUserEnv {}
 }

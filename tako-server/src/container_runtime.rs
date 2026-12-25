@@ -9,7 +9,7 @@ use tako_oci::client;
 use crate::release::{TAKO_APP_DATA_DIR_ENV, TAKO_SHARED_DATA_DIR_ENV};
 pub(crate) use tako_compose::detached::{logs, wait};
 use tako_compose::{Service, ServiceRole, detached};
-use tako_core::bootstrap::{Bindings, TAKO_BOOTSTRAP_DATA_ENV, envelope_string};
+use tako_core::bootstrap::{Bindings, TAKO_BOOTSTRAP_DATA_ENV, apply};
 use tako_core::container::{ContainerOptions, validate_registry_image};
 
 use crate::app_command::ReleaseManifest;
@@ -276,7 +276,7 @@ pub(crate) fn build_container_run_env(
     bindings: Bindings<'_>,
     container_port: u16,
     options: &ContainerOptions,
-) -> HashMap<String, String> {
+) -> Result<HashMap<String, String>, String> {
     let mut merged = env.clone();
     if env.contains_key(TAKO_APP_DATA_DIR_ENV) {
         merged.insert(TAKO_APP_DATA_DIR_ENV.to_string(), options.data_dir.clone());
@@ -292,25 +292,25 @@ pub(crate) fn build_container_run_env(
     merged
         .entry("NODE_ENV".into())
         .or_insert_with(|| "production".into());
-    for key in &options.secret_env {
-        if let Some(value) = bindings.secrets.get(key) {
-            merged.insert(key.clone(), value.clone());
-        }
-    }
     if options.sdk {
-        merged.insert(
-            TAKO_BOOTSTRAP_DATA_ENV.into(),
-            envelope_string(token, bindings),
-        );
+        apply(&mut merged, token, bindings)?;
         merged.insert(
             "TAKO_INTERNAL_SOCKET".into(),
             "/run/tako/internal.sock".into(),
         );
     } else {
+        for key in &options.secret_env {
+            let value = bindings
+                .secrets
+                .get(key)
+                .ok_or_else(|| format!("container secret '{key}' is not configured"))?;
+            tako_core::bootstrap::validate_secret(key, value)?;
+            merged.insert(key.clone(), value.clone());
+        }
         merged.remove(TAKO_BOOTSTRAP_DATA_ENV);
         merged.remove("TAKO_INTERNAL_SOCKET");
     }
-    merged
+    Ok(merged)
 }
 
 const INSTANCE: &str = "sh.tako.http.instance";
@@ -548,16 +548,18 @@ mod tests {
             },
             3000,
             &options,
-        );
+        )
+        .unwrap();
         assert_eq!(runtime[TAKO_APP_DATA_DIR_ENV], "/data");
         assert_eq!(runtime["TAKO_INTERNAL_SOCKET"], "/run/tako/internal.sock");
         assert_eq!(runtime["HOST"], "0.0.0.0");
         assert_eq!(runtime["PORT"], "3000");
-        assert!(!runtime.contains_key("API_KEY"));
+        assert_eq!(runtime["API_KEY"], "secret");
         let bootstrap: serde_json::Value =
             serde_json::from_str(&runtime[TAKO_BOOTSTRAP_DATA_ENV]).unwrap();
         assert_eq!(bootstrap["token"], "token");
-        assert_eq!(bootstrap["secrets"]["API_KEY"], "secret");
+        assert_eq!(bootstrap["secretNames"], serde_json::json!(["API_KEY"]));
+        assert!(bootstrap.get("secrets").is_none());
     }
 
     #[test]
@@ -585,7 +587,8 @@ mod tests {
             },
             8080,
             &options,
-        );
+        )
+        .unwrap();
         assert_eq!(runtime["DATABASE_URL"], "private-db");
         assert!(!runtime.contains_key("OTHER_KEY"));
         assert!(!runtime.contains_key(TAKO_BOOTSTRAP_DATA_ENV));

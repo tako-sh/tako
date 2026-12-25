@@ -32,7 +32,7 @@ entry point uses the same `tako::axum::serve` implementation as explicit
 apps, including listener binding, readiness, authenticated `/status`, and
 graceful shutdown.
 
-Keep existing routes and middleware on the router. The SDK binds from Tako's `HOST` and `PORT` and reads bootstrap from fd 3 or container `TAKO_BOOTSTRAP_DATA`. Read private values with `tako::secret("NAME")`; see [Secrets](/secrets/).
+Keep existing routes and middleware on the router. The SDK binds from Tako's `HOST` and `PORT` and reads SDK metadata from `TAKO_BOOTSTRAP_DATA`. Read private values with `tako::secret("NAME")`; see [Secrets](/secrets/).
 
 For custom Axum server loops, wrap the router with `tako::axum::router` and use the SDK listener. `std_listener` and `listener` alone report readiness but do not install HTTP status handling. Use `tako::axum::serve(app).await` when the application owns the Tokio runtime but not the server loop. See the [Rust SDK skill](https://tako.sh/.well-known/agent-skills/tako-sdk-rust/SKILL.md) for those APIs and [Presence](/presence/) / [Stores](/stores/) for native backend registries.
 

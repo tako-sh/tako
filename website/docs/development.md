@@ -249,7 +249,7 @@ Development processes receive:
 
 User variables come from `[vars]` plus `[vars.<selected-environment>]`.
 
-The fd-3 bootstrap envelope is present even with no secrets or storages. It carries the internal auth token, `secrets`, `storages`, `databases`, and `kv`.
+Tako exports each app secret as a runtime variable. `TAKO_BOOTSTRAP_DATA` carries the internal token, `secretNames`, `storages`, `databases` and `kv`. The SDK consumes it at startup.
 
 ## One-Off Local Commands
 
@@ -263,7 +263,7 @@ tako run -- cargo run --bin migrate
 
 `--env` defaults to `development`. Bun runs JavaScript and TypeScript files and accepts inline TypeScript with `--eval`. Go runs `.go` files with `go run`. Use `--` followed by the executable and its arguments for other commands, such as `tako run -- node scripts/example.mjs`.
 
-The command runs from the app directory, sets `ENV`, `TAKO_BUILD=local`, `TAKO_DATA_DIR`, `TAKO_SHARED_DATA_DIR`, runtime defaults, and JS `TAKO_APP_ROOT`, then passes app secrets, storage bindings, and database and KV store bindings through `TAKO_BOOTSTRAP_DATA`. SDK-aware scripts use the same app SDK surfaces; JS/TS scripts can import `tako` and read `tako.secrets`, `tako.db`, and `tako.kv`.
+The command runs from the app directory, sets `ENV`, `TAKO_BUILD=local`, `TAKO_DATA_DIR`, `TAKO_SHARED_DATA_DIR`, runtime defaults, and JS `TAKO_APP_ROOT`, then exports app secrets as environment variables. It passes SDK metadata and storage, database and KV bindings through `TAKO_BOOTSTRAP_DATA`. SDK-aware scripts use the same app SDK surfaces; JS/TS scripts can import `tako` and read `tako.secrets`, `tako.db`, and `tako.kv`.
 
 Secrets are not raw process env vars.
 
@@ -311,7 +311,7 @@ Worker stdout/stderr is tee'd into the same log stream with `scope: "worker"`.
 
 ## Vite And Framework Dev Servers
 
-Direct Vite dev commands must use the `tako.sh/vite` plugin for fd-4 readiness. During `vite dev`, the plugin adds local route hostnames to `allowedHosts`, binds to Tako's assigned port when `PORT` is set, reads fd-3 bootstrap before SSR code runs, and routes framework logs into Tako's log stream.
+Direct Vite dev commands must use the `tako.sh/vite` plugin for fd-4 readiness. During `vite dev`, the plugin adds local route hostnames to `allowedHosts`, binds to Tako's assigned port when `PORT` is set, reads SDK metadata before SSR code runs, and routes framework logs into Tako's log stream.
 
 The Next.js adapter's `withTako()` adds `.test` and `.tako.test` to `allowedDevOrigins` and configures the Tako image loader.
 

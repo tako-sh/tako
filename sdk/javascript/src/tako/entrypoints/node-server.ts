@@ -8,15 +8,14 @@ import { installConsoleBridge } from "../console-bridge";
 import { installErrorHooks } from "../error-hooks";
 import { installStdioBridge } from "../stdio-bridge";
 import { startNodeServer } from "../node-http";
-import { initBootstrapFromFd, readViaBootstrapEnv, readViaInheritedFd } from "../secrets-fd";
+import { initBootstrap } from "../secrets";
 import { createGracefulShutdown } from "../shutdown";
 
 installStdioBridge("app");
 installErrorHooks("app");
 installConsoleBridge("app");
-const bootstrap = readViaBootstrapEnv();
-initBootstrapFromFd(() => bootstrap ?? readViaInheritedFd());
-const { run, host, port, setDraining } = createEntrypoint({ containerHttp: bootstrap !== null });
+const containerHttp = initBootstrap();
+const { run, host, port, setDraining } = createEntrypoint({ containerHttp });
 
 void run(async (handleRequest) => {
   const { actualPort, close, closeAllConnections } = await startNodeServer(

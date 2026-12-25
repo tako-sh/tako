@@ -49,7 +49,7 @@ if [ "$path" = /status ]; then
   fi
   exit 0
 fi
-secret=$(printf '%s' "$TAKO_BOOTSTRAP_DATA" | sed -n 's/.*"API_KEY":"\([^"]*\)".*/\1/p')
+secret=$API_KEY
 socket=no
 [ -S /run/tako/internal.sock ] && socket=yes
 body=$(printf '{"TAKO_APP_NAME":"%s","TAKO_INTERNAL_SOCKET":"%s","TAKO_DATA_DIR":"%s","TAKO_BUILD":"%s","ENV":"%s","HOST":"%s","PORT":"%s","TAKO_COMPOSE_SERVICE":"%s","token":"%s","secret":"%s","socket":"%s"}' "$TAKO_APP_NAME" "$TAKO_INTERNAL_SOCKET" "$TAKO_DATA_DIR" "$TAKO_BUILD" "$ENV" "$HOST" "$PORT" "$TAKO_COMPOSE_SERVICE" "$token" "$secret" "$socket")

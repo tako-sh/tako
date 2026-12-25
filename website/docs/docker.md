@@ -37,10 +37,11 @@ The server verifies the bundled image and imports it into its private image stor
 | Surface                       | HTTP container                                                     |
 | ----------------------------- | ------------------------------------------------------------------ |
 | Listener                      | `HOST=0.0.0.0`, `PORT=3000`; use the language SDK.                 |
-| Secrets and storage bootstrap | `TAKO_BOOTSTRAP_DATA`, read by the SDK.                            |
+| App secrets | One environment variable per secret. |
+| SDK metadata | `TAKO_BOOTSTRAP_DATA` carries secret names and service bindings. |
 | Health checks                 | SDK-authenticated internal `/status`.                              |
 | Variables and logs            | App environment variables, `TAKO_BUILD`, captured stdout/stderr.   |
-| Native fd 3 / fd 4            | Not passed into HTTP containers.                                   |
+| Readiness | The server checks the configured health endpoint. |
 | `TAKO_SHARED_DATA_DIR`        | Shared data mounted at `/tako/shared-data` on this server.         |
 | `TAKO_DATA_DIR`               | Persistent app directory mounted at `/tako/data` by default.       |
 | Internal workflow socket      | Available at `/run/tako/internal.sock` for SDK-enabled containers. |
@@ -73,7 +74,7 @@ servers = ["prod"]
 
 The server pulls the configured registry image. Use a digest to pin the same content across hosts. Registry-only deploys send launch metadata without a build context.
 
-The image must listen on `0.0.0.0` at the configured port. SDK mode defaults to `true`, port to `3000`, health path to `/status`, and data path to `/tako/data`. Plain mode accepts HTTP 2xx or 3xx from the configured path without an internal token. Set `health_host = "app.example.com"` for applications that restrict allowed Host headers. Only names listed in `secret_env` receive secret environment values; SDK mode continues to read secrets through the bootstrap envelope.
+The image must listen on `0.0.0.0` at the configured port. SDK mode defaults to `true`, port to `3000`, health path to `/status`, and data path to `/tako/data`. Plain mode accepts HTTP 2xx or 3xx from the configured path without an internal token. Set `health_host = "app.example.com"` for applications that restrict allowed Host headers. Plain images receive just the secrets listed in `secret_env`. SDK-enabled images receive all app secrets as environment variables.
 
 To run a private TCP service from a single image, set `sdk = false`, `port = 6379` and `tcp_port = 6379` under `[container_options]`. Omit HTTP routes, `health_host` and `health_path`. The container listens on `port` and clients connect on `tcp_port`. For an app named `redis`, use `redis.internal:6379` in the same [network and environment](/networks/#use-private-service-addresses). Tako checks that a TCP connection opens. Use the database's authentication and check readiness before issuing queries.
 

@@ -341,6 +341,7 @@ fn declarations_include_custom_environment_secrets_and_bindings_alongside_develo
         db = { assertions = "test_main" }
         [vars.test-e2e]
         TEST_MODE = "on"
+        DEV_KEY = "fallback"
     "#;
     fs::write(dir.path().join("tako.toml"), source).unwrap();
     let config = TakoToml::parse(source).unwrap();
@@ -360,7 +361,14 @@ fn declarations_include_custom_environment_secrets_and_bindings_alongside_develo
         let content = fs::read_to_string(dir.path().join("tako.d.ts")).unwrap();
         assert!(content.contains("\"test-e2e\""), "{content}");
         assert!(content.contains("TEST_MODE"), "{content}");
+        let (shared, globals) = content.split_once("declare global {").unwrap();
+        let shared = shared.split_once("interface TakoUserEnv").unwrap().1;
+        assert!(shared.contains("readonly TEST_MODE: string;"));
+        let (server, browser) = globals.split_once("interface ImportMetaEnv").unwrap();
         for name in ["DEV_KEY", "E2E_KEY"] {
+            assert!(server.contains(&format!("readonly {name}?: string;")));
+            assert!(!shared.contains(name));
+            assert!(!browser.contains(name));
             assert!(
                 content.contains(&format!("readonly {name}: string;")),
                 "{content}"

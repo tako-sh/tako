@@ -3,26 +3,18 @@ package internal
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"sync"
-	"syscall"
 )
 
 const BootstrapDataEnv = "TAKO_BOOTSTRAP_DATA"
 const bootstrapMount = "/run/tako-bootstrap.json"
 
-// Bootstrap is the envelope delivered on fd 3 by tako-server.
-//
-// The token is the per-instance internal auth token used for
-// Host:<app>.tako traffic. Secrets are the user-configured secrets
-// for this app. Native processes receive the envelope on fd 3 so it
-// is not inherited through env/args. Container processes receive the
-// same envelope through TAKO_BOOTSTRAP_DATA, inline or through a
-// read-only file mount for large payloads.
+// Bootstrap contains SDK credentials and only the app secrets named by Tako.
+// App secret values come from their own environment variables.
 type Bootstrap struct {
-	Token     string                        `json:"token"`
-	Secrets   map[string]string             `json:"secrets"`
+	Token     string                        `json:"-"`
+	Secrets   map[string]string             `json:"-"`
 	Databases map[string]DatabaseConnection `json:"databases,omitempty"`
 	KV        map[string]KVConnection       `json:"kv,omitempty"`
 }
@@ -40,24 +32,8 @@ type KVConnection struct {
 	Token string `json:"token"`
 }
 
-// BootstrapFromRuntime reads the bootstrap envelope from the current process.
-//
-// Native fd 3 takes precedence. TAKO_BOOTSTRAP_DATA is only the fallback
-// transport for containers and is removed from the process environment after
-// it is read.
+// BootstrapFromRuntime consumes the metadata variable once at startup.
 func BootstrapFromRuntime() *Bootstrap {
-	return bootstrapFromRuntimeFd(3)
-}
-
-func bootstrapFromRuntimeFd(fd int) *Bootstrap {
-	if b := bootstrapFromFd(fd); b != nil {
-		clearBootstrapEnv()
-		return b
-	}
-	return bootstrapFromEnv()
-}
-
-func bootstrapFromEnv() *Bootstrap {
 	return readContainerBootstrap(os.ReadFile)
 }
 
@@ -85,37 +61,6 @@ func clearBootstrapEnv() {
 	}
 }
 
-// bootstrapFromFd reads the bootstrap envelope from the given file descriptor.
-// Extracted for testability (tests can use arbitrary fds without clobbering
-// fd 3 which the Go test harness uses).
-func bootstrapFromFd(fd int) *Bootstrap {
-	// Stat through the syscall layer before wrapping the fd, mirroring the
-	// fd-4 ready signal: tako-server always delivers the envelope on a pipe,
-	// and a foreign inherited fd (e.g. under a CI harness) must not be read,
-	// closed, or handed to Go's file-finalizer machinery.
-	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
-		return nil
-	}
-	if st.Mode&syscall.S_IFMT != syscall.S_IFIFO {
-		return nil
-	}
-
-	f := os.NewFile(uintptr(fd), "tako-bootstrap")
-	if f == nil {
-		return nil
-	}
-	defer f.Close()
-
-	data, err := io.ReadAll(f)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "tako: failed to read bootstrap from fd %d: %v\n", fd, err)
-		os.Exit(1)
-	}
-
-	return mustParseBootstrap(data, fmt.Sprintf("fd %d", fd))
-}
-
 func mustParseBootstrap(data []byte, source string) *Bootstrap {
 	b, err := parseBootstrap(data)
 	if err != nil {
@@ -127,14 +72,26 @@ func mustParseBootstrap(data []byte, source string) *Bootstrap {
 }
 
 func parseBootstrap(data []byte) (*Bootstrap, error) {
-	var b Bootstrap
-	if err := json.Unmarshal(data, &b); err != nil {
+	var wire struct {
+		Bootstrap
+		TokenValue  *string  `json:"token"`
+		SecretNames []string `json:"secretNames"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return nil, err
 	}
-	if b.Secrets == nil {
-		b.Secrets = map[string]string{}
+	if wire.TokenValue == nil || wire.SecretNames == nil {
+		return nil, fmt.Errorf("missing bootstrap token or secret names")
 	}
-	return &b, nil
+	b := &wire.Bootstrap
+	b.Token = *wire.TokenValue
+	b.Secrets = make(map[string]string, len(wire.SecretNames))
+	for _, name := range wire.SecretNames {
+		if value, ok := os.LookupEnv(name); ok {
+			b.Secrets[name] = value
+		}
+	}
+	return b, nil
 }
 
 // SecretStore is a thread-safe store for Tako-managed secrets.

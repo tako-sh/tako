@@ -15,7 +15,9 @@ func TestBootstrapFixtureParses(t *testing.T) {
 		t.Fatalf("wire fixtures not found (run from a full checkout): %v", err)
 	}
 	t.Setenv(BootstrapDataEnv, string(data))
-	bootstrap := bootstrapFromEnv()
+	t.Setenv("DATABASE_URL", "libsql://db/app")
+	t.Setenv("API_KEY", "key-123")
+	bootstrap := BootstrapFromRuntime()
 	want := &Bootstrap{
 		Token:   "tok-abc",
 		Secrets: map[string]string{"DATABASE_URL": "libsql://db/app", "API_KEY": "key-123"},

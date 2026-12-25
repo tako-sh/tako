@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::TcpListener;
 use std::sync::OnceLock;
 
@@ -50,7 +50,7 @@ static BOOTSTRAP: OnceLock<Result<Bootstrap, BootstrapError>> = OnceLock::new();
 pub struct Bootstrap {
     #[serde(default)]
     token: Option<String>,
-    #[serde(default)]
+    #[serde(skip)]
     secrets: HashMap<String, String>,
     #[serde(default)]
     storages: HashMap<String, serde_json::Value>,
@@ -161,7 +161,6 @@ impl Bootstrap {
 pub enum BootstrapError {
     InvalidJson(String),
     InvalidEnvelope,
-    ReadFd(String),
     ReadMount(String),
     DatabaseRelay(String),
 }
@@ -172,12 +171,11 @@ impl fmt::Display for BootstrapError {
             Self::InvalidJson(err) => write!(f, "invalid Tako bootstrap JSON: {err}"),
             Self::InvalidEnvelope => write!(
                 f,
-                "Tako bootstrap must be {{token: string, secrets: object, storages?: object, databases?: object, kv?: object}}",
+                "Tako bootstrap must be {{token: string, secretNames: string[], storages?: object, databases?: object, kv?: object}}",
             ),
             Self::DatabaseRelay(err) => {
                 write!(f, "failed to open local database connection: {err}")
             }
-            Self::ReadFd(err) => write!(f, "failed to read Tako bootstrap fd: {err}"),
             Self::ReadMount(err) => write!(f, "failed to read mounted Tako bootstrap: {err}"),
         }
     }
@@ -295,12 +293,14 @@ pub fn status_body() -> serde_json::Value {
 }
 
 fn load_bootstrap() -> Result<Bootstrap, BootstrapError> {
-    if let Some(data) = read_bootstrap_fd()? {
-        clear_bootstrap_env();
-        return parse_bootstrap_data(&data);
-    }
-    if let Some(data) = read_bootstrap_env() {
-        return parse_container_bootstrap(&data, |path| std::fs::read_to_string(path));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let data = STARTUP_DATA.get().map(String::as_str);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let env = std::env::var(BOOTSTRAP_DATA_ENV).ok();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let data = env.as_deref();
+    if let Some(data) = data.filter(|s| !s.is_empty()) {
+        return parse_container_bootstrap(data, |path| std::fs::read_to_string(path));
     }
     Ok(Bootstrap::default())
 }
@@ -318,21 +318,37 @@ fn parse_container_bootstrap(
 }
 
 fn parse_bootstrap_data(data: &str) -> Result<Bootstrap, BootstrapError> {
+    parse_with_env(data, |name| std::env::var(name).ok())
+}
+
+fn parse_with_env(
+    data: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Bootstrap, BootstrapError> {
     let value: serde_json::Value =
         serde_json::from_str(data).map_err(|err| BootstrapError::InvalidJson(err.to_string()))?;
     if !value.is_object()
         || !value.get("token").is_some_and(serde_json::Value::is_string)
-        || !value
-            .get("secrets")
-            .is_some_and(serde_json::Value::is_object)
         || ["storages", "databases", "kv"]
             .iter()
             .any(|key| value.get(key).is_some_and(|field| !field.is_object()))
     {
         return Err(BootstrapError::InvalidEnvelope);
     }
+    let names = value
+        .get("secretNames")
+        .and_then(serde_json::Value::as_array)
+        .ok_or(BootstrapError::InvalidEnvelope)?;
+    let mut secrets = HashMap::new();
+    for name in names {
+        let name = name.as_str().ok_or(BootstrapError::InvalidEnvelope)?;
+        if let Some(value) = lookup(name) {
+            secrets.insert(name.to_owned(), value);
+        }
+    }
     let mut bootstrap: Bootstrap =
         serde_json::from_value(value).map_err(|_| BootstrapError::InvalidEnvelope)?;
+    bootstrap.secrets = secrets;
     #[cfg(unix)]
     for db in bootstrap.databases.values_mut() {
         if db.url == "unix:///run/tako/db.sock" {
@@ -344,62 +360,25 @@ fn parse_bootstrap_data(data: &str) -> Result<Bootstrap, BootstrapError> {
     Ok(bootstrap)
 }
 
-fn read_bootstrap_env() -> Option<String> {
-    let data = std::env::var(BOOTSTRAP_DATA_ENV).ok()?;
-    if data.is_empty() {
-        return None;
-    }
-    clear_bootstrap_env();
-    Some(data)
-}
+// Take metadata before main, even when the first binding lookup happens in
+// a handler on a multithreaded executor. App variables remain inheritable.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static STARTUP_DATA: OnceLock<String> = OnceLock::new();
 
-fn clear_bootstrap_env() {
-    unsafe {
-        std::env::remove_var(BOOTSTRAP_DATA_ENV);
-    }
-}
-
-/// Marks the bootstrap pipe close-on-exec as the program loads, before
-/// `main`: the SDK reads it only on first use, and a subprocess started
-/// before then must not inherit it and read the app's secrets and database
-/// tokens. The process itself can still read it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[used]
 #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
 #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
-static CLOSE_BOOTSTRAP_ON_EXEC: extern "C" fn() = close_bootstrap_on_exec;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-extern "C" fn close_bootstrap_on_exec() {
-    if fd_is_fifo(3) {
-        unsafe {
-            let flags = libc::fcntl(3, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(3, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
+static CAPTURE_BOOTSTRAP: extern "C" fn() = {
+    extern "C" fn capture() {
+        if let Ok(data) = std::env::var(BOOTSTRAP_DATA_ENV) {
+            // SAFETY: process startup, before the application starts threads.
+            unsafe { std::env::remove_var(BOOTSTRAP_DATA_ENV) };
+            let _ = STARTUP_DATA.set(data);
         }
     }
-}
-
-#[cfg(unix)]
-fn read_bootstrap_fd() -> Result<Option<String>, BootstrapError> {
-    if !fd_is_fifo(3) {
-        return Ok(None);
-    }
-    use std::fs::File;
-    use std::os::fd::FromRawFd;
-
-    let mut data = String::new();
-    let mut file = unsafe { File::from_raw_fd(3) };
-    file.read_to_string(&mut data)
-        .map_err(|err| BootstrapError::ReadFd(err.to_string()))?;
-    Ok(Some(data))
-}
-
-#[cfg(not(unix))]
-fn read_bootstrap_fd() -> Result<Option<String>, BootstrapError> {
-    Ok(None)
-}
+    capture
+};
 
 #[cfg(unix)]
 fn report_ready_port(port: u16) -> io::Result<()> {
@@ -695,7 +674,7 @@ mod tests {
 
     #[cfg(unix)]
     fn in_subprocess(test: &str) -> bool {
-        const CHILD_ENV: &str = "TAKO_TEST_FD_CHILD";
+        const CHILD_ENV: &str = "TAKO_TEST_CHILD";
         if std::env::var(CHILD_ENV).as_deref() == Ok(test) {
             return true;
         }
@@ -710,8 +689,9 @@ mod tests {
 
     #[test]
     fn parses_bootstrap_envelope() {
-        let bootstrap = parse_bootstrap_data(
-            r#"{"token":"tok","secrets":{"DATABASE_URL":"libsql://db"},"storages":{}}"#,
+        let bootstrap = parse_with_env(
+            r#"{"token":"tok","secretNames":["DATABASE_URL"],"storages":{}}"#,
+            |_| Some("libsql://db".into()),
         )
         .unwrap();
 
@@ -721,8 +701,8 @@ mod tests {
 
     #[test]
     fn bootstrap_debug_redacts_credentials() {
-        let bootstrap = parse_bootstrap_data(
-            r#"{"token":"tok-value","secrets":{"API_KEY":"secret-value"},"storages":{"media":{"secret_access_key":"storage-value"}},"databases":{"main":{"url":"http://127.0.0.1:9845","authToken":"db-value"}},"kv":{"sessions":{"token":"kv-value"}}}"#,
+        let bootstrap = parse_with_env(
+            r#"{"token":"tok-value","secretNames":["API_KEY"],"storages":{"media":{"secret_access_key":"storage-value"}},"databases":{"main":{"url":"http://127.0.0.1:9845","authToken":"db-value"}},"kv":{"sessions":{"token":"kv-value"}}}"#, |_|Some("secret-value".into()),
         )
         .unwrap();
         let debug = format!("{bootstrap:?}");
@@ -745,7 +725,7 @@ mod tests {
     #[test]
     fn container_binding_uses_process_local_http() {
         let bootstrap = parse_bootstrap_data(
-            r#"{"token":"tok","secrets":{},"databases":{
+            r#"{"token":"tok","secretNames":[],"databases":{
              "main":{"url":"unix:///run/tako/db.sock","authToken":"first"},
              "audit":{"url":"unix:///run/tako/db.sock","authToken":"second"}
         }}"#,
@@ -761,7 +741,7 @@ mod tests {
     #[test]
     fn parses_database_bindings() {
         let bootstrap = parse_bootstrap_data(
-            r#"{"token":"tok","secrets":{},"databases":{"main":{"url":"http://127.0.0.1:9845","authToken":"secret"}}}"#,
+            r#"{"token":"tok","secretNames":[],"databases":{"main":{"url":"http://127.0.0.1:9845","authToken":"secret"}}}"#,
         )
         .unwrap();
         let main = bootstrap.db("main").unwrap();
@@ -771,14 +751,14 @@ mod tests {
         assert!(bootstrap.db("other").is_none());
 
         let err =
-            parse_bootstrap_data(r#"{"token":"tok","secrets":{},"databases":[]}"#).unwrap_err();
+            parse_bootstrap_data(r#"{"token":"tok","secretNames":[],"databases":[]}"#).unwrap_err();
         assert_eq!(err, BootstrapError::InvalidEnvelope);
     }
 
     #[test]
     fn parses_kv_bindings() {
         let bootstrap = parse_bootstrap_data(
-            r#"{"token":"tok","secrets":{},"kv":{"sessions":{"token":"secret"}}}"#,
+            r#"{"token":"tok","secretNames":[],"kv":{"sessions":{"token":"secret"}}}"#,
         )
         .unwrap();
         let sessions = bootstrap.kv("sessions").unwrap();
@@ -787,7 +767,7 @@ mod tests {
         assert!(bootstrap.kv("other").is_none());
         assert_eq!(bootstrap.kv_stores().len(), 1);
 
-        let err = parse_bootstrap_data(r#"{"token":"tok","secrets":{},"kv":[]}"#).unwrap_err();
+        let err = parse_bootstrap_data(r#"{"token":"tok","secretNames":[],"kv":[]}"#).unwrap_err();
         assert_eq!(err, BootstrapError::InvalidEnvelope);
     }
 
@@ -803,10 +783,10 @@ mod tests {
         let secret = "界".repeat(65_536);
         let mounted = parse_container_bootstrap("file:/run/tako-bootstrap.json", |path| {
             assert_eq!(path, "/run/tako-bootstrap.json");
-            Ok(serde_json::json!({"token":"mounted","secrets":{"KEY":secret}}).to_string())
+            Ok(serde_json::json!({"token":"mounted","secretNames":[],"storages":{"files":{"signing_key":secret}}}).to_string())
         })
         .unwrap();
-        assert_eq!(mounted.secret("KEY"), Some(secret.as_str()));
+        assert_eq!(mounted.storages()["files"]["signing_key"], secret);
         assert!(matches!(
             parse_container_bootstrap("file:/other", |_| panic!("untrusted path")),
             Err(BootstrapError::InvalidJson(_))
@@ -817,70 +797,6 @@ mod tests {
             )),
             Err(BootstrapError::ReadMount(_))
         ));
-    }
-
-    #[test]
-    fn reads_bootstrap_env_once() {
-        let _guard = env_lock().lock().unwrap_or_else(|err| err.into_inner());
-        unsafe {
-            std::env::set_var(BOOTSTRAP_DATA_ENV, "data");
-        }
-
-        assert_eq!(read_bootstrap_env().as_deref(), Some("data"));
-        assert_eq!(std::env::var(BOOTSTRAP_DATA_ENV).ok(), None);
-        assert_eq!(read_bootstrap_env(), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn load_bootstrap_prefers_fd_over_env() {
-        use std::os::fd::FromRawFd;
-
-        // FD 3 is process-wide: replacing it can close a parallel test's socket.
-        if !in_subprocess("tests::load_bootstrap_prefers_fd_over_env") {
-            return;
-        }
-
-        let _guard = env_lock().lock().unwrap_or_else(|err| err.into_inner());
-        unsafe {
-            std::env::set_var(
-                BOOTSTRAP_DATA_ENV,
-                r#"{"token":"env-token","secrets":{"KEY":"env"},"storages":{}}"#,
-            );
-        }
-
-        let original_fd3 = unsafe { libc::dup(3) };
-        let (read_fd, write_fd) = {
-            let mut fds = [0; 2];
-            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-            (fds[0], fds[1])
-        };
-        let write_file = unsafe { std::fs::File::from_raw_fd(write_fd) };
-        write!(
-            &write_file,
-            r#"{{"token":"fd-token","secrets":{{"KEY":"fd"}},"storages":{{}}}}"#
-        )
-        .unwrap();
-        drop(write_file);
-        assert_eq!(unsafe { libc::dup2(read_fd, 3) }, 3);
-        if read_fd != 3 {
-            unsafe {
-                libc::close(read_fd);
-            }
-        }
-
-        let bootstrap = load_bootstrap().unwrap();
-
-        if original_fd3 >= 0 {
-            assert_eq!(unsafe { libc::dup2(original_fd3, 3) }, 3);
-            unsafe {
-                libc::close(original_fd3);
-            }
-        }
-
-        assert_eq!(bootstrap.token(), Some("fd-token"));
-        assert_eq!(bootstrap.secret("KEY"), Some("fd"));
-        assert_eq!(std::env::var(BOOTSTRAP_DATA_ENV).ok(), None);
     }
 
     #[test]

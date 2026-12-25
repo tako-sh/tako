@@ -8,8 +8,7 @@ and writes it:
 - `replies/<name>.json`: a reply an SDK parses. `error-<code>.json` exists for
   every socket error code; `error.json` has no code and
   `error-unknown_code.json` has a code no SDK knows.
-- `bootstrap.json`: the envelope a process reads from fd 3 or
-  `TAKO_BOOTSTRAP_DATA`.
+- `bootstrap.json`: the `TAKO_BOOTSTRAP_DATA` envelope. `secretNames` lists the app environment variables that SDKs expose. Tests supply values separately.
 
 The files describe the server's contract. `tako-core` owns them:
 `tako-core/src/wire_fixtures.rs` builds each message from the typed protocol

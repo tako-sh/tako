@@ -303,23 +303,8 @@ pub(super) fn inject_dev_secrets(
     environment: &str,
 ) -> Result<std::collections::HashMap<String, String>, Box<dyn std::error::Error>> {
     let secrets = load_dev_secrets(project_dir, config, environment)?;
-    // Secrets with runtime-owned names remain available through SDK bindings.
-    env.extend(
-        secrets
-            .iter()
-            .filter(|(name, _)| {
-                !matches!(
-                    name.as_str(),
-                    "ENV"
-                        | "TAKO_DATA_DIR"
-                        | "TAKO_SHARED_DATA_DIR"
-                        | "TAKO_BUILD"
-                        | "TAKO_APP_ROOT"
-                        | "TAKO_DEV_ALLOWED_HOSTS"
-                )
-            })
-            .map(|(name, value)| (name.clone(), value.clone())),
-    );
+    tako_core::bootstrap::validate_secrets(&secrets)?;
+    env.extend(secrets.clone());
     env.insert("ENV".into(), environment.into());
     Ok(secrets)
 }
@@ -453,7 +438,7 @@ pub(super) fn has_explicit_dev_preset(cfg: &TakoToml) -> bool {
 
 /// An explicit dev command can run a runtime Tako cannot detect, such as a
 /// Rust binary, without a build preset. The dev server still supplies the
-/// runtime contract (`HOST`, `PORT`, bootstrap, and readiness pipes).
+/// runtime contract (`HOST`, `PORT`, app variables, SDK metadata and the readiness pipe).
 pub(super) fn uses_explicit_command_without_runtime_preset(
     project_dir: &Path,
     cfg: &TakoToml,

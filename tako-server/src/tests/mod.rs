@@ -256,10 +256,9 @@ fn main() {
     if args.iter().any(|arg| arg == "--exit-1") {
         std::process::exit(1);
     }
-    let mut bootstrap = String::new();
-    let _ = unsafe { File::from_raw_fd(3) }.read_to_string(&mut bootstrap);
+    let bootstrap = env::var("TAKO_BOOTSTRAP_DATA").unwrap_or_default();
     let token = json_string(&bootstrap, "token").unwrap_or_default();
-    let body = if let Some(position) = args.iter().position(|arg| arg == "--body") {
+    let mut body = if let Some(position) = args.iter().position(|arg| arg == "--body") {
         args.get(position + 1)
             .map(|value| value.as_bytes().to_vec())
             .unwrap_or_default()
@@ -268,6 +267,13 @@ fn main() {
     } else {
         b"native".to_vec()
     };
+    if args.iter().any(|arg| arg == "--report-secret-generation") {
+        match env::var("SECRET").as_deref() {
+            Ok("v1") => body.extend_from_slice(b":original"),
+            Ok("v2") => body.extend_from_slice(b":rotated"),
+            _ => panic!("unexpected secret generation"),
+        }
+    }
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
     if Path::new("gate").exists() {
         let data = env::var("TAKO_DATA_DIR").unwrap_or_default();

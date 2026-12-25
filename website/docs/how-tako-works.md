@@ -52,7 +52,7 @@ Tako waits for the application to pass its health check before changing traffic.
 
 HTTP containers listen on `0.0.0.0:3000` by default. Tako mounts the app data directory at `container_options.data_dir` (`/tako/data` by default) and sets `TAKO_DATA_DIR` to that path. SDK-enabled instances also receive the internal socket at `/run/tako/internal.sock`. A configured workflow `run` starts a separate container from the same image with the same data and socket mounts.
 
-Secrets and storage bindings are encrypted on the server. At startup the SDK reads `TAKO_BOOTSTRAP_DATA`. This variable contains the bootstrap envelope for payloads up to 60 KiB. For larger payloads it contains `file:/run/tako-bootstrap.json`, and the SDK reads the envelope from that read-only mount. Use a current SDK in each image, including workers and release commands.
+Secrets and storage bindings are encrypted on the server. Tako exports each app secret as a separate runtime variable. At startup the SDK reads secret names and service bindings from `TAKO_BOOTSTRAP_DATA`. This variable contains the bootstrap envelope for payloads up to 60 KiB. For larger payloads it contains `file:/run/tako-bootstrap.json`, and the SDK reads the envelope from that read-only mount. Use a current SDK in each image, including workers and release commands.
 
 ## Routing
 

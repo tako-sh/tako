@@ -20,10 +20,6 @@ pub(super) fn build_instance_env(
 ) -> HashMap<String, String> {
     let mut env = config.env_vars.clone();
 
-    // The Tako runtime contract (PORT=0, HOST loopback, TAKO_APP_NAME, and
-    // TAKO_INTERNAL_SOCKET when available) is defined in tako-core so dev and
-    // prod spawners can't drift. The internal auth token is NOT in env — it
-    // travels on fd 3 with secrets so it doesn't inherit into subprocesses.
     let app_name = config.deployment_id();
     tako_core::instance_env::TakoRuntimeEnv {
         app_name: &app_name,
@@ -57,26 +53,6 @@ pub(super) fn build_container_env(
     env
 }
 
-/// Create the bootstrap pipe on fd 3: the child reads a JSON envelope
-/// `{"token": ..., "secrets": {...}, "storages": {...}, "databases": {...}}`
-/// and closes the fd.
-///
-/// The envelope travels on a pipe (not env/args) so the internal auth
-/// token doesn't inherit into subprocesses the app spawns. The pipe is
-/// always created, even with empty secrets — every Tako-managed process
-/// has a bootstrap fd. The envelope shape itself lives in
-/// `tako_core::bootstrap` so the workflows supervisor produces byte-for-byte
-/// the same payload. The parent writes asynchronously under the startup deadline.
-#[cfg(unix)]
-#[cfg(test)]
-pub(super) fn create_bootstrap_pipe(
-    token: &str,
-    bindings: tako_core::bootstrap::Bindings<'_>,
-) -> std::io::Result<(OwnedFd, super::bootstrap::BootstrapWriter)> {
-    let bytes = tako_core::bootstrap::envelope_bytes(token, bindings);
-    super::bootstrap::pipe(bytes)
-}
-
 #[cfg(unix)]
 #[cfg(test)]
 fn create_fd_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
@@ -89,7 +65,6 @@ fn build_child_command(
     config: &AppConfig,
     env: &HashMap<String, String>,
     #[cfg(unix)] isolation: ProcessIsolation,
-    secrets_fd: Option<RawFd>,
     readiness_fd: Option<RawFd>,
 ) -> std::io::Result<Command> {
     let mut child_cmd = Command::new(&config.command[0]);
@@ -111,11 +86,6 @@ fn build_child_command(
     #[cfg(unix)]
     unsafe {
         child_cmd.pre_exec(move || {
-            if let Some(fd) = secrets_fd {
-                tako_spawn::inherit_fd(fd, 3)?;
-            } else {
-                libc::close(3);
-            }
             if let Some(fd) = readiness_fd {
                 tako_spawn::inherit_fd(fd, 4)?;
             } else {
@@ -136,64 +106,22 @@ pub(super) fn spawn_child_process(
     #[cfg(unix)] isolation: ProcessIsolation,
     token: &str,
     secrets: &HashMap<String, String>,
-) -> std::io::Result<(
-    tokio::process::Child,
-    Option<OwnedFd>,
-    super::bootstrap::BootstrapWriter,
-)> {
-    // Bootstrap pipe on fd 3: always present, carries `{token, secrets}`.
-    // The OwnedFd must stay alive until after spawn (fork copies the fd table).
-    // Return the writer so delivery runs asynchronously under the startup timeout.
-    let databases = crate::databases::connections(&config.databases);
-    let kv = crate::databases::kv_connections(&config.databases);
-    let (bootstrap_pipe, bootstrap_writer) = create_bootstrap_pipe(
+) -> std::io::Result<(tokio::process::Child, Option<OwnedFd>)> {
+    let mut env = env.clone();
+    tako_core::bootstrap::apply(
+        &mut env,
         token,
         tako_core::bootstrap::Bindings {
             secrets,
             storages: &config.storages,
-            databases: &databases,
-            kv: &kv,
+            databases: &crate::databases::connections(&config.databases),
+            kv: &crate::databases::kv_connections(&config.databases),
         },
-    )?;
-    #[cfg(unix)]
-    let raw_fd = Some(bootstrap_pipe.as_raw_fd());
-    #[cfg(not(unix))]
-    let raw_fd = None;
-
-    #[cfg(unix)]
-    let (readiness_read_end, readiness_write_end) = create_fd_pipe()?;
-    #[cfg(unix)]
-    let readiness_raw_fd = Some(readiness_write_end.as_raw_fd());
-    #[cfg(not(unix))]
-    let readiness_raw_fd = None;
-
-    let mut child_cmd = build_child_command(
-        config,
-        env,
-        #[cfg(unix)]
-        isolation,
-        raw_fd,
-        readiness_raw_fd,
-    )?;
-    let spawn_result = child_cmd.spawn();
-    drop(bootstrap_pipe);
-
-    match spawn_result {
-        Ok(child) => {
-            #[cfg(unix)]
-            {
-                drop(readiness_write_end);
-                Ok((child, Some(readiness_read_end), bootstrap_writer))
-            }
-            #[cfg(not(unix))]
-            {
-                Ok((child, None, bootstrap_writer))
-            }
-        }
-        Err(error) => Err(error),
-    }
-    // The parent-owned pipe ends drop here after spawn, leaving the child with
-    // only the ABI fds it needs across exec.
+    )
+    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    let (read, write) = create_fd_pipe()?;
+    let child = build_child_command(config, &env, isolation, Some(write.as_raw_fd()))?.spawn()?;
+    Ok((child, Some(read)))
 }
 
 pub(super) async fn spawn_container_process(
@@ -233,7 +161,7 @@ pub(super) async fn spawn_container_process(
         },
         container_port,
         &config.container_options,
-    );
+    )?;
     start_http(
         run,
         &vars,

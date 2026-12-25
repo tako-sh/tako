@@ -15,8 +15,6 @@ pub(crate) mod detached;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-#[cfg(unix)]
-use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
@@ -68,19 +66,10 @@ pub struct WorkerSpec {
     pub cwd: PathBuf,
     /// Extra env vars (merged on top of `build_base_env`).
     pub env: HashMap<String, String>,
-    /// Secrets to hand the worker via fd 3. Mirror of the HTTP
-    /// instance's runtime ABI — the SDK reads JSON from fd 3 at startup
-    /// and populates `tako.secrets` from `tako.sh`.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// App secrets exposed to native workers as environment variables.
     pub secrets: HashMap<String, String>,
-    /// Storage bindings to hand the worker via fd 3.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub storages: HashMap<String, tako_core::StorageBinding>,
-    /// Database connections to hand the worker via fd 3.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub databases: HashMap<String, tako_core::DatabaseConnection>,
-    /// KV store connections to hand the worker via fd 3.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub kv: HashMap<String, tako_core::KvConnection>,
     /// Optional per-line log sink. When `Some`, the supervisor pipes
     /// stdout/stderr and forwards each line. When `None`, inherits the
@@ -657,7 +646,7 @@ impl WorkerSupervisor {
                     cmd.env(key, value);
                 }
             }
-            cmd.args(args).envs(self.spec.effective_env(lane));
+            cmd.args(args);
             cmd
         };
         let piped = self.spec.log_sink.is_some();
@@ -673,77 +662,29 @@ impl WorkerSupervisor {
                 Stdio::inherit()
             });
 
-        let mut child = {
-            // Bootstrap ABI: the SDK reads a JSON `{token, secrets, storages}` envelope
-            // from fd 3 at startup. The pipe is always created — workers don't
-            // currently serve inbound HTTP, but the envelope shape is pinned by
-            // `tako_core::bootstrap` and the SDK's fd-3 parser rejects anything
-            // else. A unique per-spawn token is cheap and keeps the contract
-            // identical to the HTTP instance spawner. The read end must stay
-            // alive through `spawn()` so the fork copies a valid fd; the writer
-            // thread drains on its own so the parent doesn't deadlock on the
-            // pipe buffer.
-            #[cfg(unix)]
-            let bootstrap_token = nanoid::nanoid!(32);
-            #[cfg(unix)]
-            let (bootstrap_read_end, bootstrap_writer) = create_bootstrap_pipe(
-                &bootstrap_token,
-                tako_core::bootstrap::Bindings {
-                    secrets: &self.spec.secrets,
-                    storages: &self.spec.storages,
-                    databases: &self.spec.databases,
-                    kv: &self.spec.kv,
-                },
-            )
-            .map_err(SupervisorError::Spawn)?;
-            #[cfg(unix)]
-            let bootstrap_fd: RawFd = bootstrap_read_end.as_raw_fd();
-            #[cfg(unix)]
-            let isolation = self.spec.isolation.clone();
-
-            #[cfg(unix)]
+        let mut env = self.spec.effective_env(lane);
+        tako_core::bootstrap::apply(
+            &mut env,
+            &nanoid::nanoid!(32),
+            tako_core::bootstrap::Bindings {
+                secrets: &self.spec.secrets,
+                storages: &self.spec.storages,
+                databases: &self.spec.databases,
+                kv: &self.spec.kv,
+            },
+        )
+        .map_err(|err| {
+            SupervisorError::Spawn(std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
+        })?;
+        #[cfg(unix)]
+        if let Some(isolation) = self.spec.isolation.clone() {
+            // SAFETY: only child-side isolation runs between fork and exec.
             unsafe {
-                cmd.pre_exec(move || {
-                    tako_spawn::inherit_fd(bootstrap_fd, 3)?;
-                    if let Some(isolation) = &isolation {
-                        tako_spawn::install_process_isolation(isolation)?;
-                    }
-                    Ok(())
-                });
+                cmd.pre_exec(move || tako_spawn::install_process_isolation(&isolation));
             }
-
-            tracing::info!(
-                app = %self.spec.app,
-                workers = self.spec.workers,
-                "Spawning worker process"
-            );
-
-            let spawn_result = cmd.spawn();
-            // Parent-owned read end drops here after spawn, keeping the child's
-            // fd 3 alive but releasing our end. The writer thread owns the write
-            // end; we join it to surface write errors (or reap it on spawn
-            // failure once the read end is dropped and the writer sees EPIPE).
-            #[cfg(unix)]
-            let child = match spawn_result {
-                Ok(child) => {
-                    drop(bootstrap_read_end);
-                    join_secrets_writer_after_spawn(bootstrap_writer)?;
-                    child
-                }
-                Err(error) => {
-                    // Dropping the read end gives the writer thread EPIPE so it
-                    // exits instead of wedging on a full pipe buffer. Detaching
-                    // the JoinHandle is fine — the thread will exit on its own.
-                    drop(bootstrap_read_end);
-                    let _ = bootstrap_writer.join();
-                    return Err(SupervisorError::Spawn(error));
-                }
-            };
-            #[cfg(not(unix))]
-            let child = spawn_result?;
-
-            child
-        };
+        }
+        tracing::info!(app = %self.spec.app, workers = self.spec.workers, "Spawning worker process");
+        let mut child = cmd.envs(env).spawn().map_err(SupervisorError::Spawn)?;
 
         if let Some(sink) = &self.spec.log_sink {
             if let Some(stdout) = child.stdout.take() {
@@ -784,36 +725,6 @@ fn unix_millis_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-#[cfg(unix)]
-fn join_secrets_writer_after_spawn(
-    handle: std::thread::JoinHandle<std::io::Result<()>>,
-) -> Result<(), SupervisorError> {
-    match handle.join() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        Ok(Err(error)) => Err(SupervisorError::Spawn(error)),
-        Err(_) => Err(SupervisorError::Spawn(std::io::Error::other(
-            "secrets writer thread panicked",
-        ))),
-    }
-}
-
-/// Create the fd-3 bootstrap pipe for a worker process: the child reads a
-/// JSON `{"token": ..., "secrets": {...}, "storages": {...}}` envelope and closes the fd. The
-/// envelope shape is owned by `tako_core::bootstrap` — sharing it with the
-/// app spawner prevents drift between the two spawner paths.
-#[cfg(unix)]
-fn create_bootstrap_pipe(
-    token: &str,
-    bindings: tako_core::bootstrap::Bindings<'_>,
-) -> std::io::Result<(
-    std::os::fd::OwnedFd,
-    std::thread::JoinHandle<std::io::Result<()>>,
-)> {
-    let bytes = tako_core::bootstrap::envelope_bytes(token, bindings);
-    tako_spawn::create_payload_pipe(bytes)
 }
 
 /// Scale-to-zero lanes for every worker group declared under `workflows_dir`,

@@ -9,13 +9,13 @@ const HINT = "isn't marked `sdk: true` in x-tako";
 describe("Compose services without sdk: true", () => {
   beforeEach(() => {
     process.env.TAKO_COMPOSE_SERVICE = "web";
-    injectBootstrap({ token: null, secrets: {} });
+    injectBootstrap({ token: null, secretNames: [] });
     setWorkflowRuntime(null);
   });
 
   afterEach(() => {
     delete process.env.TAKO_COMPOSE_SERVICE;
-    injectBootstrap({ token: null, secrets: {} });
+    injectBootstrap({ token: null, secretNames: [] });
   });
 
   test("import and startup do not fail", () => {
@@ -36,7 +36,14 @@ describe("Compose services without sdk: true", () => {
   });
 
   test("an sdk: true service with its bootstrap gets no hint", () => {
-    injectBootstrap({ token: "group-token", secrets: { API_KEY: "secret" } });
+    const original = process.env.API_KEY;
+    try {
+      process.env.API_KEY = "secret";
+      injectBootstrap({ token: "group-token", secretNames: ["API_KEY"] });
+    } finally {
+      if (original === undefined) delete process.env.API_KEY;
+      else process.env.API_KEY = original;
+    }
     expect(composeSdkHint()).toBeNull();
     expect(loadSecrets<Record<string, string>>()["API_KEY"]).toBe("secret");
   });

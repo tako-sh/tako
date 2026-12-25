@@ -156,7 +156,7 @@ Compose stays in charge of images, commands, environment, replicas and health ch
 | ---------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `TAKO_APP_NAME`        | The group's deployment ID (`<name>/<env>`); in `tako dev`, the dev app name                                   |
 | `TAKO_INTERNAL_SOCKET` | `/run/tako/internal.sock`. The group's socket directory is mounted read-only at `/run/tako`.                  |
-| `TAKO_BOOTSTRAP_DATA`  | SDK bootstrap data or a reference to its read-only file. The SDK loads the group token, secrets and bindings. |
+| `TAKO_BOOTSTRAP_DATA`  | SDK bootstrap data or a reference to its read-only file. The SDK loads the group token, secret names and bindings. |
 | `TAKO_DATA_DIR`        | `/tako/data`. The group's app data directory is mounted read-write. The runtime preserves group access.       |
 | `TAKO_BUILD`, `ENV`    | Release version and environment                                                                               |
 | `HOST`, `PORT`         | HTTP apps only: `0.0.0.0` and the selected port                                                               |
@@ -190,7 +190,7 @@ Tako installs the new release's workflow runtime before it starts the release's 
 - Inbound network calls from other apps into a Compose group are unavailable. SDK services can call other apps.
 - Backups do not include Compose named volumes.
 - `tako.d.ts` is generated for the project, not per service.
-- Processes in the container and operators with access to the service account can read bootstrap data. SDK services share the group's secrets. Only mark trusted services with `sdk: true`.
+- Processes in the container and operators with access to the service account can read bootstrap data. SDK services receive all group secrets as environment variables, overriding service variables with the same name. Only mark trusted services with `sdk: true`.
 
 ### Migrate an empty `x-tako`
 

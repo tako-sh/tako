@@ -15,10 +15,10 @@ import { loadKv } from "../src/kv";
 import { cache } from "../src/cache";
 import { call, channel, setNetworkCaller, workflow } from "../src/network";
 import { defineStore } from "../src/stores/define";
-import { initBootstrapFromFd } from "../src/tako/secrets-fd";
 import {
   getInternalToken,
   getStorageBindings,
+  initBootstrap,
   injectBootstrap,
   loadSecrets,
 } from "../src/tako/secrets";
@@ -230,7 +230,11 @@ describe("channel, store, and network commands match the wire fixtures", () => {
   });
 
   test("kv commands carry the binding token and an optional TTL", async () => {
-    injectBootstrap({ token: "t", secrets: {}, kv: { sessions: { token: "kv-token-example" } } });
+    injectBootstrap({
+      token: "t",
+      secretNames: [],
+      kv: { sessions: { token: "kv-token-example" } },
+    });
     try {
       const sessions = loadKv()["sessions"]!;
       await sessions.put("session:1", { user: "u1" }, { ttl: 86_400_000 });
@@ -250,7 +254,7 @@ describe("channel, store, and network commands match the wire fixtures", () => {
       expect((refused as TakoError).reason).toBe("unavailable");
       expect(socket.take()).toBeDefined();
     } finally {
-      injectBootstrap({ token: null, secrets: {} });
+      injectBootstrap({ token: null, secretNames: [] });
     }
   });
 
@@ -423,12 +427,22 @@ describe("reply fixtures parse to the expected values", () => {
 
 describe("bootstrap fixture", () => {
   afterEach(() => {
-    injectBootstrap({ token: null, secrets: {} });
+    injectBootstrap({ token: null, secretNames: [] });
   });
 
   test("populates the token, secrets, storage, database, and KV bindings", () => {
     const text = readFileSync(join(WIRE_DIR, "bootstrap.json"), "utf8");
-    initBootstrapFromFd(() => text);
+    const original = { API_KEY: process.env.API_KEY, DATABASE_URL: process.env.DATABASE_URL };
+    try {
+      process.env.API_KEY = "key-123";
+      process.env.DATABASE_URL = "libsql://db/app";
+      initBootstrap(text);
+    } finally {
+      for (const [key, value] of Object.entries(original)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
     const envelope = fixture("bootstrap.json") as {
       storages: Record<string, unknown>;
       databases: Record<string, { url: string; authToken: string }>;

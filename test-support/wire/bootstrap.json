@@ -10,10 +10,10 @@
       "token": "kv-token-example"
     }
   },
-  "secrets": {
-    "API_KEY": "key-123",
-    "DATABASE_URL": "libsql://db/app"
-  },
+  "secretNames": [
+    "API_KEY",
+    "DATABASE_URL"
+  ],
   "storages": {
     "files": {
       "force_path_style": false,

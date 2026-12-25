@@ -36,7 +36,7 @@ async fn detached_lifecycle() {
             ("OTHER_KEY".into(), "private\ncredential".into()),
             (
                 TAKO_BOOTSTRAP_DATA_ENV.into(),
-                serde_json::json!({"token":"private-token","secrets":{"key":"x".repeat(size)}})
+                serde_json::json!({"token":"private-token","secretNames":["OTHER_KEY"],"kv":{"cache":{"token":"x".repeat(size)}}})
                     .to_string(),
             ),
         ]);

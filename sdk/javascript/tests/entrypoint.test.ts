@@ -86,7 +86,7 @@ test("internal status uses TAKO_BUILD and TAKO_INSTANCE_ID for runtime identity"
     process.env["TAKO_INSTANCE_ID"] = "i-1";
     process.env["TAKO_APP_NAME"] = "entry-app/production";
     process.env["TAKO_INTERNAL_SOCKET"] = path.join(rootDir, "internal.sock");
-    injectBootstrap({ token: "token-123", secrets: {} });
+    injectBootstrap({ token: "token-123", secretNames: [] });
     await writeFile(entryModule, 'export default () => new Response("ok");\n', "utf8");
 
     process.chdir(rootDir);
@@ -114,7 +114,7 @@ test("internal status uses TAKO_BUILD and TAKO_INSTANCE_ID for runtime identity"
     delete process.env["TAKO_INSTANCE_ID"];
     delete process.env["TAKO_APP_NAME"];
     delete process.env["TAKO_INTERNAL_SOCKET"];
-    injectBootstrap({ token: null, secrets: {} });
+    injectBootstrap({ token: null, secretNames: [] });
     await rm(rootDir, { recursive: true, force: true });
   }
 });
@@ -244,13 +244,13 @@ test("readiness signal writes the bound port to a pipe fd instead of stdout", as
   }
 });
 
-test("bun-server entrypoint bootstraps from fd 3 before creating the entrypoint", async () => {
+test("bun-server entrypoint bootstraps from env before creating the entrypoint", async () => {
   const source = await readFile(
     path.join(import.meta.dir, "..", "src", "tako", "bun-server.ts"),
     "utf8",
   );
 
-  const bootstrapCall = source.indexOf("initBootstrapFromFd(() =>");
+  const bootstrapCall = source.indexOf("initBootstrap()");
   const createCall = source.indexOf("createEntrypoint(", source.indexOf("const { run"));
 
   expect(bootstrapCall).toBeGreaterThanOrEqual(0);

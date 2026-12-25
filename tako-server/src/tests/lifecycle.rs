@@ -392,11 +392,7 @@ async fn rollback_extracts_a_removed_release_from_its_archive() {
         &release,
         "node",
         "index.js",
-        &[
-            "/bin/sh",
-            "-c",
-            "cat <&3 >/dev/null; echo 43210 >&4; exec sleep 30",
-        ],
+        &["/bin/sh", "-c", "echo 43210 >&4; exec sleep 30"],
         None,
         300,
     );

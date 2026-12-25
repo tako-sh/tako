@@ -17,7 +17,7 @@ type Config struct {
 	// Port is the TCP port to listen on. Defaults to "3000".
 	Port string
 	// InternalToken authenticates Host:<app>.tako requests from tako-server.
-	// Delivered on the fd 3 bootstrap envelope. Empty in dev mode (no auth required).
+	// Delivered on the SDK bootstrap envelope. Empty in dev mode (no auth required).
 	InternalToken string
 }
 

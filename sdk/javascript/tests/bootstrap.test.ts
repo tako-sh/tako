@@ -1,23 +1,31 @@
-import { beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
   bootstrapEnvData,
   getInternalToken,
   getStorageBindings,
+  initBootstrap,
   injectBootstrap,
   loadSecrets,
 } from "../src/tako/secrets";
-import { initBootstrapFromFd, readViaBootstrapEnv } from "../src/tako/secrets-fd";
 
-describe("initBootstrapFromFd", () => {
+const original = { API_KEY: process.env.API_KEY, DATABASE_URL: process.env.DATABASE_URL };
+afterEach(() => {
+  for (const [key, value] of Object.entries(original)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
+describe("initBootstrap", () => {
   beforeEach(() => {
     // Reset the module-level store between tests.
-    injectBootstrap({ token: null, secrets: {} });
+    injectBootstrap({ token: null, secretNames: [] });
   });
 
   test("parses envelope and exposes token + secrets", () => {
     const envelope = JSON.stringify({
       token: "tok-abc",
-      secrets: { DATABASE_URL: "libsql://x", API_KEY: "sk-123" },
+      secretNames: ["DATABASE_URL", "API_KEY"],
       storages: {
         uploads: {
           provider: "s3",
@@ -30,17 +38,23 @@ describe("initBootstrapFromFd", () => {
       },
     });
 
-    initBootstrapFromFd(() => envelope);
+    process.env.DATABASE_URL = "libsql://x";
+    process.env.API_KEY = "sk-123";
+    initBootstrap(envelope);
 
     expect(getInternalToken()).toBe("tok-abc");
     const secrets = loadSecrets();
     expect(secrets["DATABASE_URL"]).toBe("libsql://x");
     expect(secrets["API_KEY"]).toBe("sk-123");
+    expect(secrets["PATH"]).toBeUndefined();
+    expect(JSON.stringify(secrets)).toBe('"[REDACTED]"');
+    expect({ ...secrets }).toEqual({});
+    expect(bootstrapEnvData()).not.toContain("sk-123");
     expect(getStorageBindings()["uploads"]).toMatchObject({ bucket: "app-uploads" });
   });
 
-  test("empty envelope (no Tako fd) leaves store empty", () => {
-    initBootstrapFromFd(() => null);
+  test("empty envelope (no Tako metadata) leaves store empty", () => {
+    initBootstrap(null);
 
     expect(getInternalToken()).toBeNull();
     const secrets = loadSecrets();
@@ -48,21 +62,31 @@ describe("initBootstrapFromFd", () => {
   });
 
   test("envelope with empty secrets still has token", () => {
-    const envelope = JSON.stringify({ token: "only-token", secrets: {} });
+    const envelope = JSON.stringify({ token: "only-token", secretNames: [] });
 
-    initBootstrapFromFd(() => envelope);
+    initBootstrap(envelope);
 
     expect(getInternalToken()).toBe("only-token");
   });
 
   test("reads container bootstrap data from env once", () => {
-    const envelope = JSON.stringify({ token: "tok-env", secrets: { API_KEY: "secret" } });
+    process.env.API_KEY = "secret";
+    const envelope = JSON.stringify({ token: "tok-env", secretNames: ["API_KEY"] });
     process.env.TAKO_BOOTSTRAP_DATA = envelope;
 
-    initBootstrapFromFd(readViaBootstrapEnv);
+    initBootstrap();
 
     expect(getInternalToken()).toBe("tok-env");
     expect(loadSecrets()["API_KEY"]).toBe("secret");
+    const child = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        "console.log(JSON.stringify([process.env.API_KEY, process.env.TAKO_BOOTSTRAP_DATA]))",
+      ],
+      { env: process.env },
+    );
+    expect(JSON.parse(child.stdout.toString())).toEqual(["secret", null]);
     expect(process.env.TAKO_BOOTSTRAP_DATA).toBeUndefined();
   });
 });
@@ -72,15 +96,16 @@ describe("mounted container bootstrap", () => {
 
   test("only the fixed marker reads a file and replacement clears its origin", () => {
     const read = spyOn(process.getBuiltinModule("node:fs"), "readFileSync").mockReturnValue(
-      JSON.stringify({ token: "mounted", secrets: { API_KEY: "value" } }),
+      JSON.stringify({ token: "mounted", secretNames: ["API_KEY"] }),
     );
     try {
       for (const data of ["file:/tmp/bootstrap.json", marker + " ", marker + ".bak"]) {
         expect(() => injectBootstrap(data)).toThrow("invalid bootstrap JSON");
       }
       expect(read).not.toHaveBeenCalled();
+      process.env.API_KEY = "value";
       process.env.TAKO_BOOTSTRAP_DATA = marker;
-      initBootstrapFromFd(readViaBootstrapEnv);
+      initBootstrap();
       expect(getInternalToken()).toBe("mounted");
       expect(loadSecrets()["API_KEY"]).toBe("value");
       expect(process.env.TAKO_BOOTSTRAP_DATA).toBeUndefined();
@@ -88,11 +113,11 @@ describe("mounted container bootstrap", () => {
       expect(read).toHaveBeenCalledTimes(1);
       expect(read).toHaveBeenCalledWith("/run/tako-bootstrap.json", "utf8");
 
-      injectBootstrap(JSON.stringify({ token: "inline", secrets: {} }));
+      injectBootstrap(JSON.stringify({ token: "inline", secretNames: [] }));
       expect(JSON.parse(bootstrapEnvData()!).token).toBe("inline");
     } finally {
       read.mockRestore();
-      injectBootstrap({ token: null, secrets: {} });
+      injectBootstrap({ token: null, secretNames: [] });
     }
   });
 
@@ -119,7 +144,7 @@ describe("mounted container bootstrap", () => {
           if (process.env.TAKO_BOOTSTRAP_DATA) throw new Error("unconsumed marker");
           reads++;
           return JSON.stringify({
-            token: "token", secrets: { KEY: "x".repeat(150000) },
+            token: "token", secretNames: ["KEY"], storages:{files:{provider:"local",path:"/tmp",signing_key:"x".repeat(150000)}},
             databases: { main: { url: "http://localhost:1234", authToken: "db" } },
           });
         };
@@ -138,7 +163,12 @@ describe("mounted container bootstrap", () => {
         }
       `;
       const child = Bun.spawn([process.execPath, "-e", script], {
-        env: { ...process.env, TAKO_BOOTSTRAP_DATA: marker, TAKO_RELEASE_ROLE: "hook" },
+        env: {
+          ...process.env,
+          KEY: "test",
+          TAKO_BOOTSTRAP_DATA: marker,
+          TAKO_RELEASE_ROLE: "hook",
+        },
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -149,7 +179,7 @@ describe("mounted container bootstrap", () => {
       ]);
       expect(err).toBe("");
       expect(code).toBe(0);
-      expect(JSON.parse(out)).toEqual([150000, "http://localhost:1234", 1]);
+      expect(JSON.parse(out)).toEqual([4, "http://localhost:1234", 1]);
     });
   }
 });

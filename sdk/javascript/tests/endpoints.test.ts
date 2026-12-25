@@ -18,7 +18,7 @@ describe("handleTakoEndpoint", () => {
   let channels: ChannelRegistry;
   beforeEach(() => {
     process.env["TAKO_APP_NAME"] = "test-app";
-    injectBootstrap({ token: "test-token", secrets: {}, storages: {} });
+    injectBootstrap({ token: "test-token", secretNames: [], storages: {} });
     channels = new ChannelRegistry();
   });
   afterEach(() => {

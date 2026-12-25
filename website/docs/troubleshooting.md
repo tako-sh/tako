@@ -115,8 +115,8 @@ journalctl --user -u tako-runtime-anchor.service -u tako-runtime-network.service
 For missing subordinate IDs, check `getsubids tako` and `getsubids -g tako` on the host. Substitute the configured service account name. A new account needs at least 65,536 unused IDs in each file. Preserve existing mappings because persistent file ownership depends on them. Legacy Podman installations require a fresh installation and data restore.
 
 - Standalone HTTP containers must listen on `0.0.0.0` at the configured `PORT` (default `3000`). SDK mode requires the authenticated `/status` probe. Plain mode checks the configured health path.
-- SDK-enabled containers receive bootstrap data and `/run/tako/internal.sock`. Check that the SDK version in your image handles file-backed bootstrap data. Standalone images can also receive secrets explicitly named in `container_options.secret_env`.
-- Production HTTP containers do not receive fd 3 or fd 4. Use `TAKO_DATA_DIR` for persistent app files. It points to `container_options.data_dir` (`/tako/data` by default). Files outside persistent mounts can disappear on replacement.
+- SDK-enabled containers receive app secrets as environment variables, SDK metadata and `/run/tako/internal.sock`. Check that the SDK version in your image handles file-backed bootstrap data. Standalone images can also receive secrets explicitly named in `container_options.secret_env`.
+- Production HTTP containers use health probes for readiness. Use `TAKO_DATA_DIR` for persistent app files. It points to `container_options.data_dir` (`/tako/data` by default). Files outside persistent mounts can disappear on replacement.
 
 ## App Keeps Restarting
 

@@ -118,7 +118,7 @@ async fn private_wake_uses_registration_without_a_matching_public_route() {
         app.command = vec![
             "sh".into(),
             "-c".into(),
-            "cat <&3 > /dev/null; printf '54321\\n' >&4; exec sleep 60".into(),
+            "printf '54321\\n' >&4; exec sleep 60".into(),
         ];
         s.routes.set_routes(
             format!("reg:{config_path}"),
@@ -155,7 +155,7 @@ async fn failed_wake_can_retry_and_concurrent_requests_spawn_once() {
         .command = vec![
         "sh".into(),
         "-c".into(),
-        "cat <&3 > /dev/null; echo started >> starts; printf '54321\\n' >&4; exec sleep 60".into(),
+        "echo started >> starts; printf '54321\\n' >&4; exec sleep 60".into(),
     ];
     tokio::join!(
         handle_wake_on_request(state.clone(), "wake.test".into(), "/".into()),
@@ -222,7 +222,7 @@ async fn wake_uses_the_same_path_route_as_the_proxy() {
         api.command = vec![
             "sh".into(),
             "-c".into(),
-            "cat <&3 > /dev/null; printf '54321\\n' >&4; exec sleep 60".into(),
+            "printf '54321\\n' >&4; exec sleep 60".into(),
         ];
         s.routes
             .set_routes(format!("reg:{api_config}"), api.hosts.clone(), 0, false);
@@ -509,11 +509,7 @@ async fn startup_detects_exit_even_when_a_descendant_keeps_readiness_open() {
         .apps
         .get_mut(&config_path)
         .unwrap()
-        .command = vec![
-        "sh".into(),
-        "-c".into(),
-        "cat <&3 >/dev/null; sleep 60 & exit 7".into(),
-    ];
+        .command = vec!["sh".into(), "-c".into(), "sleep 60 & exit 7".into()];
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         spawn_and_monitor_app(state.clone(), &config_path),
@@ -619,11 +615,7 @@ async fn restart_and_stop_interrupt_pending_readiness_without_error_logs() {
         .apps
         .get_mut(&config_path)
         .unwrap()
-        .command = vec![
-        "sh".into(),
-        "-c".into(),
-        "cat <&3 >/dev/null; exec sleep 60".into(),
-    ];
+        .command = vec!["sh".into(), "-c".into(), "exec sleep 60".into()];
     let log_buffer = state.lock().unwrap().apps[&config_path].log_buffer.clone();
     let response = control_request(
         state.clone(),
@@ -698,11 +690,7 @@ async fn shutdown_interrupts_pending_readiness() {
         .apps
         .get_mut(&config_path)
         .unwrap()
-        .command = vec![
-        "sh".into(),
-        "-c".into(),
-        "cat <&3 >/dev/null; exec sleep 60".into(),
-    ];
+        .command = vec!["sh".into(), "-c".into(), "exec sleep 60".into()];
     let starting = tokio::spawn({
         let state = state.clone();
         let config_path = config_path.clone();
@@ -721,7 +709,7 @@ async fn shutdown_interrupts_pending_readiness() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn spawn_app_exposes_bootstrap_envelope_on_fd3() {
+async fn spawn_app_exposes_secrets_to_subprocesses_and_preserves_readiness() {
     let tmp = tempfile::tempdir().unwrap();
     let bootstrap_out = tmp.path().join("bootstrap.json");
     let mut env = std::collections::HashMap::new();
@@ -747,7 +735,7 @@ async fn spawn_app_exposes_bootstrap_envelope_on_fd3() {
         command: vec![
             "sh".to_string(),
             "-c".to_string(),
-            "cat <&3 > \"$BOOTSTRAP_OUT\"; printf '54321\\n' >&4".to_string(),
+            "sh -c 'test \"$DATABASE_URL\" = libsql://localhost/dev' || exit 1; printf %s \"$TAKO_BOOTSTRAP_DATA\" > \"$BOOTSTRAP_OUT\"; printf '54321\\n' >&4".to_string(),
         ],
         worker_command: None,
         workflow_retention_ms: Some(tako_workflows::DEFAULT_RETENTION_MS),
@@ -773,10 +761,8 @@ async fn spawn_app_exposes_bootstrap_envelope_on_fd3() {
     let raw = std::fs::read_to_string(bootstrap_out).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(parsed["token"], "dev-token");
-    assert_eq!(
-        parsed["secrets"]["DATABASE_URL"].as_str(),
-        Some("libsql://localhost/dev")
-    );
+    assert_eq!(parsed["secretNames"], serde_json::json!(["DATABASE_URL"]));
+    assert!(!raw.contains("libsql://"));
     assert_eq!(parsed["storages"], serde_json::json!({}));
 }
 

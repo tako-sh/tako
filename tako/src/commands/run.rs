@@ -78,18 +78,16 @@ pub fn run(
         crate::output::warning(&message);
         tracing::warn!("{message}");
     }
-    child_env.insert(
-        tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV.to_string(),
-        tako_core::bootstrap::envelope_string(
-            "",
-            tako_core::bootstrap::Bindings {
-                secrets: &secrets,
-                storages: &storages,
-                databases: databases.connections(),
-                kv: databases.kv_connections(),
-            },
-        ),
-    );
+    tako_core::bootstrap::apply(
+        &mut child_env,
+        "",
+        tako_core::bootstrap::Bindings {
+            secrets: &secrets,
+            storages: &storages,
+            databases: databases.connections(),
+            kv: databases.kv_connections(),
+        },
+    )?;
 
     let resolved_command = resolve_run_command(
         runtime,

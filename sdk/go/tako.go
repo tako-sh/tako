@@ -47,11 +47,9 @@ import (
 )
 
 var (
-	// bootstrap is the runtime envelope, read once at init. Native processes
-	// receive it on fd 3; containers receive the same data through
-	// TAKO_BOOTSTRAP_DATA.
+	// Consume SDK metadata before app code starts.
 	bootstrap = internal.BootstrapFromRuntime()
-	// secrets is populated from the bootstrap envelope.
+	// Expose only named app secrets through the SDK.
 	secrets = func() *internal.SecretStore {
 		s := internal.NewSecretStore()
 		if bootstrap != nil {
@@ -234,8 +232,7 @@ func Uptime() time.Duration {
 // in tako_secrets.go — use the typed Secrets struct instead of calling this
 // directly.
 //
-// Secrets are loaded from the Tako bootstrap envelope at process startup.
-// Native releases use fd 3; container releases use TAKO_BOOTSTRAP_DATA.
+// Secrets are read from the app environment at process startup.
 // If a secret is not defined, GetSecret returns an empty string.
 //
 // Run `tako generate` to generate the Secrets struct:

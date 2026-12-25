@@ -123,7 +123,7 @@ export default function fetch(request: Request) {
 
 `tako.secrets` is a Proxy that:
 
-- Reads from a mutable store populated via fd 3 at startup (before user module is imported)
+- Reads declared app secrets from `process.env` at startup. Generated types also declare these optional server variables on `process.env` only. Child processes normally inherit them. Pass an explicit `env` to restrict access.
 - Individual access works: `tako.secrets.MY_KEY` returns the string value
 - Resists bulk serialization: `toString()`, `toJSON()` return `"[REDACTED]"`
 - Is typed — the `TakoSecrets` interface augmentation in `tako.d.ts` lists every key present in the local secret state and published cache

@@ -332,7 +332,8 @@ impl ServerState {
             },
             manifest.container_options.port,
             &manifest.container_options,
-        );
+        )
+        .map_err(StateStoreError::InvalidData)?;
         let mut spec = crate::workflows::worker_spec_for_command(
             app_name,
             0,

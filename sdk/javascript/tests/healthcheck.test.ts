@@ -99,7 +99,7 @@ describe("tako.sh healthcheck", () => {
   });
 
   test("reaches the app's /health behind the SDK's internal endpoints", async () => {
-    injectBootstrap({ token: "healthcheck-token", secrets: {} });
+    injectBootstrap({ token: "healthcheck-token", secretNames: [] });
     const status: TakoStatus = {
       status: "healthy",
       app: "app",

@@ -227,11 +227,11 @@ The [Docker section](/docker/) covers image configuration, [Dockerfiles by langu
 container = "Dockerfile"
 ```
 
-Dockerfile releases upload one locally built image per target architecture. Registry-image releases carry the image reference. Compose releases carry a runtime service definition, locally built service images, and registry references. Place runtime files in the image. Rebuild container and Compose releases when upgrading to this format. HTTP containers run from the image defaults and receive `HOST=0.0.0.0`, `PORT=3000`, app vars, `TAKO_BUILD`, and `TAKO_BOOTSTRAP_DATA`.
+Dockerfile releases upload one locally built image per target architecture. Registry-image releases carry the image reference. Compose releases carry a runtime service definition, locally built service images, and registry references. Place runtime files in the image. Rebuild container and Compose releases when upgrading to this format. HTTP containers run from the image defaults and receive `HOST=0.0.0.0`, `PORT=3000`, app variables and `TAKO_BUILD`. SDK containers also receive app secrets and `TAKO_BOOTSTRAP_DATA`.
 
 Use a Tako SDK inside the image for authenticated health checks, storage, database bindings, and secrets. For plain HTTP apps, set `container_options.sdk = false` and configure the port and health path.
 
-A single app can run multiple services. Its HTTP replicas and any configured workflow workers use the same release image. A workflow `run` starts a separate container. Tako uses `run[0]` as the entrypoint and passes the remaining arguments literally. SDK-enabled HTTP and worker containers receive the internal socket and `TAKO_BOOTSTRAP_DATA`. They run independently of the server process. See [server maintenance](/servers/#what-happens-to-running-apps) for reload and recovery behavior.
+A single app can run multiple services. Its HTTP replicas and any configured workflow workers use the same release image. A workflow `run` starts a separate container. Tako uses `run[0]` as the entrypoint and passes the remaining arguments literally. SDK-enabled HTTP and worker containers receive app secrets as environment variables, the internal socket and `TAKO_BOOTSTRAP_DATA`. They run independently of the server process. See [server maintenance](/servers/#what-happens-to-running-apps) for reload and recovery behavior.
 
 ## Release Commands
 
@@ -266,6 +266,8 @@ When the filesystem holding the server data directory falls below 15% available 
 
 Run `tako release list --env production` to check which versions remain available for rollback. Rollback requires retained image metadata. Directory-only releases are unsupported, and their inactive working directories are eligible for cleanup.
 
+Rollback starts the earlier code with the app secrets from the last successful deployment on that server. If you rotated a credential since that release, check that the older code can use the new value. A failed deployment leaves the active app’s secrets unchanged even if the CLI already published new values to the network.
+
 If desired instances are `0`, deploy still starts one warm instance for the new build so traffic works immediately. It can later idle out.
 
 Failures, including a new instance becoming unhealthy during the stability window, keep old instances running, clean partial release directories when needed, roll back release metadata, and report per-server results.
@@ -278,7 +280,7 @@ See [Operations](/operations/#scaling) for changing desired instance counts, sca
 
 ## Secrets And Credentials
 
-Configure [app secrets and provider credentials](/secrets/) before deployment. App secrets feed your SDK; the `ssl.cloudflare` provider credential configures certificate management. Deployment sends the relevant changed values.
+Configure [app secrets and provider credentials](/secrets/) before deployment. App secrets become runtime environment variables. The `ssl.cloudflare` provider credential configures certificate management. Deployment sends the relevant changed values.
 
 ## Storage And Backups
 

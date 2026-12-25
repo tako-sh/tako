@@ -2,7 +2,7 @@ import { installConsoleBridge } from "./console-bridge";
 import { installErrorHooks } from "./error-hooks";
 import { createLogger } from "../logger";
 import { installStdioBridge } from "./stdio-bridge";
-import { initBootstrapFromFd, readBootstrapData } from "./secrets-fd";
+import { initBootstrap } from "./secrets";
 import { bootstrapWorker, type WorkerBootstrapOptions } from "../workflows/bootstrap";
 import { workflowsEngine } from "../workflows/engine";
 
@@ -11,7 +11,7 @@ export async function startWorker(options?: WorkerBootstrapOptions): Promise<voi
   installErrorHooks("worker");
   installConsoleBridge("worker");
   const log = createLogger("worker");
-  initBootstrapFromFd(readBootstrapData);
+  initBootstrap();
   const result = await bootstrapWorker(options);
 
   if (!result.started) {

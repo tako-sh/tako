@@ -199,21 +199,29 @@ describe("managed Next.js lifecycle", () => {
   });
 
   test("Next server code receives the bootstrap the parent consumed", async () => {
-    injectBootstrap({ token: "next-token", secrets: { API_KEY: "next-secret" }, storages: {} });
+    const original = process.env.API_KEY;
     try {
+      process.env.API_KEY = "next-secret";
+      injectBootstrap({ token: "next-token", secretNames: ["API_KEY"], storages: {} });
       const response = await handler("bootstrap")(new Request("https://example.com/"), {});
       // The child's SDK consumed the envelope from its own environment.
       expect(await response.json()).toEqual({ secret: "next-secret", env: null });
       expect(process.env["TAKO_BOOTSTRAP_DATA"]).toBeUndefined();
     } finally {
-      injectBootstrap({ token: null, secrets: {} });
+      if (original === undefined) delete process.env.API_KEY;
+      else process.env.API_KEY = original;
+      injectBootstrap({ token: null, secretNames: [] });
     }
   });
 
   test("Next receives only the mount marker for oversized bootstrap data", async () => {
     const marker = "file:/run/tako-bootstrap.json";
     const read = spyOn(process.getBuiltinModule("node:fs"), "readFileSync").mockReturnValueOnce(
-      JSON.stringify({ token: "next-token", secrets: { API_KEY: "x".repeat(150000) } }),
+      JSON.stringify({
+        token: "next-token",
+        secretNames: [],
+        storages: { files: { signing_key: "x".repeat(150000) } },
+      }),
     );
     try {
       injectBootstrap(marker);
@@ -224,7 +232,7 @@ describe("managed Next.js lifecycle", () => {
       const response = await handler("mounted")(new Request("https://example.com/"), {});
       expect(await response.text()).toBe(marker);
     } finally {
-      injectBootstrap({ token: null, secrets: {} });
+      injectBootstrap({ token: null, secretNames: [] });
     }
   });
 

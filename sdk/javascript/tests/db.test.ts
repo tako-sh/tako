@@ -6,18 +6,17 @@ import { join } from "node:path";
 import { inspect } from "node:util";
 import { createDbBag, loadDb } from "../src/db";
 import { listen } from "../src/tako/database-relay";
-import { injectBootstrap } from "../src/tako/secrets";
-import { initBootstrapFromFd } from "../src/tako/secrets-fd";
+import { initBootstrap, injectBootstrap } from "../src/tako/secrets";
 
 const MAIN = { url: "http://127.0.0.1:9845", authToken: "tok-main" };
 
 describe("tako.db", () => {
   afterEach(() => {
-    injectBootstrap({ token: null, secrets: {} });
+    injectBootstrap({ token: null, secretNames: [] });
   });
 
   test("exposes connections that drivers accept", () => {
-    injectBootstrap({ token: "t", secrets: {}, databases: { main: MAIN } });
+    injectBootstrap({ token: "t", secretNames: [], databases: { main: MAIN } });
     const databases = loadDb<{ main: unknown }>();
     expect(databases.main.url).toBe(MAIN.url);
     expect(databases.main.authToken).toBe(MAIN.authToken);
@@ -65,7 +64,7 @@ describe("tako.db", () => {
   });
 
   test("redacts the token when logged or serialized", () => {
-    injectBootstrap({ token: "t", secrets: {}, databases: { main: MAIN } });
+    injectBootstrap({ token: "t", secretNames: [], databases: { main: MAIN } });
     const main = loadDb()["main"]!;
     expect(JSON.stringify(main)).not.toContain("tok-main");
     expect(inspect(main)).not.toContain("tok-main");
@@ -76,14 +75,14 @@ describe("tako.db", () => {
     const databases = loadDb();
     expect(databases["main"]).toBeUndefined();
     expect("main" in databases).toBe(false);
-    injectBootstrap({ token: "t", secrets: {}, databases: { main: MAIN } });
+    injectBootstrap({ token: "t", secretNames: [], databases: { main: MAIN } });
     expect(databases["main"]?.url).toBe(MAIN.url);
     expect("main" in databases).toBe(true);
     expect(Reflect.ownKeys(databases)).toEqual(["main"]);
   });
 
   test("lists bindings like a plain object, without their tokens", () => {
-    injectBootstrap({ token: "t", secrets: {}, databases: { main: MAIN } });
+    injectBootstrap({ token: "t", secretNames: [], databases: { main: MAIN } });
     const databases = loadDb();
     expect(Object.keys(databases)).toEqual(["main"]);
     expect(Object.entries(databases).map(([name, db]) => [name, db.url])).toEqual([
@@ -110,7 +109,7 @@ describe("tako.db", () => {
     console.error = () => {};
     try {
       expect(() =>
-        initBootstrapFromFd(() => JSON.stringify({ token: "t", secrets: {}, databases: [] })),
+        initBootstrap(JSON.stringify({ token: "t", secretNames: [], databases: [] })),
       ).toThrow("exit");
       expect(code).toBe(1);
     } finally {
@@ -134,9 +133,10 @@ describe("TAKO_BOOTSTRAP_DATA without an entrypoint", () => {
     const child = Bun.spawn(["bun", "-e", script], {
       env: {
         ...process.env,
+        API_KEY: "key",
         TAKO_BOOTSTRAP_DATA: JSON.stringify({
           token: "",
-          secrets: { API_KEY: "key" },
+          secretNames: ["API_KEY"],
           databases: { main: MAIN },
         }),
       },

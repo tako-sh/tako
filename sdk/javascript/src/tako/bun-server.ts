@@ -2,18 +2,17 @@ import { createEntrypoint, type EntrypointOptions } from "./create-entrypoint";
 import { installConsoleBridge } from "./console-bridge";
 import { installErrorHooks } from "./error-hooks";
 import { installStdioBridge } from "./stdio-bridge";
-import { initBootstrapFromFd, readViaBootstrapEnv, readViaInheritedFd } from "./secrets-fd";
+import { initBootstrap } from "./secrets";
 import { createGracefulShutdown } from "./shutdown";
 
 export function startBunServer(options?: EntrypointOptions): void {
   installStdioBridge("app");
   installErrorHooks("app");
   installConsoleBridge("app");
-  const bootstrap = readViaBootstrapEnv();
-  initBootstrapFromFd(() => bootstrap ?? readViaInheritedFd());
+  const containerHttp = initBootstrap();
   const { run, host, port, setDraining } = createEntrypoint({
     ...options,
-    containerHttp: bootstrap !== null,
+    containerHttp,
   });
 
   let server: ReturnType<typeof Bun.serve> | undefined;

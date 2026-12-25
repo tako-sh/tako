@@ -227,10 +227,10 @@ describe("tako Vite entry plugin", () => {
     expect(() => listeners[0]!()).not.toThrow();
   });
 
-  test("configureServer bootstraps fd secrets before server runtime setup", async () => {
+  test("configureServer loads SDK metadata before server runtime setup", async () => {
     const source = await readFile(path.join(import.meta.dir, "../src/vite.ts"), "utf8");
 
-    const bootstrapCall = source.indexOf("initBootstrapFromFd(readBootstrapData);");
+    const bootstrapCall = source.indexOf("initBootstrap();");
     const runtimeCall = source.indexOf("initServerRuntime();");
 
     expect(bootstrapCall).toBeGreaterThanOrEqual(0);

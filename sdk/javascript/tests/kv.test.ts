@@ -78,7 +78,7 @@ afterAll(async () => {
 
 describe("tako.kv", () => {
   afterEach(() => {
-    injectBootstrap({ token: null, secrets: {} });
+    injectBootstrap({ token: null, secretNames: [] });
     delete process.env[INTERNAL_SOCKET_ENV];
     delete process.env[APP_NAME_ENV];
     server.values.clear();
@@ -87,7 +87,7 @@ describe("tako.kv", () => {
   function connect() {
     process.env[INTERNAL_SOCKET_ENV] = server.path;
     process.env[APP_NAME_ENV] = "shop/production";
-    injectBootstrap({ token: "t", secrets: {}, kv: { sessions: SESSIONS } });
+    injectBootstrap({ token: "t", secretNames: [], kv: { sessions: SESSIONS } });
     return loadKv<{ sessions: unknown }>();
   }
 
@@ -122,7 +122,7 @@ describe("tako.kv", () => {
   });
 
   test("needs the internal socket", async () => {
-    injectBootstrap({ token: "t", secrets: {}, kv: { sessions: SESSIONS } });
+    injectBootstrap({ token: "t", secretNames: [], kv: { sessions: SESSIONS } });
     await expect(loadKv()["sessions"]!.get("k")).rejects.toThrow("internal socket");
   });
 
@@ -140,7 +140,7 @@ describe("tako.kv", () => {
     const kv = loadKv();
     expect(kv["sessions"]).toBeUndefined();
     expect("sessions" in kv).toBe(false);
-    injectBootstrap({ token: "t", secrets: {}, kv: { sessions: SESSIONS } });
+    injectBootstrap({ token: "t", secretNames: [], kv: { sessions: SESSIONS } });
     expect(typeof kv["sessions"]?.get).toBe("function");
     expect("sessions" in kv).toBe(true);
     expect(Reflect.ownKeys(kv)).toEqual(["sessions"]);
@@ -155,10 +155,12 @@ describe("tako.kv", () => {
 
   test("the bootstrap envelope must carry an object of KV stores", () => {
     expect(() =>
-      parseBootstrapEnvelope(JSON.stringify({ token: "t", secrets: {}, kv: [] })),
+      parseBootstrapEnvelope(JSON.stringify({ token: "t", secretNames: [], kv: [] })),
     ).toThrow("kv?: object");
     // Older servers omit it.
-    expect(parseBootstrapEnvelope(JSON.stringify({ token: "t", secrets: {} })).kv).toBeUndefined();
+    expect(
+      parseBootstrapEnvelope(JSON.stringify({ token: "t", secretNames: [] })).kv,
+    ).toBeUndefined();
   });
 });
 
@@ -177,7 +179,7 @@ describe("TAKO_BOOTSTRAP_DATA without an entrypoint", () => {
         ...process.env,
         TAKO_BOOTSTRAP_DATA: JSON.stringify({
           token: "",
-          secrets: {},
+          secretNames: [],
           kv: { sessions: SESSIONS },
         }),
       },

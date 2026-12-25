@@ -201,8 +201,9 @@ pub struct SdkRuntime {
     pub app_name: String,
     /// The group's internal token. The bootstrap envelope carries it.
     pub token: String,
-    /// The `TAKO_BOOTSTRAP_DATA` envelope, with the token, group secrets and
-    /// S3 storages.
+    /// Secrets shared only with SDK services. Sorted for stable fingerprints.
+    pub secrets: BTreeMap<String, String>,
+    /// SDK metadata with secret names, the token and service bindings.
     pub envelope: String,
     /// `TAKO_BUILD`.
     pub build: String,
@@ -295,7 +296,12 @@ impl ComposeRuntime {
 
     /// Give `sdk: true` services the Tako runtime.
     pub fn with_sdk(mut self, sdk: SdkRuntime) -> Self {
+        self = self.without_sdk();
         if self.development {
+            for (key, value) in &sdk.secrets {
+                self.env
+                    .insert(format!("TAKO_DEV_SECRET_{key}"), value.clone());
+            }
             // The development override references this client variable, so
             // the project directory never holds the envelope.
             self.env
@@ -309,7 +315,11 @@ impl ComposeRuntime {
     /// services left.
     pub fn without_sdk(mut self) -> Self {
         self.env.remove(DEV_BOOTSTRAP_ENV);
-        self.sdk = None;
+        if let Some(sdk) = self.sdk.take() {
+            for key in sdk.secrets.keys() {
+                self.env.remove(&format!("TAKO_DEV_SECRET_{key}"));
+            }
+        }
         self
     }
 
@@ -342,6 +352,12 @@ impl ComposeRuntime {
                 let port = ports.get(name).map(|(_, port)| *port);
                 for (key, value) in self.sdk_environment(name, sdk, port) {
                     service.environment.push((key.into(), literal(&value)));
+                }
+                for (key, value) in &sdk.secrets {
+                    tako_core::bootstrap::validate_secret(key, value)?;
+                    service
+                        .environment
+                        .push((key.clone(), format!("${{TAKO_DEV_SECRET_{key}}}")));
                 }
                 service.environment.push((
                     tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV.into(),
@@ -478,6 +494,10 @@ impl ComposeRuntime {
         for (key, value) in self.sdk_environment(name, sdk, port) {
             service["environment"][key] = json!(value);
         }
+        for (key, value) in &sdk.secrets {
+            tako_core::bootstrap::validate_secret(key, value)?;
+            service["environment"][key] = json!(value);
+        }
         service["environment"][tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV] = json!(sdk.envelope);
         let mut volumes = service["volumes"].as_array().cloned().unwrap_or_default();
         volumes.extend(sdk_mounts(sdk));
@@ -521,6 +541,7 @@ impl ComposeRuntime {
             (Some(sdk), true) => json!({
                 "app": sdk.app_name,
                 "envelope": hex::encode(Sha256::digest(sdk.envelope.as_bytes())),
+                "secrets": hex::encode(Sha256::digest(serde_json::to_vec(&sdk.secrets).expect("string map"))),
                 "build": sdk.build,
                 "environment": sdk.environment,
                 "mounts": sdk_mounts(sdk),
@@ -1461,7 +1482,8 @@ mod tests {
         .with_sdk(SdkRuntime {
             app_name: "shop".into(),
             token: "dev-token".into(),
-            envelope: json!({"token":"dev-token","secrets":{"API_KEY":"top-secret"}}).to_string(),
+            secrets: BTreeMap::from([("API_KEY".into(), "top-secret".into())]),
+            envelope: json!({"token":"dev-token","secretNames":["API_KEY"]}).to_string(),
             build: "dev".into(),
             environment: "development".into(),
             socket_dir: directory.path().join("socket"),
@@ -1469,7 +1491,8 @@ mod tests {
             health_host: "shop.tako".into(),
         });
         // Only the development client carries the envelope.
-        assert!(runtime.env[DEV_BOOTSTRAP_ENV].contains("top-secret"));
+        assert!(!runtime.env[DEV_BOOTSTRAP_ENV].contains("top-secret"));
+        assert_eq!(runtime.env["TAKO_DEV_SECRET_API_KEY"], "top-secret");
         let ports = BTreeMap::from([("web".into(), (0, 3000)), ("grafana".into(), (0, 3000))]);
         let images: BTreeMap<String, String> = ["web", "worker", "grafana", "redis"]
             .into_iter()
@@ -1489,6 +1512,11 @@ mod tests {
         assert!(text.contains("\"TAKO_COMPOSE_SERVICE\": \"grafana\""));
         let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
         let services = &parsed["services"];
+        assert_eq!(
+            services["worker"]["environment"]["API_KEY"],
+            "${TAKO_DEV_SECRET_API_KEY}"
+        );
+        assert!(services["grafana"]["environment"].get("API_KEY").is_none());
         assert!(services["worker"]["environment"].get("PORT").is_none());
         assert!(
             services["grafana"]["environment"]
@@ -1517,7 +1545,8 @@ mod tests {
         .with_sdk(SdkRuntime {
             app_name: "shop".into(),
             token: "dev-token".into(),
-            envelope: json!({"token":"dev-token","secrets":{"API_KEY":"top-secret"}}).to_string(),
+            secrets: BTreeMap::from([("API_KEY".into(), "top-secret".into())]),
+            envelope: json!({"token":"dev-token","secretNames":["API_KEY"]}).to_string(),
             build: "dev".into(),
             environment: "development".into(),
             socket_dir: directory.path().join("socket"),
@@ -1536,6 +1565,7 @@ mod tests {
         let reloaded = reloaded.without_sdk();
         assert!(reloaded.sdk().is_none());
         assert!(!reloaded.env.contains_key(DEV_BOOTSTRAP_ENV));
+        assert!(!reloaded.env.contains_key("TAKO_DEV_SECRET_API_KEY"));
     }
 
     #[tokio::test]
@@ -1596,7 +1626,10 @@ fi
         .with_sdk(SdkRuntime {
             app_name: "sdk".into(),
             token: "dev-token".into(),
-            envelope: json!({"token":"dev-token","secrets":{"API_KEY":"top-secret"},"storages":{},"databases":{}}).to_string(),
+            secrets: BTreeMap::from([("API_KEY".into(), "top-secret".into())]),
+            envelope:
+                json!({"token":"dev-token","secretNames":["API_KEY"],"storages":{},"databases":{}})
+                    .to_string(),
             build: "dev".into(),
             environment: "development".into(),
             socket_dir: socket_dir.clone(),
@@ -1642,7 +1675,11 @@ fi
             )
         };
         let (ok, envelope) = exec(id("web"), "printenv TAKO_BOOTSTRAP_DATA").await;
-        assert!(ok && envelope.contains("top-secret"));
+        assert!(ok && !envelope.contains("top-secret"));
+        assert_eq!(
+            exec(id("web"), "printenv API_KEY").await,
+            (true, "top-secret".to_string())
+        );
         assert_eq!(
             exec(
                 id("worker"),

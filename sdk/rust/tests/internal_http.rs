@@ -26,7 +26,7 @@ async fn dispatch_uses_the_runtime_bootstrap() {
             .env("TAKO_DISPATCH_TEST_CHILD", "1")
             .env(
                 tako::BOOTSTRAP_DATA_ENV,
-                r#"{"token":"secret","secrets":{}}"#,
+                r#"{"token":"secret","secretNames":[]}"#,
             )
             .status()
             .unwrap();

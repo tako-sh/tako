@@ -69,7 +69,7 @@ API_URL = "https://staging.example.com"
         "missing runtime env: {out}"
     );
     assert!(
-        out.contains("\"secrets\":{}"),
+        out.contains("\"secretNames\":[]"),
         "missing bootstrap envelope: {out}"
     );
 }
@@ -118,7 +118,7 @@ printf 'bootstrap=%s\n' "$TAKO_BOOTSTRAP_DATA"
     );
     assert!(out.contains("env=development"), "missing ENV: {out}");
     assert!(
-        out.contains("\"secrets\":{}"),
+        out.contains("\"secretNames\":[]"),
         "missing bootstrap envelope: {out}"
     );
 }
@@ -229,7 +229,7 @@ fn run_command_propagates_child_failure_without_error_copy() {
 }
 
 #[test]
-fn run_command_loads_encrypted_secrets_into_bootstrap() {
+fn run_command_loads_encrypted_secrets_into_env() {
     let temp = TempDir::new().unwrap();
     let project_dir = temp.path().join("project");
     let home = temp.path().join("home");
@@ -258,7 +258,7 @@ fn run_command_loads_encrypted_secrets_into_bootstrap() {
             "--",
             "sh",
             "-c",
-            "printf 'bootstrap=%s\\ndata=%s\\n' \"$TAKO_BOOTSTRAP_DATA\" \"$TAKO_DATA_DIR\"",
+            "sh -c 'test \"$API_KEY\" = secret-value' || exit 1; printf 'bootstrap=%s\\ndata=%s\\n' \"$TAKO_BOOTSTRAP_DATA\" \"$TAKO_DATA_DIR\"",
         ],
         &project_dir,
         &home,
@@ -271,10 +271,8 @@ fn run_command_loads_encrypted_secrets_into_bootstrap() {
         stderr_str(&output)
     );
     let out = stdout_str(&output);
-    assert!(
-        out.contains("\"API_KEY\":\"secret-value\""),
-        "missing bootstrap secret: {out}"
-    );
+    assert!(out.contains("\"secretNames\":[\"API_KEY\"]"));
+    assert!(!out.contains("secret-value"));
     assert!(
         out.contains(".tako/data/app"),
         "missing TAKO_DATA_DIR: {out}"

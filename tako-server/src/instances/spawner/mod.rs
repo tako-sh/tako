@@ -1,7 +1,5 @@
 //! Instance spawner - spawns and monitors app processes
 
-#[cfg(test)]
-mod bootstrap;
 mod compose;
 mod detached;
 mod health_probe;
@@ -107,7 +105,7 @@ impl Spawner {
         let isolation = crate::isolation::app_process_isolation(&self.data_dir, &app_name)
             .map_err(|error| InstanceError::SpawnError(std::io::Error::other(error)))?;
 
-        let (child, readiness_fd, bootstrap) = spawn_child_process(
+        let (child, readiness_fd) = spawn_child_process(
             config,
             &env,
             #[cfg(unix)]
@@ -132,41 +130,11 @@ impl Spawner {
             })
             .await;
 
-        // Bootstrap backpressure and fd-4 readiness share one startup deadline.
-        // An app may read its bootstrap only when first needed (the Rust SDK
-        // reads it on first use, often in a request handler), so readiness
-        // does not wait for the whole payload; what is left is written once
-        // the app reads it.
-        let mut write = Box::pin(bootstrap.write());
-        let mut written = false;
-        let started = timeout(config.startup_timeout, async {
-            let ready = wait_for_ready(instance.clone(), readiness_fd);
-            tokio::pin!(ready);
-            loop {
-                tokio::select! {
-                    result = &mut write, if !written => {
-                        // A fast exit can close fd 3 before the readiness reader
-                        // reports the exit and captures the startup output.
-                        if let Err(error) = result
-                            && error.kind() != std::io::ErrorKind::BrokenPipe
-                        {
-                            return Err(InstanceError::SpawnError(error));
-                        }
-                        written = true;
-                    }
-                    result = &mut ready => return result,
-                }
-            }
-        })
+        let started = timeout(
+            config.startup_timeout,
+            wait_for_ready(instance.clone(), readiness_fd),
+        )
         .await;
-        if matches!(started, Ok(Ok(()))) && !written {
-            let (app_name, instance_id) = (app_name.clone(), instance_id.clone());
-            tokio::spawn(async move {
-                if let Err(error) = write.await {
-                    tracing::debug!(app = %app_name, instance = %instance_id, %error, "Instance stopped before reading its bootstrap");
-                }
-            });
-        }
         match started {
             Ok(Ok(())) => {
                 app.set_instance_state(&instance, InstanceState::Healthy);

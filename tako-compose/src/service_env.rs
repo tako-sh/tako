@@ -38,7 +38,7 @@ pub(crate) fn insert(
     };
     if key.len() + value.len() + 2 > 128 * 1024 {
         return Err(format!(
-            "Variable '{key}' exceeds the Linux environment limit. Use an SDK secret instead."
+            "Variable '{key}' exceeds the Linux environment limit. Use a mounted file for larger values."
         ));
     }
     service.env.push((key.into(), value.into()));

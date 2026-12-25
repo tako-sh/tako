@@ -183,6 +183,9 @@ impl crate::ServerState {
             return Response::error(format!("Static asset preparation failed: {error}"));
         }
         inject_app_data_dir_env(&mut config.env_vars, &data_paths);
+        if let Err(error) = tako_core::bootstrap::validate_secrets(&secrets) {
+            return Response::error(error);
+        }
         config.secrets = secrets;
         config.storages = storages;
         // A scoped deploy keeps precisely the committed bindings it was authorized

@@ -82,7 +82,7 @@ test("invalidation publishes only a scoped notification, validates params, and p
 });
 
 test("internal loader requires the bootstrap token and forwards only trusted params and subject", async () => {
-  injectBootstrap({ token: "store-test-token", secrets: {}, storages: {} });
+  injectBootstrap({ token: "store-test-token", secretNames: [], storages: {} });
   const stores = new StoreRegistry();
   let calls = 0;
   const store = defineStore("messages", {
@@ -132,7 +132,7 @@ test("internal loader requires the bootstrap token and forwards only trusted par
 });
 
 test("loader rejects malformed requests and sanitizes failure and invalid or oversized results", async () => {
-  injectBootstrap({ token: "store-test-token", secrets: {}, storages: {} });
+  injectBootstrap({ token: "store-test-token", secretNames: [], storages: {} });
   const stores = new StoreRegistry();
   for (const [name, load] of Object.entries({
     throws: () => {

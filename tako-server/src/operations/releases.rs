@@ -97,6 +97,9 @@ impl crate::ServerState {
             true
         };
         let mut release_env = manifest.env_vars;
+        if let Err(error) = tako_core::bootstrap::validate_secrets(&secrets) {
+            return Response::error(error);
+        }
         release_env.extend(secrets);
         let data_paths = match ensure_app_runtime_data_dirs(&self.runtime.data_dir, app_name) {
             Ok(paths) => paths,
@@ -283,7 +286,7 @@ impl crate::ServerState {
                 },
                 manifest.container_options.port,
                 &manifest.container_options,
-            );
+            )?;
             #[cfg(test)]
             if image == crate::container_runtime::TEST_IMAGE {
                 let mut runtime = runtime;

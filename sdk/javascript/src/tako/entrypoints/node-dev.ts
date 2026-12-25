@@ -9,12 +9,12 @@ import { installStdioBridge } from "../stdio-bridge";
 import { createEntrypoint } from "../create-entrypoint";
 import { drainInProcessWorker, startInProcessWorker } from "../dev-worker";
 import { startNodeServer } from "../node-http";
-import { initBootstrapFromFd, readBootstrapData } from "../secrets-fd";
+import { initBootstrap } from "../secrets";
 
 installStdioBridge("app");
 installErrorHooks("app");
 installConsoleBridge("app");
-initBootstrapFromFd(readBootstrapData);
+initBootstrap();
 const { run, host, port, setDraining } = createEntrypoint();
 
 void run(async (handleRequest) => {

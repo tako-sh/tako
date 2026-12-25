@@ -366,7 +366,8 @@ fn sdk_runtime(dir: &std::path::Path, build: &str, secret: &str) -> crate::SdkRu
     crate::SdkRuntime {
         app_name: "shop/production".into(),
         token: "group-token".into(),
-        envelope: json!({"token": "group-token", "secrets": {"API_KEY": secret}, "storages": {}, "databases": {}})
+        secrets: [("API_KEY".into(),secret.into())].into(),
+        envelope: json!({"token": "group-token", "secretNames": ["API_KEY"], "storages": {}, "databases": {}})
             .to_string(),
         build: build.into(),
         environment: "production".into(),
@@ -487,6 +488,8 @@ fn sdk_services_receive_the_runtime_and_plain_services_only_the_marker() {
     let bootstrap: Value =
         serde_json::from_str(environment["TAKO_BOOTSTRAP_DATA"].as_str().unwrap()).unwrap();
     assert_eq!(bootstrap["token"], "group-token");
+    assert_eq!(environment["API_KEY"], "first");
+    assert!(bootstrap.get("secrets").is_none());
     let mounts = web["volumes"].as_array().unwrap();
     let mount = |target: &str| mounts.iter().find(|m| m["target"] == target).unwrap();
     assert_eq!(mount("/run/tako")["read_only"], true);

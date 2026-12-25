@@ -336,7 +336,12 @@ fn error_reply_fixtures_map_to_error_codes() {
 
 #[test]
 fn bootstrap_fixture_parses() {
-    let bootstrap = crate::parse_bootstrap_data(&fixture_text("bootstrap.json")).unwrap();
+    let bootstrap = crate::parse_with_env(&fixture_text("bootstrap.json"), |name| match name {
+        "DATABASE_URL" => Some("libsql://db/app".into()),
+        "API_KEY" => Some("key-123".into()),
+        _ => panic!("unexpected secret name"),
+    })
+    .unwrap();
     assert_eq!(bootstrap.token(), Some("tok-abc"));
     assert_eq!(bootstrap.secret("DATABASE_URL"), Some("libsql://db/app"));
     assert_eq!(bootstrap.secret("API_KEY"), Some("key-123"));

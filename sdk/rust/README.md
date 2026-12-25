@@ -30,7 +30,7 @@ readiness. The generated entry point starts Tokio, awaits your function, and
 passes the router to `tako::axum::serve`.
 
 Rust has no framework preset catalog. `tako dev` runs `cargo run` by default
-and supplies `HOST`, `PORT`, bootstrap, and readiness pipes. To choose a Cargo
+and supplies `HOST`, `PORT`, app variables, SDK metadata and a readiness pipe. To choose a Cargo
 binary or use another command, pass it explicitly or set `dev` in `tako.toml`:
 
 ```bash
@@ -258,9 +258,10 @@ the same path returns the SDK health response.
 
 Run the SDK tests from the repository root with `cargo test -p tako --all-features`.
 
-Secrets are available through `tako::secret("NAME")` or
-`tako::bootstrap()?.secret("NAME")`. Native and container releases use the same
-SDK API. The SDK checks fd 3 first for native processes, then falls back to
-`TAKO_BOOTSTRAP_DATA` for containers. When a bootstrap envelope exceeds 60 KiB,
+Tako exports app secrets as strings. Read `std::env::var("NAME")`,
+`tako::secret("NAME")` or `tako::bootstrap()?.secret("NAME")`.
+Child processes inherit app variables by default. The SDK reads the
+declared names and service bindings from `TAKO_BOOTSTRAP_DATA`.
+When container metadata exceeds 60 KiB,
 Tako sets this variable to `file:/run/tako-bootstrap.json` and the SDK reads
 the payload from the read-only mount.

@@ -1,15 +1,9 @@
-//! Low-level spawn/fd helpers shared between tako-server and tako-workflows.
-//!
-//! Both crates fork+exec child processes with a JSON payload streamed to
-//! them on a pipe — the server does it for app instances, workflows does
-//! it for workers. The pipe plumbing is identical and subtle enough
-//! (FD_CLOEXEC, background writer thread) that it lives here.
+//! Child process isolation and readiness helpers.
 
 #![cfg(unix)]
 
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::RawFd;
 use std::path::PathBuf;
-use std::thread::JoinHandle;
 
 /// Apps sharing a data directory need group write access from creation.
 /// Per-app directory groups isolate private data.
@@ -283,47 +277,11 @@ pub unsafe fn inherit_fd(source: RawFd, destination: RawFd) -> std::io::Result<(
     Ok(())
 }
 
-/// Create a pipe, spawn a writer thread that streams `payload` into the
-/// write end, and return the read end plus a join handle.
-///
-/// Intended for the "parent prepares bootstrap data, child reads it from
-/// an inherited fd" pattern. The caller is responsible for arranging for
-/// the child to inherit the returned read end (typically via stdio
-/// redirection onto fd 3), keeping it alive through `spawn()`, and
-/// joining the writer handle after spawn to surface write errors.
-///
-/// Properties:
-///   - Both descriptors are close-on-exec. Only the intended child remaps
-///     the reader with `inherit_fd`.
-///   - The write happens off-thread, so payloads larger than the OS
-///     pipe buffer (16 KiB on macOS, 64 KiB on Linux) don't deadlock
-///     the caller — the child hasn't been spawned yet when this
-///     returns.
-pub fn create_payload_pipe(
-    payload: Vec<u8>,
-) -> std::io::Result<(OwnedFd, JoinHandle<std::io::Result<()>>)> {
-    let (read_end, write_end) = std::io::pipe()?;
-
-    let writer_handle = std::thread::spawn(move || -> std::io::Result<()> {
-        use std::io::Write;
-        let mut writer = write_end;
-        writer.write_all(&payload)
-        // write_end (now `writer`) drops here, closing the fd and giving the
-        // child EOF once it has drained the payload.
-    });
-
-    Ok((read_end.into(), writer_handle))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -459,98 +417,6 @@ mod tests {
         ] {
             assert!(status.contains(field), "missing {field}: {status}");
         }
-    }
-
-    #[test]
-    fn payload_pipe_reader_is_close_on_exec() {
-        let (read_end, writer) = create_payload_pipe(b"hello".to_vec()).expect("create pipe");
-        let flags = unsafe { libc::fcntl(read_end.as_raw_fd(), libc::F_GETFD) };
-        assert!(flags >= 0);
-        assert_ne!(flags & libc::FD_CLOEXEC, 0);
-
-        let mut file = std::fs::File::from(read_end);
-        let mut buf = String::new();
-        file.read_to_string(&mut buf).expect("read");
-        assert_eq!(buf, "hello");
-
-        writer.join().expect("writer thread").expect("write ok");
-    }
-
-    /// End-to-end regression: exec a child that reads the pipe's read
-    /// end on fd 3 until EOF. If the write end leaked across exec
-    /// (missing FD_CLOEXEC), the child would never see EOF because it
-    /// would be holding the write end open itself. Use a payload
-    /// larger than the OS pipe buffer so the writer is guaranteed to
-    /// still be holding the write end at fork time — otherwise the
-    /// writer might finish and drop the fd before fork, which is the
-    /// safe path and wouldn't exercise CLOEXEC.
-    #[test]
-    fn payload_pipe_child_reads_to_eof() {
-        let big = vec![b'x'; 256 * 1024];
-        let (read_end, writer) = create_payload_pipe(big).expect("create pipe");
-        let raw_read_fd = read_end.as_raw_fd();
-
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "cat <&3 > /dev/null"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // SAFETY: the child owns the inherited reader and reserves fd 3.
-        unsafe {
-            cmd.pre_exec(move || inherit_fd(raw_read_fd, 3));
-        }
-
-        let mut child = cmd.spawn().expect("spawn child");
-        drop(read_end);
-
-        let start = Instant::now();
-        let status = loop {
-            match child.try_wait().expect("wait") {
-                Some(status) => break status,
-                None if start.elapsed() > Duration::from_secs(5) => {
-                    let _ = child.kill();
-                    panic!("child hung reading fd 3 — write end leaked past exec");
-                }
-                None => std::thread::sleep(Duration::from_millis(50)),
-            }
-        };
-        assert!(status.success(), "child exited with {status:?}");
-        writer.join().expect("writer thread").expect("write ok");
-    }
-
-    #[test]
-    fn payload_pipe_does_not_deadlock_on_large_payload() {
-        // Regression: a payload larger than the OS pipe buffer
-        // (16 KiB on macOS, 64 KiB on Linux) used to deadlock the
-        // parent because the write happened synchronously. The writer
-        // thread now owns the write end so construction returns
-        // immediately regardless of size.
-        let big = vec![b'x'; 128 * 1024];
-
-        let start = Instant::now();
-        let (read_end, writer) =
-            create_payload_pipe(big.clone()).expect("create pipe must not block");
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "create_payload_pipe blocked on pipe write"
-        );
-
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut file = std::fs::File::from(read_end);
-            let mut buf = Vec::new();
-            let result = file.read_to_end(&mut buf).map(|_| buf);
-            let _ = tx.send(result);
-        });
-
-        let buf = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("reader did not complete — pipe write deadlocked")
-            .expect("read pipe");
-        writer.join().expect("writer thread").expect("write ok");
-
-        assert_eq!(buf.len(), big.len());
-        assert_eq!(buf, big);
     }
 
     #[test]

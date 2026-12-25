@@ -7,9 +7,8 @@
  *
  * Compatible with Cloudflare Workers, Bun, Node's undici-based
  * `Request`/`Response`, and other runtimes exposing the Fetch API. Tako
- * passes a snapshot of the process environment as the second argument;
- * secrets are delivered separately via the bootstrap envelope and read
- * with `tako.secrets`.
+ * passes a snapshot of the process environment, including app secrets, as
+ * the second argument. Use `tako.secrets` for generated secret types.
  */
 export type FetchFunction = (
   request: Request,

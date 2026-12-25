@@ -193,6 +193,11 @@ pub(crate) fn sdk_runtime(
         app_name: config.deployment_id(),
         token,
         envelope,
+        secrets: config
+            .secrets
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         build: config
             .env_vars
             .get("TAKO_BUILD")
@@ -225,6 +230,7 @@ fn production_runtime(
 
 pub(crate) fn for_config(config: &crate::instances::AppConfig) -> Result<ComposeRuntime, String> {
     let mut env = config.env_vars.clone();
+    tako_core::bootstrap::validate_secrets(&config.secrets)?;
     env.extend(config.secrets.clone());
     if let Some(data) = config
         .env_vars
