@@ -207,7 +207,7 @@ Match the browser code and check the workspace, public signing key, enrollment e
 
 Invite a teammate as a workspace **Member**. An owner or admin can assign the **Contributor** role in **Applications → Access** or **People**. Select environments and explicitly grant CLI permissions. Selecting all future environments never grants them CLI access automatically.
 
-- `--deploy` allows the [scoped deployment operations](#enroll-another-laptop-or-sandbox), including rollback. Direct deployments bypass Console release reviews. **Deployed code can read the environment’s secrets.** Only grant deployment to people trusted with those values.
+- `--deploy` allows the [scoped deployment operations](#enroll-another-laptop-or-sandbox), including release listing and rollback. Deploying a new version and rolling back to a retained version use the same permission for that app and environment. **Deployed code can read the environment’s secrets.** Only grant deployment to people trusted with those values.
 - `--read-secrets` lets a teammate sync published application secrets to their own device. `--write-secrets` includes reads and permits publishing changes with `tako secret sync --env staging`. Deployments use server-side values and skip local secret drafts. Browser drafts, provider credentials, storage keys and database backup keys stay separate.
 - Platform grants give no shell, WireGuard membership, server administration or permission to invite devices. Teammates need HTTPS connectivity to the enrolled servers. A Console role alone never grants runtime permissions.
 
@@ -220,6 +220,8 @@ tako network sync fleet
 ```
 
 The browser asks for explicit approval for this workspace. The CLI creates its own key locally, enrolls with a pinned server and signs native requests. No private key passes through Console. A login replaces the current Console session for that origin. Use a separate `TAKO_HOME` if the machine already has a full or deployment identity for that network.
+
+In **Releases**, select the application and environment. Run the commands in the corresponding project directory. For example, use `tako deploy --env staging` to release the current checkout. To roll back, find the retained ID with `tako release list --env staging` and run `tako release rollback <release-id> --env staging`. The server checks the client’s deployment scope for each operation.
 
 A device renews its signed grant on demand. The approval lasts up to seven days. Removing a grant, removing a member or revoking a device session stops renewal. Each issued grant lasts up to **15 minutes**, including during Console outages. Rotate secrets the device may already have copied. Running workloads, native full clients and ordinary deploy clients remain independent of Console.
 

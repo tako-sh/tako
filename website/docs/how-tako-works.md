@@ -9,7 +9,7 @@ Tako is a local CLI plus a server runtime. The CLI owns project config, local de
 
 **Tako Open Source** includes the CLI, server runtime and SDKs. You can deploy, enroll other clients and manage multiple servers without a Tako account. Your apps continue to run and the CLI can reach your servers directly if Console is unavailable.
 
-**Tako Platform** adds **Tako Console**, a shared dashboard for workspace roles, application access, release reviews, inventory and server metrics. You keep your servers, data and private keys. [Connect a network](/networks/#import-existing-infrastructure-into-console) to review its inventory or [connect a host](/servers/#connect-to-tako-console) to report metrics. Neither grants Console deployment access.
+**Tako Platform** adds **Tako Console**, a shared dashboard for workspace roles, per-environment deploy and secret access, inventory and server metrics. You keep your servers, data and private keys. [Connect a network](/networks/#import-existing-infrastructure-into-console) to review its inventory or [connect a host](/servers/#connect-to-tako-console) to report metrics. Neither grants Console deployment access.
 
 ## Main Pieces
 
