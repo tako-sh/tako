@@ -161,6 +161,10 @@ pub enum Commands {
     /// Show deployment status across configured servers, with a project's resources inside one
     Status,
 
+    /// Sign in to Tako Managed or inspect the current Console session
+    #[command(subcommand)]
+    Auth(commands::auth::AuthCommands),
+
     /// Private network membership and portable configuration
     #[command(subcommand)]
     Network(commands::network::NetworkCommands),
@@ -444,6 +448,7 @@ impl Cli {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(commands::doctor::run(ctx))?;
             }
+            Commands::Auth(cmd) => commands::auth::run(ctx, cmd)?,
             Commands::Network(cmd) => commands::network::run(ctx, cmd)?,
             Commands::Connect { network } => commands::network::connect(ctx, network.as_deref())?,
             Commands::Disconnect { network } => {

@@ -111,7 +111,7 @@ pub fn run(ctx: &Ctx, command: NetworkCommands) -> Result<()> {
 }
 
 /// Servers only peer with full clients, so a deploy client has nothing to join.
-fn require_full_client(profile: &Profile) -> Result<()> {
+pub(super) fn require_full_client(profile: &Profile) -> Result<()> {
     let own = profile
         .request()
         .device_id_for(&profile.snapshot().network.id)?;
@@ -298,6 +298,46 @@ pub(super) fn choose_alias(
     Ok(alias.trim().to_string())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Inventory {
+    version: u8,
+    network_id: String,
+    pub servers: Vec<serde_json::Value>,
+    pub resources: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<serde_json::Value>,
+}
+
+pub(super) fn project_inventory(
+    alias: &crate::config::LocalNetwork,
+    profile: &Profile,
+) -> Result<Inventory> {
+    // Explicit projection. Never serialize the profile, a member or a
+    // database record wholesale into a file intended for Console.
+    let servers: Vec<_> = network::server_members(profile)?
+        .into_iter()
+        .map(|(id, member)| serde_json::json!({"id": id, "name": member.request.name}))
+        .collect();
+    let resources: Vec<_> = network::databases::list_from(alias, true)?
+        .into_iter()
+        .map(|record| {
+            let kind = match record.engine {
+                tako_core::DatabaseEngine::Sql => "db",
+                tako_core::DatabaseEngine::Kv => "kv",
+            };
+            serde_json::json!({"kind":kind,"name":record.name,"serverId":record.server})
+        })
+        .collect();
+    Ok(Inventory {
+        version: 0,
+        network_id: alias.id.clone(),
+        servers,
+        resources,
+        apps: Vec::new(),
+    })
+}
+
 fn export(ui: Ui, value: Option<&str>, destination: &Path, inventory: bool) -> Result<()> {
     let alias = network::resolve_network(ui, value)?;
     let profile = network::load_profile(&alias)?;
@@ -313,33 +353,12 @@ fn export(ui: Ui, value: Option<&str>, destination: &Path, inventory: bool) -> R
         );
     }
     if inventory {
-        // Explicit projection. Never serialize the profile, a member or a
-        // database record wholesale into a file intended for Console.
-        let servers: Vec<_> = network::server_members(&profile)?
-            .into_iter()
-            .map(|(id, member)| serde_json::json!({"id": id, "name": member.request.name}))
-            .collect();
-        let resources: Vec<_> = network::databases::list_from(&alias, true)?
-            .into_iter()
-            .map(|record| {
-                let kind = match record.engine {
-                    tako_core::DatabaseEngine::Sql => "db",
-                    tako_core::DatabaseEngine::Kv => "kv",
-                };
-                serde_json::json!({"kind":kind,"name":record.name,"serverId":record.server})
-            })
-            .collect();
-        let document = serde_json::json!({
-            "version":0,
-            "networkId":alias.id,
-            "servers":servers,
-            "resources":resources,
-        });
+        let document = project_inventory(&alias, &profile)?;
         network::write_json(destination, &document, false)?;
         return finish(
             ui,
             "Exported cached network inventory for Tako Console",
-            serde_json::json!({"output":destination,"id":alias.id,"servers":servers.len(),"resources":resources.len()}),
+            serde_json::json!({"output":destination,"id":alias.id,"servers":document.servers.len(),"resources":document.resources.len()}),
         );
     }
     network::write_json(destination, &profile, false)?;

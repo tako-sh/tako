@@ -161,14 +161,31 @@ Network export contains public membership and server trust information. It conta
 
 ### Import existing infrastructure into Console
 
-On a full client, refresh the network and export its inventory to a new file. Choose a new filename for subsequent exports.
+You can connect an existing **Tako Open Source** network to **Tako Managed** without moving workloads or exporting keys. Run the following on a full client, replacing `production` with the network alias or ID. Omit `--network` to use the only local network or choose one interactively.
+
+```bash
+tako auth login --network production
+tako auth status --json
+```
+
+1. Match the code in your terminal with **Tako Console**, check the account and approve the sign-in. A code lasts ten minutes.
+2. Confirm the recipient in the terminal before sharing. The CLI refreshes membership and database and KV placements, asks reachable servers for deployed application and environment names and sends a preview to that browser through Console. It lists each app once across replicas. Declining leaves you signed in without sharing any inventory.
+3. Select a workspace you own or administer, or create one. Check the network ID and any matches with manually added servers. Confirm the import. Check **Servers**, **Applications**, **Databases** and **KV**.
+
+Each workspace stays linked to one network even if you remove every server record. Running the flow again adds missing devices, apps and data records. It skips existing app and resource names, including existing apps with new environments. It leaves permissions, stored data and deployments alone. Host metrics require a [separate connection](/servers/#connect-to-tako-console).
+
+Use `tako auth login --no-import` to sign in only. If native servers are unreachable, `tako auth login --cached` offers saved server and data records without live app discovery. Use `tako auth logout` to revoke the Console session on this device. Native credentials remain usable.
+
+#### Import a file
+
+For an offline handoff, refresh the network while online and export its cached inventory to a new file. Choose a new filename for subsequent exports.
 
 ```bash
 tako network sync production
 tako network export production --inventory --output tako-inventory.json
 ```
 
-In the matching workspace, open **Servers → Import** and review the network ID, servers, databases and KV stores before confirming. A workspace tracks one network. The export reads the local cache and works offline. Without a recent sync the list may be stale.
+In the matching workspace, open **Servers → Import → Import from a file instead** and review the network ID, servers, databases and KV stores before confirming. A workspace tracks one network. The export reads the local cache and works offline. Without a recent sync the list may be stale.
 
 The inventory includes the network ID, active server device IDs and names, and database and KV names with their home server IDs. It excludes client identities, addresses, trust pins, keys, secret values and stored application data. Only share the file with the intended workspace. It grants no network access and cannot prove ownership of a host. To see live metrics, [connect the host separately](/servers/#connect-to-tako-console).
 

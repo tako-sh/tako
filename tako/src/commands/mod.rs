@@ -3,6 +3,7 @@
 
 pub mod agents;
 mod app_target;
+pub mod auth;
 pub mod codegen;
 pub mod completions;
 pub mod mcp;

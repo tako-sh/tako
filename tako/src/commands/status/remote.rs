@@ -339,7 +339,9 @@ pub(super) fn expand_status_by_running_builds(
     }
 }
 
-pub(super) fn parse_list_apps_response(response: Response) -> Result<Vec<String>, String> {
+pub(in crate::commands) fn parse_list_apps_response(
+    response: Response,
+) -> Result<Vec<String>, String> {
     match response {
         Response::Ok { data } => {
             let mut names = data

@@ -14,14 +14,15 @@ use tako_core::AppStatus;
 use tako_ui::{Outcome, TaskUpdate};
 use tracing::Instrument;
 
+pub(super) use remote::parse_list_apps_response;
 use remote::{query_global_server_status, status_error};
 use render::render_global_status;
 
 #[cfg(test)]
 use remote::{
     display_server_version, expand_status_by_running_builds, format_remote_app_label,
-    normalize_server_version, parse_list_apps_response, parse_remote_app_name,
-    parse_server_env_from_tako_toml, sort_global_apps,
+    normalize_server_version, parse_remote_app_name, parse_server_env_from_tako_toml,
+    sort_global_apps,
 };
 #[cfg(test)]
 use render::{app_state_summary, service_status_display};
