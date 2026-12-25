@@ -19,7 +19,7 @@ use std::{
 };
 use tako_network::{
     BootId, DeviceKind, LocalDeviceKeys, MemberKind, NodeConfig, RegistrySnapshot, ServerIdentity,
-    api::{RpcRequest, RuntimeError},
+    api::{RpcRequest, RpcResponse, RuntimeError},
     node_config::protected::Directory,
     registry_store::RedbStore,
     runtime::{RuntimeConfig, RuntimeLimits, ServerRuntime},
@@ -457,14 +457,24 @@ impl Controller {
                 return self.response(Err(error));
             }
         };
-        self.response(authority::check(
-            &self.config,
-            signed,
-            &snapshot,
-            time,
-            self.ready,
-            &self.control,
-        ))
+        self.response(
+            authority::check(
+                &self.config,
+                signed,
+                &snapshot,
+                time,
+                self.ready,
+                &self.control,
+            )
+            .and_then(|mut result| {
+                if let RpcResponse::Authorized { permissions, .. } = &mut result {
+                    *permissions =
+                        self.runtime
+                            .management_permissions(signed, permissions, time)?;
+                }
+                Ok(result)
+            }),
+        )
     }
     fn recover_client(
         &mut self,

@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 mod invitation;
 mod journal;
+mod platform;
 mod shared;
 
 use journal::{
@@ -421,6 +422,26 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 }));
             }
         }
+        if let RpcRequest::JoinPlatform(request) = &signed.request {
+            let claims = self.platform_claims(&signed, now)?;
+            self.consume_nonce(&signed, now)?;
+            // Never allow an applicant to choose a conflicting client name.
+            let client = format!("platform-{}", &signed.signer.to_string()[..32]).parse()?;
+            let grant = ApproveRequest {
+                pending_id: request.request_id.clone(),
+                request: (**request).clone(),
+                kind: MemberKind::Laptop,
+                client: Some(client),
+                permissions: Permissions::Platform {
+                    workspace: claims.workspace,
+                    member: claims.member,
+                },
+                expires_at: claims.expires,
+                member_expires_at: None,
+            };
+            return self.approve_pending(grant, self.config.server_id.clone(), snapshot, now);
+        }
+        let mut access = None;
         let defer_nonce = matches!(&signed.request, RpcRequest::ClaimInvitation(_));
         let entitlement = match &signed.request {
             RpcRequest::ClaimInvitation(claim) => {
@@ -448,9 +469,11 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 let effective = snapshot.effective_members(now)?;
                 let member = effective.get(&signed.signer).ok_or(RuntimeError::Denied)?;
                 signed.verify(&member.request)?;
+                access = self.platform_access(&signed, &member.permissions, now)?;
                 if matches!(
                     signed.request,
-                    RpcRequest::Approve(_)
+                    RpcRequest::ConfigurePlatform { .. }
+                        | RpcRequest::Approve(_)
                         | RpcRequest::AttestPairing { .. }
                         | RpcRequest::CreateInvitation(_)
                         | RpcRequest::Revoke { .. }
@@ -477,6 +500,8 @@ impl<S: RegistryStore> ServerRuntime<S> {
         let claim_nonce = signed.nonce.clone();
         let claim_timestamp = signed.timestamp;
         match signed.request {
+            RpcRequest::JoinPlatform(_) => Err(RuntimeError::Denied),
+            RpcRequest::ConfigurePlatform { trust } => self.configure_platform(trust),
             RpcRequest::WireguardKey { generation } => {
                 self.prune_tunnel_leases(&snapshot, now)?;
                 let members = snapshot.effective_members(now)?;
@@ -517,13 +542,17 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 self.tunnel_leases.insert(signed.signer, lease);
                 Ok(RpcResponse::WireguardKey(sealed))
             }
-            RpcRequest::Authorize { action } => {
+            RpcRequest::Authorize { ref action } => {
                 action.validate()?;
-                let permissions = snapshot.permissions(&signed.signer, now)?.clone();
+                let permissions = self.management_permissions(
+                    &signed,
+                    snapshot.permissions(&signed.signer, now)?,
+                    now,
+                )?;
                 Ok(RpcResponse::Authorized {
                     signer: signed.signer,
                     permissions,
-                    action,
+                    action: action.clone(),
                 })
             }
             RpcRequest::CreateInvitation(grant) => {
@@ -567,11 +596,15 @@ impl<S: RegistryStore> ServerRuntime<S> {
                     signature,
                 })
             }
-            RpcRequest::PullRecords { scope } => {
-                self.pull_records(&signed.signer, scope.as_ref(), &snapshot, now)
-            }
+            RpcRequest::PullRecords { scope } => self.pull_records(
+                &signed.signer,
+                scope.as_ref(),
+                &snapshot,
+                now,
+                access.as_ref(),
+            ),
             RpcRequest::PublishRecord(mutation) => {
-                self.publish_record(*mutation, &signed.signer, &snapshot, now)
+                self.publish_record(*mutation, &signed.signer, &snapshot, now, access.as_ref())
             }
             RpcRequest::Approve(grant) => {
                 self.approve_pending(*grant, signed.signer, snapshot, now)
@@ -620,6 +653,16 @@ impl<S: RegistryStore> ServerRuntime<S> {
     /// pending flows use their self-contained or durable key material.
     fn preauthenticate(&mut self, signed: &SignedRequest, now: u64) -> RuntimeResult<()> {
         match &signed.request {
+            RpcRequest::JoinPlatform(request) => {
+                self.platform_claims(signed, now)?;
+                if request.kind != DeviceKind::Laptop
+                    || request.network_id.as_ref() != Some(&self.config.network.id)
+                    || request.device_id_for(&self.config.network.id)? != signed.signer
+                {
+                    return Err(RuntimeError::Denied);
+                }
+                signed.verify(request)?;
+            }
             RpcRequest::ClaimInvitation(claim) => {
                 // Cheap bounded invitation lookup/token check before any proof
                 // verification or snapshot work.
@@ -1413,6 +1456,7 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     include!("runtime/shared_tests.rs");
+    include!("runtime/platform_tests.rs");
     include!("runtime/invitation_tests.rs");
     include!("runtime/journal_tests.rs");
 

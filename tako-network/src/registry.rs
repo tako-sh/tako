@@ -36,6 +36,11 @@ pub struct NetworkDescriptor {
 pub enum Permissions {
     Full,
     Deploy(BTreeSet<AppEnv>),
+    /// Membership alone grants nothing. Each request needs a live device grant.
+    Platform {
+        workspace: String,
+        member: String,
+    },
 }
 
 /// The account a full member's SSH key opens on servers.
@@ -64,6 +69,7 @@ impl Permissions {
         match self {
             Self::Full => true,
             Self::Deploy(scopes) => scopes.contains(scope),
+            Self::Platform { .. } => false,
         }
     }
 
@@ -72,6 +78,7 @@ impl Permissions {
         match self {
             Self::Full => true,
             Self::Deploy(scopes) => !scopes.is_empty(),
+            Self::Platform { .. } => false,
         }
     }
 
@@ -80,6 +87,10 @@ impl Permissions {
         match self {
             Self::Full => None,
             Self::Deploy(scopes) => Some(scopes),
+            Self::Platform { .. } => {
+                static EMPTY: BTreeSet<AppEnv> = BTreeSet::new();
+                Some(&EMPTY)
+            }
         }
     }
 

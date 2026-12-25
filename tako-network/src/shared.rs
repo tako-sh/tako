@@ -592,6 +592,17 @@ impl SharedRecord {
         if !self.address.readable(&recipient.permissions) {
             return Err(RuntimeError::Denied);
         }
+        self.wrap_for(state, keys, issuer, recipient)
+    }
+
+    /// Only after a fresh Platform grant check or a native read check.
+    pub(crate) fn wrap_for(
+        &self,
+        state: &SharedSnapshot,
+        keys: &LocalDeviceKeys,
+        issuer: &DeviceId,
+        recipient: &crate::Member,
+    ) -> RuntimeResult<Self> {
         let key = self.content_key(state, keys, issuer)?;
         let wrapped = SealedValue::seal(
             &recipient.request.encryption_public_key,

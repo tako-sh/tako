@@ -158,6 +158,10 @@ pub struct ApproveRequest {
     deny_unknown_fields
 )]
 pub enum RpcRequest {
+    ConfigurePlatform {
+        trust: Option<crate::platform::Trust>,
+    },
+    JoinPlatform(Box<EnrollmentRequest>),
     WireguardKey {
         generation: RequestId,
     },
@@ -196,6 +200,8 @@ pub enum RpcRequest {
 impl RpcRequest {
     pub fn path(&self) -> &'static str {
         match self {
+            Self::ConfigurePlatform { .. } => "/v0/network/platform/configure",
+            Self::JoinPlatform(_) => "/v0/network/platform/join",
             Self::WireguardKey { .. } => "/v0/network/wireguard-key",
             Self::Authorize { .. } => "/v0/network/authorize",
             Self::CreateInvitation(_) => "/v0/network/invitation/create",
@@ -222,6 +228,8 @@ pub struct SignedRequest {
     pub timestamp: u64,
     pub nonce: RequestId,
     pub request: RpcRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<crate::platform::Grant>,
     pub signature: String,
 }
 
@@ -234,7 +242,28 @@ impl SignedRequest {
         timestamp: u64,
         request: RpcRequest,
     ) -> RuntimeResult<Self> {
+        Self::sign_with_grant(
+            keys,
+            network_id,
+            server_id,
+            signer_kind,
+            timestamp,
+            request,
+            None,
+        )
+    }
+
+    pub fn sign_with_grant(
+        keys: &LocalDeviceKeys,
+        network_id: NetworkId,
+        server_id: DeviceId,
+        signer_kind: DeviceKind,
+        timestamp: u64,
+        request: RpcRequest,
+        platform: Option<crate::platform::Grant>,
+    ) -> RuntimeResult<Self> {
         let mut signed = Self {
+            platform,
             signer: keys.device_id(&network_id, signer_kind)?,
             network_id,
             server_id,
@@ -282,6 +311,9 @@ impl SignedRequest {
         bytes.extend_from_slice(&self.timestamp.to_be_bytes());
         bytes.extend_from_slice(self.nonce.as_bytes());
         bytes.extend_from_slice(&Sha256::digest(&body));
+        if let Some(grant) = &self.platform {
+            bytes.extend_from_slice(&Sha256::digest(serde_json::to_vec(grant)?));
+        }
         Ok(bytes)
     }
 
@@ -300,6 +332,7 @@ impl SignedRequest {
     deny_unknown_fields
 )]
 pub enum RpcResponse {
+    PlatformConfigured,
     WireguardKey(crate::transport::SealedLease),
     Authorized {
         signer: DeviceId,

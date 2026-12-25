@@ -266,6 +266,7 @@ pub(super) fn open(state_path: &Path, identity: &Identity) -> RuntimeResult<Data
 
 fn create_tables(txn: &WriteTransaction) -> RuntimeResult<()> {
     txn.open_table(IDENTITY)?;
+    txn.open_table(super::platform::TRUST)?;
     txn.open_table(OBSERVED_RECORDS)?;
     txn.open_table(SHARED_OBSERVED)?;
     for pool in [CONSUMED_NONCES, REVOCATION_NONCES] {

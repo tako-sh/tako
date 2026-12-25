@@ -136,11 +136,14 @@ impl<S: RegistryStore> ServerRuntime<S> {
         author: &DeviceId,
         registry: &RegistrySnapshot,
         now: u64,
+        access: Option<&crate::platform::Access>,
     ) -> RuntimeResult<RpcResponse> {
         mutation.address.validate()?;
         if !mutation
             .address
             .writable(registry.permissions(author, now)?)
+            && !(mutation.address.kind == crate::shared::RecordKind::App
+                && access.is_some_and(|a| a.write.contains(&mutation.address.scope)))
         {
             return Err(RuntimeError::Denied);
         }
@@ -258,9 +261,47 @@ impl<S: RegistryStore> ServerRuntime<S> {
         scope: Option<&crate::AppEnv>,
         registry: &RegistrySnapshot,
         now: u64,
+        access: Option<&crate::platform::Access>,
     ) -> RuntimeResult<RpcResponse> {
         let effective = registry.effective_members(now)?;
         let member = effective.get(signer).ok_or(RuntimeError::Denied)?;
+        if let Some(access) = access {
+            // Never persist temporary device wraps in the replicated state.
+            // Deployment alone permits database placement metadata, no values.
+            let directory = |s: &crate::AppEnv| {
+                s.as_str() == crate::shared::DATABASE_SCOPE && !access.deploy.is_empty()
+            };
+            if let Some(s) = scope
+                && !directory(s)
+                && !access.read.contains(s)
+                && !access.deploy.contains(s)
+            {
+                return Err(RuntimeError::Denied);
+            }
+            let state = self.shared_snapshot()?;
+            let mut filtered = SharedSnapshot::empty(state.network.clone());
+            for record in &state.records {
+                let addr = &record.address;
+                if scope.is_some_and(|s| s != &addr.scope) {
+                    continue;
+                }
+                match addr.kind {
+                    crate::shared::RecordKind::App if access.read.contains(&addr.scope) => {
+                        filtered.records.push(if record.value.is_some() {
+                            record.wrap_for(&state, &self.keys, &self.config.server_id, member)?
+                        } else {
+                            record.clone()
+                        });
+                    }
+                    crate::shared::RecordKind::Database if directory(&addr.scope) => {
+                        filtered.records.push(record.clone())
+                    }
+                    _ => {}
+                }
+            }
+            filtered.validate()?;
+            return Ok(RpcResponse::Records(filtered));
+        }
         // Deployers read the database directory; the filter below leaves out
         // what they may not read, such as snapshot keys.
         let database_directory = |scope: &crate::AppEnv| {

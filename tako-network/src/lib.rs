@@ -13,6 +13,7 @@ pub mod invitation;
 mod keys;
 pub mod node_config;
 pub mod pairing;
+pub mod platform;
 mod profile;
 mod registry;
 pub mod registry_store;
