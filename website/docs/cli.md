@@ -44,7 +44,7 @@ Project commands pick an environment's network from `--network`, then `[envs.<en
 
 Network commands take the network as an argument or with `--network`, else use the only network, else ask in a terminal, else fail.
 
-## Tako Managed sign-in
+## Tako Platform sign-in
 
 ```bash
 tako auth login
@@ -52,7 +52,7 @@ tako auth status --json
 tako auth logout
 ```
 
-Console sign-in is optional. **Tako Open Source** runs on your infrastructure without an account. In an interactive terminal, `login` offers to [preview a network](/networks/#import-existing-infrastructure-into-console) for **Tako Managed**. Use `--network <alias-or-id>` to select one. Use `--cached` to skip contacting native servers or `--no-import` to skip discovery entirely. Non-interactive login only signs in. Use `--no-browser` to open the printed link yourself. Check the account and code before approving.
+Console sign-in is optional. **Tako Open Source** runs on your infrastructure without an account. In an interactive terminal, `login` offers to [preview a network](/networks/#import-existing-infrastructure-into-console) for **Tako Platform**. Use `--network <alias-or-id>` to select one. Use `--cached` to skip contacting native servers or `--no-import` to skip discovery entirely. Non-interactive login only signs in. Use `--no-browser` to open the printed link yourself. Check the account and code before approving.
 
 `status` lists workspaces and roles for the current session. The token is stored in a private file under the CLI configuration directory, scoped to the Console origin. Set `TAKO_CONSOLE_URL` to an HTTPS origin for a separate Console installation. The default is `https://app.tako.sh`. Local tests can use loopback HTTP. When offline, `logout` removes local credentials. Revoke the session in **My account** once reconnected.
 

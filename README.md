@@ -17,11 +17,11 @@ Build Linux images locally or in CI. On your servers, Tako’s rootless OCI serv
 
 Tako chooses a simple workflow and thoughtful defaults so you can build and run your application without assembling a platform yourself. Start on one VPS; run the same app on multiple servers when needed.
 
-## Open Source and Managed
+## Open Source and Platform
 
 **Tako Open Source** runs on your servers. Deploy from the CLI, add machines and invite collaborators without a Tako account.
 
-**Tako Managed** adds shared workspaces, access controls and server monitoring in **Tako Console**. Your apps, data and deployment keys stay on your infrastructure. [Connect an existing network](https://tako.sh/docs/networks/#import-existing-infrastructure-into-console) with `tako auth login`.
+**Tako Platform** adds shared workspaces, access controls and server monitoring in **Tako Console**. Your apps, data and deployment keys stay on your infrastructure. [Connect an existing network](https://tako.sh/docs/networks/#import-existing-infrastructure-into-console) with `tako auth login`.
 
 ## Install
 

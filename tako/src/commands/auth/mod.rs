@@ -1,4 +1,4 @@
-//! Device authorization for the optional Tako Managed dashboard. Nothing in
+//! Device authorization for the optional Tako Platform dashboard. Nothing in
 //! native deploy, membership, or secret handling depends on this session.
 mod discovery;
 use crate::context::{Ctx, Ui};
@@ -17,7 +17,7 @@ const PREVIEW: &str = "workspaces:read inventory:preview";
 
 #[derive(Subcommand)]
 pub enum AuthCommands {
-    /// Sign in to Tako Managed and optionally preview an existing network
+    /// Sign in to Tako Platform and optionally preview an existing network
     Login {
         /// Print the verification link without opening it
         #[arg(long)]
@@ -140,7 +140,7 @@ impl Console {
             .await?;
         if !response.status().is_success() {
             return Err(format!(
-                "Could not start Tako Managed sign-in (HTTP {}).",
+                "Could not start Tako Platform sign-in (HTTP {}).",
                 response.status()
             )
             .into());
@@ -261,7 +261,7 @@ impl Console {
                 "Your previous session may still be active. Revoke it from My account in Console.",
             );
         }
-        output::success("Signed in to Tako Managed");
+        output::success("Signed in to Tako Platform");
         if ui.mode.json {
             ui.json_result(json!({"signedIn":true,"origin":self.origin}))?;
         }
@@ -302,7 +302,7 @@ impl Console {
                     .await
             });
         };
-        ui.diagnostic(&format!("Tako Managed · {} · {}", self.origin, email));
+        ui.diagnostic(&format!("Tako Platform · {} · {}", self.origin, email));
         ui.diagnostic(if cached {
             "Share cached server names and IDs, network ID and database and KV placements. No keys or stored data."
         } else {
@@ -387,9 +387,9 @@ impl Console {
             );
         }
         if !signed_in {
-            return ui.data_line("Signed out. Run tako auth login to sign in to Tako Managed.");
+            return ui.data_line("Signed out. Run tako auth login to sign in to Tako Platform.");
         }
-        ui.data_line(&format!("Signed in to Tako Managed ({})", self.origin))?;
+        ui.data_line(&format!("Signed in to Tako Platform ({})", self.origin))?;
         for workspace in workspaces {
             let line = format!("{}  {}  {}", workspace.name, workspace.role, workspace.slug);
             ui.data_line(&line.replace(char::is_control, ""))?;
@@ -408,7 +408,7 @@ impl Console {
         if ui.mode.json {
             ui.json_result(json!({"signedIn":false,"revoked":revoked}))?;
         } else {
-            output::success("Signed out of Tako Managed");
+            output::success("Signed out of Tako Platform");
         }
         Ok(())
     }

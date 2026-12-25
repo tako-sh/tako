@@ -161,7 +161,7 @@ pub enum Commands {
     /// Show deployment status across configured servers, with a project's resources inside one
     Status,
 
-    /// Sign in to Tako Managed or inspect the current Console session
+    /// Sign in to Tako Platform or inspect the current Console session
     #[command(subcommand)]
     Auth(commands::auth::AuthCommands),
 

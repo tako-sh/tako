@@ -161,7 +161,7 @@ Network export contains public membership and server trust information. It conta
 
 ### Import existing infrastructure into Console
 
-You can connect an existing **Tako Open Source** network to **Tako Managed** without moving workloads or exporting keys. Run the following on a full client, replacing `production` with the network alias or ID. Omit `--network` to use the only local network or choose one interactively.
+You can connect an existing **Tako Open Source** network to **Tako Platform** without moving workloads or exporting keys. Run the following on a full client, replacing `production` with the network alias or ID. Omit `--network` to use the only local network or choose one interactively.
 
 ```bash
 tako auth login --network production
