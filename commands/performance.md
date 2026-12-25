@@ -388,7 +388,7 @@ Only after complete comparable runs justify replacing the public report:
    `website/src/data/benchmark-results.json`. Update `website/src/data/performance.ts` and
    `website/src/pages/performance.astro` so numbers, hardware, versions,
    methodology, and claims agree with the report. Remove superseded benchmark
-   sections from this page; historical articles may link to the current suite.
+   sections from this page.
 5. Update `website/src/components/home/HomeBenchmark.astro` from the same dataset.
 
 Do not compare absolute Actions RPS against the old dedicated VM as if only the

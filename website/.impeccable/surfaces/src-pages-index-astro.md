@@ -7,7 +7,7 @@ related_targets: []
 
 # Landing page (tako.sh /)
 
-Scope: the public landing page; its tokens are shared by the blog, the performance page and 404. Visitor mode: Persuade.
+The public landing page shares design tokens with the performance and 404 pages. Its goal is to persuade visitors to try Tako.
 
 Audience and job: developers and the coding agents they delegate to, deciding whether Tako should run their apps on their own servers.
 Action: copy the install command or hand the move to an agent; both carry equal weight in the first viewport.
