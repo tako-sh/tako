@@ -3,6 +3,13 @@
 # exclusively by the unprivileged, outbound-only metrics reporter.
 connect_console() (
   set -eu
+  # An existing host may have been installed from a local archive with wget.
+  # Install only the missing reporter tools, keeping the native services intact.
+  set --
+  for tool in curl openssl; do
+    if ! need_cmd "$tool"; then set -- "$@" "$tool"; fi
+  done
+  if [ "$#" -gt 0 ]; then install_pkgs "$@" </dev/null; fi
   umask 077
   directory=/etc/tako-console
   if [ -L "$directory" ]; then echo 'error: unsafe Console directory' >&2; exit 1; fi
@@ -29,16 +36,21 @@ connect_console() (
     echo "error: Console enrollment failed (HTTP $status). Check the server and regenerate the command in Console." >&2
     exit 1
   fi
-  printf '%s\n' "$console_url" > "$staging/origin"
-  mv -f "$staging/key" "$directory/key"
-  mv -f "$staging/origin" "$directory/origin"
+  # Replace the origin and key together. The first line is a validated
+  # HTTPS origin (or a local test origin), followed by an unencrypted PEM.
+  { printf '%s\n' "$console_url"; cat "$staging/key"; } > "$staging/identity"
+  mv -f "$staging/identity" "$directory/identity"
 
   cat > "$staging/report" <<'REPORT'
 #!/bin/sh
-# No shell input, SSH access, network membership or application-secrets access.
+# No remote commands, SSH access, network membership or access to app secrets.
 set -eu
-key="$CREDENTIALS_DIRECTORY/key"
-origin="$(cat "$CREDENTIALS_DIRECTORY/origin")"
+# systemd opens the root-only identity before dropping privileges. The key
+# lives in a private /run directory for the lifetime of this oneshot only.
+umask 077
+IFS= read -r origin
+key="$RUNTIME_DIRECTORY/key"
+cat > "$key"
 cpu() {
   awk '/^cpu / { total=0; for(i=2;i<=9;i++) total+=$i; idle=$5+$6 }
        /^cpu[0-9]+ / { cores++ }
@@ -82,8 +94,9 @@ After=network-online.target
 [Service]
 Type=oneshot
 DynamicUser=yes
-LoadCredential=key:/etc/tako-console/key
-LoadCredential=origin:/etc/tako-console/origin
+RuntimeDirectory=tako-console-report
+RuntimeDirectoryMode=0700
+StandardInput=file:/etc/tako-console/identity
 ExecStart=/usr/local/libexec/tako/console-report
 Environment=LC_ALL=C
 ProtectSystem=strict
@@ -113,7 +126,7 @@ UNIT
   echo 'OK registered this server with Tako Console. Signed metrics will appear shortly.'
 )
 
-if [ -n "$console_requested" ]; then
+if [ -n "${console_requested:-}" ]; then
   if ! is_enabled "$TAKO_RESTART_SERVICE" || [ "$SERVICE_MANAGER" != systemd ]; then
     echo 'error: Console enrollment requires a live systemd host' >&2
     exit 1

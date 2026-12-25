@@ -96,8 +96,9 @@ install_server_dependencies() {
   for tool in tar sudo zstd; do
     if ! need_cmd "$tool"; then set -- "$@" "$tool"; fi
   done
-  case "${TAKO_SERVER_URL:-}" in
-    file://*) ;;
+  # Hosted archives and signed Console reporting both require OpenSSL.
+  case "${console_requested:-}:${TAKO_SERVER_URL:-}" in
+    :file://*) ;;
     *) if ! need_cmd openssl; then set -- "$@" openssl; fi ;;
   esac
   if ! need_cmd wg; then set -- "$@" wireguard-tools; fi

@@ -14,11 +14,11 @@ import {
 
 const token = "tako_enroll_" + "ab".repeat(32);
 
-function fixture(root: string) {
+function fixture(root: string, missingTools = false) {
   // Exercise the generated installer's existing-host path without system
   // privileges, changing host files, or contacting any hosted service.
   const source = readFile(SCRIPTS + "/install-tako-server.sh");
-  const end = source.indexOf("# The membership proof needs");
+  const end = source.indexOf('libc="$(detect_libc)"');
   expect(end).toBeGreaterThan(0);
   writeFile(root + "/lib/installed-pairing.sha256", "");
   const input = [
@@ -27,6 +27,14 @@ function fixture(root: string) {
     "sha256sum() { return 0; }",
     source
       .slice(0, end)
+      .replace(
+        "need_cmd() {",
+        missingTools ? 'need_cmd() { case "$1" in curl|openssl) return 1 ;; esac' : "need_cmd() {",
+      )
+      .replace(
+        "install_pkgs() {",
+        'install_pkgs() { echo "$*" >> "' + root + '/packages"; }\nunused_install_pkgs() {',
+      )
       .replace('SERVICE_MANAGER="$(detect_service_manager)"', "SERVICE_MANAGER=systemd")
       .replaceAll("/usr/local/libexec/tako/", root + "/lib/")
       .replaceAll("/etc/systemd/system/", root + "/")
@@ -86,18 +94,21 @@ test.skipIf(process.platform !== "linux")(
       expectOk(result);
       expect(result.stdout + result.stderr).not.toContain(token);
       expect(readFile(root + "/calls")).toContain("restart tako-console-report.timer");
+      const unit = readFile(root + "/tako-console-report.service");
+      expect(unit).toContain("StandardInput=file:" + root + "/credentials/identity");
+      expect(unit).toContain("DynamicUser=yes");
+      expect(unit).toContain("RuntimeDirectoryMode=0700");
       for (const file of [
-        "credentials/key",
-        "credentials/origin",
+        "credentials/identity",
         "lib/console-report",
         "tako-console-report.service",
         "tako-console-report.timer",
       ]) {
         expect(readFile(root + "/" + file)).not.toContain(token);
       }
-      const key = readFile(root + "/credentials/key");
-      expect(statSync(root + "/credentials/key").mode & 0o077).toBe(0);
-      const pub = createPublicKey(key);
+      const key = readFile(root + "/credentials/identity");
+      expect(statSync(root + "/credentials/identity").mode & 0o077).toBe(0);
+      const pub = createPublicKey(key.slice(key.indexOf("\n") + 1));
       const verifyRequest = (headers: Headers, message: string) => {
         expect(headers.get("X-Tako-Key")).toBe(
           pub.export({ format: "der", type: "spki" }).toString("base64"),
@@ -117,7 +128,8 @@ test.skipIf(process.platform !== "linux")(
       verifyRequest(registration.headers, "tako-enroll-0\n" + token);
       expectOk(
         await runAsync("sh", [root + "/lib/console-report"], {
-          env: { CREDENTIALS_DIRECTORY: root + "/credentials", LC_ALL: "C" },
+          input: key,
+          env: { RUNTIME_DIRECTORY: root, LC_ALL: "C" },
         }),
       );
       const report = requests[1];
@@ -132,10 +144,11 @@ test.skipIf(process.platform !== "linux")(
       const denied = await install([], url, token);
       expectFail(denied);
       expect(denied.stderr).toContain("HTTP 401");
-      expect(readFile(root + "/credentials/key")).toBe(key);
+      expect(readFile(root + "/credentials/identity")).toBe(key);
       status = 204;
-      expectOk(await install([], url, token));
-      expect(readFile(root + "/credentials/key")).not.toBe(key);
+      expectOk(await fixture(root, true)([], url, token));
+      expect(readFile(root + "/packages")).toBe("curl openssl\n");
+      expect(readFile(root + "/credentials/identity")).not.toBe(key);
     } finally {
       server.stop(true);
       removeTemp(root);
