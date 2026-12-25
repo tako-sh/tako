@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { run } from "../helpers/terminal";
+import { networkFixture } from "../helpers/network";
 import { mkdtemp, realpath, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,6 +40,21 @@ describe("network aliases", () => {
     expect(await aliases()).toEqual(["europe", "fleet"]);
     const clash = await run(["--ci", "network", "rename", "europe", "fleet"], options());
     expect(clash.exitCode).not.toBe(0);
+  });
+
+  test("inventory export omits clients, keys and the public profile", async () => {
+    const networkId = networkFixture(takoHome, { "edge-a": { host: "192.0.2.20" } });
+    const path = join(tempDir, "inventory.json");
+    const args = ["--ci", "network", "export", networkId, "--inventory", "--output", path];
+    expect((await run(args, options())).exitCode).toBe(0);
+    const exported = JSON.parse(await readFile(path, "utf8"));
+    expect(exported).toEqual({
+      version: 0,
+      networkId,
+      servers: [{ id: expect.stringMatching(/^[a-f0-9]{64}$/), name: "edge-a" }],
+      resources: [],
+    });
+    expect((await run(args, options())).exitCode).not.toBe(0);
   });
 
   test("there is no default network to choose", async () => {

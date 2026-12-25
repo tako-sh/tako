@@ -47,6 +47,9 @@ pub enum NetworkCommands {
     /// Export public network configuration without private keys or app secrets
     Export {
         network: Option<String>,
+        /// Export only cached server names, IDs and database/KV placements for Console
+        #[arg(long)]
+        inventory: bool,
         #[arg(long, value_name = "FILE")]
         output: PathBuf,
     },
@@ -82,7 +85,11 @@ pub fn run(ctx: &Ctx, command: NetworkCommands) -> Result<()> {
             alias,
         } => client::join(ctx.ui, invitation_stdin, alias.as_deref()),
         NetworkCommands::Create { name, alias } => create(ctx.ui, &name, alias.as_deref()),
-        NetworkCommands::Export { network, output } => export(ctx.ui, network.as_deref(), &output),
+        NetworkCommands::Export {
+            network,
+            output,
+            inventory,
+        } => export(ctx.ui, network.as_deref(), &output, inventory),
         NetworkCommands::List => list(ctx.ui),
         NetworkCommands::Rename { network, alias } => {
             if ctx.is_dry_run() {
@@ -291,14 +298,48 @@ pub(super) fn choose_alias(
     Ok(alias.trim().to_string())
 }
 
-fn export(ui: Ui, value: Option<&str>, destination: &Path) -> Result<()> {
+fn export(ui: Ui, value: Option<&str>, destination: &Path, inventory: bool) -> Result<()> {
     let alias = network::resolve_network(ui, value)?;
     let profile = network::load_profile(&alias)?;
     if ui.mode.dry_run {
         return finish(
             ui,
-            "Would export the public network profile",
+            if inventory {
+                "Would export the network inventory"
+            } else {
+                "Would export the public network profile"
+            },
             serde_json::json!({"dry_run": true, "output": destination}),
+        );
+    }
+    if inventory {
+        // Explicit projection. Never serialize the profile, a member or a
+        // database record wholesale into a file intended for Console.
+        let servers: Vec<_> = network::server_members(&profile)?
+            .into_iter()
+            .map(|(id, member)| serde_json::json!({"id": id, "name": member.request.name}))
+            .collect();
+        let resources: Vec<_> = network::databases::list_from(&alias, true)?
+            .into_iter()
+            .map(|record| {
+                let kind = match record.engine {
+                    tako_core::DatabaseEngine::Sql => "db",
+                    tako_core::DatabaseEngine::Kv => "kv",
+                };
+                serde_json::json!({"kind":kind,"name":record.name,"serverId":record.server})
+            })
+            .collect();
+        let document = serde_json::json!({
+            "version":0,
+            "networkId":alias.id,
+            "servers":servers,
+            "resources":resources,
+        });
+        network::write_json(destination, &document, false)?;
+        return finish(
+            ui,
+            "Exported cached network inventory for Tako Console",
+            serde_json::json!({"output":destination,"id":alias.id,"servers":servers.len(),"resources":resources.len()}),
         );
     }
     network::write_json(destination, &profile, false)?;

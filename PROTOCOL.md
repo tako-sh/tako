@@ -262,6 +262,12 @@ transcripts end at the last byte of the payload. Console checks clock skew
 (up to 60 seconds) and accepts at most one report per minute per server.
 This contract carries no commands or secret material.
 
+The optional offline `network export --inventory` projection is a JSON object
+with `version: 0`, `networkId`, `servers` (each with `id` and `name`) and
+`resources` (each with `name`, `kind` of `db` or `kv`, and `serverId`). IDs use
+the native lowercase hex encoding. This file is an inventory hint only. It
+cannot establish membership, authorize reports or replace a trusted profile.
+
 ## Internal socket error replies
 
 Every reply is `tako_core::Response`: `{"status":"ok","data":...}` or `{"status":"error","message":"...","code":"..."}`. `message` is free text for logs and is not a contract. `code` is present only where an SDK or app must branch; a reply without it is unclassified, and management replies never carry one. Readers treat a code they do not know as unclassified. Codes are the entry names of the `socket` scope in `errkit.json` (generated into `tako-core/src/error_codes.rs`, named by `tako_core::ErrorCode::name`):

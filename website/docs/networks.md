@@ -159,6 +159,19 @@ tako network export production --output production.public.json
 
 Network export contains public membership and server trust information. It contains neither private device keys nor app secrets, and it cannot enroll a different device by itself. Use an invitation to enroll a new device.
 
+### Import existing infrastructure into Console
+
+On a full client, refresh the network and export its inventory to a new file. Choose a new filename for subsequent exports.
+
+```bash
+tako network sync production
+tako network export production --inventory --output tako-inventory.json
+```
+
+In the matching workspace, open **Servers → Import** and review the network ID, servers, databases and KV stores before confirming. A workspace tracks one network. The export reads the local cache and works offline. Without a recent sync the list may be stale.
+
+The inventory includes the network ID, active server device IDs and names, and database and KV names with their home server IDs. It excludes client identities, addresses, trust pins, keys, secret values and stored application data. Only share the file with the intended workspace. It grants no network access and cannot prove ownership of a host. To see live metrics, [connect the host separately](/servers/#connect-to-tako-console).
+
 Network membership grants access according to the device's access level; published secrets are encrypted to authorized device keys. Keep `tako.toml`, including each environment's network ID, in Git. Keep `.tako/` local and ignored. An invitation restores access to the network state, but cannot recover another machine's unpublished drafts. Back up server state and the keys of at least one full client.
 
 See [Secrets](/secrets/) for worktree isolation, publication, and key recovery for local drafts.
