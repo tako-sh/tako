@@ -40,13 +40,13 @@ A complete application platform for solo builders, on your own VPS. Full runtime
 - **Keep multi-server support bounded.** Running the same application on multiple servers is supported. It is not a mandate to pursue enterprise orchestration, large worker fleets, or highly customizable infrastructure management.
 - **Validate the market-fit hypothesis.** This audience and direction are the product thesis. Adoption, continued use, and concrete applications running on Tako must establish market fit; a broad feature list alone does not.
 
-## Possible Future Direction
+## Open Source and Managed
 
-An optional Tako account could authenticate builders and sync encrypted secrets and selected private configuration remotely. This would make setup across machines and collaboration with a second person easier, without requiring that information to be committed to Git.
+**Tako Open Source** is the CLI, SDKs and server runtime. Operators own their servers, network identities and deployment keys. They can use multiple servers and enroll collaborators directly without a Tako account.
 
-This is a future possibility, not a current capability or delivery commitment. Keep it focused on the needs of one person or a few collaborators, with simple sharing and revocation rather than enterprise administration. It should preserve control of the user's VPS, and deployed applications should keep running independently of the account service.
+**Tako Managed** adds team workspaces, access management, inventory and monitoring through **Tako Console**. Both offerings run workloads on the user's infrastructure. A workspace represents one native network. The browser can review a snapshot from a trusted CLI without receiving private keys or secret values. Importing inventory gives Console no authority to control a host. Deployments, native access and running workloads must remain independent of Console availability.
 
-Before implementation, define which configuration belongs remotely versus in the repository, who holds decryption keys, who can decrypt secrets, and how sharing, recovery, revocation, and export work. Do not claim end-to-end encryption until that model exists. Authentication here means access to Tako's account and sync service; application-user authentication is a separate product decision.
+Provisioning, autoscaling servers and automatic server updates are candidates for Managed. Each needs explicit, revocable authority and an offline recovery path. Keep native application scale-to-zero available in Open Source. Design recovery, revocation and key ownership before promising encrypted secret sync across machines.
 
 ## Operating Context
 
