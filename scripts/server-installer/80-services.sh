@@ -88,6 +88,11 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
   systemctl daemon-reload
   /bin/sh /usr/local/libexec/tako/service sync-runtime
   if is_enabled "$TAKO_RESTART_SERVICE" && [ ! -e "$TAKO_HOME/native-network.json" ] && [ ! -L "$TAKO_HOME/native-network.json" ]; then
+    if [ -n "${console_requested:-}" ]; then
+      connect_console
+      echo 'Native network access is separate. Run the installer without a Console token to pair.'
+      exit 0
+    fi
     if can_handoff_pairing_token; then
       systemctl enable --now tako-pairing-complete.path
       systemctl enable tako-pairing.service
@@ -113,6 +118,7 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
       echo "error: tako-server failed to start; see service status above" >&2
       exit 1
     fi
+    if [ -n "${console_requested:-}" ]; then connect_console; fi
   else
     if systemctl is-active --quiet tako-server; then
       # Upgrades refresh a running service without restarting it. Repair boot startup too.

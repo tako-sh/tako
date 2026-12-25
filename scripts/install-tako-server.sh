@@ -5,6 +5,7 @@ set -eu
 #
 # Usage:
 #   curl -fsSL https://tako.sh/install-server.sh | sudo sh
+#   curl -fsSL https://tako.sh/install | sudo sh -s -- --token 'tako_enroll_...'
 #
 # What it does:
 # - downloads and installs `tako-server`
@@ -14,6 +15,8 @@ set -eu
 # - installs maintenance helpers and sudoers for the tako service user
 #
 # Optional env vars:
+#   TAKO_ENROLL_TOKEN       single-use Console command (alternative to --token)
+#   TAKO_CONSOLE_URL        Console origin (default: https://app.tako.sh)
 #   TAKO_SOCKET             socket in /run/tako or /var/run/tako, default: /var/run/tako/tako.sock
 #   TAKO_HTTP_PORT          public HTTP port for tako-server (default: 80)
 #   TAKO_HTTPS_PORT         public HTTPS port for tako-server (default: 443)
@@ -36,6 +39,12 @@ set -eu
 #   TAKO_SERVER_NAME        server identity for metrics labels (optional)
 #                           defaults to the machine hostname
 #   TAKO_RESTART_SERVICE    default: 1 (set 0/false to install or refresh without starting the service)
+
+# Strip the bootstrap credential from the environment before any subprocess.
+unset console_token token_hex
+console_token=${TAKO_ENROLL_TOKEN-}
+console_requested=${TAKO_ENROLL_TOKEN+x}
+unset TAKO_ENROLL_TOKEN
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "error: run as root (use sudo)" >&2
@@ -65,9 +74,10 @@ TAKO_SERVER_SERVICE_HELPER="/usr/local/bin/tako-server-service"
 
 usage() {
   cat <<EOF
-Usage: install-tako-server.sh [--http-port PORT] [--https-port PORT]
+Usage: install-tako-server.sh [--http-port PORT] [--https-port PORT] [--token TOKEN]
 
 Options:
+  --token TOKEN       Single-use Tako Console enrollment token
   --http-port PORT    Public HTTP port for tako-server (default: 80)
   --https-port PORT   Public HTTPS port for tako-server (default: 443)
 EOF
@@ -75,6 +85,21 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --token|--token=*)
+      if [ -n "${console_requested:-}" ]; then
+        echo 'error: supply only one --token or TAKO_ENROLL_TOKEN' >&2
+        exit 1
+      fi
+      console_requested=x
+      case "$1" in
+        --token)
+          [ "$#" -ge 2 ] || { echo 'error: --token requires a value' >&2; exit 1; }
+          shift
+          console_token="$1"
+          ;;
+        --token=*) console_token="${1#--token=}" ;;
+      esac
+      ;;
     --http-port)
       shift
       if [ "$#" -eq 0 ]; then
@@ -102,13 +127,38 @@ while [ "$#" -gt 0 ]; do
       exit 0
       ;;
     *)
-      echo "error: unknown argument: $1" >&2
+      echo "error: unknown installer argument" >&2
       usage >&2
       exit 1
       ;;
   esac
   shift
 done
+
+if [ -n "${console_requested:-}" ]; then
+  token_hex="${console_token#tako_enroll_}"
+  if [ "$token_hex" = "$console_token" ] || [ "${#token_hex}" -ne 64 ]; then
+    echo 'error: invalid Console enrollment token' >&2
+    exit 1
+  fi
+  case "$token_hex" in *[!0123456789abcdef]*) echo 'error: invalid Console enrollment token' >&2; exit 1 ;; esac
+  unset token_hex
+  if [ -n "${TAKO_PAIRING_TOKEN_FILE:-}" ]; then
+    echo 'error: use a separate installer run for native pairing' >&2
+    exit 1
+  fi
+  console_url="${TAKO_CONSOLE_URL:-https://app.tako.sh}"
+  case "$console_url" in
+    https://?*) authority="${console_url#https://}" ;;
+    http://localhost:*|http://127.0.0.1:*)
+      authority="${console_url##*:}"
+      case "$authority" in ''|*[!0-9]*) echo 'error: invalid local Console port' >&2; exit 1 ;; esac
+      case "$console_url" in "http://localhost:$authority"|"http://127.0.0.1:$authority") ;; *) echo 'error: invalid local Console origin' >&2; exit 1 ;; esac
+      ;;
+    *) echo 'error: TAKO_CONSOLE_URL must be an HTTPS origin' >&2; exit 1 ;;
+  esac
+  case "$authority" in *[!a-zA-Z0-9.:-]*) echo 'error: invalid Console origin' >&2; exit 1 ;; esac
+fi
 
 # Native services require fixed account and data paths. Reject overrides
 # before creating an account, installing packages or changing any files.
@@ -352,6 +402,133 @@ configure_public_ports() {
   echo "OK public ports: HTTP $TAKO_HTTP_PORT, HTTPS $TAKO_HTTPS_PORT"
 }
 
+# Console registration is independent of native pairing. The key is used
+# exclusively by the unprivileged, outbound-only metrics reporter.
+connect_console() (
+  set -eu
+  umask 077
+  directory=/etc/tako-console
+  if [ -L "$directory" ]; then echo 'error: unsafe Console directory' >&2; exit 1; fi
+  install -d -o root -g root -m 0700 "$directory"
+  staging="$(mktemp -d "$directory/.install.XXXXXX")"
+  trap 'rm -rf "$staging"' EXIT
+  trap 'exit 1' HUP INT TERM
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$staging/key"
+  openssl pkey -in "$staging/key" -pubout -outform DER -out "$staging/public"
+  public="$(openssl base64 -A -in "$staging/public")"
+  printf 'tako-enroll-0\n%s' "$console_token" |
+    openssl dgst -sha256 -sign "$staging/key" -out "$staging/proof"
+  proof="$(openssl base64 -A -in "$staging/proof")"
+
+  # Pass headers via stdin. Never follow a redirect with the credential.
+  status="$(printf 'Authorization: Bearer %s\nX-Tako-Key: %s\nX-Tako-Signature: %s\n' "$console_token" "$public" "$proof" |
+    curl -q -sS --connect-timeout 8 --max-time 25 --header @- -X POST \
+      --output /dev/null --write-out '%{http_code}' "$console_url/api/servers/enroll")" || {
+    echo 'error: could not reach Console. Check Servers before generating a new command.' >&2
+    exit 1
+  }
+  unset console_token
+  if [ "$status" != 204 ]; then
+    echo "error: Console enrollment failed (HTTP $status). Check the server and regenerate the command in Console." >&2
+    exit 1
+  fi
+  printf '%s\n' "$console_url" > "$staging/origin"
+  mv -f "$staging/key" "$directory/key"
+  mv -f "$staging/origin" "$directory/origin"
+
+  cat > "$staging/report" <<'REPORT'
+#!/bin/sh
+# No shell input, SSH access, network membership or application-secrets access.
+set -eu
+key="$CREDENTIALS_DIRECTORY/key"
+origin="$(cat "$CREDENTIALS_DIRECTORY/origin")"
+cpu() {
+  awk '/^cpu / { total=0; for(i=2;i<=9;i++) total+=$i; idle=$5+$6 }
+       /^cpu[0-9]+ / { cores++ }
+       END {printf "%.0f %.0f %d\n", total, idle, cores}' /proc/stat
+}
+before="$(cpu)"
+sleep 1
+after="$(cpu)"
+sample="$(awk -v first="$before" -v last="$after" '
+  /^MemTotal:/ {mem=$2}
+  /^MemAvailable:/ {avail=$2}
+  END {
+    split(first,a); split(last,b); delta=b[1]-a[1]
+    if (delta<=0 || !mem || avail=="" || !b[3]) exit 1
+    busy=100*(1-(b[2]-a[2])/delta)
+    printf "{\"cpuPercent\":%.2f,\"cpuCores\":%d,\"memoryUsedBytes\":%.0f,\"memoryTotalBytes\":%.0f", \
+      (busy<0 ? 0 : busy>100 ? 100 : busy), b[3], (mem-avail)*1024, mem*1024
+  }' /proc/meminfo)"
+disk="$(df -Pk / | awk 'NR==2 && $2>0 {printf ",\"diskUsedBytes\":%.0f,\"diskTotalBytes\":%.0f", $3*1024, $2*1024}')"
+body="$sample$disk}"
+timestamp="$(date +%s)"
+public="$(openssl pkey -in "$key" -pubout -outform DER | openssl base64 -A)"
+proof="$(printf 'tako-metrics-0\n%s\n%s' "$timestamp" "$body" |
+  openssl dgst -sha256 -sign "$key" | openssl base64 -A)"
+[ -n "$public" ] && [ -n "$proof" ] || exit 1
+status="$(curl -q -sS --connect-timeout 8 --max-time 20 --output /dev/null --write-out '%{http_code}' \
+  --header 'Content-Type: application/json' --header "X-Tako-Key: $public" \
+  --header "X-Tako-Time: $timestamp" --header "X-Tako-Signature: $proof" \
+  --data-binary "$body" "$origin/api/metrics")"
+case "$status" in
+  204|429) ;;
+  *) echo "Console report rejected (HTTP $status)" >&2; exit 1 ;;
+esac
+REPORT
+  install -m 0755 "$staging/report" /usr/local/libexec/tako/console-report
+  cat > /etc/systemd/system/tako-console-report.service <<'UNIT'
+[Unit]
+Description=Send signed server metrics to Tako Console
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+LoadCredential=key:/etc/tako-console/key
+LoadCredential=origin:/etc/tako-console/origin
+ExecStart=/usr/local/libexec/tako/console-report
+Environment=LC_ALL=C
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+UNIT
+  cat > /etc/systemd/system/tako-console-report.timer <<'UNIT'
+[Unit]
+Description=Report metrics to Tako Console every minute
+
+[Timer]
+OnActiveSec=1s
+OnUnitActiveSec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+UNIT
+  chmod 0644 /etc/systemd/system/tako-console-report.service /etc/systemd/system/tako-console-report.timer
+  systemctl daemon-reload
+  systemctl enable tako-console-report.timer
+  systemctl restart tako-console-report.timer
+  echo 'OK registered this server with Tako Console. Signed metrics will appear shortly.'
+)
+
+if [ -n "$console_requested" ]; then
+  if ! is_enabled "$TAKO_RESTART_SERVICE" || [ "$SERVICE_MANAGER" != systemd ]; then
+    echo 'error: Console enrollment requires a live systemd host' >&2
+    exit 1
+  fi
+  # Reissuing a command must not upgrade or restart a running server.
+  if [ -f /usr/local/libexec/tako/installed-pairing.sha256 ] &&
+     sha256sum --check --status /usr/local/libexec/tako/installed-pairing.sha256; then
+    connect_console
+    exit 0
+  fi
+fi
+
 # The membership proof needs a public host key readable by the service user,
 # including on machines where sshd has never started.
 ensure_pairing_host_key() (
@@ -515,7 +692,7 @@ can_rotate_installed_token() {
 
 if [ -e "$TAKO_HOME/native-network.json" ] || [ -L "$TAKO_HOME/native-network.json" ]; then
   echo 'This server already has a network enrollment. Reinstall preserves it.'
-elif can_rotate_installed_token; then
+elif [ -z "${console_requested:-}" ] && can_rotate_installed_token; then
   ensure_pairing_host_key /etc/ssh/ssh_host_ed25519_key
   configure_public_ports
   echo 'OK verified installed Tako components'
@@ -1141,7 +1318,7 @@ install_oci_runtime() {
 # install adds host tools to the same package transaction, before replacing files.
 install_server_dependencies() {
   set --
-  if ! need_cmd curl && ! need_cmd wget; then set -- curl; fi
+  if ! need_cmd curl && { [ -n "${console_requested:-}" ] || ! need_cmd wget; }; then set -- curl; fi
   if ! need_cmd sha256sum; then set -- "$@" coreutils; fi
   for tool in tar sudo zstd; do
     if ! need_cmd "$tool"; then set -- "$@" "$tool"; fi
@@ -1890,6 +2067,11 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
   systemctl daemon-reload
   /bin/sh /usr/local/libexec/tako/service sync-runtime
   if is_enabled "$TAKO_RESTART_SERVICE" && [ ! -e "$TAKO_HOME/native-network.json" ] && [ ! -L "$TAKO_HOME/native-network.json" ]; then
+    if [ -n "${console_requested:-}" ]; then
+      connect_console
+      echo 'Native network access is separate. Run the installer without a Console token to pair.'
+      exit 0
+    fi
     if can_handoff_pairing_token; then
       systemctl enable --now tako-pairing-complete.path
       systemctl enable tako-pairing.service
@@ -1915,6 +2097,7 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
       echo "error: tako-server failed to start; see service status above" >&2
       exit 1
     fi
+    if [ -n "${console_requested:-}" ]; then connect_console; fi
   else
     if systemctl is-active --quiet tako-server; then
       # Upgrades refresh a running service without restarting it. Repair boot startup too.

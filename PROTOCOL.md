@@ -246,6 +246,22 @@ before persisting `native-network.json`.
 This file closes the pairing exchange and triggers normal service activation,
 including after a reboot.
 
+### Optional Console reporting
+
+Console registration authorizes outbound telemetry only. The host generates a
+separate P-256 key locally. It sends an empty HTTPS POST to
+`/api/servers/enroll` with a single-use bearer token, `X-Tako-Key` (base64 DER
+SubjectPublicKeyInfo), and `X-Tako-Signature` (base64 DER ECDSA/SHA-256 over
+`tako-enroll-0\n<token>`). A 204 consumes the token and binds the public key to
+one Console record. No native pairing token or network private key is involved.
+
+The reporter POSTs JSON to `/api/metrics` with the same public key, a Unix
+seconds timestamp in `X-Tako-Time`, and a signature over
+`tako-metrics-0\n<timestamp>\n<exact body bytes>`. Each `\n` is one LF. Both
+transcripts end at the last byte of the payload. Console checks clock skew
+(up to 60 seconds) and accepts at most one report per minute per server.
+This contract carries no commands or secret material.
+
 ## Internal socket error replies
 
 Every reply is `tako_core::Response`: `{"status":"ok","data":...}` or `{"status":"error","message":"...","code":"..."}`. `message` is free text for logs and is not a contract. `code` is present only where an SDK or app must branch; a reply without it is unclassified, and management replies never carry one. Readers treat a code they do not know as unclassified. Codes are the entry names of the `socket` scope in `errkit.json` (generated into `tako-core/src/error_codes.rs`, named by `tako_core::ErrorCode::name`):

@@ -91,7 +91,7 @@ install_oci_runtime() {
 # install adds host tools to the same package transaction, before replacing files.
 install_server_dependencies() {
   set --
-  if ! need_cmd curl && ! need_cmd wget; then set -- curl; fi
+  if ! need_cmd curl && { [ -n "${console_requested:-}" ] || ! need_cmd wget; }; then set -- curl; fi
   if ! need_cmd sha256sum; then set -- "$@" coreutils; fi
   for tool in tar sudo zstd; do
     if ! need_cmd "$tool"; then set -- "$@" "$tool"; fi

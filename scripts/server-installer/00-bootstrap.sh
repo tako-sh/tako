@@ -5,6 +5,7 @@ set -eu
 #
 # Usage:
 #   curl -fsSL https://tako.sh/install-server.sh | sudo sh
+#   curl -fsSL https://tako.sh/install | sudo sh -s -- --token 'tako_enroll_...'
 #
 # What it does:
 # - downloads and installs `tako-server`
@@ -14,6 +15,8 @@ set -eu
 # - installs maintenance helpers and sudoers for the tako service user
 #
 # Optional env vars:
+#   TAKO_ENROLL_TOKEN       single-use Console command (alternative to --token)
+#   TAKO_CONSOLE_URL        Console origin (default: https://app.tako.sh)
 #   TAKO_SOCKET             socket in /run/tako or /var/run/tako, default: /var/run/tako/tako.sock
 #   TAKO_HTTP_PORT          public HTTP port for tako-server (default: 80)
 #   TAKO_HTTPS_PORT         public HTTPS port for tako-server (default: 443)
@@ -36,6 +39,12 @@ set -eu
 #   TAKO_SERVER_NAME        server identity for metrics labels (optional)
 #                           defaults to the machine hostname
 #   TAKO_RESTART_SERVICE    default: 1 (set 0/false to install or refresh without starting the service)
+
+# Strip the bootstrap credential from the environment before any subprocess.
+unset console_token token_hex
+console_token=${TAKO_ENROLL_TOKEN-}
+console_requested=${TAKO_ENROLL_TOKEN+x}
+unset TAKO_ENROLL_TOKEN
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "error: run as root (use sudo)" >&2
@@ -65,9 +74,10 @@ TAKO_SERVER_SERVICE_HELPER="/usr/local/bin/tako-server-service"
 
 usage() {
   cat <<EOF
-Usage: install-tako-server.sh [--http-port PORT] [--https-port PORT]
+Usage: install-tako-server.sh [--http-port PORT] [--https-port PORT] [--token TOKEN]
 
 Options:
+  --token TOKEN       Single-use Tako Console enrollment token
   --http-port PORT    Public HTTP port for tako-server (default: 80)
   --https-port PORT   Public HTTPS port for tako-server (default: 443)
 EOF
@@ -75,6 +85,21 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --token|--token=*)
+      if [ -n "${console_requested:-}" ]; then
+        echo 'error: supply only one --token or TAKO_ENROLL_TOKEN' >&2
+        exit 1
+      fi
+      console_requested=x
+      case "$1" in
+        --token)
+          [ "$#" -ge 2 ] || { echo 'error: --token requires a value' >&2; exit 1; }
+          shift
+          console_token="$1"
+          ;;
+        --token=*) console_token="${1#--token=}" ;;
+      esac
+      ;;
     --http-port)
       shift
       if [ "$#" -eq 0 ]; then
@@ -102,13 +127,38 @@ while [ "$#" -gt 0 ]; do
       exit 0
       ;;
     *)
-      echo "error: unknown argument: $1" >&2
+      echo "error: unknown installer argument" >&2
       usage >&2
       exit 1
       ;;
   esac
   shift
 done
+
+if [ -n "${console_requested:-}" ]; then
+  token_hex="${console_token#tako_enroll_}"
+  if [ "$token_hex" = "$console_token" ] || [ "${#token_hex}" -ne 64 ]; then
+    echo 'error: invalid Console enrollment token' >&2
+    exit 1
+  fi
+  case "$token_hex" in *[!0123456789abcdef]*) echo 'error: invalid Console enrollment token' >&2; exit 1 ;; esac
+  unset token_hex
+  if [ -n "${TAKO_PAIRING_TOKEN_FILE:-}" ]; then
+    echo 'error: use a separate installer run for native pairing' >&2
+    exit 1
+  fi
+  console_url="${TAKO_CONSOLE_URL:-https://app.tako.sh}"
+  case "$console_url" in
+    https://?*) authority="${console_url#https://}" ;;
+    http://localhost:*|http://127.0.0.1:*)
+      authority="${console_url##*:}"
+      case "$authority" in ''|*[!0-9]*) echo 'error: invalid local Console port' >&2; exit 1 ;; esac
+      case "$console_url" in "http://localhost:$authority"|"http://127.0.0.1:$authority") ;; *) echo 'error: invalid local Console origin' >&2; exit 1 ;; esac
+      ;;
+    *) echo 'error: TAKO_CONSOLE_URL must be an HTTPS origin' >&2; exit 1 ;;
+  esac
+  case "$authority" in *[!a-zA-Z0-9.:-]*) echo 'error: invalid Console origin' >&2; exit 1 ;; esac
+fi
 
 # Native services require fixed account and data paths. Reject overrides
 # before creating an account, installing packages or changing any files.

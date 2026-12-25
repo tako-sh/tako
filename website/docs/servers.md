@@ -87,6 +87,22 @@ curl -fsSL https://tako.sh/install-server.sh | sudo env TAKO_PAIRING_TOKEN_FILE=
 tako network server add --network production --name edge --token-stdin < pairing.token
 ```
 
+### Connect to Tako Console
+
+In **Servers**, add a server or select **Connect server**. Run the command shown once on that Linux host. The installer needs root access. The `-s --` passes the following arguments to the script.
+
+```bash
+curl -fsSL https://tako.sh/install | sudo sh -s -- --token 'tako_enroll_…'
+```
+
+The token identifies a single server record and expires after ten minutes. Keep the command private. Shell history, process listings and sudo logs may record arguments. For automation, inject `TAKO_ENROLL_TOKEN` into the root installer's environment from a secret manager and omit `--token`. Use **Regenerate** to invalidate a lost or expired command. For a private Console deployment, set `TAKO_CONSOLE_URL` to its HTTPS origin (default `https://app.tako.sh`).
+
+The host generates a local signing key in `/etc/tako-console` and registers its public key with Console. An isolated systemd timer sends signed CPU, RAM and disk readings over outbound HTTPS once a minute. Check **Servers** for the first reading and `sudo journalctl -u tako-console-report.service -n 10` for errors. This reporting connection requires no inbound management port.
+
+Console registration gives no native network access. For a fresh installation, [pair the server separately](/networks/) by running the server installer again without the Console token and using the native pairing command. Workloads and native access continue independently if Console is unavailable.
+
+To stop reporting, disconnect the server in Console, then run `sudo systemctl disable --now tako-console-report.timer` on the host. Disconnecting rejects further reports immediately. It leaves the server and its apps running.
+
 ## Recover a lost client
 
 Use the provider’s web console or root SSH to run `sudo tako-server client invite` on an active server. Join from the replacement machine with `tako network join`. This creates an independent full client. The server’s state, keys, and network agent must still be available. See [Recover access](/networks/#recover-access) for the full handoff and limits.

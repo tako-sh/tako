@@ -162,7 +162,7 @@ can_rotate_installed_token() {
 
 if [ -e "$TAKO_HOME/native-network.json" ] || [ -L "$TAKO_HOME/native-network.json" ]; then
   echo 'This server already has a network enrollment. Reinstall preserves it.'
-elif can_rotate_installed_token; then
+elif [ -z "${console_requested:-}" ] && can_rotate_installed_token; then
   ensure_pairing_host_key /etc/ssh/ssh_host_ed25519_key
   configure_public_ports
   echo 'OK verified installed Tako components'
