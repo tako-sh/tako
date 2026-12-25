@@ -1,6 +1,6 @@
-//! Device authorization for the optional Tako Platform dashboard. Nothing in
-//! native deploy, membership, or secret handling depends on this session.
+//! Native owners and ordinary deployment clients never require a Console session.
 mod discovery;
+pub(crate) mod platform;
 use crate::context::{Ctx, Ui};
 use crate::network::{self, Result};
 use crate::output;
@@ -28,7 +28,14 @@ pub enum AuthCommands {
         /// Offer a saved inventory without contacting native servers
         #[arg(long)]
         cached: bool,
+        /// Join a workspace with delegated permissions from Tako Platform
+        #[arg(long, value_name = "SLUG", conflicts_with_all = ["no_import","cached"])]
+        workspace: Option<String>,
     },
+    /// Set the maximum access a workspace can delegate on this network
+    Enable(platform::Enable),
+    /// Remove Platform trust directly from the selected network's servers
+    Disable,
     /// Check this device's Console session and list workspaces
     Status,
     /// Sign this CLI out of Console and forget its token
@@ -39,6 +46,8 @@ pub enum AuthCommands {
 struct Session {
     origin: String,
     token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    platform: Option<platform::Cached>,
 }
 #[derive(Deserialize)]
 struct Recipient {
@@ -120,6 +129,20 @@ impl Console {
             client,
         })
     }
+    fn session_lock(&self) -> Result<std::fs::File> {
+        // Keep the lock inode stable across session replacement and logout.
+        let lock =
+            network::private_file(&crate::paths::tako_config_dir()?.join("console.lock"), true)?;
+        lock.lock()?;
+        Ok(lock)
+    }
+    fn replace(&self, session: &Session) -> Result<Option<Session>> {
+        let _lock = self.session_lock()?;
+        network::private_directory(self.path.parent().unwrap())?;
+        let old = self.load()?;
+        network::write_json(&self.path, session, true)?;
+        Ok(old)
+    }
     fn load(&self) -> Result<Option<Session>> {
         if !self.path.try_exists()? {
             return Ok(None);
@@ -200,6 +223,7 @@ impl Console {
                     return Ok(Session {
                         origin: self.origin.clone(),
                         token: grant.access_token,
+                        platform: None,
                     });
                 }
                 if response.status() == StatusCode::TOO_MANY_REQUESTS {
@@ -245,14 +269,15 @@ impl Console {
     }
 
     async fn login(&self, ui: Ui, open: bool, preview: bool) -> Result<Session> {
-        let old = self.load()?;
-        network::private_directory(self.path.parent().unwrap())?;
         let scope = if preview { PREVIEW } else { READ };
         let session = self.authorize(ui, open, scope).await?;
-        if let Err(err) = network::write_json(&self.path, &session, true) {
-            self.revoke(&session).await;
-            return Err(err);
-        }
+        let old = match self.replace(&session) {
+            Ok(old) => old,
+            Err(err) => {
+                self.revoke(&session).await;
+                return Err(err);
+            }
+        };
         if let Some(old) = old
             && old.token != session.token
             && !self.revoke(&old).await
@@ -398,9 +423,13 @@ impl Console {
     }
     async fn logout(&self, ui: Ui) -> Result<()> {
         let mut revoked = true;
-        if let Some(session) = self.load()? {
-            revoked = self.revoke(&session).await;
-            std::fs::remove_file(&self.path)?;
+        if self.path.try_exists()? {
+            let lock = self.session_lock()?;
+            if let Some(session) = self.load()? {
+                std::fs::remove_file(&self.path)?;
+                drop(lock);
+                revoked = self.revoke(&session).await;
+            }
         }
         if !revoked {
             ui.diagnostic("Removed local credentials. Revoke this session from My account in Console when back online.");
@@ -442,7 +471,11 @@ pub fn run(ctx: &Ctx, command: AuthCommands) -> Result<()> {
             no_browser,
             no_import,
             cached,
+            workspace,
         } => {
+            if let Some(slug) = workspace {
+                return platform::login(&console, &rt, ctx.ui, &slug, no_browser);
+            }
             let candidate = if no_import {
                 None
             } else {
@@ -458,6 +491,8 @@ pub fn run(ctx: &Ctx, command: AuthCommands) -> Result<()> {
             }
             Ok(())
         }
+        AuthCommands::Enable(input) => platform::configure(&console, &rt, ctx.ui, Some(input)),
+        AuthCommands::Disable => platform::configure(&console, &rt, ctx.ui, None),
         AuthCommands::Status => rt.block_on(console.status(ctx.ui)),
         AuthCommands::Logout => rt.block_on(console.logout(ctx.ui)),
     }

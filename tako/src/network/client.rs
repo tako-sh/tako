@@ -44,19 +44,31 @@ fn call_checked(
     command: RpcRequest,
     require_ready: bool,
 ) -> Result<RpcResponse> {
+    let grant = crate::commands::auth::platform::for_profile(profile)?.map(|(grant, _)| grant);
+    call_signed(profile, server, command, require_ready, grant)
+}
+
+fn call_signed(
+    profile: &Profile,
+    server: &DeviceId,
+    command: RpcRequest,
+    require_ready: bool,
+    grant: Option<tako_network::platform::Grant>,
+) -> Result<RpcResponse> {
     let keys = LocalDeviceKeys::load(&super::keys_path(&profile.request().request_id)?)?;
     profile.validate(&keys)?;
     let trusted = trusted_servers(profile)?;
     let info = trusted
         .get(server)
         .ok_or("Server is not trusted by this network profile")?;
-    let request = SignedRequest::sign(
+    let request = SignedRequest::sign_with_grant(
         &keys,
         profile.snapshot().network.id.clone(),
         server.clone(),
         profile.request().kind,
         super::now()?,
         command,
+        grant,
     )?;
     send_checked(info, &request, require_ready)
 }
@@ -151,6 +163,44 @@ fn prepare_request(
 
 pub(crate) fn refresh(alias: &LocalNetwork) -> Result<Profile> {
     refresh_with(alias, call)
+}
+
+/// Verify the identity returned by the enrollment server before persisting
+/// activation. Only replace the current Console session after a signed round trip.
+pub(crate) fn activate_platform(
+    alias: &LocalNetwork,
+    claims: &tako_network::platform::Claims,
+    grant: &tako_network::platform::Grant,
+) -> Result<Profile> {
+    let expected = tako_network::Permissions::Platform {
+        workspace: claims.workspace.clone(),
+        member: claims.member.clone(),
+    };
+    refresh_with(alias, |profile, server, request| {
+        let pending = matches!(
+            request,
+            RpcRequest::Begin { .. } | RpcRequest::Complete { .. }
+        );
+        let response = call_signed(
+            profile,
+            server,
+            request,
+            false,
+            (!pending).then(|| grant.clone()),
+        )?;
+        let snapshot = match &response {
+            RpcResponse::Active(active) => Some(&active.snapshot),
+            RpcResponse::Snapshot(snapshot) => Some(snapshot),
+            _ => None,
+        };
+        if let Some(snapshot) = snapshot
+            && (snapshot.network.id != claims.network
+                || snapshot.permissions(&claims.device, super::now()?)? != &expected)
+        {
+            return Err("The network did not admit this Platform identity.".into());
+        }
+        Ok(response)
+    })
 }
 
 fn refresh_with(

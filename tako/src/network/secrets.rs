@@ -328,6 +328,11 @@ fn merge_remote(
     let keys = LocalDeviceKeys::load(&super::keys_path(&profile.request().request_id)?)?;
     let device = profile.request().device_id_for(&cache.network)?;
     let permissions = profile.snapshot().permissions(&device, super::now()?)?;
+    let read_app = crate::commands::auth::platform::for_profile(profile)?
+        .is_some_and(|(_, access)| access.read.contains(scope));
+    if matches!(permissions, tako_network::Permissions::Platform { .. }) && !read_app {
+        return Ok(());
+    }
     let latest = cache.latest()?;
     let records: Vec<_> = latest
         .values()
@@ -337,7 +342,8 @@ fn merge_remote(
                     record.address.kind,
                     RecordKind::Database | RecordKind::DatabaseKey
                 )
-                && record.address.readable(permissions)
+                && (record.address.readable(permissions)
+                    || (read_app && record.address.kind == RecordKind::App))
         })
         .copied()
         .collect();
@@ -408,6 +414,11 @@ pub(crate) fn sync_environment(
     let _lock = lock(project)?;
     let mut state = read_workspace(project)?;
     let (profile, cache) = pull(&alias, Some(scope.clone()))?;
+    if let Some((_, access)) = crate::commands::auth::platform::for_profile(&profile)?
+        && !access.read.contains(&scope)
+    {
+        return Err(format!("Platform secret read access required for {scope}.").into());
+    }
     merge_remote(&mut state, env, &scope, &profile, &cache, false)?;
     write_workspace(project, &state)?;
     let mut published = Vec::new();
@@ -598,6 +609,11 @@ fn publish_changes(
         .collect();
     if dirty.is_empty() {
         return Ok(published);
+    }
+    if let Some((_, access)) = crate::commands::auth::platform::for_profile(profile)?
+        && (!access.write.contains(scope) || dirty.iter().any(|k| k.kind != RecordKind::App))
+    {
+        return Err(format!("Platform write access required for application secrets on {scope}. Local drafts are preserved.").into());
     }
     let issuer = super::client::available_server(profile)?;
     let members = profile.snapshot().effective_members(super::now()?)?;

@@ -58,6 +58,12 @@ struct ClientRow<'a> {
 
 impl ClientRow<'_> {
     fn access(&self) -> String {
+        if matches!(
+            self.member.permissions,
+            tako_network::Permissions::Platform { .. }
+        ) {
+            return "platform".into();
+        }
         match self.member.permissions.deploy_scopes() {
             None => "full".into(),
             Some(scopes) => format!(
@@ -76,7 +82,7 @@ impl ClientRow<'_> {
             "name": self.name,
             "device": self.member.device_id,
             "status": self.status,
-            "access": if self.member.permissions.is_full() { "full" } else { "deploy" },
+            "access": if self.member.permissions.is_full() { "full" } else if matches!(self.member.permissions,tako_network::Permissions::Platform{..}) { "platform" } else { "deploy" },
             "scopes": self.member.permissions.deploy_scopes(),
             "invited_by": self.invited_by,
             "created_at": self.member.created_at,

@@ -544,11 +544,17 @@ impl<S: RegistryStore> ServerRuntime<S> {
             }
             RpcRequest::Authorize { ref action } => {
                 action.validate()?;
-                let permissions = self.management_permissions(
-                    &signed,
-                    snapshot.permissions(&signed.signer, now)?,
-                    now,
-                )?;
+                let permissions = if let Some(access) = access {
+                    // Unscoped probes still go through the native command policy.
+                    if access.deploy.is_empty()
+                        || action.scope().is_some_and(|s| !access.deploy.contains(s))
+                    {
+                        return Err(RuntimeError::Denied);
+                    }
+                    access.permissions()
+                } else {
+                    snapshot.permissions(&signed.signer, now)?.clone()
+                };
                 Ok(RpcResponse::Authorized {
                     signer: signed.signer,
                     permissions,

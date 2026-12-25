@@ -115,6 +115,8 @@ fn platform_grants_require_local_trust_live_membership_and_exact_scopes() {
     };
     assert!(permissions.can_deploy(&staging));
     assert!(!permissions.can_deploy(&production));
+    let forbidden = RpcRequest::Authorize { action: ManagementAction::Rpc {scope: Some(production.clone()),sha256:"a".repeat(64)}};
+    assert!(send(&mut runtime, forbidden, sign(&claims), 13).is_err());
     assert!(permissions.ssh_user().is_none());
     assert!(
         send(

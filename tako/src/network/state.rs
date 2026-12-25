@@ -36,7 +36,16 @@ pub(crate) fn cache_merge(
         read_cache(alias)?.unwrap_or_else(|| SharedSnapshot::empty(incoming.network.clone()));
     cache.merge(incoming)?;
     let own = profile.request().device_id_for(&cache.network)?;
-    cache = cache.for_permissions(profile.snapshot().permissions(&own, super::now()?)?)?;
+    if let Some((_, access)) = crate::commands::auth::platform::for_profile(profile)? {
+        let effective = access.permissions();
+        cache.records.retain(|record| {
+            record.address.readable(&effective)
+                || (record.address.kind == tako_network::shared::RecordKind::App
+                    && access.read.contains(&record.address.scope))
+        });
+    } else {
+        cache = cache.for_permissions(profile.snapshot().permissions(&own, super::now()?)?)?;
+    }
     super::write_json(&path, &cache, true)?;
     Ok(cache)
 }

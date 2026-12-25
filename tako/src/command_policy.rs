@@ -159,6 +159,8 @@ static POLICIES: &[CommandPolicy] = &[
     local(&["generate"]).generic_json(),
     local(&["uninstall"]).exclude_from_mcp().generic_json(),
     local(&["auth", "login"]).exclude_from_mcp(),
+    networked(&["auth", "enable"]).exclude_from_mcp().dry_run(),
+    networked(&["auth", "disable"]).exclude_from_mcp().dry_run(),
     local(&["auth", "status"]).exclude_from_mcp().read_only(),
     local(&["auth", "logout"]).exclude_from_mcp(),
     networked(&["network", "sync"]).dry_run(),

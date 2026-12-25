@@ -23,6 +23,9 @@ pub(super) fn network_permissions(
 ) -> Result<tako_network::Permissions, Box<dyn std::error::Error>> {
     let alias = crate::network::find_network(network)?;
     let profile = crate::network::load_profile(&alias)?;
+    if let Some((_, access)) = super::auth::platform::for_profile(&profile)? {
+        return Ok(access.permissions());
+    }
     let device = profile
         .request()
         .device_id_for(&profile.snapshot().network.id)?;

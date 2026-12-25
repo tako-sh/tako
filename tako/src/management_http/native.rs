@@ -21,6 +21,7 @@ pub(super) struct Identity {
     kind: DeviceKind,
     keys: LocalDeviceKeys,
     pub(super) permissions: Permissions,
+    platform: Option<(Permissions, tako_network::DeviceId)>,
     info: ServerInfo,
 }
 
@@ -49,6 +50,13 @@ impl Identity {
             .ok_or_else(|| error("Local device is not an active network member"))?
             .permissions
             .clone();
+        let (platform, permissions) =
+            match crate::commands::auth::platform::lease(&permissions, &network_id, &own)
+                .map_err(error)?
+            {
+                Some((_, access)) => (Some((permissions, own)), access.permissions()),
+                None => (None, permissions),
+            };
         let info = match members.get(&target.server_id).map(|member| &member.kind) {
             Some(tako_network::MemberKind::Server(info)) => info.clone(),
             _ => return Err(error("Server is not a trusted active network member")),
@@ -59,6 +67,7 @@ impl Identity {
             kind: profile.request().kind,
             keys,
             permissions,
+            platform,
             info,
         })
     }
@@ -81,13 +90,21 @@ impl Identity {
 
     pub(super) fn headers(&self, action: ManagementAction) -> Result<HeaderMap, ManagementError> {
         action.validate().map_err(error)?;
-        let signed = SignedRequest::sign(
+        let grant = if let Some((permissions, device)) = &self.platform {
+            crate::commands::auth::platform::lease(permissions, &self.network_id, device)
+                .map_err(error)?
+                .map(|(grant, _)| grant)
+        } else {
+            None
+        };
+        let signed = SignedRequest::sign_with_grant(
             &self.keys,
             self.network_id.clone(),
             self.target.server_id.clone(),
             self.kind,
             network::now().map_err(error)?,
             RpcRequest::Authorize { action },
+            grant,
         )
         .map_err(error)?;
         let encoded = STANDARD.encode(serde_json::to_vec(&signed).map_err(error)?);

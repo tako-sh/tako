@@ -299,7 +299,16 @@ async fn run_async(
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?,
         )
     };
-    let configure_bindings = super::helpers::can_configure_bindings(&env)?;
+    // Fail before building images or uploading artifacts. The server also
+    // checks every signed operation against the current network policy.
+    let permissions = super::helpers::network_permissions(&network.id)?;
+    if !permissions.is_full() && !permissions.can_deploy(&format!("{app_name}/{env}").parse()?) {
+        return Err(format!(
+            "This device cannot deploy to {app_name}/{env}. Ask a network owner for access."
+        )
+        .into());
+    }
+    let configure_bindings = permissions.is_full();
     if configure_bindings && !ctx.is_dry_run() {
         secrets = tokio::task::block_in_place(|| {
             crate::network::secrets::sync_environment(&project_dir, &app_name, &env, false, false)

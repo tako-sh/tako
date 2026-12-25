@@ -40,6 +40,7 @@ fn identity() -> Identity {
         kind: DeviceKind::Laptop,
         keys,
         info,
+        platform: None,
         permissions: Permissions::Deploy(["demo/production".parse().unwrap()].into()),
     }
 }
