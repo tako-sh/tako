@@ -90,6 +90,7 @@ fn secrets_set_parses_expiry() {
         name,
         env,
         expires_on,
+        ..
     })) = cli.command
     else {
         panic!("expected Secrets::Set");
@@ -123,4 +124,44 @@ fn secrets_list_parses() {
     let Some(Commands::Secret(secret::SecretCommands::List)) = cli.command else {
         panic!("expected Secrets::List");
     };
+}
+
+#[test]
+fn workspace_secret_flags() {
+    for op in ["set", "bind", "unbind", "rm"] {
+        assert!(
+            Cli::try_parse_from(["tako", "secret", op, "api_key", "--env", "production"]).is_ok()
+        );
+        for invalid in ["two words", "my-key", "2fa"] {
+            assert!(Cli::try_parse_from(["tako", "secret", op, invalid]).is_err());
+        }
+    }
+    assert!(Cli::try_parse_from(["tako", "secret", "set", "token", "--no-bind"]).is_ok());
+    assert!(
+        Cli::try_parse_from([
+            "tako",
+            "secret",
+            "set",
+            "token",
+            "--no-bind",
+            "--service",
+            "api"
+        ])
+        .is_err()
+    );
+    for op in ["bind", "unbind"] {
+        assert!(
+            Cli::try_parse_from([
+                "tako",
+                "secret",
+                op,
+                "token",
+                "--project",
+                "shop",
+                "--service",
+                "api"
+            ])
+            .is_ok()
+        );
+    }
 }

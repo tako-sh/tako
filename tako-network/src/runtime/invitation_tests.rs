@@ -182,7 +182,7 @@ fn host_recovery_survives_restart_and_lost_administrator_revocation() {
     let mutation = secret_mutation(
         &fixture,
         "shop/production",
-        crate::shared::RecordKind::App,
+        crate::shared::RecordKind::WorkspaceSecret,
         "TOKEN",
         Some("surviving-secret"),
     );

@@ -275,11 +275,26 @@ pub(super) fn load_dev_secrets(
     let secrets =
         crate::config::SecretsStore::load_for_environment(project_dir, config, environment)?;
 
-    let encrypted = match secrets.get_env(environment) {
-        Some(map) if !map.is_empty() => map,
-        _ => return Ok(std::collections::HashMap::new()),
+    let Some(values) = secrets.environments.get(environment) else {
+        return Ok(Default::default());
     };
-
+    let mut encrypted = values
+        .app
+        .iter()
+        .map(|(k, v)| (k.clone(), v))
+        .collect::<Vec<_>>();
+    if let Some(project) = config.name.as_deref() {
+        for (name, value) in &values.workspace {
+            if let Some(services) = values.bindings.get(name).and_then(|b| b.services(project)) {
+                for service in services {
+                    encrypted.push((format!("{service}/{name}"), value));
+                }
+            }
+        }
+    }
+    if encrypted.is_empty() {
+        return Ok(Default::default());
+    }
     let key = crate::commands::secret::load_secret_key(environment, &secrets, Some(project_dir))?;
     let mut decrypted = std::collections::HashMap::new();
     for (name, encrypted_value) in encrypted {
@@ -303,8 +318,8 @@ pub(super) fn inject_dev_secrets(
     environment: &str,
 ) -> Result<std::collections::HashMap<String, String>, Box<dyn std::error::Error>> {
     let secrets = load_dev_secrets(project_dir, config, environment)?;
-    tako_core::bootstrap::validate_secrets(&secrets)?;
-    env.extend(secrets.clone());
+    tako_core::bootstrap::validate_snapshot(&secrets)?;
+    env.extend(tako_core::bootstrap::project_secrets(&secrets));
     env.insert("ENV".into(), environment.into());
     Ok(secrets)
 }

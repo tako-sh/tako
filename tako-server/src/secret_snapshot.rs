@@ -68,13 +68,13 @@ impl Resolved {
         for value in scope.values {
             let content = value.content;
             // Enforce expiry for app secrets and the provider credential used by deploys.
-            let applied = value.kind == RecordKind::App
+            let applied = value.kind == RecordKind::WorkspaceSecret
                 || (value.kind == RecordKind::Credential && value.name == SSL_CLOUDFLARE);
             if applied
                 && let Some(expires_on) = &content.expires_on
                 && expires_on.as_str() <= today.as_str()
             {
-                let command = if value.kind == RecordKind::App {
+                let command = if value.kind == RecordKind::WorkspaceSecret {
                     "secret set"
                 } else {
                     "credential set"
@@ -86,8 +86,20 @@ impl Resolved {
             }
             let text = content.value.to_string();
             match value.kind {
-                RecordKind::App => {
-                    app.insert(value.name, text);
+                RecordKind::WorkspaceSecret => {
+                    let project = tako_core::split_project_deployment_id(app_id)
+                        .ok_or("Invalid project")?
+                        .0;
+                    let Some(services) = content.bindings.services(project) else {
+                        continue;
+                    };
+                    if services.is_empty() {
+                        app.insert(value.name, text);
+                    } else {
+                        for service in services {
+                            app.insert(format!("{service}/{}", value.name), text.clone());
+                        }
+                    }
                 }
                 RecordKind::Credential => {
                     credentials.insert(value.name, text);
@@ -351,13 +363,18 @@ pub(crate) mod test_file {
                 kind,
                 name: name.to_string(),
                 content: tako_network::shared::RecordContent {
+                    bindings: {
+                        let mut b = tako_network::shared::SecretBindings::default();
+                        b.bind(tako_network::shared::project(scope), None).unwrap();
+                        b
+                    },
                     value: value.into(),
                     expires_on: None,
                 },
             });
         };
         for (name, value) in &entry.app {
-            push(RecordKind::App, name, value.clone());
+            push(RecordKind::WorkspaceSecret, name, value.clone());
         }
         for (name, value) in &entry.credentials {
             push(RecordKind::Credential, name, value.clone());
@@ -454,9 +471,10 @@ mod tests {
             caught_up: true,
             missing_keys: Vec::new(),
             values: vec![tako_network::shared::ScopeValue {
-                kind: RecordKind::App,
+                kind: RecordKind::WorkspaceSecret,
                 name: "OLD_KEY".into(),
                 content: tako_network::shared::RecordContent {
+                    bindings: Default::default(),
                     value: "x".to_string().into(),
                     expires_on: Some("2000-01-01".into()),
                 },
@@ -481,6 +499,7 @@ mod tests {
                 kind: RecordKind::Storage,
                 name: "r2".into(),
                 content: tako_network::shared::RecordContent {
+                    bindings: Default::default(),
                     value: serde_json::json!({
                         "access_key_id": {"value": "access", "expires_on": "2999-01-01"},
                         "secret_access_key": {"value": "secret", "expires_on": secret_expires_on},

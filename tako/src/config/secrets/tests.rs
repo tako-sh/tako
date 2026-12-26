@@ -224,7 +224,7 @@ fn test_validate_secret_name_empty() {
 fn test_validate_secret_name_must_start_uppercase() {
     assert!(validate_secret_name("database_url").is_err());
     assert!(validate_secret_name("1SECRET").is_err());
-    assert!(validate_secret_name("_SECRET").is_err());
+    assert!(validate_secret_name("_SECRET").is_ok());
 }
 
 #[test]

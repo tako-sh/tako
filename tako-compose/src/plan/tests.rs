@@ -518,3 +518,26 @@ fn sdk_services_receive_the_runtime_and_plain_services_only_the_marker() {
     let redis = definition("redis");
     assert!(redis.get("environment").is_none());
 }
+
+#[test]
+fn scoped_secret_injection_and_rotation_are_isolated() {
+    let (_dir, runtime) = runtime();
+    let before = Plan::new(model(), &runtime).unwrap();
+    let runtime = runtime.with_bound_secrets(&HashMap::from([(
+        "web/PRIVATE_KEY".into(),
+        "web-only".into(),
+    )]));
+    let plan = Plan::new(model(), &runtime).unwrap();
+    assert_eq!(fingerprint(&before, "redis"), fingerprint(&plan, "redis"));
+    assert_ne!(fingerprint(&before, "web"), fingerprint(&plan, "web"));
+    assert!(!plan.model.to_string().contains("web-only"));
+    for svc in &plan.services {
+        let generated = plan.container_model(svc, 0, &runtime).unwrap();
+        let value = &generated["services"][svc.generation(0)]["environment"]["PRIVATE_KEY"];
+        if svc.name == "web" {
+            assert_eq!(value, "web-only")
+        } else {
+            assert!(value.is_null())
+        }
+    }
+}

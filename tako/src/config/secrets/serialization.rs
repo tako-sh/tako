@@ -23,6 +23,8 @@ fn sorted_environments(
                 SortedEnvironmentSecrets {
                     key_id: &env_secrets.key_id,
                     app: sorted_app,
+                    workspace: env_secrets.workspace.iter().collect(),
+                    bindings: &env_secrets.bindings,
                     storages: sorted_storages,
                     credentials: sorted_credentials,
                 },
@@ -35,6 +37,10 @@ fn sorted_environments(
 struct SortedEnvironmentSecrets<'a> {
     key_id: &'a str,
     app: BTreeMap<&'a String, &'a EncryptedSecretValue>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    workspace: BTreeMap<&'a String, &'a EncryptedSecretValue>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    bindings: &'a BTreeMap<String, tako_network::shared::SecretBindings>,
     storages: BTreeMap<&'a String, &'a crate::config::EncryptedStorageCredentials>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     credentials: BTreeMap<&'a String, &'a EncryptedSecretValue>,

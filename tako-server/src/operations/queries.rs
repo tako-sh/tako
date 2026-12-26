@@ -64,7 +64,7 @@ impl crate::ServerState {
         };
         let (services, services_error) = if let Some(compose) = config.compose.clone() {
             let mut env = config.env_vars.clone();
-            env.extend(config.secrets.clone());
+            env.extend(tako_core::bootstrap::project_secrets(&config.secrets));
             if let Some(data) = config
                 .env_vars
                 .get(crate::release::TAKO_SHARED_DATA_DIR_ENV)

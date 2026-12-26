@@ -368,7 +368,10 @@ Maintenance commands accept the exact selector shown by `network server list --j
 ## Secrets
 
 ```bash
-tako secret set <NAME> [--env <env>] [--expires-on <when>]
+tako secret set <NAME> [--env <env>] [--expires-on <when>] [--service <service> | --no-bind]
+tako secret bind <NAME> [--env <env>] [--project <project>] [--service <service>]
+tako secret unbind <NAME> [--env <env>] [--project <project>] [--service <service>]
+tako secret import <file> [--yes]
 tako secret add <NAME> ...
 tako secret rm <NAME> [--env <env>] [--yes]
 tako secret list
@@ -378,9 +381,11 @@ tako secret key export [--env <env>]
 tako secret key import [--env <env>] [--passphrase]
 ```
 
+[Workspace secrets](/secrets/) are scoped to the network and environment. `set` uppercases the name and binds new values to the current project by default. `--service` restricts initial access to one Compose service. `--no-bind` creates an unbound value. Rotation preserves access. Use `unbind` to revoke one project or service and `rm` to delete the value and all bindings. `import` stages a Console export with its complete binding set. `list --json` includes a binding map by environment and project.
+
 Secrets are strings in the app’s runtime environment. Generated SDK accessors read the same values. Values are encrypted in ignored worktree-local `.tako/state.local.json`; keys are stored outside the project. Interactive prompts accept pasted multiline values and ask before trimming surrounding whitespace; non-interactive commands read the full stdin stream. Set/remove commands only edit local drafts. An environment without a network keeps them as drafts until its first deploy or `secret sync` picks a network, records it, and publishes them; `--network` on set or remove binds the draft to that network instead, recording it when the environment has none. Deploy and `secret sync` pull published state, preserve local edits, and publish per-key changes for the selected environment. `secret sync` without `--env` syncs every environment that has a recorded network. Sync does not restart running apps; deploy to apply values. `secret list` reads local state only. For each environment it shows `[set] by <device>` with the device that published the current value, `[draft]` for a change in this worktree that is not published yet, or `[set]` when the environment has no network; `--json` adds the same per environment as `last_changed`. Network-bound secrets, provider credentials, and storage credentials are replicated as ciphertext between servers. Authorized clients cache them through HTTPS.
 
-`secret clear` deletes every app secret of one environment from that environment's network (or the `--network` one, for that run) and publishes the deletions immediately, unlike `set` and `rm`. It first pulls published state, so values published from other devices or worktrees are deleted too, and it discards this worktree's unpublished app drafts for the environment. Another worktree's unpublished edit to a cleared name is published again by that worktree's next sync or deploy. If clearing stops partway, its deletions remain saved drafts; rerun it, or the next sync or deploy publishes them. Other unpublished drafts, such as provider credentials, stay local. Storage credentials are kept. Interactive runs list the names and ask for confirmation; non-interactive runs require `--yes`. `--dry-run` previews from local drafts and the device cache without contacting the network. Running apps keep their values until their next deployment.
+`secret clear` immediately deletes all workspace secrets and their bindings for an environment, including those used by other projects. Preview with `--dry-run`. Credentials and databases are unaffected.
 
 Secret state retains the current value per key and versioned deletions. Pending publication requests expire after seven days; `--retry-expired` explicitly replaces expired requests with the current local drafts as new changes. Review the drafts first, since they can overwrite remote changes to those keys.
 

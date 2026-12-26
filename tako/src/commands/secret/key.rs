@@ -252,8 +252,8 @@ fn validate_imported_key_for_env(
     env: &str,
     key: &crate::crypto::EncryptionKey,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(encrypted_secrets) = secrets.get_env(env) {
-        for encrypted_value in encrypted_secrets.values() {
+    if let Some(values) = secrets.environments.get(env) {
+        for encrypted_value in values.app.values().chain(values.workspace.values()) {
             crate::crypto::decrypt(&encrypted_value.value, key)
                 .map_err(|_| format!("{source} does not decrypt {env} secrets."))?;
         }
@@ -426,13 +426,7 @@ pub fn ensure_secret_key_available(
     secrets: &crate::config::SecretsStore,
     usage_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let has_encrypted_values = secrets.get_env(env).is_some_and(|map| !map.is_empty())
-        || secrets
-            .get_storage_credentials_env(env)
-            .is_some_and(|map| !map.is_empty())
-        || secrets
-            .get_env_credentials(env)
-            .is_some_and(|map| !map.is_empty());
+    let has_encrypted_values = secrets.env_has_encrypted_values(env);
     if !has_encrypted_values {
         return Ok(());
     }

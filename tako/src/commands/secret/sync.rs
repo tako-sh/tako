@@ -51,7 +51,13 @@ pub(super) async fn list_secrets(
         return Ok(());
     }
 
-    let all_names = secrets.all_secret_names();
+    let all_names = secrets
+        .environments
+        .values()
+        .flat_map(|v| v.names().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
     let all_envs = secrets.environment_names();
 
     let discrepancies = secrets.find_discrepancies();
@@ -64,7 +70,7 @@ pub(super) async fn list_secrets(
             .map(|name| {
                 let environments: Vec<&str> = all_envs
                     .iter()
-                    .filter(|env| secrets.contains(env, name))
+                    .filter(|env| secrets.has_workspace_secret(env, name))
                     .map(|env| env.as_str())
                     .collect();
                 let last_changed: serde_json::Map<String, serde_json::Value> = environments
@@ -83,6 +89,7 @@ pub(super) async fn list_secrets(
                     .collect();
                 serde_json::json!({
                     "name": name,
+                    "bindings": environments.iter().map(|e|(*e,secrets.environments[*e].bindings.get(name))).collect::<BTreeMap<_,_>>(),
                     "environments": environments,
                     "last_changed": last_changed,
                 })
@@ -96,16 +103,17 @@ pub(super) async fn list_secrets(
     }
 
     let cell = |env: &str, name: &str| -> String {
-        if !secrets.contains(env, name) {
+        if !secrets.has_workspace_secret(env, name) {
             return "-".into();
         }
-        match change(env, name) {
+        let status = match change(env, name) {
             Some(LastChange::Draft) => "[draft]".into(),
             Some(LastChange::Published { device, name }) => {
                 format!("[set] by {}", device_label(device, name.as_deref()))
             }
             None => "[set]".into(),
-        }
+        };
+        format!("{status} → {}", secrets.environments[env].targets(name))
     };
 
     if ui.mode.is_pretty() {
@@ -114,13 +122,16 @@ pub(super) async fn list_secrets(
         for name in &all_names {
             let envs_with_secret: Vec<String> = all_envs
                 .iter()
-                .filter(|env| secrets.contains(env, name))
-                .map(|env| match change(env, name) {
-                    Some(LastChange::Draft) => format!("{env} (draft)"),
-                    Some(LastChange::Published { device, name }) => {
-                        format!("{env} (by {})", device_label(device, name.as_deref()))
-                    }
-                    None => env.clone(),
+                .filter(|env| secrets.has_workspace_secret(env, name))
+                .map(|env| {
+                    let status = match change(env, name) {
+                        Some(LastChange::Draft) => format!("{env} (draft)"),
+                        Some(LastChange::Published { device, name }) => {
+                            format!("{env} (by {})", device_label(device, name.as_deref()))
+                        }
+                        None => env.clone(),
+                    };
+                    format!("{status} → {}", secrets.environments[env].targets(name))
                 })
                 .collect();
             tracing::info!("{name}: set in {}", envs_with_secret.join(", "));

@@ -26,12 +26,66 @@ pub struct EnvironmentSecrets {
     /// App secret name to encrypted value.
     #[serde(default)]
     pub app: HashMap<String, EncryptedSecretValue>,
+    /// Workspace values not available to every service of this project.
+    #[serde(default)]
+    pub workspace: HashMap<String, EncryptedSecretValue>,
+    #[serde(default)]
+    pub bindings: std::collections::BTreeMap<String, tako_network::shared::SecretBindings>,
     /// Storage resource name to encrypted credentials.
     #[serde(default)]
     pub storages: HashMap<String, super::EncryptedStorageCredentials>,
     /// Tako/provider credential name to encrypted value.
     #[serde(default)]
     pub credentials: HashMap<String, EncryptedSecretValue>,
+}
+
+impl EnvironmentSecrets {
+    pub fn project_values(&mut self, project: &str) {
+        let mut all = std::mem::take(&mut self.workspace);
+        all.extend(std::mem::take(&mut self.app));
+        for (name, value) in all {
+            let visible = self
+                .bindings
+                .get(&name)
+                .and_then(|b| b.services(project))
+                .is_some_and(|s| s.is_empty());
+            if visible {
+                self.app.insert(name, value);
+            } else {
+                self.workspace.insert(name, value);
+            }
+        }
+    }
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.app.keys().chain(self.workspace.keys())
+    }
+    pub fn targets(&self, name: &str) -> String {
+        let targets = self
+            .bindings
+            .get(name)
+            .into_iter()
+            .flat_map(|b| b.targets())
+            .flat_map(|(p, s)| {
+                if s.is_empty() {
+                    vec![p.clone()]
+                } else {
+                    s.iter().map(|v| format!("{p}/{v}")).collect()
+                }
+            })
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            "unbound".into()
+        } else {
+            targets.join(", ")
+        }
+    }
+    fn forget(&mut self, name: &str) -> bool {
+        self.bindings.remove(name);
+        self.app
+            .remove(name)
+            .or_else(|| self.workspace.remove(name))
+            .is_some()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -242,7 +296,7 @@ impl SecretsStore {
             crate::crypto::KeyStore::for_key_id(&env_secrets.key_id)?;
 
             // Validate secret names
-            for (secret_name, secret) in &env_secrets.app {
+            for (secret_name, secret) in env_secrets.app.iter().chain(&env_secrets.workspace) {
                 validate_secret_name(secret_name)?;
                 validate_encrypted_secret_value(&format!("Secret '{secret_name}' value"), secret)?;
             }
@@ -353,6 +407,7 @@ impl SecretsStore {
             ))
         })?;
 
+        env_secrets.workspace.remove(name);
         env_secrets.app.insert(name.to_string(), secret);
         Ok(())
     }
@@ -395,12 +450,13 @@ impl SecretsStore {
             .get_mut(env)
             .ok_or_else(|| ConfigError::EnvironmentNotFound(env.to_string()))?;
 
-        if env_secrets.app.remove(name).is_none() {
+        if !env_secrets.forget(name) {
             return Err(ConfigError::SecretNotFound(name.to_string()));
         }
 
         // Remove environment if no secrets remain.
-        if env_secrets.app.is_empty()
+        if env_secrets.workspace.is_empty()
+            && env_secrets.app.is_empty()
             && env_secrets.storages.is_empty()
             && env_secrets.credentials.is_empty()
         {
@@ -415,14 +471,15 @@ impl SecretsStore {
         let mut removed_from = Vec::new();
 
         for (env_name, env_secrets) in &mut self.environments {
-            if env_secrets.app.remove(name).is_some() {
+            if env_secrets.forget(name) {
                 removed_from.push(env_name.clone());
             }
         }
 
         // Remove empty environments
         self.environments.retain(|_, env_secrets| {
-            !env_secrets.app.is_empty()
+            !env_secrets.workspace.is_empty()
+                || !env_secrets.app.is_empty()
                 || !env_secrets.storages.is_empty()
                 || !env_secrets.credentials.is_empty()
         });
@@ -435,6 +492,11 @@ impl SecretsStore {
     }
 
     /// Check if a secret exists in an environment
+    pub fn has_workspace_secret(&self, env: &str, name: &str) -> bool {
+        self.environments
+            .get(env)
+            .is_some_and(|e| e.app.contains_key(name) || e.workspace.contains_key(name))
+    }
     pub fn contains(&self, env: &str, name: &str) -> bool {
         self.environments
             .get(env)
@@ -495,7 +557,8 @@ impl SecretsStore {
 
     pub fn env_has_encrypted_values(&self, env: &str) -> bool {
         self.environments.get(env).is_some_and(|env_secrets| {
-            !env_secrets.app.is_empty()
+            !env_secrets.workspace.is_empty()
+                || !env_secrets.app.is_empty()
                 || !env_secrets.storages.is_empty()
                 || !env_secrets.credentials.is_empty()
         })
@@ -556,7 +619,8 @@ impl SecretsStore {
             return Ok(());
         };
         env_secrets.credentials.remove(name);
-        if env_secrets.app.is_empty()
+        if env_secrets.workspace.is_empty()
+            && env_secrets.app.is_empty()
             && env_secrets.storages.is_empty()
             && env_secrets.credentials.is_empty()
         {
@@ -628,7 +692,7 @@ impl SecretsStore {
     pub fn total_count(&self) -> usize {
         self.environments
             .values()
-            .map(|env_secrets| env_secrets.app.len())
+            .map(|env_secrets| env_secrets.app.len() + env_secrets.workspace.len())
             .sum()
     }
 }
@@ -753,11 +817,11 @@ fn validate_secret_name(name: &str) -> Result<()> {
     if !name
         .chars()
         .next()
-        .map(|c| c.is_ascii_uppercase())
+        .map(|c| c.is_ascii_uppercase() || c == '_')
         .unwrap_or(false)
     {
         return Err(ConfigError::Validation(
-            "Secret name must start with an uppercase letter".to_string(),
+            "Secret name must start with an uppercase letter or underscore".to_string(),
         ));
     }
 

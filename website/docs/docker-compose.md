@@ -74,7 +74,9 @@ tako status --json
 tako logs --env production --days 1 --json
 ```
 
-Reference variables and secrets in service `environment` values, for example `SERVICE_TOKEN: ${SERVICE_TOKEN:?Set SERVICE_TOKEN}`. Production resolves `$NAME`, `${NAME}`, default values, alternatives and required-value expressions using Tako variables and secrets. Interpolation also works in inline config and secret `content`. Nested substitutions are unsupported. Use literal image references, command arguments and health checks. To let a shell inside the container expand a variable, escape the dollar sign as `$$`.
+Use `tako secret set PAYMENT_KEY --env production --service api` to give only `api` the value. Use `tako secret bind PAYMENT_KEY --env production --service worker` to add a second service. Project-wide bindings go to every service, including dependencies. Service bindings are applied after interpolation, so read the variable directly from the target process.
+
+Reference variables and project-wide secrets in service `environment` values, for example `SERVICE_TOKEN: ${SERVICE_TOKEN:?Set SERVICE_TOKEN}`. Production resolves `$NAME`, `${NAME}`, default values, alternatives and required-value expressions using Tako variables and secrets. Interpolation also works in inline config and secret `content`. Nested substitutions are unsupported. Use literal image references, command arguments and health checks. To let a shell inside the container expand a variable, escape the dollar sign as `$$`.
 
 Client controls are reserved: `DOCKER_*`, `COMPOSE_*`, `BUILDX_*`, `BUILDKIT_*`, `EXPERIMENTAL_BUILDKIT_SOURCE_POLICY`, loader variables, `PATH`, `HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and their lowercase forms). The deploy client uses its own builder cache and credentials. For private registry images, configure credentials readable by Skopeo under the server's service account. To configure a container's proxy or CA settings, use explicit service `environment` entries, optionally referencing app variables with different names.
 
@@ -163,7 +165,7 @@ Compose stays in charge of images, commands, environment, replicas and health ch
 
 Every `x-tako` service, plain ones included, also gets `TAKO_COMPOSE_SERVICE=<service>`. When a service without `sdk: true` uses secrets, channels or workflows, the JavaScript, Go and Rust SDKs fail on first use with an error that names the missing setting. Importing the SDK for utilities still works. `NODE_ENV` is not set; Compose and the image decide it.
 
-A group is one Tako app. All its SDK services share one app name, token, secret set, channel store, workflow queue and data directory. An SDK HTTP app with no declared port uses 3000, the SDK default. Its readiness check is the SDK's authenticated `GET /status` on `Host: <app>.tako`, plus any container health check. A service that doesn't answer fails the deploy with `service 'web' is marked sdk: true but didn't answer Tako's SDK health check`.
+A group is one Tako app. All its SDK services share one app name, token, channel store, workflow queue and data directory. An SDK HTTP app with no declared port uses 3000, the SDK default. Its readiness check is the SDK's authenticated `GET /status` on `Host: <app>.tako`, plus any container health check. A service that doesn't answer fails the deploy with `service 'web' is marked sdk: true but didn't answer Tako's SDK health check`.
 
 A deploy fails when an `sdk: true` service sets `TAKO_APP_NAME`, `TAKO_INTERNAL_SOCKET`, `TAKO_BOOTSTRAP_DATA`, `TAKO_DATA_DIR`, `TAKO_BUILD` or `TAKO_COMPOSE_SERVICE` in its own environment, when an SDK HTTP app sets `HOST` or `PORT`, or when a mount overlaps `/run/tako`, `/run/tako-bootstrap.json` or `/tako/data`.
 
@@ -190,7 +192,7 @@ Tako installs the new release's workflow runtime before it starts the release's 
 - Inbound network calls from other apps into a Compose group are unavailable. SDK services can call other apps.
 - Backups do not include Compose named volumes.
 - `tako.d.ts` is generated for the project, not per service.
-- Processes in the container and operators with access to the service account can read bootstrap data. SDK services receive all group secrets as environment variables, overriding service variables with the same name. Only mark trusted services with `sdk: true`.
+- Processes in the container and operators with access to the service account can read bootstrap data. Services receive their bound secrets as environment variables, overriding service variables with the same name. Only mark trusted services with `sdk: true`.
 
 ### Migrate an empty `x-tako`
 
@@ -336,7 +338,7 @@ volumes:
   redisdata: {}
 ```
 
-Set `POSTGRES_PASSWORD` and `REDIS_PASSWORD` as secrets in each project. For a [standalone Bun image](/docker/), list both in `container_options.secret_env` and deploy to `app-b` in the same environment. Use the same connection settings in staging and production.
+Bind `POSTGRES_PASSWORD` and `REDIS_PASSWORD` to the projects or services that use them. For a [standalone Bun image](/docker/), list both in `container_options.secret_env` and deploy to `app-b` in the same environment. Use the same connection settings in staging and production.
 
 ```ts
 import { RedisClient, SQL } from "bun";

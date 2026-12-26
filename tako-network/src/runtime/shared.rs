@@ -31,7 +31,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
         let latest = state.latest()?;
         let caught_up = published.iter().all(|version| {
             let address = RecordAddress {
-                scope: scope.clone(),
+                scope: version.kind.scope_for(scope),
                 kind: version.kind,
                 name: version.name.clone(),
             };
@@ -39,24 +39,36 @@ impl<S: RegistryStore> ServerRuntime<S> {
                 .get(&address)
                 .is_some_and(|record| record.revision >= version.revision)
         });
+        // Pin exactly the versions injected into this project. A rotation
+        // elsewhere in the workspace must not invalidate an unrelated release.
+        let mut digest = Sha256::new();
         let mut values = Vec::new();
         let mut missing_keys = Vec::new();
         for (address, record) in &latest {
-            if &address.scope != scope {
+            if address.scope != address.kind.scope_for(scope) {
                 continue;
             }
             match record.open(&state, &self.keys, &self.config.server_id) {
-                Ok(Some(bytes)) => values.push(crate::shared::ScopeValue {
-                    kind: address.kind,
-                    name: address.name.clone(),
-                    content: serde_json::from_slice(&bytes)?,
-                }),
+                Ok(Some(bytes)) => {
+                    let content: crate::shared::RecordContent = serde_json::from_slice(&bytes)?;
+                    if address.kind == crate::shared::RecordKind::WorkspaceSecret
+                        && !content.bindings.includes(scope)
+                    {
+                        continue;
+                    }
+                    digest.update(serde_json::to_vec(&(address, &record.id))?);
+                    values.push(crate::shared::ScopeValue {
+                        kind: address.kind,
+                        name: address.name.clone(),
+                        content,
+                    })
+                }
                 Ok(None) => {}
                 Err(_) => missing_keys.push(address.name.clone()),
             }
         }
         Ok(crate::shared::ScopeSecrets {
-            digest: state.scope_digest(scope)?,
+            digest: hex::encode(digest.finalize()),
             caught_up,
             missing_keys,
             values,
@@ -142,8 +154,8 @@ impl<S: RegistryStore> ServerRuntime<S> {
         if !mutation
             .address
             .writable(registry.permissions(author, now)?)
-            && !(mutation.address.kind == crate::shared::RecordKind::App
-                && access.is_some_and(|a| a.write.contains(&mutation.address.scope)))
+            && !(mutation.address.kind == crate::shared::RecordKind::WorkspaceSecret
+                && access.is_some_and(|a| !a.write.is_empty()))
         {
             return Err(RuntimeError::Denied);
         }
@@ -198,6 +210,44 @@ impl<S: RegistryStore> ServerRuntime<S> {
             if let Some(plaintext) = &plaintext {
                 let content: crate::shared::RecordContent = serde_json::from_slice(plaintext)?;
                 content.validate()?;
+            }
+            if mutation.address.kind == crate::shared::RecordKind::WorkspaceSecret {
+                use crate::shared::*;
+                let target = &mutation.address.scope;
+                let latest = state.latest()?;
+                let current = latest.get(&mutation.address);
+                if current.is_some_and(|r| r.revision > mutation.observed_revision) {
+                    return Err(RuntimeError::Conflict(
+                        "workspace secret changed, sync first",
+                    ));
+                }
+                if let Some(access) = access {
+                    // Delegated writers may rotate a value only while every target
+                    // is within their grant. Rebinding and removal require full access.
+                    let next: RecordContent =
+                        serde_json::from_slice(plaintext.as_deref().ok_or(RuntimeError::Denied)?)?;
+                    let permitted = |project: &str| {
+                        access.write.iter().any(|s| {
+                            workspace_scope(s) == *target && crate::shared::project(s) == project
+                        })
+                    };
+                    if next.bindings.targets().next().is_none()
+                        || !next.bindings.targets().all(|(p, _)| permitted(p))
+                    {
+                        return Err(RuntimeError::Denied);
+                    }
+                    if let Some(current) = current
+                        && let Some(bytes) =
+                            current.open(&state, &self.keys, &self.config.server_id)?
+                    {
+                        let old: RecordContent = serde_json::from_slice(&bytes)?;
+                        if old.bindings != next.bindings {
+                            return Err(RuntimeError::Denied);
+                        }
+                    } else if next.bindings.targets().count() != 1 {
+                        return Err(RuntimeError::Denied);
+                    }
+                }
             }
             let record = SharedRecord::create(
                 &mutation,
@@ -282,11 +332,25 @@ impl<S: RegistryStore> ServerRuntime<S> {
             let mut filtered = SharedSnapshot::empty(state.network.clone());
             for record in &state.records {
                 let addr = &record.address;
-                if scope.is_some_and(|s| s != &addr.scope) {
+                if scope.is_some_and(|s| addr.kind.scope_for(s) != addr.scope) {
                     continue;
                 }
                 match addr.kind {
-                    crate::shared::RecordKind::App if access.read.contains(&addr.scope) => {
+                    crate::shared::RecordKind::WorkspaceSecret => {
+                        let Some(bytes) =
+                            record.open(&state, &self.keys, &self.config.server_id)?
+                        else {
+                            continue;
+                        };
+                        let content: crate::shared::RecordContent = serde_json::from_slice(&bytes)?;
+                        if !access.read.iter().any(|s| {
+                            scope.is_none_or(|requested| requested == s)
+                                && addr.kind.scope_for(s) == addr.scope
+                                && content.bindings.includes(s)
+                        }) {
+                            continue;
+                        }
+
                         filtered.records.push(if record.value.is_some() {
                             record.wrap_for(&state, &self.keys, &self.config.server_id, member)?
                         } else {
@@ -317,9 +381,9 @@ impl<S: RegistryStore> ServerRuntime<S> {
             .shared_snapshot()?
             .for_permissions(&member.permissions)?;
         let mut filtered = state.clone();
-        filtered
-            .records
-            .retain(|record| scope.is_none_or(|scope| &record.address.scope == scope));
+        filtered.records.retain(|record| {
+            scope.is_none_or(|scope| record.address.scope == record.address.kind.scope_for(scope))
+        });
         for record in &mut filtered.records {
             // A server that has not received a record's key yet returns the
             // record without one, so one record cannot fail the whole pull.

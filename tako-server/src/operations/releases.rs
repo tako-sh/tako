@@ -97,6 +97,7 @@ impl crate::ServerState {
             true
         };
         let mut release_env = manifest.env_vars;
+        let secrets = tako_core::bootstrap::project_secrets(&secrets);
         if let Err(error) = tako_core::bootstrap::validate_secrets(&secrets) {
             return Response::error(error);
         }

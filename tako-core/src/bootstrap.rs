@@ -28,12 +28,13 @@ pub struct Bindings<'a> {
 /// Reject values that cannot be passed faithfully through exec, names that
 /// control the launcher, and common framework prefixes published to browsers.
 pub fn validate_secret(name: &str, value: &str) -> Result<(), String> {
-    if !name.starts_with(|c: char| c.is_ascii_uppercase())
+    if name.len() > 128
+        || !name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
         || !name
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
     {
-        return Err("Invalid app secret name. Use uppercase letters, digits and underscores, starting with a letter.".into());
+        return Err("Invalid app secret name. Use uppercase letters, digits and underscores, starting with a letter or underscore.".into());
     }
     if [
         "TAKO_",
@@ -74,6 +75,26 @@ pub fn validate_secret(name: &str, value: &str) -> Result<(), String> {
         return Err(format!(
             "Secret '{name}' must fit in a 128 KiB environment entry and contain no NUL bytes."
         ));
+    }
+    Ok(())
+}
+
+/// In an encrypted deployment snapshot a service-qualified key contains
+/// a slash, which is illegal in both secret and Compose service names.
+/// Never forward these keys into project processes or interpolation.
+pub fn project_secrets(snapshot: &HashMap<String, String>) -> HashMap<String, String> {
+    snapshot
+        .iter()
+        .filter(|(k, _)| !k.contains('/'))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+pub fn validate_snapshot(snapshot: &HashMap<String, String>) -> Result<(), String> {
+    for (key, value) in snapshot {
+        validate_secret(
+            key.split_once('/').map_or(key.as_str(), |(_, name)| name),
+            value,
+        )?;
     }
     Ok(())
 }

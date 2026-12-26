@@ -59,3 +59,40 @@ describe("secret expiry prompt", () => {
     expect(secrets.production.app.API_KEY.expires_on).toBeUndefined();
   }, 15_000);
 });
+
+test("workspace secrets keep their bindings on rotation and revoke every binding on rm", async () => {
+  const run = async (args: string[], value?: string) => {
+    const child = Bun.spawn([process.env.TAKO_BIN ?? "tako", "secret", ...args], {
+      cwd: tempDir,
+      env: { ...process.env, HOME: tempDir, TAKO_HOME: takoHome },
+      stdin: value ? new Blob([value]) : "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, error, exit] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect(exit, error).toBe(0);
+    if (value) expect(out + error).not.toContain(value);
+    return out;
+  };
+  const list = async () => JSON.parse(await run(["list", "--json"])).secrets;
+  const target = ["api_key", "--env", "production"];
+  await run(["set", ...target, "--no-bind"], "value-0");
+  expect((await list())[0].bindings.production).toEqual({});
+  await run(["bind", ...target, "--service", "web"]);
+  await run(["bind", ...target, "--project", "jobs"]);
+  await run(["set", ...target], "value-1");
+  const [key] = await list();
+  expect(key.name).toBe("API_KEY");
+  expect(key.bindings.production).toEqual({ "test-app": ["web"], jobs: [] });
+  await run(["unbind", ...target, "--service", "web"]);
+  expect((await list())[0].bindings.production).toEqual({ jobs: [] });
+  await run(["bind", ...target]);
+  await run(["rm", ...target, "-y"]);
+  expect(await list()).toEqual([]);
+  await run(["set", ...target], "value-2");
+  expect((await list())[0].bindings.production).toEqual({ "test-app": [] });
+}, 30000);

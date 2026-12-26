@@ -36,5 +36,19 @@ pub(crate) fn secret_names(
         (None, _) => SecretsStore::load_from_dir(project_dir),
     }
     .map_err(|error| std::io::Error::other(format!("Could not read secrets: {error}")))?;
-    Ok(store.all_secret_names())
+    let mut names = store.all_secret_names();
+    if let Some(project) = config.and_then(|c| c.name.as_deref()) {
+        for values in store.environments.values() {
+            names.extend(
+                values
+                    .bindings
+                    .iter()
+                    .filter(|(_, bindings)| bindings.services(project).is_some())
+                    .map(|(name, _)| name.clone()),
+            );
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
 }

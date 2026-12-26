@@ -74,8 +74,8 @@ fn admit(
 
 fn address(name: &str) -> RecordAddress {
     RecordAddress {
-        scope: "shop/production".parse().unwrap(),
-        kind: RecordKind::App,
+        scope: "workspace/production".parse().unwrap(),
+        kind: RecordKind::WorkspaceSecret,
         name: name.into(),
     }
 }
@@ -389,6 +389,7 @@ fn database_record(
 ) -> SharedRecord {
     let content = value.map(|value| {
         serde_json::to_vec(&RecordContent {
+            bindings: Default::default(),
             value: Zeroizing::new(value.into()),
             expires_on: None,
         })
@@ -460,6 +461,7 @@ fn record_value_must_match_the_kind() {
     assert!(keyed.validate().is_err());
     // A public database record must use plaintext.
     let content = serde_json::to_vec(&RecordContent {
+        bindings: Default::default(),
         value: Zeroizing::new("database-metadata".into()),
         expires_on: None,
     })

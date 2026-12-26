@@ -28,14 +28,19 @@ fn published(profile: &Profile, name: &str, value: Option<&str>, revision: u64) 
         expires_at: 86400,
         id: RequestId::random().unwrap(),
         address: RecordAddress {
-            scope: "demo/production".parse().unwrap(),
-            kind: RecordKind::App,
+            scope: "workspace/production".parse().unwrap(),
+            kind: RecordKind::WorkspaceSecret,
             name: name.into(),
         },
         value: None,
     };
     let content = value.map(|value| {
         serde_json::to_vec(&RecordContent {
+            bindings: {
+                let mut b = tako_network::shared::SecretBindings::default();
+                b.bind("demo", None).unwrap();
+                b
+            },
             value: Zeroizing::new(value.into()),
             expires_on: None,
         })

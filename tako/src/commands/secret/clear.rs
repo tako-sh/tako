@@ -54,7 +54,7 @@ pub(super) async fn clear_secrets(
         }
         // CodeQL[rust/cleartext-logging]: the prompt lists secret names only, never values.
         let description = format!(
-            "Deletes {} from the network now. Other devices drop them on their next sync.",
+            "Deletes {} and every project and service binding in this workspace environment now. Other devices drop them on their next sync.",
             names.join(", ")
         );
         let confirmed = output::confirm_with_description(

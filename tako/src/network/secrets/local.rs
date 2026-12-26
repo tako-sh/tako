@@ -10,6 +10,8 @@ pub(super) struct RowKey {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Row {
     pub key: RowKey,
+    #[serde(default)]
+    pub bindings: tako_network::shared::SecretBindings,
     pub value: String,
     pub expires_on: Option<String>,
 }
@@ -28,15 +30,20 @@ pub(super) fn rows(values: Option<&EnvironmentSecrets>) -> Result<Rows> {
         rows.insert(
             key.clone(),
             Row {
+                bindings: if kind == RecordKind::WorkspaceSecret {
+                    values.bindings.get(name).cloned().unwrap_or_default()
+                } else {
+                    Default::default()
+                },
                 key,
                 value: value.into(),
                 expires_on,
             },
         );
     };
-    for (name, value) in &values.app {
+    for (name, value) in values.app.iter().chain(&values.workspace) {
         add(
-            RecordKind::App,
+            RecordKind::WorkspaceSecret,
             name,
             &value.value,
             value.expires_on.clone(),
@@ -69,7 +76,9 @@ pub(super) fn environment(key_id: String, rows: &Rows) -> Result<EnvironmentSecr
     for row in rows.values() {
         let value = EncryptedSecretValue::new(row.value.clone(), row.expires_on.clone());
         match row.key.kind {
-            RecordKind::App => {
+            RecordKind::WorkspaceSecret => {
+                env.bindings
+                    .insert(row.key.name.clone(), row.bindings.clone());
                 env.app.insert(row.key.name.clone(), value);
             }
             RecordKind::Credential => {
@@ -97,6 +106,7 @@ pub(super) fn plaintext(row: &Row, key: &EncryptionKey) -> Result<RecordContent>
         _ => decrypt(&row.value, key)?,
     };
     Ok(RecordContent {
+        bindings: row.bindings.clone(),
         value: Zeroizing::new(value),
         expires_on: row.expires_on.clone(),
     })
@@ -124,5 +134,6 @@ pub(super) fn encrypted(
         key,
         value,
         expires_on: content.expires_on,
+        bindings: content.bindings,
     })
 }

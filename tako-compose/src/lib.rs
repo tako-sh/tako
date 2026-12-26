@@ -190,6 +190,7 @@ pub struct ComposeRuntime {
     native_network: Option<NativeNetwork>,
     ingress_ports: BTreeMap<String, u16>,
     sdk: Option<SdkRuntime>,
+    bound: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// The Tako runtime that `sdk: true` services receive. One group is one Tako
@@ -285,6 +286,7 @@ impl ComposeRuntime {
             native_network: None,
             ingress_ports: BTreeMap::new(),
             sdk: None,
+            bound: Default::default(),
         })
     }
 
@@ -294,6 +296,43 @@ impl ComposeRuntime {
         self
     }
 
+    /// Snapshot values are projected per service only after interpolation.
+    pub fn with_bound_secrets(mut self, snapshot: &HashMap<String, String>) -> Self {
+        self.bound.clear();
+        for (key, value) in snapshot {
+            let (target, name) = key.split_once('/').unwrap_or(("", key));
+            self.bound
+                .entry(target.into())
+                .or_default()
+                .insert(name.into(), value.clone());
+        }
+        if self.development {
+            for (i, entries) in self.bound.values().enumerate() {
+                for (key, value) in entries {
+                    self.env
+                        .insert(format!("TAKO_DEV_BOUND_{i}_{key}"), value.clone());
+                }
+            }
+        }
+        self
+    }
+    fn bound_for(&self, name: &str) -> BTreeMap<&str, &str> {
+        [self.bound.get(""), self.bound.get(name)]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+    fn service_envelope(&self, name: &str, sdk: &SdkRuntime) -> Result<String, String> {
+        if !self.bound.contains_key(name) {
+            return Ok(sdk.envelope.clone());
+        }
+        let mut envelope: Value =
+            serde_json::from_str(&sdk.envelope).map_err(|_| "Invalid SDK metadata")?;
+        envelope["secretNames"] = json!(self.bound_for(name).keys().collect::<Vec<_>>());
+        Ok(envelope.to_string())
+    }
     /// Give `sdk: true` services the Tako runtime.
     pub fn with_sdk(mut self, sdk: SdkRuntime) -> Self {
         self = self.without_sdk();
@@ -477,6 +516,13 @@ impl ComposeRuntime {
     /// fingerprint is computed. Values travel over the private runtime socket,
     /// outside the client environment and argument list.
     fn inject_tako(&self, name: &str, service: &mut Value) -> Result<(), String> {
+        for (key, value) in self.bound_for(name) {
+            tako_core::bootstrap::validate_secret(key, value)?;
+            if !service["environment"].is_object() {
+                service["environment"] = json!({})
+            }
+            service["environment"][key] = json!(value);
+        }
         let Some(settings) = self.config.services.get(name) else {
             return Ok(());
         };
@@ -498,7 +544,8 @@ impl ComposeRuntime {
             tako_core::bootstrap::validate_secret(key, value)?;
             service["environment"][key] = json!(value);
         }
-        service["environment"][tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV] = json!(sdk.envelope);
+        service["environment"][tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV] =
+            json!(self.service_envelope(name, sdk)?);
         let mut volumes = service["volumes"].as_array().cloned().unwrap_or_default();
         volumes.extend(sdk_mounts(sdk));
         service["volumes"] = json!(volumes);
@@ -950,7 +997,23 @@ impl ComposeRuntime {
         }
         let override_path = self.directory.join(&self.override_file);
         std::fs::create_dir_all(override_path.parent().unwrap()).map_err(|e| e.to_string())?;
-        let tako = self.development_services(&ports)?;
+        let mut tako = self.development_services(&ports)?;
+        for name in images.keys() {
+            for (i, (target, entries)) in self.bound.iter().enumerate() {
+                if !target.is_empty() && target != name {
+                    continue;
+                }
+                for (key, value) in entries {
+                    tako_core::bootstrap::validate_secret(key, value)?;
+                    let service = tako.entry(name.clone()).or_default();
+                    if !service.environment.iter().any(|(k, _)| k == key) {
+                        service
+                            .environment
+                            .push((key.clone(), format!("${{TAKO_DEV_BOUND_{i}_{key}}}")));
+                    }
+                }
+            }
+        }
         write_private(
             &override_path,
             render_development_override(

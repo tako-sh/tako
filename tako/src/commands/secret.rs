@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 mod clear;
+mod import;
 mod key;
 mod sync;
 #[cfg(test)]
@@ -52,13 +53,34 @@ fn refresh_generated_files_after_secret_change(
     }
 }
 
+#[derive(clap::Args)]
+pub struct BindingArgs {
+    #[arg(value_parser=tako_network::shared::secret_name)]
+    name: String,
+    #[arg(long)]
+    env: Option<String>,
+    /// Target project (defaults to the current project)
+    #[arg(long)]
+    project: Option<String>,
+    /// Target just this service
+    #[arg(long)]
+    service: Option<String>,
+}
+
 #[derive(Subcommand)]
 pub enum SecretCommands {
-    /// Set a secret (creates or overwrites)
+    /// Set a workspace secret. New secrets bind to the current project by default.
     #[command(visible_alias = "add")]
     Set {
-        /// Secret name (uppercase, underscores)
+        /// Secret name. Lowercase letters are converted to uppercase.
+        #[arg(value_parser=tako_network::shared::secret_name)]
         name: String,
+        /// Create without granting access to any project
+        #[arg(long, conflicts_with = "service")]
+        no_bind: bool,
+        /// Limit the initial binding to one service
+        #[arg(long)]
+        service: Option<String>,
 
         /// Environment to set the secret for
         #[arg(long)]
@@ -69,10 +91,21 @@ pub enum SecretCommands {
         expires_on: Option<String>,
     },
 
-    /// Remove a secret
+    /// Grant the current project or one service access to a workspace secret
+    Bind(BindingArgs),
+    /// Stage an encrypted Console export, including all reviewed bindings
+    Import {
+        file: std::path::PathBuf,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Revoke the current project's access or remove one service binding
+    Unbind(BindingArgs),
+    /// Delete a workspace secret and every binding
     #[command(visible_aliases = ["remove", "delete", "del"])]
     Rm {
         /// Secret name
+        #[arg(value_parser=tako_network::shared::secret_name)]
         name: String,
 
         /// Environment to remove from (or all if not specified)
@@ -98,7 +131,7 @@ pub enum SecretCommands {
         retry_expired: bool,
     },
 
-    /// Delete every app secret in an environment from its network now
+    /// Delete every workspace secret and binding in an environment from its network now
     Clear {
         /// Environment to clear
         #[arg(long)]
@@ -237,8 +270,13 @@ async fn run_async(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let ui = ctx.ui;
     match cmd {
+        SecretCommands::Import { file, yes } => import::import(ui, &context, &file, yes),
+        SecretCommands::Bind(args) => edit_binding(ui, &context, args, true),
+        SecretCommands::Unbind(args) => edit_binding(ui, &context, args, false),
         SecretCommands::Set {
             name,
+            no_bind,
+            service,
             env,
             expires_on,
         } => {
@@ -247,7 +285,7 @@ async fn run_async(
             else {
                 return Ok(());
             };
-            set_secret(ui, &context, &name, input)
+            set_secret(ui, &context, &name, input, no_bind, service.as_deref())
         }
         SecretCommands::Rm { name, env, yes } => {
             remove_secret(ui, &context, &name, env.as_deref(), yes).await
@@ -354,7 +392,7 @@ pub(crate) fn resolve_secret_environment(
 }
 
 fn secret_value_prompt(secrets: &crate::config::SecretsStore, name: &str, env: &str) -> String {
-    if secrets.contains(env, name) {
+    if secrets.has_workspace_secret(env, name) {
         "Enter new value".to_string()
     } else {
         format!("Enter value for {}", name)
@@ -372,7 +410,7 @@ fn confirm_secret_override(
     name: &str,
     env: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    if !secrets.contains(env, name) || !ui.mode.interactive {
+    if !secrets.has_workspace_secret(env, name) || !ui.mode.interactive {
         return Ok(true);
     }
 
@@ -556,7 +594,7 @@ fn resolve_secret_set_input(
             SecretEnvironmentChoice::Existing(env) => {
                 record_env_network(ui, context, &env)?;
                 let secrets = context.load_secrets_for_environment(ui, Some(&env))?;
-                if secrets.contains(&env, name) {
+                if secrets.has_workspace_secret(&env, name) {
                     wizard.set_visible("Override", true);
                     'override_existing: loop {
                         match wizard.confirm_default(
@@ -646,7 +684,7 @@ fn resolve_secret_set_input(
 
                     record_env_network(ui, context, &env)?;
                     let secrets = context.load_secrets_for_environment(ui, Some(&env))?;
-                    if secrets.contains(&env, name) {
+                    if secrets.has_workspace_secret(&env, name) {
                         wizard.set_visible("Override", true);
                         'override_new: loop {
                             match wizard.confirm_default(
@@ -717,11 +755,53 @@ fn resolve_secret_set_input(
     }
 }
 
+fn edit_binding(
+    ui: Ui,
+    context: &crate::commands::project_context::ProjectContext,
+    args: BindingArgs,
+    grant: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = resolve_secret_environment(ui, context, args.env.as_deref(), "Secret environment")?;
+    record_env_network(ui, context, &env)?;
+    let current = sync::resolve_app_name(&context.config_path)?;
+    let target = args.project.as_deref().unwrap_or(&current);
+    let mut store = context.load_secrets_for_environment(ui, Some(&env))?;
+    if !store.has_workspace_secret(&env, &args.name) {
+        return Err(format!(
+            "{} is missing in {env}. Run 'tako secret sync --env {env}' to pull workspace secrets.",
+            args.name
+        )
+        .into());
+    }
+    let values = store.environments.get_mut(&env).unwrap();
+    let b = values.bindings.entry(args.name.clone()).or_default();
+    if grant {
+        b.bind(target, args.service.as_deref())?;
+    } else {
+        b.unbind(target, args.service.as_deref())?;
+    }
+    values.project_values(&current);
+    let targets = values.targets(&args.name);
+    store.save_to_dir(&context.project_dir)?;
+    refresh_generated_files_after_secret_change(
+        &context.project_dir,
+        &context.config_path,
+        Some(&env),
+    );
+    output::success(&format!(
+        "{} in {env} → {targets}. Publish with 'tako secret sync --env {env}'.",
+        args.name
+    ));
+    Ok(())
+}
+
 fn set_secret(
     ui: Ui,
     context: &crate::commands::project_context::ProjectContext,
     name: &str,
     input: SecretSetInput,
+    no_bind: bool,
+    service: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::crypto::encrypt;
 
@@ -734,7 +814,7 @@ fn set_secret(
     tako_core::bootstrap::validate_secret(name, value)?;
     secrets.ensure_env_key_id(env)?;
 
-    let exists = secrets.contains(env, name);
+    let exists = secrets.has_workspace_secret(env, name);
 
     // Get or create the local encryption key only after the value prompt
     // succeeds, so cancelled wizards do not touch local state or key files.
@@ -742,7 +822,23 @@ fn set_secret(
 
     // Encrypt and store
     let encrypted = encrypt(value, &key)?;
+    let project = sync::resolve_app_name(&context.config_path)?;
     secrets.set_with_expires_on(env, name, encrypted, expires_on)?;
+    let values = secrets.environments.get_mut(env).unwrap();
+    let binding = values.bindings.entry(name.into()).or_default();
+    if !exists && !no_bind {
+        binding.bind(&project, service)?;
+    }
+    if exists
+        && let Some(service) = service
+        && !binding
+            .services(&project)
+            .is_some_and(|set| set.contains(service))
+    {
+        return Err(format!("Rotation preserves existing bindings. Use 'tako secret bind {name} --service {service} --env {env}' to change access.").into());
+    }
+    values.project_values(&project);
+    let targets = values.targets(name);
     secrets.save_to_dir(&context.project_dir)?;
     refresh_generated_files_after_secret_change(
         &context.project_dir,
@@ -752,13 +848,13 @@ fn set_secret(
 
     if exists {
         output::success(&format!(
-            "Updated {} in {}",
+            "Updated {} in {} → {targets}",
             output::strong(name),
             output::strong(env)
         ));
     } else {
         output::success(&format!(
-            "Set {} in {}",
+            "Set {} in {} → {targets}",
             output::strong(name),
             output::strong(env)
         ));
@@ -782,16 +878,23 @@ async fn remove_secret(
     }
     let mut secrets = context.load_secrets_for_environment(ui, env)?;
 
+    let impact = secrets
+        .environments
+        .iter()
+        .filter(|(e, v)| env.is_none_or(|x| x == *e) && v.names().any(|n| n == name))
+        .map(|(e, v)| format!("{e} → {}", v.targets(name)))
+        .collect::<Vec<_>>()
+        .join("; ");
     if let Some(env) = env {
         // Remove from specific environment
-        if !secrets.contains(env, name) {
+        if !secrets.has_workspace_secret(env, name) {
             return Err(format!("Secret '{}' not found in environment '{}'", name, env).into());
         }
 
         let confirm = assume_yes
             || crate::output::confirm(
                 &format!(
-                    "Remove secret {} from {}?",
+                    "Delete workspace secret {} in {} and all bindings ({impact})?",
                     output::strong(name),
                     output::strong(env)
                 ),
@@ -814,7 +917,7 @@ async fn remove_secret(
         let confirm = assume_yes
             || crate::output::confirm(
                 &format!(
-                    "Remove secret {} from ALL environments?",
+                    "Delete workspace secret {} and ALL bindings across environments ({impact})?",
                     output::strong(name)
                 ),
                 false,

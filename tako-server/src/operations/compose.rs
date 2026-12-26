@@ -102,7 +102,7 @@ impl crate::ServerState {
                     &release_path,
                     crate::server_state::WorkflowBindings {
                         install_key: None,
-                        secrets: &config.secrets,
+                        secrets: &tako_core::bootstrap::project_secrets(&config.secrets),
                         storages: &config.storages,
                         databases: &HashMap::new(),
                         kv: &HashMap::new(),

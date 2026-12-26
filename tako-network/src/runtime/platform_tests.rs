@@ -115,7 +115,12 @@ fn platform_grants_require_local_trust_live_membership_and_exact_scopes() {
     };
     assert!(permissions.can_deploy(&staging));
     assert!(!permissions.can_deploy(&production));
-    let forbidden = RpcRequest::Authorize { action: ManagementAction::Rpc {scope: Some(production.clone()),sha256:"a".repeat(64)}};
+    let forbidden = RpcRequest::Authorize {
+        action: ManagementAction::Rpc {
+            scope: Some(production.clone()),
+            sha256: "a".repeat(64),
+        },
+    };
     assert!(send(&mut runtime, forbidden, sign(&claims), 13).is_err());
     assert!(permissions.ssh_user().is_none());
     assert!(
@@ -131,8 +136,8 @@ fn platform_grants_require_local_trust_live_membership_and_exact_scopes() {
     other.member = "bob".into();
     assert!(send(&mut runtime, action.clone(), sign(&other), 13).is_err());
     for (scope, kind) in [
-        ("shop/staging", RecordKind::App),
-        ("shop/production", RecordKind::App),
+        ("shop/staging", RecordKind::WorkspaceSecret),
+        ("shop/production", RecordKind::WorkspaceSecret),
         ("shop/staging", RecordKind::Credential),
     ] {
         let mutation = secret_mutation(&f, scope, kind, "TOKEN", Some("saved"));
@@ -172,18 +177,19 @@ fn platform_grants_require_local_trust_live_membership_and_exact_scopes() {
             .all(|r| !r.keys.contains_key(&device))
     );
     let publication = |kind| {
-        RpcRequest::PublishRecord(Box::new(secret_mutation(
+        RpcRequest::PublishRecord(Box::new(secret_mutation_at_revision(
             &f,
             "shop/staging",
             kind,
             "TOKEN",
             Some("rotated"),
+            1,
         )))
     };
     assert!(
         send(
             &mut runtime,
-            publication(RecordKind::App),
+            publication(RecordKind::WorkspaceSecret),
             sign(&claims),
             17
         )
@@ -201,7 +207,7 @@ fn platform_grants_require_local_trust_live_membership_and_exact_scopes() {
     );
     send(
         &mut runtime,
-        publication(RecordKind::App),
+        publication(RecordKind::WorkspaceSecret),
         sign(&claims),
         18,
     )

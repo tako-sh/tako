@@ -206,6 +206,12 @@ impl Plan {
             identity["managed_shared_data"] = runtime.shared_mount().unwrap_or(Value::Null);
             // Only SDK services carry the runtime, so plain services keep
             // their identity and are replaced only when they change.
+            let bound = runtime.bound_for(&plan.name);
+            if !bound.is_empty() {
+                identity["bindings"] = json!(hex::encode(Sha256::digest(
+                    serde_json::to_vec(&bound).expect("string map")
+                )));
+            }
             let sdk = runtime.sdk_identity(&plan.name);
             if !sdk.is_null() {
                 identity["sdk"] = sdk;

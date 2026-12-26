@@ -8,7 +8,7 @@ fn observed_secrets_retain_large_folded_recipient_maps_after_restart() {
     let mutation = secret_mutation(
         &fixture,
         "shop/production",
-        RecordKind::App,
+        RecordKind::WorkspaceSecret,
         "TOKEN",
         Some("retained"),
     );
@@ -70,8 +70,8 @@ fn populated_observed_secrets_repair_replication_in_one_snapshot() {
         .map(|i| SharedRecord {
             id: RequestId::random().unwrap(),
             address: RecordAddress {
-                scope: "shop/production".parse().unwrap(),
-                kind: RecordKind::App,
+                scope: "workspace/production".parse().unwrap(),
+                kind: RecordKind::WorkspaceSecret,
                 name: format!("TOKEN_{i:04}"),
             },
             revision: 2,
@@ -135,7 +135,7 @@ fn publication_window_tolerates_authenticated_client_clock_skew() {
     let mut mutation = secret_mutation(
         &fixture,
         "shop/production",
-        crate::shared::RecordKind::App,
+        crate::shared::RecordKind::WorkspaceSecret,
         "TOKEN",
         None,
     );
@@ -169,7 +169,21 @@ fn secret_mutation(
     name: &str,
     value: Option<&str>,
 ) -> crate::shared::RecordMutation {
-    secret_mutation_at_revision(fixture, scope, kind, name, value, 0)
+    let address = crate::shared::RecordAddress {
+        scope: kind.scope_for(&scope.parse().unwrap()),
+        kind,
+        name: name.into(),
+    };
+    let observed = fixture
+        .store
+        .0
+        .borrow()
+        .shared
+        .latest()
+        .unwrap()
+        .get(&address)
+        .map_or(0, |r| r.revision);
+    secret_mutation_at_revision(fixture, scope, kind, name, value, observed)
 }
 
 fn secret_mutation_at_revision(
@@ -183,7 +197,7 @@ fn secret_mutation_at_revision(
     use crate::shared::{RecordAddress, RecordContent, RecordMutation};
     let id = RequestId::random().unwrap();
     let address = RecordAddress {
-        scope: scope.parse().unwrap(),
+        scope: kind.scope_for(&scope.parse().unwrap()),
         kind,
         name: name.into(),
     };
@@ -209,6 +223,13 @@ fn secret_mutation_at_revision(
     mutation.value = value.map(|value| {
         let bytes = Zeroizing::new(
             serde_json::to_vec(&RecordContent {
+                bindings: {
+                    let mut b = crate::shared::SecretBindings::default();
+                    if kind == crate::shared::RecordKind::WorkspaceSecret {
+                        b.bind(scope.split_once('/').unwrap().0, None).unwrap();
+                    }
+                    b
+                },
                 value: Zeroizing::new(value.into()),
                 expires_on: None,
             })
@@ -233,7 +254,7 @@ fn secret_publication_survives_lost_response_and_retry_cannot_win_again() {
         let first = secret_mutation(
             &fixture,
             "shop/production",
-            RecordKind::App,
+            RecordKind::WorkspaceSecret,
             "API_KEY",
             Some("first"),
         );
@@ -268,7 +289,7 @@ fn secret_publication_survives_lost_response_and_retry_cannot_win_again() {
         let second = secret_mutation(
             &fixture,
             "shop/production",
-            RecordKind::App,
+            RecordKind::WorkspaceSecret,
             "API_KEY",
             Some("second"),
         );
@@ -343,8 +364,8 @@ fn deploy_clients_get_no_values_and_new_full_clients_receive_old_value_keys() {
     let fixture = Fixture::new();
     let mut runtime = fixture.open();
     for (scope, kind, name) in [
-        ("shop/production", RecordKind::App, "API_KEY"),
-        ("shop/staging", RecordKind::App, "API_KEY"),
+        ("shop/production", RecordKind::WorkspaceSecret, "API_KEY"),
+        ("shop/staging", RecordKind::WorkspaceSecret, "API_KEY"),
         ("shop/production", RecordKind::Credential, "ssl.cloudflare"),
     ] {
         let mutation = secret_mutation(&fixture, scope, kind, name, Some("original"));
@@ -401,7 +422,7 @@ fn deploy_clients_get_no_values_and_new_full_clients_receive_old_value_keys() {
             .is_err()
     );
     for (kind, name) in [
-        (RecordKind::App, "API_KEY"),
+        (RecordKind::WorkspaceSecret, "API_KEY"),
         (RecordKind::Credential, "ssl.cloudflare"),
     ] {
         let denied = secret_mutation(&fixture, "shop/production", kind, name, Some("changed"));
@@ -447,7 +468,7 @@ fn deploy_clients_get_no_values_and_new_full_clients_receive_old_value_keys() {
     let accepted = secret_mutation(
         &fixture,
         "shop/production",
-        RecordKind::App,
+        RecordKind::WorkspaceSecret,
         "API_KEY",
         Some("changed"),
     );
@@ -571,7 +592,7 @@ fn secret_tampering_and_operation_reuse_fail_without_publishing() {
     let mut mutation = secret_mutation(
         &fixture,
         "shop/production",
-        RecordKind::App,
+        RecordKind::WorkspaceSecret,
         "API_KEY",
         Some("value"),
     );
@@ -619,7 +640,7 @@ fn client_observation_orders_edits_after_a_revision_missing_on_this_server() {
     let mutation = secret_mutation_at_revision(
         &fixture,
         "shop/production",
-        RecordKind::App,
+        RecordKind::WorkspaceSecret,
         "TOKEN",
         Some("causally-later"),
         40,
@@ -640,7 +661,7 @@ fn client_observation_orders_edits_after_a_revision_missing_on_this_server() {
     let newer = secret_mutation(
         &fixture,
         "shop/production",
-        RecordKind::App,
+        RecordKind::WorkspaceSecret,
         "TOKEN",
         Some("newer"),
     );
@@ -670,7 +691,13 @@ fn client_observation_orders_edits_after_a_revision_missing_on_this_server() {
         panic!("publication expected")
     };
     assert_eq!(retry, record);
-    let mut overflow = secret_mutation(&fixture, "shop/production", RecordKind::App, "TOKEN", None);
+    let mut overflow = secret_mutation(
+        &fixture,
+        "shop/production",
+        RecordKind::WorkspaceSecret,
+        "TOKEN",
+        None,
+    );
     overflow.observed_revision = u64::MAX;
     assert!(
         fixture
@@ -695,7 +722,7 @@ fn expired_receipts_are_collected_and_deadlines_and_observations_are_authenticat
     let mutation = secret_mutation(
         &fixture,
         "shop/production",
-        crate::shared::RecordKind::App,
+        crate::shared::RecordKind::WorkspaceSecret,
         "TOKEN",
         Some("value"),
     );
@@ -762,7 +789,7 @@ fn pull_returns_records_this_server_cannot_open_instead_of_failing() {
     let mutation = secret_mutation(
         &fixture,
         "shop/production",
-        RecordKind::App,
+        RecordKind::WorkspaceSecret,
         "API_KEY",
         Some("readable"),
     );
@@ -790,8 +817,8 @@ fn pull_returns_records_this_server_cannot_open_instead_of_failing() {
         .clone();
     let id = RequestId::random().unwrap();
     let address = RecordAddress {
-        scope: "shop/production".parse().unwrap(),
-        kind: RecordKind::App,
+        scope: "workspace/production".parse().unwrap(),
+        kind: RecordKind::WorkspaceSecret,
         name: "PENDING".into(),
     };
     let content_key = crate::sealed::random_content_key().unwrap();
@@ -863,7 +890,7 @@ fn record_operation_id_is_bound_to_address_after_receipts_expire() {
     let first = secret_mutation(
         &fixture,
         "shop/production",
-        RecordKind::App,
+        RecordKind::WorkspaceSecret,
         "API_KEY",
         Some("first"),
     );
@@ -878,7 +905,7 @@ fn record_operation_id_is_bound_to_address_after_receipts_expire() {
     let overwrite = secret_mutation(
         &fixture,
         "shop/production",
-        RecordKind::App,
+        RecordKind::WorkspaceSecret,
         "API_KEY",
         Some("second"),
     );
@@ -892,7 +919,13 @@ fn record_operation_id_is_bound_to_address_after_receipts_expire() {
         .unwrap();
     // Expire the original publication receipt and supersede its current record.
     runtime.reconcile_record_keys(first.expires_at).unwrap();
-    let mut replay = secret_mutation(&fixture, "shop/staging", RecordKind::App, "API_KEY", None);
+    let mut replay = secret_mutation(
+        &fixture,
+        "shop/staging",
+        RecordKind::WorkspaceSecret,
+        "API_KEY",
+        None,
+    );
     replay.id = first.id.clone();
     replay.expires_at = first.expires_at + 200;
     assert!(matches!(
@@ -925,4 +958,49 @@ fn record_operation_id_is_bound_to_address_after_receipts_expire() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn workspace_bindings_isolate_projects_and_pin_only_relevant_records() {
+    use crate::shared::RecordKind;
+    let fixture = Fixture::new();
+    let mut runtime = fixture.open();
+    let other = "other/production".parse().unwrap();
+    let shop = "shop/production".parse().unwrap();
+    let before = runtime.scope_secrets(&other, &[]).unwrap().digest;
+    let publish = |runtime: &mut _, value: Option<&str>, now| {
+        let mutation = secret_mutation(
+            &fixture,
+            "shop/production",
+            RecordKind::WorkspaceSecret,
+            "API_KEY",
+            value,
+        );
+        fixture
+            .call(
+                runtime,
+                &fixture.admin,
+                RpcRequest::PublishRecord(Box::new(mutation)),
+                now,
+            )
+            .unwrap();
+    };
+    publish(&mut runtime, Some("a"), 10);
+    let old = runtime.scope_secrets(&shop, &[]).unwrap();
+    assert_eq!(old.values.len(), 1);
+    assert!(
+        runtime
+            .scope_secrets(&other, &[])
+            .unwrap()
+            .values
+            .is_empty()
+    );
+    publish(&mut runtime, Some("b"), 11);
+    assert_ne!(
+        runtime.scope_secrets(&shop, &[]).unwrap().digest,
+        old.digest
+    );
+    assert_eq!(runtime.scope_secrets(&other, &[]).unwrap().digest, before);
+    publish(&mut runtime, None, 12);
+    assert!(runtime.scope_secrets(&shop, &[]).unwrap().values.is_empty());
 }

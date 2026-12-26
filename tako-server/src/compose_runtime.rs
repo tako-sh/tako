@@ -180,10 +180,11 @@ pub(crate) fn sdk_runtime(
         .filter(|(_, binding)| binding.provider == tako_core::StorageProvider::S3)
         .map(|(name, binding)| (name.clone(), binding.clone()))
         .collect();
+    let project = tako_core::bootstrap::project_secrets(&config.secrets);
     let envelope = tako_core::bootstrap::envelope_string(
         &token,
         tako_core::bootstrap::Bindings {
-            secrets: &config.secrets,
+            secrets: &project,
             storages: &storages,
             databases: &crate::databases::container_connections(&config.databases),
             kv: &crate::databases::kv_connections(&config.databases),
@@ -193,8 +194,7 @@ pub(crate) fn sdk_runtime(
         app_name: config.deployment_id(),
         token,
         envelope,
-        secrets: config
-            .secrets
+        secrets: project
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
@@ -232,8 +232,8 @@ pub(crate) fn for_config(
     config: &crate::instances::ProjectConfig,
 ) -> Result<ComposeRuntime, String> {
     let mut env = config.env_vars.clone();
-    tako_core::bootstrap::validate_secrets(&config.secrets)?;
-    env.extend(config.secrets.clone());
+    tako_core::bootstrap::validate_snapshot(&config.secrets)?;
+    env.extend(tako_core::bootstrap::project_secrets(&config.secrets));
     if let Some(data) = config
         .env_vars
         .get(crate::release::TAKO_SHARED_DATA_DIR_ENV)
@@ -259,6 +259,7 @@ pub(crate) fn for_config(
     )
     .map(|runtime| {
         let mut runtime = runtime
+            .with_bound_secrets(&config.secrets)
             .with_replicas(config.compose_replicas.clone())
             .with_stopped(config.stopped, config.compose_stopped.clone());
         if let Some(sdk) = sdk_runtime(config) {

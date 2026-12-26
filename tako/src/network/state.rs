@@ -40,8 +40,8 @@ pub(crate) fn cache_merge(
         let effective = access.permissions();
         cache.records.retain(|record| {
             record.address.readable(&effective)
-                || (record.address.kind == tako_network::shared::RecordKind::App
-                    && access.read.contains(&record.address.scope))
+                || (record.address.kind == tako_network::shared::RecordKind::WorkspaceSecret
+                    && incoming.records.iter().any(|r| r.id == record.id))
         });
     } else {
         cache = cache.for_permissions(profile.snapshot().permissions(&own, super::now()?)?)?;
@@ -101,7 +101,7 @@ fn pull_from(
 /// Whether a sealed record in `scope` lacks this device's key.
 fn missing_keys(cache: &SharedSnapshot, device: &DeviceId, scope: Option<&ProjectEnv>) -> bool {
     cache.records.iter().any(|record| {
-        scope.is_none_or(|scope| &record.address.scope == scope)
+        scope.is_none_or(|scope| record.address.scope == record.address.kind.scope_for(scope))
             && record.value.is_some()
             && !record.keys.contains_key(device)
     })
@@ -130,6 +130,8 @@ mod tests {
                     address: RecordAddress {
                         scope: if kind == RecordKind::Database {
                             DATABASE_SCOPE
+                        } else if kind == RecordKind::WorkspaceSecret {
+                            "workspace/production"
                         } else {
                             "demo/production"
                         }
@@ -150,11 +152,12 @@ mod tests {
             .unwrap()
         };
         let selection = serde_json::to_vec(&RecordContent {
+            bindings: Default::default(),
             value: zeroize::Zeroizing::new("database-metadata".into()),
             expires_on: None,
         })
         .unwrap();
-        let sealed = record(RecordKind::App, Some(b"value"));
+        let sealed = record(RecordKind::WorkspaceSecret, Some(b"value"));
         let mut cache = SharedSnapshot::empty(network);
         cache.records = vec![
             sealed.clone(),

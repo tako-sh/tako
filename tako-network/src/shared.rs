@@ -12,8 +12,10 @@ use crate::{
     sealed::{Ciphertext, SealedValue, random_content_key},
 };
 
+mod bindings;
 #[path = "shared/store.rs"]
 mod store;
+pub use bindings::*;
 #[cfg(test)]
 #[path = "shared/tests.rs"]
 mod tests;
@@ -30,15 +32,18 @@ pub const MAX_SHARED_RECORD_BYTES: usize = MAX_SHARED_BYTES;
 /// A record's content. The content of a secret exists in the clear only inside
 /// authorized clients and server agents. It has no Debug implementation and is
 /// never a public RPC field.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RecordContent {
+    #[serde(default)]
+    pub bindings: SecretBindings,
     pub value: Zeroizing<String>,
     pub expires_on: Option<String>,
 }
 
 impl RecordContent {
     pub fn validate(&self) -> RuntimeResult<()> {
+        self.bindings.validate()?;
         validate_content(&self.value, self.expires_on.as_deref())
     }
 }
@@ -87,26 +92,6 @@ pub struct PublishedVersion {
     pub revision: u64,
 }
 
-impl SharedSnapshot {
-    /// The digest of `scope`'s current record versions, deletions included.
-    pub fn scope_digest(&self, scope: &ProjectEnv) -> RuntimeResult<String> {
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        for (address, record) in self.latest()? {
-            if &address.scope != scope {
-                continue;
-            }
-            hash.update(serde_json::to_vec(&(
-                &address.kind,
-                &address.name,
-                &record.id,
-            ))?);
-            hash.update(b"\n");
-        }
-        Ok(hex::encode(hash.finalize()))
-    }
-}
-
 /// The stored content of a record whose kind is not secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,7 +126,7 @@ fn validate_content(value: &str, expires_on: Option<&str>) -> RuntimeResult<()> 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordKind {
-    App,
+    WorkspaceSecret,
     Credential,
     Storage,
     /// A Tako-hosted database of the network, named by its name under
@@ -177,6 +162,14 @@ pub struct RecordAddress {
 
 impl RecordAddress {
     pub fn validate(&self) -> RuntimeResult<()> {
+        if self.kind == RecordKind::WorkspaceSecret && project(&self.scope) != "workspace" {
+            return Err(RuntimeError::Invalid("workspace scope"));
+        }
+        if self.kind == RecordKind::WorkspaceSecret
+            && secret_name(&self.name).as_ref() != Ok(&self.name)
+        {
+            return Err(RuntimeError::Invalid("workspace secret name"));
+        }
         if self.name.is_empty()
             || self.name.len() > 128
             || !self
@@ -567,6 +560,7 @@ impl SharedRecord {
     ) -> RuntimeResult<Option<Zeroizing<Vec<u8>>>> {
         if let Some(plaintext) = &self.plaintext {
             let content = RecordContent {
+                bindings: Default::default(),
                 value: Zeroizing::new(plaintext.value.clone()),
                 expires_on: plaintext.expires_on.clone(),
             };

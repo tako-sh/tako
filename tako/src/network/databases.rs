@@ -202,6 +202,7 @@ fn mutate(alias: &LocalNetwork, kind: RecordKind, name: &str, value: Option<&str
     };
     if let Some(value) = value {
         let content = RecordContent {
+            bindings: Default::default(),
             value: Zeroizing::new(value.to_owned()),
             expires_on: None,
         };

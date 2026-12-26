@@ -301,7 +301,7 @@ impl crate::ServerState {
                         {
                             return Response::error(error);
                         }
-                        resolved.app
+                        tako_core::bootstrap::project_secrets(&resolved.app)
                     }
                     None => {
                         if let Err(error) = self.keep_applied_secret_parts(&app, &mut storages) {

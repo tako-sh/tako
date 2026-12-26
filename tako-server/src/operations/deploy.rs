@@ -183,7 +183,12 @@ impl crate::ServerState {
             return Response::error(format!("Static asset preparation failed: {error}"));
         }
         inject_app_data_dir_env(&mut config.env_vars, &data_paths);
-        if let Err(error) = tako_core::bootstrap::validate_secrets(&secrets) {
+        let secrets = if config.compose.is_some() {
+            secrets
+        } else {
+            tako_core::bootstrap::project_secrets(&secrets)
+        };
+        if let Err(error) = tako_core::bootstrap::validate_snapshot(&secrets) {
             return Response::error(error);
         }
         config.secrets = secrets;
@@ -262,7 +267,7 @@ impl crate::ServerState {
                 &release_path,
                 crate::server_state::WorkflowBindings {
                     install_key: config.install_key.as_deref(),
-                    secrets: &config.secrets,
+                    secrets: &tako_core::bootstrap::project_secrets(&config.secrets),
                     storages: &config.storages,
                     databases: &database_connections,
                     kv: &kv_connections,

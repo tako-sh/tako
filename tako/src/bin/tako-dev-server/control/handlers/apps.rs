@@ -108,6 +108,8 @@ pub(super) async fn register_app(
         workflow_retention_ms,
     } = args;
 
+    let snapshot = secrets;
+    let secrets = tako_core::bootstrap::project_secrets(&snapshot);
     cancel_app_startup(&state, &config_path);
     let lock = crate::compose::app_lock(&state, &config_path);
     let _guard = lock.lock().await;
@@ -156,10 +158,12 @@ pub(super) async fn register_app(
             };
             tako_compose::ComposeRuntime::development(directory, config, compose_env, &identity)
                 .map(|runtime| {
-                    runtime.with_development_hosts(
-                        compose_default_host.unwrap_or_else(|| app_short_host(&app_name)),
-                        compose_base_host,
-                    )
+                    runtime
+                        .with_bound_secrets(&snapshot)
+                        .with_development_hosts(
+                            compose_default_host.unwrap_or_else(|| app_short_host(&app_name)),
+                            compose_base_host,
+                        )
                 })
         })
         .transpose()?;

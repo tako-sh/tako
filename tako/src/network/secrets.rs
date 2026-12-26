@@ -282,8 +282,8 @@ pub(crate) fn last_changes(
             })
             .collect();
         for record in &cache.records {
-            if record.address.scope == scope
-                && record.address.kind == RecordKind::App
+            if record.address.scope == record.address.kind.scope_for(&scope)
+                && record.address.kind == RecordKind::WorkspaceSecret
                 && !record.is_deletion()
             {
                 changes.insert(
@@ -305,7 +305,7 @@ pub(crate) fn last_changes(
         None => current.keys().cloned().collect(),
     };
     for key in drafts {
-        if key.kind == RecordKind::App && current.contains_key(&key) {
+        if key.kind == RecordKind::WorkspaceSecret && current.contains_key(&key) {
             changes.insert(key.name, LastChange::Draft);
         }
     }
@@ -337,13 +337,13 @@ fn merge_remote(
     let records: Vec<_> = latest
         .values()
         .filter(|record| {
-            &record.address.scope == scope
+            record.address.scope == record.address.kind.scope_for(scope)
                 && !matches!(
                     record.address.kind,
                     RecordKind::Database | RecordKind::DatabaseKey
                 )
                 && (record.address.readable(permissions)
-                    || (read_app && record.address.kind == RecordKind::App))
+                    || (read_app && record.address.kind == RecordKind::WorkspaceSecret))
         })
         .copied()
         .collect();
@@ -378,6 +378,27 @@ fn merge_remote(
     }
     let mut merged = remote.clone();
     for key in dirty {
+        let entry = &state.environments[env];
+        if key.kind == RecordKind::WorkspaceSecret
+            && !entry
+                .pending
+                .iter()
+                .any(|p| p.mutation.address.kind == key.kind && p.mutation.address.name == key.name)
+        {
+            // Re-encryption uses a fresh nonce. Compare the actual baseline,
+            // never ciphertext, to avoid granting stale access on rotation.
+            let open = |r: &Row| local::plaintext(r, &encryption);
+            let base = entry
+                .base
+                .iter()
+                .find(|r| r.key == key)
+                .map(open)
+                .transpose()?;
+            let fresh = remote.get(&key).map(open).transpose()?;
+            if base != fresh && current.get(&key).map(open).transpose()? != fresh {
+                return Err(format!("Workspace secret {} changed elsewhere. Discard or reconcile the local draft before publishing.",key.name).into());
+            }
+        }
         match current.get(&key) {
             Some(value) => {
                 merged.insert(key, value.clone());
@@ -387,10 +408,11 @@ fn merge_remote(
             }
         }
     }
-    state
-        .values
-        .environments
-        .insert(env.into(), local::environment(key_id, &merged)?);
+    state.values.environments.insert(env.into(), {
+        let mut e = local::environment(key_id, &merged)?;
+        e.project_values(tako_network::shared::project(scope));
+        e
+    });
     bind(state, env, scope, &cache.network)?.base = remote.into_values().collect();
     Ok(())
 }
@@ -453,7 +475,7 @@ pub(crate) fn preview_clear(project: &Path, app: &str, env: &str) -> Result<Vec<
         .values
         .environments
         .get(env)
-        .map(|values| values.app.keys().cloned().collect())
+        .map(|values| values.names().cloned().collect())
         .unwrap_or_default();
     if let Some(cache) = read_cache(&alias)? {
         names.extend(
@@ -461,8 +483,8 @@ pub(crate) fn preview_clear(project: &Path, app: &str, env: &str) -> Result<Vec<
                 .latest()?
                 .into_values()
                 .filter(|record| {
-                    record.address.scope == scope
-                        && record.address.kind == RecordKind::App
+                    record.address.scope == record.address.kind.scope_for(&scope)
+                        && record.address.kind == RecordKind::WorkspaceSecret
                         && !record.is_deletion()
                 })
                 .map(|record| record.address.name.clone()),
@@ -487,11 +509,13 @@ pub(crate) fn clear_environment(project: &Path, app: &str, env: &str) -> Result<
     let mut cleared: BTreeSet<String> = bind(&mut state, env, &scope, &cache.network)?
         .base
         .iter()
-        .filter(|row| row.key.kind == RecordKind::App)
+        .filter(|row| row.key.kind == RecordKind::WorkspaceSecret)
         .map(|row| row.key.name.clone())
         .collect();
     if let Some(values) = state.values.environments.get_mut(env) {
         cleared.extend(std::mem::take(&mut values.app).into_keys());
+        cleared.extend(std::mem::take(&mut values.workspace).into_keys());
+        values.bindings.clear();
     }
     // The deletions supersede expired app-secret commands. Values those
     // commands may have published already are in the merged baseline above.
@@ -499,7 +523,8 @@ pub(crate) fn clear_environment(project: &Path, app: &str, env: &str) -> Result<
     bind(&mut state, env, &scope, &cache.network)?
         .pending
         .retain(|pending| {
-            pending.mutation.address.kind != RecordKind::App || pending.mutation.expires_at > now
+            pending.mutation.address.kind != RecordKind::WorkspaceSecret
+                || pending.mutation.expires_at > now
         });
     write_workspace(project, &state)?;
     // From here the deletions are saved drafts: a later sync or deploy of this
@@ -512,7 +537,7 @@ pub(crate) fn clear_environment(project: &Path, app: &str, env: &str) -> Result<
             &scope,
             &alias,
             &profile,
-            Some(RecordKind::App),
+            Some(RecordKind::WorkspaceSecret),
         )?;
         let (profile, cache) = pull(&alias, Some(scope.clone()))?;
         merge_remote(&mut state, env, &scope, &profile, &cache, false)?;
@@ -611,7 +636,8 @@ fn publish_changes(
         return Ok(published);
     }
     if let Some((_, access)) = crate::commands::auth::platform::for_profile(profile)?
-        && (!access.write.contains(scope) || dirty.iter().any(|k| k.kind != RecordKind::App))
+        && (!access.write.contains(scope)
+            || dirty.iter().any(|k| k.kind != RecordKind::WorkspaceSecret))
     {
         return Err(format!("Platform write access required for application secrets on {scope}. Local drafts are preserved.").into());
     }
@@ -635,7 +661,7 @@ fn publish_changes(
     for row_key in dirty {
         let id = RequestId::random()?;
         let address = RecordAddress {
-            scope: scope.clone(),
+            scope: row_key.kind.scope_for(scope),
             kind: row_key.kind,
             name: row_key.name.clone(),
         };
