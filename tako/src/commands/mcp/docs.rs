@@ -10,7 +10,7 @@ const TAKO_TOML_SCHEMA: (&str, &str) = (
 
 pub(super) fn tools() -> Vec<Tool> {
     [
-        ("tako_docs", "List bundled documentation and SDK skills, or read a topic. Topics include docs/quickstart, docs/cli, docs/tako-toml, docs/troubleshooting, skills/tako-sdk-js, and the tako.toml JSON Schema schemas/tako-toml.json. A bare docs topic such as quickstart also works.", json!({"topic":{"type":"string","description":"Omit to list all topics; otherwise use a topic from the list."}}), vec![]),
+        ("tako_docs", "List bundled documentation and SDK skills, or read a topic. Topics include docs/quickstart, docs/cli, docs/tako-toml, docs/troubleshooting, skills/tako-sdk-js, and the JSON Schema for the Tako project file (schemas/tako-toml.json). A bare docs topic such as quickstart also works.", json!({"topic":{"type":"string","description":"Omit to list all topics; otherwise use a topic from the list."}}), vec![]),
         ("tako_search_docs", "Search version-matched Tako documentation and language SDK skills offline. Returns matching lines with topic names and line numbers. Use tako_docs to read the full topic.", json!({"query":{"type":"string","minLength":1,"description":"Case-insensitive literal text to find."}}), vec!["query"]),
     ].into_iter().map(|(name, description, properties, required)| Tool::new(name, description,
         json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}).as_object().unwrap().clone())
@@ -79,7 +79,7 @@ pub(super) fn call(
                     None => key.to_string(),
                 })
                 .chain(std::iter::once(format!(
-                    "{}: tako.toml JSON Schema",
+                    "{}: Tako project file JSON Schema",
                     TAKO_TOML_SCHEMA.0
                 )))
                 .collect::<Vec<_>>()

@@ -20,12 +20,13 @@ fn init_template_keeps_only_minimal_options_uncommented() {
     });
 
     assert!(
-        rendered.contains("# Stable app identifier used for deploy paths and local dev hostnames."),
-        "expected template to explain app name identity semantics"
+        rendered
+            .contains("# Stable project identifier used for deploy paths and local dev hostnames."),
+        "expected template to explain project name identity semantics"
     );
     assert!(
-        rendered.contains("# Keep it unique per server. Renaming creates a new app path."),
-        "expected template to warn that app names must be unique"
+        rendered.contains("# Keep it unique per server. Renaming creates a new deployment path."),
+        "expected template to warn that project names must be unique"
     );
     assert!(
         rendered
@@ -34,7 +35,7 @@ fn init_template_keeps_only_minimal_options_uncommented() {
     );
     assert!(
         rendered.contains("\nname = \"demo-app\"\n"),
-        "expected app name to be uncommented in minimal template"
+        "expected project name to be uncommented in minimal template"
     );
     assert!(
         !rendered.contains("app_root"),
@@ -42,7 +43,7 @@ fn init_template_keeps_only_minimal_options_uncommented() {
     );
     assert!(
         !rendered.contains("# name = \"demo-app\""),
-        "expected app name commented example to be removed"
+        "expected project name commented example to be removed"
     );
     assert!(
         rendered.contains("[envs.production]\nroute = \"demo-app.example.com\""),
@@ -103,9 +104,10 @@ fn init_template_includes_reference_link_and_option_examples() {
         excludes: &[],
     });
 
+    assert!(rendered.contains("# Tako project file\n"));
     assert!(
         rendered.contains("https://tako.sh/docs/tako-toml"),
-        "expected link to tako.toml reference docs"
+        "expected link to the Tako project file reference"
     );
     assert!(
         rendered.contains("# routes = [\"demo-app.example.com\", \"www.demo-app.example.com\"]"),

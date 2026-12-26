@@ -11,7 +11,7 @@ impl TakoToml {
         let path = dir.as_ref().join("tako.toml");
         if !path.exists() {
             return Err(ConfigError::Validation(format!(
-                "tako.toml not found at {}",
+                "Tako project file not found at {}",
                 path.display()
             )));
         }

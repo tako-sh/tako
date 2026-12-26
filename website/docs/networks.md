@@ -85,7 +85,7 @@ Set the ID yourself or let Tako record it on first deploy. Commit the config so 
 A project command picks the environment's network in this order:
 
 1. The global `--network <alias-or-id>`.
-2. `[envs.<env>].network` in the selected TOML config.
+2. `[envs.<env>].network` in the selected project file.
 3. This machine's only network.
 4. In an interactive terminal, a `Network for <env>` question. Without a terminal, the command fails, lists this machine's aliases, and asks for `--network`.
 

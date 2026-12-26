@@ -49,7 +49,7 @@ fn resolve_from_cwd(
 
     if requested_path.exists() && requested_path.is_dir() {
         return Err(format!(
-            "--config must point to a file, got directory '{}'",
+            "--config must point to a Tako project file, got directory '{}'",
             requested_path.display()
         )
         .into());
@@ -57,13 +57,13 @@ fn resolve_from_cwd(
 
     let raw_project_dir = requested_path.parent().ok_or_else(|| {
         format!(
-            "Could not determine a project directory for config '{}'",
+            "Could not determine the project directory for '{}'",
             requested_path.display()
         )
     })?;
     if !raw_project_dir.exists() {
         return Err(format!(
-            "Config directory does not exist: {}",
+            "Project directory does not exist: {}",
             raw_project_dir.display()
         )
         .into());
@@ -73,7 +73,7 @@ fn resolve_from_cwd(
         std::fs::canonicalize(raw_project_dir).unwrap_or_else(|_| raw_project_dir.to_path_buf());
     let file_name = requested_path.file_name().ok_or_else(|| {
         format!(
-            "Could not determine a config filename from '{}'",
+            "Could not determine the project file name from '{}'",
             requested_path.display()
         )
     })?;
@@ -104,9 +104,13 @@ fn resolve_existing_from_cwd(
     let context = resolve_from_cwd(cwd, config)?;
     if !context.config_path.is_file() {
         if config.is_none() {
-            return Err("tako.toml not found".into());
+            return Err("Tako project file 'tako.toml' not found".into());
         }
-        return Err(format!("Config file not found: {}", context.config_path.display()).into());
+        return Err(format!(
+            "Tako project file not found: {}",
+            context.config_path.display()
+        )
+        .into());
     }
     Ok(context)
 }
@@ -127,7 +131,11 @@ fn resolve_optional_from_cwd(
         return Ok(Some(context));
     }
     if config.is_some() {
-        return Err(format!("Config file not found: {}", context.config_path.display()).into());
+        return Err(format!(
+            "Tako project file not found: {}",
+            context.config_path.display()
+        )
+        .into());
     }
     Ok(None)
 }
@@ -210,7 +218,7 @@ mod tests {
         let err = resolve_existing_from_cwd(temp.path(), Some(&missing)).unwrap_err();
         assert_eq!(
             err.to_string(),
-            format!("Config file not found: {}", expected.display())
+            format!("Tako project file not found: {}", expected.display())
         );
     }
 
@@ -224,7 +232,7 @@ mod tests {
         let err = resolve_existing_from_cwd(temp.path(), Some(Path::new("preview"))).unwrap_err();
         assert_eq!(
             err.to_string(),
-            format!("Config file not found: {}", expected.display())
+            format!("Tako project file not found: {}", expected.display())
         );
     }
 

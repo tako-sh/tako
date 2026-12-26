@@ -35,7 +35,7 @@ tako deploy --env production
 tako deploy --env staging
 ```
 
-Use `tako --config release.toml deploy --env production` for an alternate config. That file supplies and records environment networks; its parent directory supplies the project root and local secret drafts. Deploy loads cached secrets and resolves server inventory only for the selected environment and network; an expired membership in an unrelated staging network does not block a production deploy. Unpublished drafts cannot silently move to another app or network when you change configs. See [alternate configurations](/secrets/#use-an-alternate-configuration).
+Use `tako --config release.toml deploy --env production` to deploy with a different Tako project file. That file supplies and records environment networks; its parent directory supplies the project root and local secret drafts. Deploy loads cached secrets and resolves server inventory only for the selected environment and network; an expired membership in an unrelated staging network does not block a production deploy. Unpublished drafts cannot silently move to another app or network when you switch project files. See [alternate configurations](/secrets/#use-an-alternate-configuration).
 
 When `--env` is omitted, deploy targets `production`. In an interactive terminal, an implicit production deploy asks for confirmation — but only if `tako.toml` declares more than one deployable environment (`development` doesn't count). With a single environment, there's nothing the deploy could have implicitly missed, so it proceeds without asking. Passing `--env production`, `--yes`, or `-y` also skips the prompt by making the target explicit.
 
@@ -209,7 +209,7 @@ A build job can publish images without access to production servers. `tako build
 tako build --env production --push "ghcr.io/org/app:$GIT_SHA" --json
 ```
 
-The default target is a multi-platform index for Linux AMD64 and ARM64. Use `--platform linux/amd64` to select one platform. Standalone output has an `image` field. Compose appends the service name to the repository, for example `ghcr.io/org/app-api`, and publishes only services with a build context. Use the same environment and app configuration in both jobs.
+The default target is a multi-platform index for Linux AMD64 and ARM64. Use `--platform linux/amd64` to select one platform. Standalone output has an `image` field. Compose appends the service name to the repository, for example `ghcr.io/org/app-api`, and publishes only services with a build context. Use the same environment and project file in both jobs.
 
 Pass a digest to promote a published image without rebuilding it. Use `tako deploy --env production --image "$IMAGE_REF"` for a standalone deployment. Generated JavaScript images carry the selected hook and the install command in effect at build time. Use the same `--env` and hook path in both jobs. Rebuild the image if the hook, install command or dependency inputs change. Promoting the digest keeps the install command and working directory from the build.
 

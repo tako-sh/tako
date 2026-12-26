@@ -108,7 +108,7 @@ pub(super) fn generate() -> Value {
         "name": {
             "type": "string",
             "pattern": NAME_PATTERN,
-            "description": "Stable app identity. Lowercase letters, numbers, and hyphens; starts with a lowercase letter, ends with a letter or number, at most 63 characters. If omitted, Tako derives the name from the config file's directory. Renaming creates a separate deployed app.",
+            "description": "Stable project identity. Lowercase letters, numbers, and hyphens; starts with a lowercase letter, ends with a letter or number, at most 63 characters. If omitted, Tako derives the name from the project file's directory. Renaming creates a separate deployment.",
         },
         "schemas": merge(string_array("External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml`. `tako gen` compiles them into native types."), json!({ "default": [] })),
         "runtime": {
@@ -235,8 +235,8 @@ pub(super) fn generate() -> Value {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": TAKO_TOML_SCHEMA_URL,
         "$comment": "Generated from the Tako CLI's tako.toml parser types. Do not edit by hand.",
-        "title": "tako.toml",
-        "description": "Tako app configuration. Reference: https://tako.sh/docs/tako-toml. This schema can be looser than the CLI's validation; `tako` remains the authority.",
+        "title": "Tako project file",
+        "description": "The Tako project file (tako.toml) defines one project and its environments. See https://tako.sh/docs/tako-toml for details. The CLI performs additional validation.",
         "type": "object",
         "properties": properties,
         "additionalProperties": false,

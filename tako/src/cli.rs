@@ -52,7 +52,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dry_run: bool,
 
-    /// Use an explicit config name/path instead of ./tako.toml (`.toml` suffix optional)
+    /// Select the Tako project file (default ./tako.toml, .toml extension optional)
     #[arg(short = 'c', long, global = true, value_name = "CONFIG")]
     pub config: Option<std::path::PathBuf>,
 
@@ -114,7 +114,7 @@ pub enum DevSubcommands {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Initialize a new tako project
+    /// Create a Tako project file (tako.toml by default)
     Init,
 
     /// Configure coding agents with Tako skills and MCP

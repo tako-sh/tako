@@ -44,12 +44,12 @@ pub fn run(ctx: &Ctx) -> Result<(), Box<dyn std::error::Error>> {
         }
         if !output::confirm(
             &format!(
-                "Configuration file {} already exists. Overwrite?",
+                "Tako project file {} already exists. Overwrite?",
                 output::strong(&display_config_path_for_prompt(&tako_toml_path, &cwd))
             ),
             false,
         )? {
-            let name = output::TextField::new("New config name").prompt()?;
+            let name = output::TextField::new("New project file name").prompt()?;
             let name = if name.ends_with(".toml") {
                 name
             } else {
@@ -122,7 +122,7 @@ pub fn run(ctx: &Ctx) -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
 
-    let config_name = tako_toml_path
+    let project_file = tako_toml_path
         .file_name()
         .unwrap_or_default()
         .to_string_lossy();
@@ -131,15 +131,15 @@ pub fn run(ctx: &Ctx) -> Result<(), Box<dyn std::error::Error>> {
     {
         if configured_init_ssl {
             output::success(&format!(
-                "Created {config_name}, {generated_file}, and SSL credentials"
+                "Created {project_file}, {generated_file}, and SSL credentials"
             ));
         } else {
-            output::success(&format!("Created {config_name} and {generated_file}"));
+            output::success(&format!("Created {project_file} and {generated_file}"));
         }
     } else if configured_init_ssl {
-        output::success(&format!("Created {config_name} and SSL credentials"));
+        output::success(&format!("Created {project_file} and SSL credentials"));
     } else {
-        output::success(&format!("Created {config_name}"));
+        output::success(&format!("Created {project_file}"));
     }
 
     if output::confirm_with_description(
@@ -157,8 +157,8 @@ pub fn run(ctx: &Ctx) -> Result<(), Box<dyn std::error::Error>> {
 
     output::heading("Next steps");
     output::info(&format!(
-        "1. Edit {} to set environment variables and more",
-        output::strong(&config_name)
+        "1. Set environment variables in the Tako project file ({})",
+        output::strong(&project_file)
     ));
     output::info(&format!(
         "2. Run {} to add deployment servers",

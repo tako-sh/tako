@@ -14,7 +14,7 @@ fn edits_keep_the_schema_directive_once_at_the_top() {
     std::fs::write(
         &path,
         format!(
-            "{TAKO_TOML_SCHEMA_DIRECTIVE}\n# Tako configuration\nname = \"demo\"\n\n[envs.production]\nroute = \"demo.example.com\"\n"
+            "{TAKO_TOML_SCHEMA_DIRECTIVE}\n# Tako project file\nname = \"demo\"\n\n[envs.production]\nroute = \"demo.example.com\"\n"
         ),
     )
     .unwrap();

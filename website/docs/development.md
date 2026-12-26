@@ -17,7 +17,7 @@ Default URL:
 https://<app>.test/
 ```
 
-The CLI is a client for a persistent `tako-dev-server` daemon. It starts the daemon when needed, registers the selected config file, streams logs, and attaches to existing sessions. `tako dev --json` skips the logo and TUI and writes JSONL to stdout: a ready object with the app URL, then log and event records.
+The CLI is a client for a persistent `tako-dev-server` daemon. It starts the daemon when needed, registers the selected Tako project file (`tako.toml` by default), streams logs, and attaches to existing sessions. `tako dev --json` skips the logo and TUI and writes JSONL to stdout: a ready object with the app URL, then log and event records.
 
 After upgrading Tako, an older daemon may still be running. The CLI checks its protocol before starting or listing apps and reports a mismatch rather than an empty app list. Run `tako dev --restart` to replace an incompatible daemon. This stops its other local apps; run `tako dev` in each project you want to start again.
 
@@ -27,10 +27,10 @@ For an agent, inspect existing apps with `tako dev list --json`, then use `tako 
 
 - Ensures local TLS files and the local CA exist.
 - Installs or repairs platform routing/proxy setup when needed.
-- Registers the app config with the daemon.
-- Generates project files such as `tako.d.ts` or Go secret accessors.
+- Registers the project file with the daemon.
+- Generates files such as `tako.d.ts` or Go secret accessors.
 - Starts the app runtime and waits for fd-4 readiness from the HTTP process.
-- Watches Tako config, secrets, channels, presence, stores, workflows, and generated-file locations.
+- Watches the project file, secrets, channels, presence, stores, workflows, and generated-file locations.
 - Restarts the app runtime when effective env, secrets, channels, presence, stores, or workflows change.
 - Updates routes without restart when development routes change.
 
@@ -38,7 +38,7 @@ For [network primitives](/network-primitives/), run both apps under this daemon 
 
 Tako does not watch arbitrary source files for restart. Framework dev servers and runtimes own hot reload.
 
-Generated JavaScript storage and database declarations include binding names across the selected config's environments. Secret declarations include names from the environments loaded by the command, including its selected environment and local drafts. Declaring a name does not bind it at runtime: the selected environment still determines the values and resources available to the app.
+Generated JavaScript storage and database declarations include binding names across the selected project file's environments. Secret declarations include names from the environments loaded by the command, including its selected environment and local drafts. Declaring a name does not bind it at runtime: the selected environment still determines the values and resources available to the app.
 
 Local startup has no readiness deadline, so native builds such as `cargo run` can finish compiling. Every 30 seconds, Tako logs an informational “App has not started after 30s; still waiting…” message with the total elapsed time (30s, 60s, 90s, and so on). The app becomes ready when it signals its bound port; an exited process or a closed or invalid readiness pipe is a startup failure. Stop, restart, and config reload can interrupt the wait. This does not change deployment or Compose health-check timeouts.
 
@@ -328,7 +328,7 @@ Doctor checks daemon status, local DNS, TLS files, macOS proxy state, Linux rout
 Use `tako dev --background --json` to start the app and return a ready object
 without keeping a terminal attached. The dev daemon owns the app process.
 `tako dev list --json` inspects running apps and `tako dev stop` stops the app for
-the selected configuration. Re-run `tako dev --restart --background --json` after
+the selected project file. Re-run `tako dev --restart --background --json` after
 changing configuration, or use an attached `tako dev` session for config watching.
 
 While editing, use your framework's hot reload. Before handing someone a preview

@@ -136,6 +136,8 @@ fn test_init_accepts_config_flag_without_toml_suffix() {
         stderr_str(&output)
     );
 
+    let combined = format!("{}{}", stdout_str(&output), stderr_str(&output));
+    assert!(combined.contains("Created preview.toml"), "{combined}");
     assert!(
         project_dir.join("preview.toml").exists(),
         "preview.toml should be created when config suffix is omitted"

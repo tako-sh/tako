@@ -3,7 +3,7 @@ title: "How Tako Works"
 description: "Learn how Tako handles local development, rolling deploys, TLS, health checks, request routing, scaling, and runtime management."
 ---
 
-Tako is a local CLI plus a server runtime. The CLI owns project config, local development, builds, deploy orchestration, generated files, secrets, credentials, server inventory, and operational commands. `tako-server` runs on your hosts and owns routing, TLS, app processes, rolling updates, scale-to-zero, logs, backups, durable channels, workflow workers, image optimization, and signed remote management.
+Tako is a local CLI plus a server runtime. The CLI manages the [Tako project file](/tako-toml/), local development, builds, deploy orchestration, generated files, secrets, credentials, server inventory, and operational commands. `tako-server` runs on your hosts and owns routing, TLS, app processes, rolling updates, scale-to-zero, logs, backups, durable channels, workflow workers, image optimization, and signed remote management.
 
 ## Open Source and Platform
 
@@ -18,12 +18,12 @@ Tako is a local CLI plus a server runtime. The CLI owns project config, local de
 | `tako`        | Local CLI for init, dev, deploy, logs, releases, scale, delete, servers, secrets, credentials, storage, databases, and generated files. |
 | `tako-server` | Remote runtime with a Pingora proxy, TLS, app supervision, state storage, database backups, logs, metrics, and management APIs.         |
 | SDKs          | Runtime helpers for JavaScript/TypeScript (`tako.sh`), Go (`tako.sh`), and Rust (`tako`).                                               |
-| `tako.toml`   | App identity, runtime, routes, environments, builds, storage bindings, backups, SSL, source-IP policy, workflows, and server targets.   |
+| `tako.toml`   | Tako project file with the project name, runtime, routes, environments, builds, resource bindings, workflows, and deployment targets.   |
 | Presets       | Framework defaults for entrypoints, asset roots, and dev commands. JavaScript presets include Vite, TanStack Start and Next.js.         |
 
 ## Local Development
 
-`tako dev` registers the selected config file with a persistent local daemon. The daemon serves your app through trusted HTTPS on `.test` and `.tako.test` hostnames, watches Tako config and generated-file inputs, streams logs, and keeps enough state to attach another CLI session later.
+`tako dev` registers the selected project file with a persistent local daemon. The daemon serves your app through trusted HTTPS on `.test` and `.tako.test` hostnames, watches the project file and generated-file inputs, streams logs, and keeps enough state to attach another CLI session later.
 
 On macOS, Tako uses split DNS plus a launchd-managed loopback proxy so routes use normal `https://app.test/` URLs. On Linux, Tako uses a loopback alias and system routing rules for portless HTTPS when supported. The underlying HTTPS daemon listens on `127.0.0.1:47831`.
 
@@ -88,7 +88,7 @@ Public routes use Let's Encrypt by default. Exact Let's Encrypt routes use HTTP-
 
 ## Scaling And Health
 
-Desired instance count is server-side runtime state, not `tako.toml` config. New deploys start with one desired instance. `tako scale` changes the persisted count per server, and the value survives restarts, deploys, and rollbacks.
+The server stores the desired instance count separately from the project file. New deploys start with one desired instance. `tako scale` changes the persisted count per server, and the value survives restarts, deploys, and rollbacks.
 
 Scaling to zero enables on-demand cold starts. Deploy still keeps one warm instance immediately after rollout so the app is reachable, then idle timeout can stop it later. A cold request waits for readiness, queues behind an in-progress cold start up to the server limit, and gets a generic 502/503/504 response if startup fails.
 

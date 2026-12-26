@@ -102,11 +102,12 @@ fn bundled_docs_and_skills_are_discoverable_and_searchable() {
         serde_json::to_string(&docs::call("tako_docs", &Default::default()).unwrap()).unwrap();
     assert!(topics.contains("docs/secrets: # Secrets"));
     assert!(topics.contains("docs/index: # Documentation"));
-    assert!(topics.contains("docs/tako-toml: # tako.toml Reference"));
+    assert!(topics.contains("docs/tako-toml: # Tako project file (tako.toml)"));
     assert!(topics.contains("skills/tako: # Working with Tako"));
-    assert!(topics.contains("schemas/tako-toml.json: tako.toml JSON Schema"));
+    assert!(topics.contains("schemas/tako-toml.json: Tako project file JSON Schema"));
     let schema: serde_json::Value =
         serde_json::from_str(docs::content("schemas/tako-toml.json").unwrap()).unwrap();
+    assert_eq!(schema["title"], "Tako project file");
     assert_eq!(schema["$id"], "https://tako.sh/schemas/tako-toml.json");
     assert!(docs::resources().iter().any(|resource| {
         resource.uri == "tako://schemas/tako-toml.json"

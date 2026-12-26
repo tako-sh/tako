@@ -19,6 +19,10 @@ pub(super) fn run_non_interactive(
     adapter: BuildAdapter,
     existing: Option<&TakoToml>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let project_file = tako_toml_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
     let nextjs = adapter == BuildAdapter::Node && super::has_next_config(project_dir);
     let preset_dm = preset_default_main(adapter.default_preset(), adapter, &[]);
     let default_config = TakoToml::default();
@@ -36,10 +40,10 @@ pub(super) fn run_non_interactive(
         } else if let Some(inferred) = inferred_main {
             Some(inferred)
         } else {
-            return Err(
-                "Cannot infer a single Cargo binary target. Set main = \"<cargo-binary>\" in tako.toml (create it if needed) or add default-run to Cargo.toml."
-                    .into(),
-            );
+            return Err(format!(
+                "Cannot infer a single Cargo binary target. Set main = \"<cargo-binary>\" in the Tako project file ({project_file}) or add default-run to Cargo.toml."
+            )
+            .into());
         }
     } else if let Some(inferred) = inferred_main {
         if preset_dm.as_deref() == Some(inferred.as_str()) {
@@ -93,9 +97,9 @@ pub(super) fn run_non_interactive(
     if let Some(generated_file) =
         write_init_generated_file(project_dir, adapter, parsed_template.js_app_root())?
     {
-        output::success(&format!("Created tako.toml and {generated_file}"));
+        output::success(&format!("Created {project_file} and {generated_file}"));
     } else {
-        output::success("Created tako.toml");
+        output::success(&format!("Created {project_file}"));
     }
 
     Ok(())

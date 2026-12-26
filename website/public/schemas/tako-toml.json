@@ -534,7 +534,7 @@
   "$id": "https://tako.sh/schemas/tako-toml.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Tako app configuration. Reference: https://tako.sh/docs/tako-toml. This schema can be looser than the CLI's validation; `tako` remains the authority.",
+  "description": "The Tako project file (tako.toml) defines one project and its environments. See https://tako.sh/docs/tako-toml for details. The CLI performs additional validation.",
   "else": {
     "properties": {
       "envs": {
@@ -685,7 +685,7 @@
       "type": "string"
     },
     "name": {
-      "description": "Stable app identity. Lowercase letters, numbers, and hyphens; starts with a lowercase letter, ends with a letter or number, at most 63 characters. If omitted, Tako derives the name from the config file's directory. Renaming creates a separate deployed app.",
+      "description": "Stable project identity. Lowercase letters, numbers, and hyphens; starts with a lowercase letter, ends with a letter or number, at most 63 characters. If omitted, Tako derives the name from the project file's directory. Renaming creates a separate deployment.",
       "pattern": "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$",
       "type": "string"
     },
@@ -790,6 +790,6 @@
       }
     }
   },
-  "title": "tako.toml",
+  "title": "Tako project file",
   "type": "object"
 }

@@ -65,7 +65,7 @@ tako network status production --json
 Deploy your app:
 
 ```bash
-tako init    # prompts for app name + route, offers wildcard HTTPS setup, writes tako.toml
+tako init    # creates the Tako project file (tako.toml) and offers wildcard HTTPS setup
 # Optional: Let’s Encrypt wildcard certificates via Cloudflare DNS-01; traffic can stay DNS-only/direct.
 # Use a user or account API token with Zone Read and DNS Write for the matching Cloudflare zone.
 tako credential set ssl.cloudflare --env production --expires-on "in 90 days"
@@ -85,7 +85,7 @@ tako deploy
 - [Stores](https://tako.sh/docs/stores) — live backend data with optional cached offline reads
 - [Workflows](https://tako.sh/docs/workflows) — durable jobs, retries, schedules, and signals
 - [Network Primitives](https://tako.sh/docs/network-primitives) — call another app's workflows and channels with shared types
-- [tako.toml Reference](https://tako.sh/docs/tako-toml) — every config option
+- [Tako project file (`tako.toml`)](https://tako.sh/docs/tako-toml) — fields and examples
 - [CLI Reference](https://tako.sh/docs/cli) — all commands and flags
 - [Framework Guides](https://tako.sh/docs/framework-guides) — adapter examples
 - [Local Development](https://tako.sh/docs/development) — HTTPS, DNS, environment variables

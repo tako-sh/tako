@@ -19,8 +19,8 @@ checks exercise the same configuration the application deploys with.
 
 ## Find the right context
 
-1. Read `AGENTS.md` and the project's `tako.toml`. Respect the selected config and
-   environment; a project can have multiple configurations.
+1. Read `AGENTS.md` and the selected Tako project file (`tako.toml` by default).
+   Respect the selected environment and any `--config` override.
 2. Use the Tako MCP tools when connected. Their schemas describe the current
    command arguments. Tools use the installed CLI's credentials and permissions.
 3. Read bundled docs through `tako_docs` (list topics with no arguments, then pass

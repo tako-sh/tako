@@ -1,11 +1,13 @@
 ---
-title: "tako.toml Reference"
-description: "Look up Tako project configuration for identity, runtimes, builds, routes, variables, storage, databases, KV stores, backups, images, workflows, and deployment targets."
+title: "Tako project file (tako.toml)"
+description: "Use the Tako project file to define services, environments, builds, routes, resource bindings, and deployment targets."
 ---
 
-`tako.toml` describes one app: identity, runtime, build, routes, variables, storage, database, and KV store bindings, backups, SSL provider, source-IP policy, workflows, networks, and target servers. App secrets, storage credentials, and provider credentials are encrypted in ignored `.tako/state.local.json` and encrypted network state, not stored in this file.
+`tako.toml` is the default **Tako project file**. It defines one project, which can run a single service or a [Docker Compose stack](/docker-compose/). Use it to set the project name, runtime, builds, routes, environments, target servers, and resource bindings.
 
-App-scoped commands use `./tako.toml` by default. `-c path/to/config` selects another config file and treats that file's parent directory as the app directory.
+Project commands look for `./tako.toml` by default. Use `-c path/to/preview.toml` to select another project file. Its parent directory is the project root.
+
+Keep secret values and credentials out of the project file. Tako encrypts them in local or network state.
 
 ## Editor Support
 
@@ -33,15 +35,15 @@ servers = ["prod-a"]
 
 Unknown top-level fields are rejected. Paths such as `app_root`, `container`, and asset directories must be relative and cannot contain parent traversal (`..`).
 
-`name` is optional but recommended. If omitted, Tako derives the app name from the selected config file's parent directory. Remote identity is `{name}/{env}`, so renaming the app or directory fallback creates a separate deployed app.
+`name` is optional but recommended. If omitted, Tako derives the project name from the project file's parent directory. Tako identifies each deployment by `{name}/{env}`. Changing the project name or the directory it comes from creates a separate deployment.
 
-App names are DNS-compatible. They use lowercase letters, numbers, and hyphens, start with a lowercase letter, end with a lowercase letter or number, and contain at most 63 characters.
+Project names are DNS-compatible. They use lowercase letters, numbers, and hyphens, start with a lowercase letter, end with a lowercase letter or number, and contain at most 63 characters.
 
 ## Top-Level Fields
 
 | Field       | Type           | Purpose                                                                                                                                                                                                                                                                                     |
 | ----------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`      | string         | Stable app identity. Must be DNS-friendly lowercase letters, numbers, and hyphens.                                                                                                                                                                                                          |
+| `name`      | string         | Stable project name. Must be DNS-friendly lowercase letters, numbers, and hyphens.                                                                                                                                                                                                          |
 | `runtime`   | string         | Select `bun`, `node`, `go`, or `rust` with an optional version, such as `bun@1.5.0`.                                                                                                                                                                                                        |
 | `compile`   | boolean        | Set to `true` to compile a Bun app during the image build. Defaults to `false`.                                                                                                                                                                                                             |
 | `preset`    | string         | Runtime-local preset alias for Bun or Node.js, such as `vite`, `tanstack-start`, or `nextjs`. Go and Rust have no preset catalog.                                                                                                                                                           |

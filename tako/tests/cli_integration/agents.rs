@@ -204,7 +204,7 @@ fn mcp_startup_errors_keep_stdout_reserved_for_protocol_even_with_json() {
     );
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
-    assert!(stderr_str(&result).contains("Config directory does not exist"));
+    assert!(stderr_str(&result).contains("Project directory does not exist"));
 }
 
 #[test]

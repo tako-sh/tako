@@ -20,17 +20,17 @@ Use `tako <command> --help` or the connected MCP tool's schema for the exact arg
 | `--ci`                          | Deterministic non-interactive output: no colors, spinners, raw mode, or prompts.                         |
 | `--json`                        | Emit structured JSON on stdout. Progress, diagnostics, and errors stay on stderr.                        |
 | `--dry-run`                     | Preview supported changes. A command that cannot preview its changes exits with an error before running. |
-| `-c`, `--config <CONFIG>`       | Use an explicit config file. `.toml` is appended when omitted.                                           |
+| `-c`, `--config <CONFIG>`       | Select a [Tako project file](/tako-toml/) (default `./tako.toml`). The `.toml` suffix is optional.       |
 | `--ssh-passphrase <PASSPHRASE>` | Use a passphrase for encrypted local SSH keys.                                                           |
 | `--network <NETWORK>`           | Network to act on, by local alias or stable ID. See [Choosing a network](#choosing-a-network).           |
 
-App-scoped commands that honor `-c`: `agents`, `mcp`, `init`, `dev`, `run`, `logs`, `deploy`, `release`, `delete`, `secret`, `credential`, `storage`, `db`, `kv`, `generate`, and project-context `scale`, `status`, and `doctor`.
+Project commands that honor `-c`: `agents`, `mcp`, `init`, `dev`, `run`, `logs`, `deploy`, `release`, `delete`, `secret`, `credential`, `storage`, `db`, `kv`, `generate`, and project-context `scale`, `status`, and `doctor`.
 
 Preview changes with `--dry-run` on `agents`, `deploy`, `scale`, `delete`, `connect`, `disconnect`, `ssh`, `secret sync`, `secret clear`, `db create/backup/restore/import/export/delete`, `kv create/backup/restore/import/export/delete`, and `workflow retry/cancel`. Network membership commands also support previews, including server add, revoke, remove, drain, and resume. Read-only commands still report their results.
 
-The selected config file supplies environment networks in `[envs.<env>].network`; its parent directory determines the project root and local `.tako/` state. Config files in the same directory have independent network settings but share secret drafts; unpublished drafts cannot move to another app or network. See [alternate configurations](/secrets/#use-an-alternate-configuration).
+The selected project file sets each environment's network in `[envs.<env>].network`. Its parent directory is the project root and contains local `.tako/` state. Project files in the same directory have independent network settings but share secret drafts. Unpublished drafts cannot move to another project or network. See [alternate configurations](/secrets/#use-an-alternate-configuration).
 
-Set `TAKO_HOME` to a private directory to keep CLI configuration, data, and caches together. Use the same value across commands to reuse your network profiles and dev server. Run `tako doctor --json` to check `paths.config` and `paths.data`. Project files under `.tako/` stay beside your config file. The server installer requires `/opt/tako` for its own home.
+Set `TAKO_HOME` to a private directory to keep CLI configuration, data, and caches together. Use the same value across commands to reuse your network profiles and dev server. Run `tako doctor --json` to check `paths.config` and `paths.data`. Local project state stays in `.tako/` beside your project file. The server installer requires `/opt/tako` for its own home.
 
 For finite commands, `--json` prints one final object. Commands without a specialized schema use `{"ok":true,"command":"<command>"}`. Failures print `{"ok":false,"error":{"message":"..."}}` on stdout and the human-readable error on stderr. Specialized objects: `status` includes `servers` and, in a project, `project`; `doctor` includes paths, CA, dev server, apps, proxy checks, and network reachability; `network server list`, `secret list`, `credential list`, `dev list`, and `release list` include their collections; `secret clear` includes `environment`, the `cleared` secret names, and `dry_run`. Streaming exceptions keep stdout as JSONL until interrupted: `tako logs --tail --json` emits one log record per line, and `tako dev --json` emits a ready object, then log and event records, with no logo or TUI. `tako run` is also an exception: child stdout stays untouched and no JSON result object is appended.
 
@@ -40,7 +40,7 @@ Installed CLIs send an anonymous event per command so we can count unique users 
 
 Every command accepts the global `--network <alias-or-id>`, before or after the subcommand. It takes this machine's [alias](/networks/#name-networks-on-this-machine) for a network or its stable ID; the shared network name is not looked up. There is no default network.
 
-Project commands pick an environment's network from `--network`, then `[envs.<env>].network` in the selected TOML config, then this machine's only network. Otherwise an interactive terminal asks, and without a terminal the command fails and lists this machine's aliases. Inside a project, pass `--env` and leave the network to the config. `deploy` records the network's stable ID in that config; with a `--network` that differs from the configured ID, it asks to move the environment and fails without a terminal. `secret set`, `rm`, and `sync` record a network only when the environment has none yet. Other uses of `--network` apply for that run only. `development` never has a network. See [Choose an environment's network](/networks/#choose-an-environments-network).
+Project commands pick an environment's network from `--network`, then `[envs.<env>].network` in the selected project file, then this machine's only network. Otherwise an interactive terminal asks, and without a terminal the command fails and lists this machine's aliases. Inside a project, pass `--env` and let the project file select the network. `deploy` records the network's stable ID in that file; with a `--network` that differs from the configured ID, it asks to move the environment and fails without a terminal. `secret set`, `rm`, and `sync` record a network only when the environment has none yet. Other uses of `--network` apply for that run only. `development` never has a network. See [Choose an environment's network](/networks/#choose-an-environments-network).
 
 Network commands take the network as an argument or with `--network`, else use the only network, else ask in a terminal, else fail.
 
@@ -74,7 +74,7 @@ Repeat `--deploy APP/ENV`, `--read-secrets APP/ENV` or `--write-secrets APP/ENV`
 tako init
 ```
 
-Creates `tako.toml`, updates `.gitignore` so `.tako/` stays ignored, detects runtime and preset, and asks for the app name and production route. Install project dependencies, including the SDK, separately. If the production route is a wildcard route, init can collect and encrypt the Cloudflare credential required for Let's Encrypt DNS-01. Interactive init then offers coding agent setup with a default of yes; non-interactive init leaves agent settings alone.
+Creates the [Tako project file](/tako-toml/) (`tako.toml` by default), updates `.gitignore` so `.tako/` stays ignored, detects runtime and preset, and asks for the project name and production route. Install project dependencies, including the SDK, separately. If the production route is a wildcard route, init can collect and encrypt the Cloudflare credential required for Let's Encrypt DNS-01. Interactive init then offers coding agent setup with a default of yes; non-interactive init leaves agent settings alone.
 
 For generated images, `tako init` checks the runtime version in the directory that will contain `tako.toml`. This also applies when you pass `-c apps/web/tako.toml`. It checks mise first, then the runtime on `PATH` if mise cannot locate it. It records a value such as `runtime = "bun@1.4.5"`. If the tool is missing or returns an unsupported version, init uses Tako’s stable version. Reinitializing the same runtime preserves an existing version pin.
 
@@ -84,7 +84,7 @@ tako gen
 tako g
 ```
 
-Refreshes generated project files:
+Refreshes generated files:
 
 - JS/TS: `tako.d.ts` with environment names, secret names, storage, database, and KV store bindings, channel metadata, typed Store params and data, workflow metadata, and env var names.
 - Go: `tako_secrets.go` with typed secret accessors.
@@ -185,7 +185,7 @@ tako dev stop --env test-e2e
 tako dev list --env test-e2e --json
 ```
 
-`stop` without a name stops the selected config/environment (`development` by default).
+`stop` without a name stops the selected project and environment (`development` by default).
 `--all` stops all registered dev apps; adding `--env` filters them. `list` shows
 all environments unless filtered with `--env`, including each environment, config,
 and active tunnel URL. JSON app records include `env` and `config`.
@@ -244,9 +244,9 @@ tako deploy --env production --dry-run --json
 
 `tako build` publishes both Linux platforms by default. Repeat `--platform` to select platforms. On capable Linux hosts the command uses the native builder; other hosts use Docker Buildx. Both paths need access to the destination registry. It can run in CI without a Tako network identity. Save the digest references returned by `--json` for promotion. See [Build images](/deployment/#build-images).
 
-`tako deploy` uses the environment's [network](#choosing-a-network) and records its ID in `[envs.<env>].network` in the selected TOML config; in an interactive terminal it offers to add a server when that network has none yet. Builds images on the client, transfers them over signed HTTPS, prepares every mapped server, runs the optional release command on the leader, rolls instances, and finalizes the release. Before a release command, Tako requests a backup of each bound [database](/databases/) and [KV store](/kv/) with backup storage configured. `--env` defaults to `production`. `development` is reserved for `tako dev`. Deploy requires the CLI, server, and release manifest to use the same protocol version; a mismatch fails before release commands, workflows, or app processes start. `--yes` skips confirmation.
+`tako deploy` uses the environment's [network](#choosing-a-network) and records its ID in `[envs.<env>].network` in the selected project file; in an interactive terminal it offers to add a server when that network has none yet. Builds images on the client, transfers them over signed HTTPS, prepares every mapped server, runs the optional release command on the leader, rolls instances, and finalizes the release. Before a release command, Tako requests a backup of each bound [database](/databases/) and [KV store](/kv/) with backup storage configured. `--env` defaults to `production`. `development` is reserved for `tako dev`. Deploy requires the CLI, server, and release manifest to use the same protocol version; a mismatch fails before release commands, workflows, or app processes start. `--yes` skips confirmation.
 
-On a network with one trusted server, a full client's deploy creates missing app SQL databases and provisions generated databases for workflows and channel replay when the release needs them. Deploy records generated runtime bindings in the selected config file and reports each new database's name and home. A successful `--json` deploy lists these in `created_databases` (`name`, `server`); an empty list means it created none. With several trusted servers, use `tako db create <name> --server <server>` to place a missing database; for replay, set `[envs.<env>.channels].db` to that name. A restricted deploy client needs a full client to provision database access first. See [Deploy Replay Storage](/channels/#deploy-replay-storage).
+On a network with one trusted server, a full client's deploy creates missing app SQL databases and provisions generated databases for workflows and channel replay when the release needs them. Deploy records generated runtime bindings in the selected project file and reports each new database's name and home. A successful `--json` deploy lists these in `created_databases` (`name`, `server`); an empty list means it created none. With several trusted servers, use `tako db create <name> --server <server>` to place a missing database; for replay, set `[envs.<env>.channels].db` to that name. A restricted deploy client needs a full client to provision database access first. See [Deploy Replay Storage](/channels/#deploy-replay-storage).
 
 `--dry-run --json` previews database creations (`create_databases`) and the selected replay database (`channel_database`, with `name`, `server`, and `implicit` when present) from cached network state. `channel_replay_unprovisioned` is true when a deploy-only client finds no replay database to use. It does not create anything, grant access, build, or deploy. In particular, a cached plan is not confirmation that every server currently has the required grants or that its database is reachable.
 
@@ -440,7 +440,7 @@ tako db delete <name> [--server <server>] [-y|--yes]
 tako db rm ...
 ```
 
-`tako db` is an alias for `tako db`. A database belongs to a network: `--network`, else the network configured in the selected TOML file's environments, else this machine's only network, else an interactive question. Pass `--network <alias-or-id>` when the environments configure several networks. A database's name identifies it within the network; `create` refuses a name the network already has. `list` and `migration` need permission to deploy some app; the others require network and server administrator permission.
+A database belongs to a network. Tako checks `--network` first, then the environment's network in the selected project file, then this machine's only network. If none applies, Tako prompts you in an interactive terminal. Pass `--network <alias-or-id>` when the environments configure several networks. A database's name identifies it within the network; `create` refuses a name the network already has. `list` and `migration` need permission to deploy some app; the others require network and server administrator permission.
 
 `create` makes the database on `--server` (optional on a one-server network) and records its home. Bind it to app code with `[envs.<env>].db` or select it for runtime replay with `[envs.<env>.channels].db`. `list --json` shows its home and the project's `channel_replay_envs`; `channel_owner` identifies an automatically owned replay database. `status` asks the home for size, users, and backup state, for every database the project uses if no name is given. In its JSON `bindings` and `remote_grants`, `<app>/<env>#channels` denotes runtime replay access. Backups require an environment `backup.storage` or `[db.<name>].backup`.
 

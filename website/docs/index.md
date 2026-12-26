@@ -7,7 +7,7 @@ Tako runs applications on local HTTPS and deploys them to your own servers. Use 
 
 ## Read with an agent
 
-Read the project's `AGENTS.md` and selected `tako.toml` first. With Tako MCP connected, use `tako_docs` to list topics or read `docs/<topic>`, and `tako_search_docs` for literal text search. Bundled docs match the installed CLI; use its tool schemas or `tako <command> --help` for exact arguments.
+Read `AGENTS.md` and the selected Tako project file (`tako.toml` by default) first. With Tako MCP connected, use `tako_docs` to list topics or read `docs/<topic>`, and `tako_search_docs` for literal text search. Bundled docs match the installed CLI; use its tool schemas or `tako <command> --help` for exact arguments.
 
 On the web, use [llms.txt](/llms.txt) to discover topics and the `.md` version of a page for source text, for example [secrets.md](/secrets.md). The [JSON API](/openapi.json) lists and retrieves pages. Use the matching [SDK skill](https://tako.sh/skills.md) for JavaScript, Go, or Rust APIs.
 
@@ -52,7 +52,7 @@ Native networks support bounded channel replication, presence leases, and store 
 ## Look something up
 
 - [CLI](/cli/): every command and flag.
-- [tako.toml](/tako-toml/): project configuration.
+- [Tako project file (`tako.toml`)](/tako-toml/) covers project settings, environments, and service bindings.
 - [Presets](/presets/): runtime and framework defaults.
 
 ## Learn the model

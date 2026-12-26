@@ -17,7 +17,7 @@ export const llmsSummary =
 export const llmsNotes = [
   "Start at /docs/index.md for task routing. Fetch only the relevant topic as Markdown; /docs/llms-full.txt is available when the entire corpus is needed.",
   "Prefer the Quickstart when the goal is to get an app running quickly.",
-  "Use the CLI reference and tako.toml reference for exact command and configuration details.",
+  "See the CLI reference for commands and the Tako project file (tako.toml) reference for configuration.",
   "Use Framework Guides to select the matching JavaScript, Go, or Rust integration. Use Docker for image-based releases; a Dockerfile still needs an SDK-aware app.",
   "Use Coding Agents to configure project-local skills and MCP. Bundled docs match the installed CLI; refresh agent setup after upgrading Tako.",
   "Use Channels for durable events, Presence for current connections, and Stores for authorized live data reads with explicit invalidation and optional offline caching.",

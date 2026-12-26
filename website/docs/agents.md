@@ -77,7 +77,7 @@ client, non-interactive setup requires a detected client. Use `--yes` to write i
 non-interactive mode. `--dry-run` previews without changing files. `--json`
 returns the selected clients, file paths, and whether this was a dry run.
 
-All files are scoped to the selected config's project directory (the current
+All files are scoped to the directory containing the selected project file (the current
 directory by default). Setup merges MCP configuration, preserves unrelated
 settings, and updates its own marked section in `AGENTS.md`. Claude Code also
 gets the same guidance in `CLAUDE.md`. Re-run `tako agents` to refresh bundled
@@ -124,7 +124,7 @@ For clients with an `mcpServers` JSON configuration, add:
 }
 ```
 
-Setup writes the current executable's absolute path and the selected config's
+Setup writes the current executable's absolute path and the selected project file's
 absolute path so client working directories and PATH differences do not select
 another app. Re-run setup if the binary or project moves. The server uses the
 installed CLI's credentials and permissions; there is no additional login.

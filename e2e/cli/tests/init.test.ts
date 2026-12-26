@@ -144,7 +144,7 @@ describe("tako init (interactive wizard)", () => {
 
     let labelRow = findRowContaining(
       term,
-      "Configuration file tako.toml already exists. Overwrite?",
+      "Tako project file tako.toml already exists. Overwrite?",
     );
     let valueRow = labelRow! + 1;
 
@@ -165,9 +165,9 @@ describe("tako init (interactive wizard)", () => {
 
     await term.waitForIdle(250);
     term.press("\r");
-    await term.waitForText("New config name", { timeout: 10_000 });
+    await term.waitForText("New project file name", { timeout: 10_000 });
 
-    labelRow = findRowContaining(term, "Configuration file tako.toml already exists. Overwrite?");
+    labelRow = findRowContaining(term, "Tako project file tako.toml already exists. Overwrite?");
     valueRow = findRowContaining(term, "no");
 
     expect(labelRow).not.toBeNull();
@@ -198,7 +198,7 @@ describe("tako init (interactive wizard)", () => {
 
     const labelRow = findRowContaining(
       term,
-      "Configuration file tako.toml already exists. Overwrite?",
+      "Tako project file tako.toml already exists. Overwrite?",
     );
     const cancelledRow = findRowContaining(term, "Operation cancelled");
 

@@ -900,7 +900,7 @@ Run-addressed signals are first-value-wins per event name (a step name holds one
 - `ctx.bail()` → `cancelled`, no retries.
 - `ctx.fail()` → `dead`, no retries.
 
-### tako.toml configuration
+### Tako project file (tako.toml)
 
 Generated Bun and Node.js source images support each worker group selected by `worker: "name"`. The default concurrency is 10 runs per process. With `workers = 0`, a worker starts on demand and exits after 300 seconds idle. A positive count sets how many worker processes to start.
 

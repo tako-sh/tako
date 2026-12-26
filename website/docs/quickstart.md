@@ -29,7 +29,7 @@ Initialize the project from the app directory.
 tako init
 ```
 
-`tako init` detects the runtime and preset, records the [project’s runtime version](/cli/#project-setup) in `tako.toml`, and updates `.gitignore` so `.tako/` stays local. It asks for an app name and production route, offers SSL credential setup for wildcard routes, and offers coding-agent setup. For Rust, use the [Rust SDK skill](https://tako.sh/.well-known/agent-skills/tako-sdk-rust/SKILL.md). Follow [Framework Integration](/framework-guides/) if your framework needs an adapter.
+`tako init` detects the runtime and preset, records the [project’s runtime version](/cli/#project-setup) in the [Tako project file](/tako-toml/) (`tako.toml`), and updates `.gitignore` so `.tako/` stays local. It asks for a project name and production route, offers SSL credential setup for wildcard routes, and offers coding-agent setup. For Rust, use the [Rust SDK skill](https://tako.sh/.well-known/agent-skills/tako-sdk-rust/SKILL.md). Follow [Framework Integration](/framework-guides/) if your framework needs an adapter.
 
 For a [Bun or Node.js fetch handler](/fetch-handler/), check `runtime` and `main` in `tako.toml`. A JavaScript package defaults to Node.js unless Tako detects a Bun lockfile or Bun scripts. For [Next.js](/nextjs/), use `runtime = "node"`, `preset = "nextjs"` and the `withTako()` helper.
 
@@ -79,7 +79,7 @@ For an existing external VPN setup, follow the [native re-enrollment steps](/ser
 
 Run the following commands from your app directory.
 
-The app already has a `tako.toml` from local setup. Check its production route and optional `servers` selection, and set the app's required [Secrets](/secrets/) and [Storage](/storage/) bindings before deploying.
+Local setup created your project file (`tako.toml`). Check its production route and optional `servers` selection, and set the app's required [Secrets](/secrets/) and [Storage](/storage/) bindings before deploying.
 
 Run `tako agents` anytime to set up or refresh agent support; see [Coding agents](/agents/).
 

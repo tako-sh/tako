@@ -202,11 +202,11 @@ app_root = "{}"
     };
     format!(
         r#"{schema_directive}
-# Tako configuration
-# tako.toml reference: https://tako.sh/docs/tako-toml
+# Tako project file
+# https://tako.sh/docs/tako-toml
 
-# Stable app identifier used for deploy paths and local dev hostnames.
-# Keep it unique per server. Renaming creates a new app path.
+# Stable project identifier used for deploy paths and local dev hostnames.
+# Keep it unique per server. Renaming creates a new deployment path.
 # If you rename it, delete the old deployment manually with `tako delete`.
 name = "{app_name}"
 {app_root_block}

@@ -15,6 +15,7 @@ describe("tako --help", () => {
     expect(screen).toContain("secret");
     expect(screen).toContain("gen");
     expect(screen).toContain("Options:");
+    expect(screen).toContain("Select the Tako project file");
     expect(screen).toContain("--verbose");
     expect(screen).toContain("--ci");
   });
@@ -29,7 +30,7 @@ describe("tako --help", () => {
     const { screen, exitCode } = await run(["init", "--help"]);
 
     expect(exitCode).toBe(0);
-    expect(screen).toContain("Initialize a new tako project");
+    expect(screen).toContain("Create a Tako project file (tako.toml by default)");
     expect(screen).toContain("Usage: tako init");
   });
 });
