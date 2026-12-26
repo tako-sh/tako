@@ -36,7 +36,7 @@ use super::supervisor::{WorkerSpec, WorkerSupervisor};
 /// The single Tako internal socket. Named after its env var
 /// (`TAKO_INTERNAL_SOCKET`) and shared by all server-side SDK RPCs
 /// (workflow enqueue/worker loop, channel publish). Single source of truth
-/// for the path — consumers (`WorkflowManager`, `AppManager`) must not
+/// for the path — consumers (`WorkflowManager`, `ProjectManager`) must not
 /// hardcode `"internal.sock"` themselves.
 pub fn internal_socket_path(data_dir: &Path) -> PathBuf {
     data_dir.join("internal.sock")
