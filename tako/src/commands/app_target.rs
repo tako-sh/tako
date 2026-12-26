@@ -42,7 +42,7 @@ pub(super) fn resolve(
         }
         let remote_app_name = env_name
             .as_deref()
-            .map(|env_name| tako_core::deployment_app_id(&resolved, env_name))
+            .map(|env_name| tako_core::project_deployment_id(&resolved, env_name))
             .unwrap_or_else(|| resolved.clone());
         return Ok(AppTarget {
             display_app_name: resolved,
@@ -54,15 +54,16 @@ pub(super) fn resolve(
     let explicit_app =
         explicit_app.ok_or_else(|| "Run from a project directory or pass --app.".to_string())?;
     let remote_app_name = match env {
-        Some(env_name) if tako_core::split_deployment_app_id(explicit_app).is_none() => {
-            tako_core::deployment_app_id(explicit_app, env_name)
+        Some(env_name) if tako_core::split_project_deployment_id(explicit_app).is_none() => {
+            tako_core::project_deployment_id(explicit_app, env_name)
         }
         _ => explicit_app.to_string(),
     };
-    let (display_app_name, env_name) = match tako_core::split_deployment_app_id(&remote_app_name) {
-        Some((app_name, env_name)) => (app_name.to_string(), Some(env_name.to_string())),
-        None => (explicit_app.to_string(), env.map(str::to_string)),
-    };
+    let (display_app_name, env_name) =
+        match tako_core::split_project_deployment_id(&remote_app_name) {
+            Some((app_name, env_name)) => (app_name.to_string(), Some(env_name.to_string())),
+            None => (explicit_app.to_string(), env.map(str::to_string)),
+        };
     Ok(AppTarget {
         display_app_name,
         remote_app_name,

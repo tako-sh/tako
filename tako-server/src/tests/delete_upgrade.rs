@@ -23,7 +23,7 @@ async fn delete_command_removes_runtime_registration_and_routes() {
     std::fs::create_dir_all(app_root.join("data/app")).unwrap();
     std::fs::create_dir_all(app_root.join("data/tako")).unwrap();
 
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "my-app".to_string(),
         environment: "production".to_string(),
         version: "v1".to_string(),
@@ -37,8 +37,8 @@ async fn delete_command_removes_runtime_registration_and_routes() {
         ..Default::default()
     };
 
-    let app = state.app_manager.register_app(config);
-    state.load_balancer.register_app(app);
+    let app = state.project_manager.register_project(config);
+    state.load_balancer.register_project(app);
     {
         let mut route_table = state.routes.write();
         route_table.set_app_routes(
@@ -53,7 +53,12 @@ async fn delete_command_removes_runtime_registration_and_routes() {
         })
         .await;
     assert!(matches!(response, Response::Ok { .. }));
-    assert!(state.app_manager.get_app("my-app/production").is_none());
+    assert!(
+        state
+            .project_manager
+            .get_project("my-app/production")
+            .is_none()
+    );
     assert!(sibling.is_dir());
     assert!(!app_root.exists());
 
@@ -83,7 +88,7 @@ async fn delete_command_is_idempotent_for_missing_app() {
         })
         .await;
     assert!(matches!(response, Response::Ok { .. }));
-    assert!(state.app_manager.get_app("missing-app").is_none());
+    assert!(state.project_manager.get_project("missing-app").is_none());
 }
 
 #[tokio::test]
@@ -374,7 +379,7 @@ async fn delete_propagates_durable_delete_failure_and_is_retryable() {
     let release = app_root.join("releases/v1");
     std::fs::create_dir_all(&release).unwrap();
     std::fs::write(app_root.join("owned-data"), "keep").unwrap();
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -385,8 +390,8 @@ async fn delete_propagates_durable_delete_failure_and_is_retryable() {
         .state_store
         .upsert_app(&config, &["api.example.com".into()])
         .unwrap();
-    let app = state.app_manager.register_app(config);
-    state.load_balancer.register_app(app);
+    let app = state.project_manager.register_project(config);
+    state.load_balancer.register_project(app);
     state
         .routes
         .write()
@@ -410,7 +415,7 @@ async fn delete_propagates_durable_delete_failure_and_is_retryable() {
             .iter()
             .any(|app| app.config.deployment_id() == app_id)
     );
-    assert!(state.app_manager.get_app(app_id).is_some());
+    assert!(state.project_manager.get_project(app_id).is_some());
     assert_eq!(
         state.routes.read().routes_for_app(app_id),
         ["api.example.com"]
@@ -428,7 +433,7 @@ async fn delete_propagates_durable_delete_failure_and_is_retryable() {
         .await;
     assert!(matches!(retried, Response::Ok { .. }), "{retried:?}");
     assert!(state.state_store.load_apps().unwrap().is_empty());
-    assert!(state.app_manager.get_app(app_id).is_none());
+    assert!(state.project_manager.get_project(app_id).is_none());
     assert!(!app_root.exists());
 }
 

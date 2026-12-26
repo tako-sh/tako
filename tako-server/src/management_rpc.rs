@@ -142,12 +142,14 @@ mod tests {
     #[tokio::test]
     async fn client_disconnect_does_not_cancel_an_accepted_lifecycle_operation() {
         let state = test_state();
-        let app = state.app_manager.register_app(crate::instances::AppConfig {
-            name: "disconnect".into(),
-            environment: "production".into(),
-            ..Default::default()
-        });
-        app.set_state(crate::socket::AppState::Running);
+        let app = state
+            .project_manager
+            .register_project(crate::instances::ProjectConfig {
+                name: "disconnect".into(),
+                environment: "production".into(),
+                ..Default::default()
+            });
+        app.set_state(crate::socket::ProjectState::Running);
         let lock = state.get_deploy_lock("disconnect/production").await;
         let guard = lock.lock().await;
         let request = tokio::spawn(handle_rpc_command(
@@ -171,7 +173,7 @@ mod tests {
         assert!(state.management_lock.try_lock().is_err());
         drop(guard);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while app.state() != crate::socket::AppState::Stopped {
+            while app.state() != crate::socket::ProjectState::Stopped {
                 tokio::task::yield_now().await;
             }
         })

@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    AppEnv, DeviceId, DeviceKind, EnrollmentRequest, LocalDeviceKeys, Member, MemberKind,
-    NetworkId, NetworkPublicProfile, PendingApprovalProfile, Permissions, RegistrySnapshot,
+    DeviceId, DeviceKind, EnrollmentRequest, LocalDeviceKeys, Member, MemberKind, NetworkId,
+    NetworkPublicProfile, PendingApprovalProfile, Permissions, ProjectEnv, RegistrySnapshot,
     RequestId, Revocation, RevocationId, WgChallenge, WgProof, registry_store::ReplicaSnapshot,
     services::ServiceLease,
 };
@@ -90,21 +90,21 @@ impl RuntimeError {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManagementAction {
     Rpc {
-        scope: Option<AppEnv>,
+        scope: Option<ProjectEnv>,
         sha256: String,
     },
     ReleaseImages {
-        scope: Option<AppEnv>,
+        scope: Option<ProjectEnv>,
         sha256: String,
     },
     Logs {
-        scope: Option<AppEnv>,
+        scope: Option<ProjectEnv>,
         sha256: String,
     },
 }
 
 impl ManagementAction {
-    pub fn scope(&self) -> Option<&AppEnv> {
+    pub fn scope(&self) -> Option<&ProjectEnv> {
         match self {
             Self::Rpc { scope, .. }
             | Self::ReleaseImages { scope, .. }
@@ -188,7 +188,7 @@ pub enum RpcRequest {
         binding: crate::KeyFingerprint,
     },
     PullRecords {
-        scope: Option<AppEnv>,
+        scope: Option<ProjectEnv>,
     },
     PublishRecord(Box<crate::shared::RecordMutation>),
     Revoke {

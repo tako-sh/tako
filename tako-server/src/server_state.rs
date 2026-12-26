@@ -8,12 +8,12 @@ pub(crate) use startup::native_channel_client;
 pub(crate) use workflows::WorkflowBindings;
 
 use crate::container_runtime::{build_container_run_env, release_image, role_service};
-use crate::instances::{AppManager, clamp_instances_to_limit};
+use crate::instances::{ProjectManager, clamp_instances_to_limit};
 use crate::lb::LoadBalancer;
 use crate::release::{apply_release_runtime_to_config, release_app_path};
 use crate::release::{ensure_app_runtime_data_dirs, inject_app_data_dir_env};
 use crate::routing::RouteTable;
-use crate::socket::{AppState, Response};
+use crate::socket::{ProjectState, Response};
 use crate::state_store::{StateStore, StateStoreError, load_or_create_device_key};
 use crate::tls::{AcmeClient, CertManager, ChallengeTokens};
 use parking_lot::RwLock as SyncRwLock;
@@ -103,7 +103,7 @@ pub(crate) static RELOAD_SUCCESSOR_READY: std::sync::atomic::AtomicBool =
 pub struct ServerState {
     pub(crate) native_services:
         std::sync::OnceLock<std::sync::Weak<crate::native_proxy::NativeProxy>>,
-    pub(crate) app_manager: Arc<AppManager>,
+    pub(crate) project_manager: Arc<ProjectManager>,
     pub(crate) load_balancer: Arc<LoadBalancer>,
     pub(crate) cert_manager: Arc<CertManager>,
     pub(crate) acme_client: AsyncRwLock<Option<Arc<AcmeClient>>>,
@@ -191,15 +191,15 @@ pub(crate) struct PreparedDeploySsl {
 }
 
 impl ServerState {
-    pub(crate) fn app_manager(&self) -> Arc<AppManager> {
-        self.app_manager.clone()
+    pub(crate) fn project_manager(&self) -> Arc<ProjectManager> {
+        self.project_manager.clone()
     }
 
     pub(crate) fn signal_drain(&self) {
         // A persisted drain stays set until restoration succeeds. Subsequent
         // observations must not cancel the resume operation's new launches.
         if !self.drain_requested.swap(true, Ordering::AcqRel) {
-            self.app_manager.spawner().readiness.suspend();
+            self.project_manager.spawner().readiness.suspend();
         }
     }
 
@@ -298,14 +298,14 @@ impl ServerState {
     pub(crate) async fn shutdown_runtime(&self) {
         tracing::info!("Shutting down managed app runtime");
         self.retiring.store(true, Ordering::Release);
-        self.app_manager.spawner().readiness.suspend();
+        self.project_manager.spawner().readiness.suspend();
         self.workflows.detach_workers();
         // Prevent replacements racing with the snapshot. The shared drain
         // flag stays untouched because the successor is already serving.
         let _spawns = self.spawn_gate.write().await;
         // Pingora still accepts requests until the shutdown signal handler
         // returns. Keep healthy upstreams routable through the last request.
-        self.app_manager.detach_containers();
+        self.project_manager.detach_containers();
         // With a reloaded successor serving, hand databases over first so new
         // connections reach the process that knows every current token.
         // Otherwise detach the workflow clients while the stores are open.

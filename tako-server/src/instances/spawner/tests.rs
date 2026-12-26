@@ -1,4 +1,4 @@
-use super::super::AppConfig;
+use super::super::ProjectConfig;
 use super::super::logger::noop_log_handle;
 use super::readiness::{
     format_startup_exit_error, format_startup_timeout_error, truncate_chars, wait_for_ready,
@@ -23,7 +23,7 @@ async fn service_spawner_executes_app_in_its_cgroup() {
         "exercise the nonroot parent path"
     );
     let cgroup = std::path::PathBuf::from(std::env::var("TAKO_TEST_CGROUP").unwrap());
-    let config = AppConfig {
+    let config = ProjectConfig {
         path: "/tmp".into(),
         command: vec![
             "/bin/sh".into(),
@@ -64,7 +64,7 @@ async fn service_spawner_executes_app_in_its_cgroup() {
 #[tokio::test]
 async fn app_and_subprocess_receive_env_secrets_and_metadata_only_once() {
     let dir = tempfile::tempdir().unwrap();
-    let config = AppConfig {
+    let config = ProjectConfig {
         path: dir.path().into(),
         command: vec!["/bin/sh".into(), "-c".into(),
             r#"test "$API_KEY" = private && sh -c 'test "$API_KEY" = private' && printf '%s' "$TAKO_BOOTSTRAP_DATA""#.into()],
@@ -111,7 +111,7 @@ fn spawn_child_process_returns_permission_denied_when_app_user_switch_fails() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let config = AppConfig {
+    let config = ProjectConfig {
         path: dir.path().to_path_buf(),
         command: vec!["sh".to_string(), "-c".to_string(), "exit 0".to_string()],
         ..Default::default()
@@ -150,7 +150,7 @@ fn spawn_child_process_returns_permission_denied_when_app_user_switch_fails() {
 async fn spawn_child_process_does_not_inherit_server_env() {
     let parent_secret = EnvGuard::set("TAKO_SERVER_PARENT_SECRET", "should-not-leak");
     let dir = tempfile::tempdir().unwrap();
-    let config = AppConfig {
+    let config = ProjectConfig {
         path: dir.path().to_path_buf(),
         command: vec![
             "/bin/sh".to_string(),
@@ -223,8 +223,8 @@ fn truncate_chars_adds_ellipsis_when_over_limit() {
 async fn spawn_timeout_reports_startup_timeout() {
     let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
+    let app = Project::new(
+        ProjectConfig {
             name: "test-app".to_string(),
             path: dir.path().to_path_buf(),
             command: vec![
@@ -247,10 +247,10 @@ async fn spawn_timeout_reports_startup_timeout() {
     assert!(message.contains("Instance startup timeout"), "{message}");
 }
 
-fn shell_app(dir: &std::path::Path, script: &str, startup_timeout: Duration) -> App {
+fn shell_app(dir: &std::path::Path, script: &str, startup_timeout: Duration) -> Project {
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    App::new(
-        AppConfig {
+    Project::new(
+        ProjectConfig {
             name: "test-app".to_string(),
             path: dir.to_path_buf(),
             command: vec!["sh".to_string(), "-c".to_string(), script.to_string()],
@@ -306,8 +306,8 @@ fn build_instance_env_only_has_app_vars() {
     use std::collections::HashMap;
 
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
+    let app = Project::new(
+        ProjectConfig {
             name: "test-app".to_string(),
             env_vars: HashMap::from([("FOO".to_string(), "bar".to_string())]),
             secrets: HashMap::from([("SECRET".to_string(), "shh".to_string())]),
@@ -329,7 +329,7 @@ fn build_instance_env_only_has_app_vars() {
 
 #[test]
 fn build_container_env_uses_container_network_contract() {
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "my-app".to_string(),
         environment: "production".to_string(),
         env_vars: HashMap::from([
@@ -353,8 +353,8 @@ fn build_container_env_uses_container_network_contract() {
 #[test]
 fn build_instance_env_sets_port_zero_and_host_loopback() {
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
+    let app = Project::new(
+        ProjectConfig {
             name: "test-app".to_string(),
             ..Default::default()
         },
@@ -373,8 +373,8 @@ fn build_instance_env_sets_port_zero_and_host_loopback() {
 #[test]
 fn build_instance_env_overwrites_user_host_with_loopback() {
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
+    let app = Project::new(
+        ProjectConfig {
             name: "test-app".to_string(),
             env_vars: HashMap::from([("HOST".to_string(), "0.0.0.0".to_string())]),
             ..Default::default()
@@ -391,8 +391,8 @@ fn build_instance_env_overwrites_user_host_with_loopback() {
 #[test]
 fn build_instance_env_sets_tako_runtime_vars_when_socket_available() {
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
+    let app = Project::new(
+        ProjectConfig {
             name: "my-app".to_string(),
             ..Default::default()
         },
@@ -421,8 +421,8 @@ fn build_instance_env_always_sets_app_name_even_without_socket() {
     // is always a known, required identity — set it regardless so
     // any tooling that reads `TAKO_APP_NAME` gets a valid value.
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
+    let app = Project::new(
+        ProjectConfig {
             name: "my-app".to_string(),
             ..Default::default()
         },
@@ -447,8 +447,8 @@ async fn publish_identity_from_instance_env_matches_the_proxy_registry_key() {
     // `TAKO_BUILD` from this env; they must name the same registry entry, or
     // publish params would never be validated.
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
+    let app = Project::new(
+        ProjectConfig {
             name: "shop".to_string(),
             environment: "production".to_string(),
             version: "v7".to_string(),
@@ -564,13 +564,13 @@ async fn health_check_requires_matching_internal_token() {
     });
 
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "test-app".to_string(),
         health_check_path: "/status".to_string(),
         health_check_host: "tako".to_string(),
         ..Default::default()
     };
-    let app = App::new(config, instance_tx, noop_log_handle());
+    let app = Project::new(config, instance_tx, noop_log_handle());
     let instance = app.allocate_instance();
     instance.set_port(port);
     let token_field = instance.internal_token().to_string();
@@ -591,13 +591,13 @@ async fn health_check_uses_loopback_tcp_with_matching_internal_token() {
     let port = listener.local_addr().expect("listener addr").port();
 
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "test-app".to_string(),
         health_check_path: "/status".to_string(),
         health_check_host: "tako".to_string(),
         ..Default::default()
     };
-    let app = App::new(config, instance_tx, noop_log_handle());
+    let app = Project::new(config, instance_tx, noop_log_handle());
     let instance = app.allocate_instance();
     instance.set_port(port);
     let token = instance.internal_token().to_string();
@@ -640,13 +640,13 @@ async fn health_check_reads_response_headers_across_multiple_chunks() {
     let port = listener.local_addr().expect("listener addr").port();
 
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "test-app".to_string(),
         health_check_path: "/status".to_string(),
         health_check_host: "tako".to_string(),
         ..Default::default()
     };
-    let app = App::new(config, instance_tx, noop_log_handle());
+    let app = Project::new(config, instance_tx, noop_log_handle());
     let instance = app.allocate_instance();
     instance.set_port(port);
     let token = instance.internal_token().to_string();
@@ -698,8 +698,8 @@ async fn wait_for_ready_reads_port_from_fd4_pipe() {
     drop(writer);
 
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
+    let app = Project::new(
+        ProjectConfig {
             name: "test-app".to_string(),
             ..Default::default()
         },
@@ -733,8 +733,8 @@ async fn wait_for_ready_rejects_invalid_fd4_payload() {
     drop(writer);
 
     let (instance_tx, _instance_rx) = mpsc::channel(4);
-    let app = App::new(
-        AppConfig {
+    let app = Project::new(
+        ProjectConfig {
             name: "test-app".to_string(),
             ..Default::default()
         },

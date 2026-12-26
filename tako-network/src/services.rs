@@ -3,8 +3,8 @@ use std::{collections::BTreeSet, net::Ipv6Addr};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AppEnv, DeviceId, DeviceKind, LocalDeviceKeys, Member, MemberKind, NetworkId, RegistrySnapshot,
-    Result, ServiceTarget, error::invalid,
+    DeviceId, DeviceKind, LocalDeviceKeys, Member, MemberKind, NetworkId, ProjectEnv,
+    RegistrySnapshot, Result, ServiceTarget, error::invalid,
 };
 
 pub const SERVICE_NAMESPACE: &str = "tako-native-services-v0";
@@ -129,9 +129,12 @@ pub const PRIVATE_DOMAIN: &str = "tako";
 /// Internal server identity names. Never resolvable and never public routes.
 const IDENTITY_DOMAIN: &str = "tako.internal";
 
-pub fn service_hostname(app: &AppEnv) -> String {
-    let (app, env) = app.as_str().split_once('/').expect("validated AppEnv");
-    format!("{app}.{env}.{PRIVATE_DOMAIN}")
+pub fn service_hostname(project: &ProjectEnv) -> String {
+    let (project, env) = project
+        .as_str()
+        .split_once('/')
+        .expect("validated ProjectEnv");
+    format!("{project}.{env}.{PRIVATE_DOMAIN}")
 }
 
 /// Lowercased DNS label for a server name, when the name is usable as one.
@@ -155,7 +158,7 @@ pub fn server_hostname(name: &str) -> Option<String> {
 pub enum ServiceHost {
     Public,
     Reserved,
-    App(AppEnv),
+    Project(ProjectEnv),
     Server(String),
 }
 
@@ -194,7 +197,7 @@ pub fn classify_host(authority: &str) -> ServiceHost {
     match labels.split('.').collect::<Vec<_>>().as_slice() {
         [server] => server_label(server).map_or(ServiceHost::Reserved, ServiceHost::Server),
         [app, env] => match format!("{app}/{env}").parse() {
-            Ok(scope) => ServiceHost::App(scope),
+            Ok(scope) => ServiceHost::Project(scope),
             Err(_) => ServiceHost::Reserved,
         },
         _ => ServiceHost::Reserved,

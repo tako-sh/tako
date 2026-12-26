@@ -106,7 +106,7 @@ impl NativeProxy {
         &self,
         target: &ServiceTarget,
         peer: Option<IpAddr>,
-        apps: &crate::instances::AppManager,
+        apps: &crate::instances::ProjectManager,
     ) -> PrivateRoute {
         if self.export_replaced.load(Ordering::Acquire) || target.tcp_port().is_some() {
             return PrivateRoute::Unavailable;
@@ -234,8 +234,8 @@ impl pingora_core::connectors::l4::Connect for HttpRelay {
 
 // A delayed withdrawal must never retarget a cached address after a
 // protocol or port change.
-fn matches_release(apps: &crate::instances::AppManager, target: &ServiceTarget) -> bool {
-    let Some(group) = apps.get_app(target.app().as_str()) else {
+fn matches_release(apps: &crate::instances::ProjectManager, target: &ServiceTarget) -> bool {
+    let Some(group) = apps.get_project(target.project().as_str()) else {
         return false;
     };
     let config = group.config.read();
@@ -291,7 +291,7 @@ async fn handle(
     };
     guard.mark_long_lived();
     let (mut upstream, _active) = if address == proxy.address {
-        let app = target.app().as_str();
+        let app = target.project().as_str();
         let BackendResolution::Ready { backend, .. } = resolve_service_backend(
             &state.load_balancer,
             &state.cold_start,
@@ -304,7 +304,7 @@ async fn handle(
         else {
             return Ok(());
         };
-        if !matches_release(&state.app_manager, &target) {
+        if !matches_release(&state.project_manager, &target) {
             return Ok(());
         }
         let Some(endpoint) = backend.endpoint() else {
@@ -333,8 +333,8 @@ async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::instances::{AppConfig, InstanceState};
-    use crate::socket::AppState;
+    use crate::instances::{InstanceState, ProjectConfig};
+    use crate::socket::ProjectState;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::UnixStream;
 
@@ -392,7 +392,7 @@ mod tests {
             )]),
         )
         .unwrap();
-        let app = state.app_manager.register_app(AppConfig {
+        let app = state.project_manager.register_project(ProjectConfig {
             name: "data".into(),
             environment: "production".into(),
             compose: Some(compose),
@@ -402,10 +402,10 @@ mod tests {
         instance.set_compose(runtime, "test-id".into(), service.into());
         instance.set_port(upstream.local_addr().unwrap().port());
         app.set_instance_state(&instance, InstanceState::Healthy);
-        app.set_state(AppState::Running);
-        state.load_balancer.register_app(app);
+        app.set_state(ProjectState::Running);
+        state.load_balancer.register_project(app);
         let now = now();
-        let local = super::super::local_services(&state.app_manager, false, now);
+        let local = super::super::local_services(&state.project_manager, false, now);
         assert_eq!(local.apps, [target.parse().unwrap()].into());
         let (registry, keys, mut directory) = crate::native_services::tests::fixture();
         let lease = tako_network::services::ServiceLease::sign(
@@ -497,7 +497,11 @@ mod tests {
             path: Some("storage/uploads".into()),
             signing_key: Some("test-signing-key".into()),
         };
-        let app = f.state.app_manager.get_app("data/production").unwrap();
+        let app = f
+            .state
+            .project_manager
+            .get_project("data/production")
+            .unwrap();
         app.config
             .write()
             .storages

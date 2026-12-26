@@ -86,7 +86,7 @@ async fn run_async(
         (project_app.as_deref(), requested_env, requested_server)
     {
         RemoteDeployment {
-            remote_app_id: tako_core::deployment_app_id(app_name, env),
+            remote_app_id: tako_core::project_deployment_id(app_name, env),
             app: app_name.to_string(),
             env: env.to_string(),
             server_name: server_name.to_string(),
@@ -266,7 +266,8 @@ async fn discover_server_deployments(
 
     let mut deployments = Vec::new();
     for app_name in app_names {
-        let (app, env) = if let Some((app, env)) = tako_core::split_deployment_app_id(&app_name) {
+        let (app, env) = if let Some((app, env)) = tako_core::split_project_deployment_id(&app_name)
+        {
             (app.to_string(), env.to_string())
         } else {
             (app_name.clone(), "unknown".to_string())

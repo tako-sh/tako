@@ -1,5 +1,5 @@
 use super::*;
-use crate::AppEnv;
+use crate::ProjectEnv;
 use crate::shared::{
     PUBLICATION_RETRY_SECONDS, RecordAddress, RecordMutation, RecordReceipt, SharedRecord,
     SharedSnapshot,
@@ -24,7 +24,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
     /// local server process applying a deploy. Never reachable over RPC.
     pub fn scope_secrets(
         &mut self,
-        scope: &AppEnv,
+        scope: &ProjectEnv,
         published: &[crate::shared::PublishedVersion],
     ) -> RuntimeResult<crate::shared::ScopeSecrets> {
         let state = self.shared_snapshot()?;
@@ -258,7 +258,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
     pub(super) fn pull_records(
         &mut self,
         signer: &DeviceId,
-        scope: Option<&crate::AppEnv>,
+        scope: Option<&crate::ProjectEnv>,
         registry: &RegistrySnapshot,
         now: u64,
         access: Option<&crate::platform::Access>,
@@ -268,7 +268,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
         if let Some(access) = access {
             // Never persist temporary device wraps in the replicated state.
             // Deployment alone permits database placement metadata, no values.
-            let directory = |s: &crate::AppEnv| {
+            let directory = |s: &crate::ProjectEnv| {
                 s.as_str() == crate::shared::DATABASE_SCOPE && !access.deploy.is_empty()
             };
             if let Some(s) = scope
@@ -304,7 +304,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
         }
         // Deployers read the database directory; the filter below leaves out
         // what they may not read, such as snapshot keys.
-        let database_directory = |scope: &crate::AppEnv| {
+        let database_directory = |scope: &crate::ProjectEnv| {
             scope.as_str() == crate::shared::DATABASE_SCOPE && member.permissions.deploys()
         };
         if let Some(scope) = scope

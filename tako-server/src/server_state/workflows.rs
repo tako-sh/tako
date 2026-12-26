@@ -131,8 +131,8 @@ impl ServerState {
         let databases = self.databases.connections(&bindings);
         let kv = crate::databases::kv_connections(&bindings);
         let install_key = self
-            .app_manager
-            .get_app(app_name)
+            .project_manager
+            .get_project(app_name)
             .and_then(|app| app.config.read().install_key.clone());
         let prepared = self
             .prepare_app_workflows(
@@ -379,7 +379,7 @@ impl ServerState {
             if self.is_draining() {
                 return;
             }
-            let current = self.app_manager.get_app(&app_name).filter(|app| {
+            let current = self.project_manager.get_project(&app_name).filter(|app| {
                 let config = app.config.read();
                 config.version == waiting.version && !config.stopped
             });

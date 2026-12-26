@@ -317,7 +317,7 @@ fn deploy_command(
 ) -> serde_json::Value {
     serde_json::json!({
         "command": "deploy",
-        "app": tako_core::deployment_app_id(app, "production"),
+        "app": tako_core::project_deployment_id(app, "production"),
         "version": version,
         "path": path.to_string_lossy(),
         "routes": routes,

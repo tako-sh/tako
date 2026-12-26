@@ -30,7 +30,7 @@ pub(crate) fn read_slots(files: &Directory) -> Result<Slots<String, u8>, String>
     let mut used = std::collections::BTreeSet::new();
     for (env, slot) in &slots {
         if format!("app/{env}")
-            .parse::<tako_network::AppEnv>()
+            .parse::<tako_network::ProjectEnv>()
             .is_err()
             || !(1..=254).contains(slot)
             || (*slot == 1) != (env == "production")
@@ -73,7 +73,7 @@ pub(crate) fn native_network(app: &str) -> Result<Option<tako_compose::NativeNet
     let Some(network) = NATIVE_NETWORK.get() else {
         return Ok(None);
     };
-    let scope: tako_network::AppEnv = app.parse().map_err(|_| "invalid deployment identity")?;
+    let scope: tako_network::ProjectEnv = app.parse().map_err(|_| "invalid deployment identity")?;
     let env = scope.as_str().split_once('/').unwrap().1;
     let mut scopes = network.scopes.lock();
     let slot = if let Some(&slot) = scopes.get(env) {
@@ -163,7 +163,7 @@ pub(crate) fn prepare_socket_dir(
 /// The Tako runtime of a group's `sdk: true` services: group identity and
 /// token, all group secrets, S3 storages and application database bindings.
 pub(crate) fn sdk_runtime(
-    config: &crate::instances::AppConfig,
+    config: &crate::instances::ProjectConfig,
 ) -> Option<tako_compose::SdkRuntime> {
     if !config.compose.as_ref()?.has_sdk_services() {
         return None;
@@ -228,7 +228,9 @@ fn production_runtime(
     Ok(ComposeRuntime::new(directory, config, env)?.with_retained_archive(archive))
 }
 
-pub(crate) fn for_config(config: &crate::instances::AppConfig) -> Result<ComposeRuntime, String> {
+pub(crate) fn for_config(
+    config: &crate::instances::ProjectConfig,
+) -> Result<ComposeRuntime, String> {
     let mut env = config.env_vars.clone();
     tako_core::bootstrap::validate_secrets(&config.secrets)?;
     env.extend(config.secrets.clone());
@@ -676,7 +678,7 @@ volumes:
                 matches!(response, Response::Ok { .. }),
                 "Compose deploy failed: {response:?}"
             );
-            let app = state.app_manager.get_app(app_name).unwrap();
+            let app = state.project_manager.get_project(app_name).unwrap();
             let initial_worker = runtime
                 .containers()
                 .await
@@ -762,7 +764,7 @@ volumes:
                 .await
                 .unwrap();
             assert_eq!(body, "native");
-            state.app_manager.stop_app(app_name).await.unwrap();
+            state.project_manager.stop_project(app_name).await.unwrap();
         }
     }
 }

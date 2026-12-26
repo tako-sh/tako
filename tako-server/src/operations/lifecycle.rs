@@ -1,7 +1,7 @@
-use crate::instances::{App, RollingUpdateConfig, validate_requested_instances};
+use crate::instances::{Project, RollingUpdateConfig, validate_requested_instances};
 use crate::metrics;
 use crate::release::{app_root, requested_deployment_identity};
-use crate::socket::{AppState, InstanceState, Response};
+use crate::socket::{InstanceState, ProjectState, Response};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ impl crate::ServerState {
         self.set_app_running(app_name, service, true).await
     }
 
-    pub(crate) async fn stop_app(&self, app_name: &str, service: Option<&str>) -> Response {
+    pub(crate) async fn stop_project(&self, app_name: &str, service: Option<&str>) -> Response {
         self.set_app_running(app_name, service, false).await
     }
 
@@ -24,7 +24,7 @@ impl crate::ServerState {
         let lock = self.get_deploy_lock(app_name).await;
         let _guard = lock.lock().await;
 
-        let Some(app) = self.app_manager.get_app(app_name) else {
+        let Some(app) = self.project_manager.get_project(app_name) else {
             return Response::error(format!("App not found: {app_name}"));
         };
         let previous = app.config.read().clone();
@@ -39,19 +39,19 @@ impl crate::ServerState {
         let mut config = previous.clone();
         config.stopped = !running;
         if running {
-            if !previous.stopped && app.state() == AppState::Running {
+            if !previous.stopped && app.state() == ProjectState::Running {
                 return Response::ok(serde_json::json!({"status":"started", "app":app_name}));
             }
             let previous_state = app.state();
             app.update_config(config.clone());
             self.cold_start.reset(app_name);
             let result = async {
-                self.app_manager
-                    .start_app_locked(&app)
+                self.project_manager
+                    .start_project_locked(&app)
                     .await
                     .map_err(|e| e.to_string())?;
                 if config.min_instances == 0 && app.get_instances().is_empty() {
-                    self.app_manager
+                    self.project_manager
                         .spawner()
                         .spawn(&app, app.allocate_instance())
                         .await
@@ -75,7 +75,7 @@ impl crate::ServerState {
                     self.workflows
                         .stop(app_name, Duration::from_secs(120))
                         .await;
-                    let _ = self.app_manager.stop_app_locked(&app).await;
+                    let _ = self.project_manager.stop_project_locked(&app).await;
                 } else {
                     // The operator never stopped this app: keep what was
                     // already serving and leave cold starts and recovery on.
@@ -87,7 +87,7 @@ impl crate::ServerState {
             }
             app.reset_recovery();
             app.clear_last_error();
-            app.set_state(AppState::Running);
+            app.set_state(ProjectState::Running);
             self.cold_start.mark_ready(app_name);
             return Response::ok(serde_json::json!({"status":"started", "app":app_name}));
         }
@@ -104,7 +104,7 @@ impl crate::ServerState {
             .stop(app_name, Duration::from_secs(120))
             .await;
 
-        if let Err(error) = self.app_manager.stop_app_locked(&app).await {
+        if let Err(error) = self.project_manager.stop_project_locked(&app).await {
             return Response::error(format!("Stop failed: {error}"));
         }
         if !previous.http_generation.is_empty()
@@ -139,7 +139,7 @@ impl crate::ServerState {
         let lock = self.get_deploy_lock(app_name).await;
         let _guard = lock.lock().await;
 
-        let app = match self.app_manager.get_app(app_name) {
+        let app = match self.project_manager.get_project(app_name) {
             Some(app) => app,
             None => return Response::error(format!("App not found: {}", app_name)),
         };
@@ -203,7 +203,7 @@ impl crate::ServerState {
             for _ in 0..to_add {
                 let instance = app.allocate_instance();
                 match self
-                    .app_manager
+                    .project_manager
                     .spawner()
                     .spawn(&app, instance.clone())
                     .await
@@ -260,10 +260,10 @@ impl crate::ServerState {
         // earlier crash history and its backoff no longer apply.
         app.reset_recovery();
         if app.get_instances().is_empty() && effective_instances == 0 {
-            app.set_state(AppState::Idle);
+            app.set_state(ProjectState::Idle);
             self.cold_start.reset(app_name);
         } else {
-            app.set_state(AppState::Running);
+            app.set_state(ProjectState::Running);
         }
 
         Response::ok(serde_json::json!({
@@ -277,7 +277,7 @@ impl crate::ServerState {
 
     pub(crate) async fn drain_and_stop_instance(
         &self,
-        app: &Arc<App>,
+        app: &Arc<Project>,
         instance: &Arc<crate::instances::Instance>,
     ) -> Result<(), String> {
         app.set_instance_state(instance, InstanceState::Draining);
@@ -311,7 +311,7 @@ impl crate::ServerState {
         // A bare name denotes production. Its filesystem path alone is the
         // shared parent of every environment, so qualify it before any cleanup.
         let (name, environment) = requested_deployment_identity(app_name);
-        let deployment = tako_core::deployment_app_id(&name, &environment);
+        let deployment = tako_core::project_deployment_id(&name, &environment);
         let app_name = deployment.as_str();
         tracing::info!(app = app_name, "Deleting app");
 
@@ -328,13 +328,13 @@ impl crate::ServerState {
         let app_root = app_root(&self.runtime.data_dir, app_name);
         let owns_compose = app_root.join("compose").is_dir()
             || self
-                .app_manager
-                .get_app(app_name)
+                .project_manager
+                .get_project(app_name)
                 .is_some_and(|app| app.config.read().compose.is_some());
         let mut existed = false;
-        if self.app_manager.get_app(app_name).is_some() {
+        if self.project_manager.get_project(app_name).is_some() {
             existed = true;
-            if let Err(e) = self.app_manager.stop_app(app_name).await {
+            if let Err(e) = self.project_manager.stop_project(app_name).await {
                 return Response::error(format!("Delete failed: {}", e));
             }
         }
@@ -385,7 +385,7 @@ impl crate::ServerState {
             );
             return Response::error(format!("Delete failed: {e}"));
         }
-        self.app_manager.remove_app(app_name);
+        self.project_manager.remove_project(app_name);
         self.databases.remove_bindings(app_name);
         if let Ok(scope) = crate::native_channel_client::app_scope(app_name) {
             self.direct_channel_stores.remove(&scope);
@@ -434,7 +434,7 @@ impl crate::ServerState {
 
     pub(crate) fn compose_child_delete_error(&self, app_name: &str) -> Option<String> {
         let (group, service) = app_name.rsplit_once('/')?;
-        let app = self.app_manager.get_app(group)?;
+        let app = self.project_manager.get_project(group)?;
         let config = app.config.read();
         config.compose.as_ref()?;
         Some(format!(

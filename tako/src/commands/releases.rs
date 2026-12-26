@@ -127,7 +127,7 @@ async fn list_releases(
     server_names: &[String],
     servers: &ServerInventory,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let remote_app_name = tako_core::deployment_app_id(app_name, env);
+    let remote_app_name = tako_core::project_deployment_id(app_name, env);
     output::section("Releases");
     output::info(&format!(
         "{} ({})",
@@ -240,7 +240,7 @@ async fn rollback_release(
     server_names: &[String],
     servers: &ServerInventory,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let remote_app_name = tako_core::deployment_app_id(app_name, env);
+    let remote_app_name = tako_core::project_deployment_id(app_name, env);
     if should_confirm_production_rollback(env, assume_yes, ui.mode.interactive) {
         let confirmed = output::confirm(
             &format!(

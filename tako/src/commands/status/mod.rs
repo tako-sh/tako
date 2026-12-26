@@ -10,24 +10,24 @@ use crate::task_events::TaskDisplay;
 use crate::ui::{TaskIcon, TaskItemState, TaskState, TreeNode};
 use serde::Serialize;
 use std::collections::HashMap;
-use tako_core::AppStatus;
+use tako_core::ProjectStatus;
 use tako_ui::{Outcome, TaskUpdate};
 use tracing::Instrument;
 
-pub(super) use remote::parse_list_apps_response;
+pub(super) use remote::parse_list_projects_response;
 use remote::{query_global_server_status, status_error};
 use render::render_global_status;
 
 #[cfg(test)]
 use remote::{
-    display_server_version, expand_status_by_running_builds, format_remote_app_label,
-    normalize_server_version, parse_remote_app_name, parse_server_env_from_tako_toml,
-    sort_global_apps,
+    display_server_version, expand_status_by_running_builds, format_remote_project_label,
+    normalize_server_version, parse_remote_project_name, parse_server_env_from_tako_toml,
+    sort_global_projects,
 };
 #[cfg(test)]
-use render::{app_state_summary, service_status_display};
+use render::{project_state_summary, service_status_display};
 #[cfg(test)]
-use tako_core::{AppState, InstanceState, Response};
+use tako_core::{InstanceState, ProjectState, Response};
 #[cfg(test)]
 use time::{
     format_deployed_at, format_duration_human, format_unix_timestamp_local,
@@ -39,20 +39,22 @@ use time::{
 struct ServerStatusResult {
     service_status: String,
     server_version: Option<String>,
-    app_status: Option<AppStatus>,
+    #[serde(rename = "app_status")]
+    project_status: Option<ProjectStatus>,
     deployed_at_unix_secs: Option<i64>,
     error: Option<String>,
 }
 
-/// Global app status discovered on a specific server.
+/// Global project status discovered on a specific server.
 #[derive(Debug, Clone, Serialize)]
-struct GlobalAppStatusResult {
-    app_name: String,
+struct GlobalProjectStatusResult {
+    #[serde(rename = "app_name")]
+    project_name: String,
     env_name: String,
     status: ServerStatusResult,
 }
 
-/// Global server status result with all apps discovered on a server.
+/// Global server status result with all projects discovered on a server.
 #[derive(Debug, Serialize)]
 struct GlobalServerStatusResult {
     service_status: String,
@@ -61,7 +63,8 @@ struct GlobalServerStatusResult {
     process_uptime: Option<String>,
     resources: Option<tako_core::HostStats>,
     routes: Vec<(String, String)>,
-    apps: Vec<GlobalAppStatusResult>,
+    #[serde(rename = "apps")]
+    projects: Vec<GlobalProjectStatusResult>,
     error: Option<String>,
 }
 
@@ -232,7 +235,7 @@ fn server_status_json(
                 "pattern": pattern,
             })
         }).collect::<Vec<_>>(),
-        "apps": &result.apps,
+        "apps": &result.projects,
         "databases": server_databases(servers, name, project)
             .into_iter()
             .map(|(name, bound_by)| serde_json::json!({
@@ -262,7 +265,7 @@ pub(super) fn server_databases(
 
 fn json_project(project: &super::project_resources::ProjectResources) -> serde_json::Value {
     serde_json::json!({
-        "app": project.app,
+        "app": project.name,
         "environments": project.envs,
     })
 }
@@ -435,37 +438,37 @@ mod tests {
     use tako_core::{BuildStatus, InstanceStatus};
 
     #[test]
-    fn sort_global_apps_orders_by_app_then_env() {
+    fn sort_global_projects_orders_by_app_then_env() {
         let status = ServerStatusResult {
             service_status: "active".to_string(),
             server_version: None,
-            app_status: None,
+            project_status: None,
             deployed_at_unix_secs: None,
             error: None,
         };
-        let mut apps = vec![
-            GlobalAppStatusResult {
-                app_name: "web".to_string(),
+        let mut projects = vec![
+            GlobalProjectStatusResult {
+                project_name: "web".to_string(),
                 env_name: "staging".to_string(),
                 status: status.clone(),
             },
-            GlobalAppStatusResult {
-                app_name: "api".to_string(),
+            GlobalProjectStatusResult {
+                project_name: "api".to_string(),
                 env_name: "production".to_string(),
                 status: status.clone(),
             },
-            GlobalAppStatusResult {
-                app_name: "web".to_string(),
+            GlobalProjectStatusResult {
+                project_name: "web".to_string(),
                 env_name: "production".to_string(),
                 status,
             },
         ];
 
-        sort_global_apps(&mut apps);
+        sort_global_projects(&mut projects);
 
-        let ordered: Vec<(String, String)> = apps
+        let ordered: Vec<(String, String)> = projects
             .into_iter()
-            .map(|entry| (entry.app_name, entry.env_name))
+            .map(|entry| (entry.project_name, entry.env_name))
             .collect();
         assert_eq!(
             ordered,
@@ -482,10 +485,10 @@ mod tests {
         let status = ServerStatusResult {
             service_status: "active".to_string(),
             server_version: Some("0.1.0".to_string()),
-            app_status: Some(AppStatus {
+            project_status: Some(ProjectStatus {
                 service_urls: Default::default(),
                 kind: Default::default(),
-                applications: Vec::new(),
+                managed_services: Vec::new(),
                 replica_overrides: Default::default(),
                 services: Vec::new(),
                 services_error: None,
@@ -495,7 +498,7 @@ mod tests {
                 builds: vec![
                     BuildStatus {
                         version: "v1".to_string(),
-                        state: AppState::Running,
+                        state: ProjectState::Running,
                         instances: vec![InstanceStatus {
                             id: "abc1".to_string(),
                             state: InstanceState::Healthy,
@@ -506,7 +509,7 @@ mod tests {
                     },
                     BuildStatus {
                         version: "v2".to_string(),
-                        state: AppState::Running,
+                        state: ProjectState::Running,
                         instances: vec![InstanceStatus {
                             id: "abc2".to_string(),
                             state: InstanceState::Healthy,
@@ -516,7 +519,7 @@ mod tests {
                         }],
                     },
                 ],
-                state: AppState::Deploying,
+                state: ProjectState::Deploying,
                 last_error: None,
                 recovery: None,
             }),
@@ -525,7 +528,7 @@ mod tests {
         };
 
         let mut status = status;
-        status.app_status.as_mut().unwrap().recovery = Some(tako_core::RecoveryStatus {
+        status.project_status.as_mut().unwrap().recovery = Some(tako_core::RecoveryStatus {
             restart_count: 2,
             last_exit: None,
             next_restart_at_unix_secs: None,
@@ -533,14 +536,19 @@ mod tests {
         let expanded = expand_status_by_running_builds(status);
         let versions: Vec<&str> = expanded
             .iter()
-            .filter_map(|entry| entry.app_status.as_ref().map(|app| app.version.as_str()))
+            .filter_map(|entry| {
+                entry
+                    .project_status
+                    .as_ref()
+                    .map(|app| app.version.as_str())
+            })
             .collect();
         assert_eq!(expanded.len(), 2);
         assert!(versions.contains(&"v1"));
         assert!(versions.contains(&"v2"));
         // Restarts belong to the current release, not the one being replaced.
         for entry in &expanded {
-            let app = entry.app_status.as_ref().unwrap();
+            let app = entry.project_status.as_ref().unwrap();
             assert_eq!(
                 app.recovery.is_some(),
                 app.version == "v2",
@@ -615,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_list_apps_response_extracts_unique_sorted_names() {
+    fn parse_list_projects_response_extracts_unique_sorted_names() {
         let response = Response::Ok {
             data: serde_json::json!({
                 "apps": [
@@ -626,17 +634,17 @@ mod tests {
             }),
         };
 
-        let names = parse_list_apps_response(response).unwrap();
+        let names = parse_list_projects_response(response).unwrap();
         assert_eq!(names, vec!["api".to_string(), "web".to_string()]);
     }
 
     #[test]
-    fn parse_remote_app_name_extracts_env_from_deployment_id() {
+    fn parse_remote_project_name_extracts_env_from_deployment_id() {
         assert_eq!(
-            parse_remote_app_name("web/staging"),
+            parse_remote_project_name("web/staging"),
             ("web".to_string(), Some("staging".to_string()))
         );
-        assert_eq!(format_remote_app_label("web/staging"), "web (staging)");
+        assert_eq!(format_remote_project_label("web/staging"), "web (staging)");
     }
 
     #[test]
@@ -694,14 +702,14 @@ servers = ["second"]
                 process_uptime: None,
                 resources: None,
                 routes: Vec::new(),
-                apps: Vec::new(),
+                projects: Vec::new(),
                 error: Some(format!("Status task failed: {}", err)),
             },
         };
 
         assert_eq!(result.service_status, "unknown");
         assert!(result.server_version.is_none());
-        assert!(result.apps.is_empty());
+        assert!(result.projects.is_empty());
         assert!(
             result
                 .error
@@ -733,7 +741,7 @@ servers = ["second"]
                 ..Default::default()
             }),
             routes: Vec::new(),
-            apps: Vec::new(),
+            projects: Vec::new(),
             error: None,
         };
 
@@ -791,14 +799,14 @@ servers = ["second"]
     }
 
     #[test]
-    fn app_state_summary_shows_healthy_count() {
+    fn project_state_summary_shows_healthy_count() {
         let status = ServerStatusResult {
             service_status: "active".to_string(),
             server_version: Some("0.1.0".to_string()),
-            app_status: Some(AppStatus {
+            project_status: Some(ProjectStatus {
                 service_urls: Default::default(),
                 kind: Default::default(),
-                applications: Vec::new(),
+                managed_services: Vec::new(),
                 replica_overrides: Default::default(),
                 services: Vec::new(),
                 services_error: None,
@@ -828,7 +836,7 @@ servers = ["second"]
                     },
                 ],
                 builds: vec![],
-                state: AppState::Running,
+                state: ProjectState::Running,
                 last_error: None,
                 recovery: None,
             }),
@@ -836,19 +844,19 @@ servers = ["second"]
             error: None,
         };
 
-        let (summary, _) = app_state_summary(Some(&status));
+        let (summary, _) = project_state_summary(Some(&status));
         assert_eq!(summary, "healthy 2/3");
     }
 
     #[test]
-    fn app_state_summary_shows_deploying() {
+    fn project_state_summary_shows_deploying() {
         let status = ServerStatusResult {
             service_status: "active".to_string(),
             server_version: Some("0.1.0".to_string()),
-            app_status: Some(AppStatus {
+            project_status: Some(ProjectStatus {
                 service_urls: Default::default(),
                 kind: Default::default(),
-                applications: Vec::new(),
+                managed_services: Vec::new(),
                 replica_overrides: Default::default(),
                 services: Vec::new(),
                 services_error: None,
@@ -856,7 +864,7 @@ servers = ["second"]
                 version: "v123".to_string(),
                 instances: vec![],
                 builds: vec![],
-                state: AppState::Deploying,
+                state: ProjectState::Deploying,
                 last_error: None,
                 recovery: None,
             }),
@@ -864,7 +872,7 @@ servers = ["second"]
             error: None,
         };
 
-        let (summary, _) = app_state_summary(Some(&status));
+        let (summary, _) = project_state_summary(Some(&status));
         assert_eq!(summary, "deploying");
     }
 

@@ -3,7 +3,7 @@ use crate::tls::{CertManager, CertManagerConfig};
 
 #[test]
 fn test_tako_proxy_creation() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager));
     let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
     let cold_start = Arc::new(ColdStartManager::new(
@@ -26,14 +26,14 @@ fn test_tako_proxy_creation() {
 
 #[tokio::test]
 async fn proxy_context_finishes_only_requests_started_upstream() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager.clone()));
 
-    let app = manager.register_app(AppConfig {
+    let app = manager.register_project(ProjectConfig {
         name: "test-app".to_string(),
         ..Default::default()
     });
-    lb.register_app(app.clone());
+    lb.register_project(app.clone());
 
     let instance = app.allocate_instance();
     app.set_instance_state(&instance, InstanceState::Healthy);
@@ -67,13 +67,13 @@ async fn proxy_context_finishes_only_requests_started_upstream() {
 
 #[tokio::test]
 async fn proxy_context_keeps_long_lived_instance_counts_balanced() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager.clone()));
-    let app = manager.register_app(AppConfig {
+    let app = manager.register_project(ProjectConfig {
         name: "test-app".to_string(),
         ..Default::default()
     });
-    lb.register_app(app.clone());
+    lb.register_project(app.clone());
     let instance = app.allocate_instance();
     app.set_instance_state(&instance, InstanceState::Healthy);
     let proxy = TakoProxy::new(
@@ -143,7 +143,7 @@ async fn proxy_context_keeps_long_lived_instance_counts_balanced() {
 
 #[test]
 fn test_tako_proxy_with_acme() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager));
     let tokens: ChallengeTokens = Arc::new(RwLock::new(HashMap::new()));
 
@@ -177,7 +177,7 @@ fn test_proxy_config_default() {
 
 #[test]
 fn proxy_metrics_enabled_follows_metrics_port() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager));
     let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
     let cold_start = Arc::new(ColdStartManager::new(ColdStartConfig::default()));
@@ -209,7 +209,7 @@ fn proxy_metrics_enabled_follows_metrics_port() {
 
 #[test]
 fn proxy_does_not_install_default_downstream_compression_module() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager));
     let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
     let cold_start = Arc::new(ColdStartManager::new(ColdStartConfig::default()));

@@ -1,15 +1,15 @@
 use super::*;
 use crate::instances::logger::noop_log_handle;
-use crate::instances::{AppConfig, AppLaunch};
+use crate::instances::{ProjectConfig, ProjectLaunch};
 use tokio::sync::mpsc;
 
-fn create_test_app() -> Arc<App> {
+fn create_test_app() -> Arc<Project> {
     let (tx, _rx) = mpsc::channel(16);
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "test-app".to_string(),
         ..Default::default()
     };
-    Arc::new(App::new(config, tx, noop_log_handle()))
+    Arc::new(Project::new(config, tx, noop_log_handle()))
 }
 
 #[test]
@@ -140,12 +140,12 @@ async fn test_probe_uses_tcp_when_port_is_configured() {
     let port = listener.local_addr().expect("listener addr").port();
 
     let (tx, _rx) = mpsc::channel(16);
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "test-app".to_string(),
         min_instances: 1,
         ..Default::default()
     };
-    let app = App::new(config, tx, noop_log_handle());
+    let app = Project::new(config, tx, noop_log_handle());
     let instance = app.allocate_instance();
     instance.set_port(port);
     let token = instance.internal_token().to_string();
@@ -189,12 +189,12 @@ async fn test_probe_reads_split_response_headers() {
     let port = listener.local_addr().expect("listener addr").port();
 
     let (tx, _rx) = mpsc::channel(16);
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "test-app".to_string(),
         min_instances: 1,
         ..Default::default()
     };
-    let app = App::new(config, tx, noop_log_handle());
+    let app = Project::new(config, tx, noop_log_handle());
     let instance = app.allocate_instance();
     instance.set_port(port);
     let token = instance.internal_token().to_string();
@@ -242,7 +242,7 @@ async fn test_probe_reads_split_response_headers() {
 async fn standalone_tcp_requires_a_live_task_even_if_the_forwarder_is_listening() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (tx, _rx) = mpsc::channel(4);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
     let instance = app.allocate_instance();
     instance.set_port(listener.local_addr().unwrap().port());
     instance.set_sdk_health(false);
@@ -256,7 +256,7 @@ async fn standalone_tcp_requires_a_live_task_even_if_the_forwarder_is_listening(
 #[tokio::test]
 async fn test_probe_reports_connect_failure_reason() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
     let instance = app.allocate_instance();
     instance.set_port(0);
 
@@ -276,7 +276,7 @@ async fn test_probe_reports_missing_internal_token_reason() {
     let port = listener.local_addr().expect("listener addr").port();
 
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
     let instance = app.allocate_instance();
     instance.set_port(port);
 
@@ -303,9 +303,9 @@ async fn test_container_probe_requires_internal_token() {
     let port = listener.local_addr().expect("listener addr").port();
 
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(
-        AppConfig {
-            launch: AppLaunch::Container {
+    let app = Project::new(
+        ProjectConfig {
+            launch: ProjectLaunch::Container {
                 image: "tako/my-app:v1".to_string(),
                 port: 3000,
             },
@@ -338,11 +338,11 @@ async fn test_check_instance_detects_process_exit() {
     let checker = HealthChecker::new(config, tx);
 
     let (app_tx, _app_rx) = mpsc::channel(16);
-    let app_config = AppConfig {
+    let app_config = ProjectConfig {
         name: "test-app".to_string(),
         ..Default::default()
     };
-    let app = Arc::new(App::new(app_config, app_tx, noop_log_handle()));
+    let app = Arc::new(Project::new(app_config, app_tx, noop_log_handle()));
     let instance = app.allocate_instance();
 
     // Spawn a process that exits immediately.
@@ -378,11 +378,11 @@ async fn test_single_probe_failure_keeps_instance_serving() {
     let checker = HealthChecker::new(config, tx);
 
     let (app_tx, _app_rx) = mpsc::channel(16);
-    let app_config = AppConfig {
+    let app_config = ProjectConfig {
         name: "test-app".to_string(),
         ..Default::default()
     };
-    let app = Arc::new(App::new(app_config, app_tx, noop_log_handle()));
+    let app = Arc::new(Project::new(app_config, app_tx, noop_log_handle()));
     let instance = app.allocate_instance();
 
     // Set instance as Healthy with a port nobody is listening on.
@@ -416,11 +416,11 @@ async fn suppressed_rollout_instance_fails_on_first_probe_failure() {
     let checker = HealthChecker::new(config, tx);
 
     let (app_tx, _app_rx) = mpsc::channel(16);
-    let app_config = AppConfig {
+    let app_config = ProjectConfig {
         name: "test-app".to_string(),
         ..Default::default()
     };
-    let app = Arc::new(App::new(app_config, app_tx, noop_log_handle()));
+    let app = Arc::new(Project::new(app_config, app_tx, noop_log_handle()));
     let instance = app.allocate_instance();
 
     instance.set_port(unused_loopback_port());
@@ -455,11 +455,11 @@ async fn test_three_probe_failures_trigger_dead() {
     let checker = HealthChecker::new(config, tx);
 
     let (app_tx, _app_rx) = mpsc::channel(16);
-    let app_config = AppConfig {
+    let app_config = ProjectConfig {
         name: "test-app".to_string(),
         ..Default::default()
     };
-    let app = Arc::new(App::new(app_config, app_tx, noop_log_handle()));
+    let app = Arc::new(Project::new(app_config, app_tx, noop_log_handle()));
     let instance = app.allocate_instance();
 
     instance.set_port(unused_loopback_port());
@@ -507,7 +507,7 @@ async fn health_probe_keeps_the_instances_original_path_during_rollout() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, _rx) = mpsc::channel(4);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
     let instance = app.allocate_instance();
     instance.set_port(port);
     instance.set_sdk_health(false);

@@ -1,6 +1,6 @@
 //! Rolling update - zero-downtime deployments
 
-use super::{App, AppConfig, Instance, InstanceError, InstanceState, Spawner};
+use super::{Instance, InstanceError, InstanceState, Project, ProjectConfig, Spawner};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -102,8 +102,8 @@ impl RollingUpdater {
     /// all new instances and keeping old ones running.
     pub async fn update(
         &self,
-        app: &App,
-        new_config: &AppConfig,
+        app: &Project,
+        new_config: &ProjectConfig,
         target_count: u32,
         commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<RollingUpdateResult, InstanceError> {
@@ -231,7 +231,7 @@ impl RollingUpdater {
         })
     }
 
-    async fn remove_new_instances(app: &App, new_instances: &[Arc<Instance>]) {
+    async fn remove_new_instances(app: &Project, new_instances: &[Arc<Instance>]) {
         for new_instance in new_instances {
             let _ = new_instance.kill().await;
             app.remove_instance(&new_instance.id);
@@ -241,9 +241,9 @@ impl RollingUpdater {
     /// Start an instance and wait for it to become healthy
     async fn start_and_wait_healthy(
         &self,
-        app: &App,
+        app: &Project,
         instance: Arc<Instance>,
-        config: &AppConfig,
+        config: &ProjectConfig,
     ) -> Result<(), InstanceError> {
         self.spawner
             .spawn_with_config(app, instance.clone(), config)
@@ -327,7 +327,7 @@ impl RollingUpdater {
     /// Drain and stop an old instance
     pub(crate) async fn drain_and_stop(
         &self,
-        app: &App,
+        app: &Project,
         instance: &Arc<Instance>,
     ) -> Result<(), InstanceError> {
         tracing::debug!(
@@ -388,14 +388,14 @@ mod tests {
     use prometheus::Encoder;
     use tokio::sync::mpsc;
 
-    fn create_test_app(name: &str) -> Arc<App> {
+    fn create_test_app(name: &str) -> Arc<Project> {
         let (tx, _rx) = mpsc::channel(16);
-        let config = AppConfig {
+        let config = ProjectConfig {
             name: name.to_string(),
             min_instances: 1,
             ..Default::default()
         };
-        Arc::new(App::new(config, tx, noop_log_handle()))
+        Arc::new(Project::new(config, tx, noop_log_handle()))
     }
 
     #[test]

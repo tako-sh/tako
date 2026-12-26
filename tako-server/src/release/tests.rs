@@ -98,12 +98,12 @@ fn apply_release_runtime_to_config_sets_container_launch() {
     )
     .unwrap();
 
-    let mut config = AppConfig::default();
+    let mut config = ProjectConfig::default();
     apply_release_runtime_to_config(&mut config, temp.path().to_path_buf()).unwrap();
 
     assert_eq!(
         config.launch,
-        AppLaunch::Container {
+        ProjectLaunch::Container {
             image: format!("sha256:{}", "a".repeat(64)),
             port: 3000
         }
@@ -215,7 +215,7 @@ fn failed_release_runtime_application_preserves_previous_config() {
         .to_string(),
     )
     .unwrap();
-    let mut config = AppConfig {
+    let mut config = ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v1".into(),

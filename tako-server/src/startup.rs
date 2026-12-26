@@ -410,7 +410,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         channel_registry: state.channel_registry.clone(),
     })?;
 
-    let apps = state.app_manager();
+    let apps = state.project_manager();
     server.run(RunArgs {
         shutdown_signal: Box::new(TakoShutdownSignalWatch::new(state)),
     });

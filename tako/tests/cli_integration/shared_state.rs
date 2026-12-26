@@ -286,7 +286,7 @@ impl ApiServer {
                     let (headers, bytes) = read_post(&mut stream, tako_network::api::MAX_RPC_BYTES);
                     let (status, body) = if headers.starts_with("POST /v0/management/rpc ") {
                         let command: tako_core::Command = serde_json::from_slice(&bytes).unwrap();
-                        let app = tako_core::deployment_app_id("demo", "production");
+                        let app = tako_core::project_deployment_id("demo", "production");
                         assert!(
                             matches!(command, tako_core::Command::ListWorkflowRuns {app: ref listed, ..}
                             if listed == &app)

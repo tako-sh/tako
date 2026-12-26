@@ -224,7 +224,7 @@ fn databases_on_a_server_name_the_environments_that_bind_them() {
         &ServerInventory::default(),
     );
     let project = ProjectResources {
-        app: "shop".into(),
+        name: "shop".into(),
         config,
         secrets: secrets(),
         envs: vec![env],

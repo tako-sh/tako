@@ -1946,9 +1946,9 @@ async fn migrate(
         } else {
             let deployable = binding_envs(&ctx.config, &database, DatabaseEngine::Sql)
                 .into_iter()
-                .map(|env| tako_core::deployment_app_id(&owner, env))
+                .map(|env| tako_core::project_deployment_id(&owner, env))
                 .find(|app| {
-                    app.parse::<tako_network::AppEnv>()
+                    app.parse::<tako_network::ProjectEnv>()
                         .is_ok_and(|scope| permissions.can_deploy(&scope))
                 });
             Some(deployable.ok_or_else(|| {

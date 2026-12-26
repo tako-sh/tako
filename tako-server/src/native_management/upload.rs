@@ -91,7 +91,7 @@ impl Metadata {
 
 pub(super) async fn receive<B, Check>(
     state: Arc<ServerState>,
-    scope: AppEnv,
+    scope: ProjectEnv,
     metadata: Metadata,
     body: B,
     dispatch: Option<crate::native_management_ownership::NativeDispatchGuard>,

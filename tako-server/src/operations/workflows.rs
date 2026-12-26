@@ -53,8 +53,8 @@ impl crate::ServerState {
     }
 
     fn require_app(&self, app: &str) -> Option<Response> {
-        self.app_manager
-            .get_app(app)
+        self.project_manager
+            .get_project(app)
             .is_none()
             .then(|| Response::error(format!("App not found: {app}")))
     }

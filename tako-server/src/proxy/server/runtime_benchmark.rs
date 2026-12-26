@@ -1,9 +1,9 @@
 //! Loopback frontend for the standalone runtime benchmark. Run only this
 //! ignored test in a dedicated process. Pingora owns the shutdown signals.
 use super::*;
-use crate::instances::{AppConfig, AppManager};
+use crate::instances::{ProjectConfig, ProjectManager};
 use crate::scaling::ColdStartConfig;
-use crate::socket::{AppState, InstanceState};
+use crate::socket::{InstanceState, ProjectState};
 use pingora_core::server::RunArgs;
 use std::io::Write;
 
@@ -31,8 +31,8 @@ fn serve() {
         .unwrap();
     let mut proxy = {
         let _runtime = background.enter();
-        let manager = Arc::new(AppManager::new(data.path().into()));
-        let app = manager.register_app(AppConfig {
+        let manager = Arc::new(ProjectManager::new(data.path().into()));
+        let app = manager.register_project(ProjectConfig {
             name: "bench".into(),
             version: "benchmark".into(),
             path: data.path().into(),
@@ -44,11 +44,11 @@ fn serve() {
         let instance = app.allocate_instance();
         instance.set_port(backend_port);
         app.set_instance_state(&instance, InstanceState::Healthy);
-        app.set_state(AppState::Running);
+        app.set_state(ProjectState::Running);
         let mut routes = RouteTable::default();
         routes.set_app_routes(app.name(), vec!["bench.localhost".into()]);
         let lb = Arc::new(LoadBalancer::new(manager));
-        lb.register_app(app);
+        lb.register_project(app);
         TakoProxy::new(
             lb,
             Arc::new(RwLock::new(routes)),
@@ -100,8 +100,12 @@ impl TakoProxy {
 
 // Cold starts resolve the image and installation from the retained release.
 // Create that release before timing the first request, as a deploy would.
-fn installed_config(data: &std::path::Path, image: String, sdk: std::path::PathBuf) -> AppConfig {
-    let mut config = AppConfig {
+fn installed_config(
+    data: &std::path::Path,
+    image: String,
+    sdk: std::path::PathBuf,
+) -> ProjectConfig {
+    let mut config = ProjectConfig {
         name: "bench".into(),
         version: "benchmark".into(),
         http_generation: "proxybench".into(),
@@ -122,7 +126,7 @@ fn installed_config(data: &std::path::Path, image: String, sdk: std::path::PathB
         "idle_timeout": config.idle_timeout.as_secs(),
     });
     std::fs::write(config.path.join("app.json"), manifest.to_string()).unwrap();
-    config.launch = crate::instances::AppLaunch::Container { image, port: 3000 };
+    config.launch = crate::instances::ProjectLaunch::Container { image, port: 3000 };
     config
 }
 
@@ -173,17 +177,17 @@ fn installed_proxy() {
         .unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let http_port = listener.local_addr().unwrap().port();
-    let manager = Arc::new(AppManager::new(data.clone()));
+    let manager = Arc::new(ProjectManager::new(data.clone()));
     let cold = Arc::new(ColdStartManager::new(ColdStartConfig::default()));
     let mut events = manager.take_event_receiver().unwrap();
     let app = {
         let _runtime = rt.enter();
-        manager.register_app(installed_config(&data, image, sdk))
+        manager.register_project(installed_config(&data, image, sdk))
     };
     let mut routes = RouteTable::default();
     routes.set_app_routes(app.name(), vec!["bench.localhost".into()]);
     let lb = Arc::new(LoadBalancer::new(manager.clone()));
-    lb.register_app(app.clone());
+    lb.register_project(app.clone());
     let proxy = TakoProxy::new(
         lb,
         Arc::new(RwLock::new(routes)),
@@ -248,7 +252,7 @@ fn installed_proxy() {
         for (index, concurrency) in std::iter::repeat_n(1, count + 2).chain(bursts).enumerate() {
             assert!(app.get_instances().is_empty());
             cold.reset("bench");
-            app.set_state(AppState::Running);
+            app.set_state(ProjectState::Running);
             let gate = Arc::new(tokio::sync::Barrier::new(concurrency + 1));
             let mut requests = tokio::task::JoinSet::new();
             for _ in 0..concurrency {
@@ -286,7 +290,7 @@ fn installed_proxy() {
                 .join(tasks[0]["id"].as_str().unwrap());
             assert!(bundle.join("run.json").exists());
             assert!(!bundle.join("config.json").exists());
-            manager.stop_app("bench").await.unwrap();
+            manager.stop_project("bench").await.unwrap();
             assert!(client::list(&labels).await.unwrap().is_empty());
             if index >= 2 {
                 let row = serde_json::json!({"engine":engine,"sample":offset + index - 2,

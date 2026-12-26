@@ -11,7 +11,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use tako_core::Command;
 use tako_network::api::{ManagementAction, RpcRequest, RpcResponse, SignedRequest};
-use tako_network::{AppEnv, Permissions};
+use tako_network::{Permissions, ProjectEnv};
 
 use crate::ServerState;
 use crate::management_rpc::{json_response, log_bytes_response};
@@ -327,7 +327,7 @@ where
 fn authorize_command(
     state: &ServerState,
     permissions: &Permissions,
-    scope: Option<&AppEnv>,
+    scope: Option<&ProjectEnv>,
     command: &Command,
 ) -> Result<(), String> {
     let data_dir = &state.runtime_config().data_dir;
@@ -363,7 +363,7 @@ fn authorize_command(
         &PolicyContext { data_dir, app },
     )
     .map_err(|denial| denial.to_string())?;
-    if let tako_core::CommandClass::Application { app, .. } = command.class() {
+    if let tako_core::CommandClass::Project { app, .. } = command.class() {
         upload::confined_directory(&crate::release::app_root(data_dir, app).join("shared/logs"))
             .map_err(|_| "Managed shared log directory must not redirect".to_string())?;
     }

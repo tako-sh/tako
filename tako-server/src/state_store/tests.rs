@@ -1,5 +1,5 @@
 use super::*;
-use crate::instances::AppConfig;
+use crate::instances::ProjectConfig;
 use std::collections::HashMap;
 use tako_core::UpgradeMode;
 use tempfile::TempDir;
@@ -91,8 +91,8 @@ fn state_database_is_private_to_service_user() {
     );
 }
 
-fn sample_config() -> AppConfig {
-    AppConfig {
+fn sample_config() -> ProjectConfig {
+    ProjectConfig {
         name: "my-app".to_string(),
         environment: "production".to_string(),
         version: "v1".to_string(),
@@ -149,11 +149,11 @@ fn delete_app_removes_only_its_own_releases() {
     let cfg = sample_config();
     let routes = vec!["api.example.com".to_string()];
     store.upsert_app(&cfg, &routes).unwrap();
-    let next_release = AppConfig {
+    let next_release = ProjectConfig {
         version: "v2".into(),
         ..cfg.clone()
     };
-    let other_env = AppConfig {
+    let other_env = ProjectConfig {
         environment: "production-canary".into(),
         ..cfg.clone()
     };

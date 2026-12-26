@@ -222,15 +222,15 @@ impl crate::ServerState {
         let mut connections = (HashMap::new(), HashMap::new());
         let has_database_bindings = !databases.is_empty();
         if has_database_bindings {
-            let mut release_config = crate::instances::AppConfig {
-                launch: crate::instances::AppLaunch::Container {
+            let mut release_config = crate::instances::ProjectConfig {
+                launch: crate::instances::ProjectLaunch::Container {
                     image: image.clone(),
                     port: manifest.container_options.port,
                 },
                 container_options: manifest.container_options.clone(),
                 ..Default::default()
             };
-            if let Some(app) = self.app_manager.get_app(app_name) {
+            if let Some(app) = self.project_manager.get_project(app_name) {
                 release_config.databases = app.config.read().databases.clone();
             }
             connections = match self
@@ -328,7 +328,7 @@ impl crate::ServerState {
     }
 
     pub(crate) async fn list_releases(&self, app_name: &str) -> Response {
-        let _app = match self.app_manager.get_app(app_name) {
+        let _app = match self.project_manager.get_project(app_name) {
             Some(app) => app,
             None => return Response::error(format!("App not found: {}", app_name)),
         };
@@ -450,8 +450,8 @@ impl crate::ServerState {
             .await;
         if !response.is_ok()
             && !self
-                .app_manager
-                .get_app(app_name)
+                .project_manager
+                .get_project(app_name)
                 .is_some_and(|app| app.version() == version)
         {
             // Keep the immutable archive and any rollback phase token when
@@ -474,7 +474,7 @@ impl crate::ServerState {
         phase: Option<RollbackPhase>,
         pending: &std::path::Path,
     ) -> Response {
-        let environment = match self.app_manager.get_app(app_name) {
+        let environment = match self.project_manager.get_project(app_name) {
             Some(app) => app.config.read().environment.clone(),
             None => return Response::error(format!("App not found: {}", app_name)),
         };
@@ -529,8 +529,8 @@ impl crate::ServerState {
         let source_ip = historical
             .map(|routing| routing.source_ip)
             .unwrap_or_else(|| {
-                self.app_manager
-                    .get_app(app_name)
+                self.project_manager
+                    .get_project(app_name)
                     .map(|app| app.config.read().source_ip)
                     .unwrap_or_default()
             });

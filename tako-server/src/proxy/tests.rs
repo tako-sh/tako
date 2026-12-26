@@ -9,7 +9,7 @@ use super::server::{
     public_listener_endpoints,
 };
 use super::*;
-use crate::instances::{AppConfig, AppManager};
+use crate::instances::{ProjectConfig, ProjectManager};
 use crate::scaling::ColdStartConfig;
 use crate::socket::InstanceState;
 use parking_lot::RwLock;

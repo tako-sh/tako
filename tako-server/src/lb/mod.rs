@@ -5,7 +5,7 @@
 //! - Health-aware routing
 //! - On-demand instance spawning
 
-use crate::instances::{App, AppManager, Instance};
+use crate::instances::{Instance, Project, ProjectManager};
 use dashmap::DashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -16,14 +16,14 @@ pub struct AppLoadBalancer {
     /// App name shared with selected backend handles
     app_name: Arc<str>,
     /// App reference
-    app: Arc<App>,
+    app: Arc<Project>,
     /// Round-robin counter
     rr_counter: AtomicUsize,
     service_counters: DashMap<String, AtomicUsize>,
 }
 
 impl AppLoadBalancer {
-    pub fn new(app: Arc<App>) -> Self {
+    pub fn new(app: Arc<Project>) -> Self {
         let app_name = Arc::from(app.name());
         Self {
             app_name,
@@ -58,19 +58,19 @@ pub struct LoadBalancer {
     /// Per-app load balancers
     app_lbs: DashMap<String, AppLoadBalancer>,
     /// App manager reference
-    app_manager: Arc<AppManager>,
+    project_manager: Arc<ProjectManager>,
 }
 
 impl LoadBalancer {
-    pub fn new(app_manager: Arc<AppManager>) -> Self {
+    pub fn new(project_manager: Arc<ProjectManager>) -> Self {
         Self {
             app_lbs: DashMap::new(),
-            app_manager,
+            project_manager,
         }
     }
 
     /// Register an app with the load balancer
-    pub fn register_app(&self, app: Arc<App>) {
+    pub fn register_project(&self, app: Arc<Project>) {
         let name = app.name();
         self.app_lbs.insert(name, AppLoadBalancer::new(app));
     }
@@ -109,8 +109,8 @@ impl LoadBalancer {
     }
 
     /// Get app manager
-    pub fn app_manager(&self) -> &Arc<AppManager> {
-        &self.app_manager
+    pub fn project_manager(&self) -> &Arc<ProjectManager> {
+        &self.project_manager
     }
 }
 
@@ -167,19 +167,19 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::instances::AppConfig;
+    use crate::instances::ProjectConfig;
     use crate::instances::logger::noop_log_handle;
     use crate::socket::InstanceState;
     use std::path::PathBuf;
     use tokio::sync::mpsc;
 
-    fn create_test_app() -> Arc<App> {
+    fn create_test_app() -> Arc<Project> {
         let (tx, _rx) = mpsc::channel(16);
-        let config = AppConfig {
+        let config = ProjectConfig {
             name: "test-app".to_string(),
             ..Default::default()
         };
-        Arc::new(App::new(config, tx, noop_log_handle()))
+        Arc::new(Project::new(config, tx, noop_log_handle()))
     }
 
     #[test]
@@ -290,20 +290,20 @@ mod tests {
 
     #[tokio::test]
     async fn test_global_load_balancer() {
-        let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+        let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
         let lb = LoadBalancer::new(manager.clone());
 
-        let config = AppConfig {
+        let config = ProjectConfig {
             name: "my-app".to_string(),
             ..Default::default()
         };
-        let app = manager.register_app(config);
+        let app = manager.register_project(config);
 
         // Allocate and make healthy
         let instance = app.allocate_instance();
         app.set_instance_state(&instance, InstanceState::Healthy);
 
-        lb.register_app(app);
+        lb.register_project(app);
 
         let backend = lb.get_backend("my-app").unwrap();
         assert_eq!(backend.app_name.as_ref(), "my-app");
@@ -313,14 +313,14 @@ mod tests {
 
     #[tokio::test]
     async fn backend_tracks_requests_on_selected_instance() {
-        let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+        let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
         let lb = LoadBalancer::new(manager.clone());
 
-        let app = manager.register_app(AppConfig {
+        let app = manager.register_project(ProjectConfig {
             name: "my-app".to_string(),
             ..Default::default()
         });
-        lb.register_app(app.clone());
+        lb.register_project(app.clone());
 
         let instance = app.allocate_instance();
         app.set_instance_state(&instance, InstanceState::Healthy);
@@ -336,14 +336,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_global_load_balancer_returns_tcp_backend_when_port_is_bound() {
-        let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+        let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
         let lb = LoadBalancer::new(manager.clone());
 
-        let app = manager.register_app(AppConfig {
+        let app = manager.register_project(ProjectConfig {
             name: "my-app".to_string(),
             ..Default::default()
         });
-        lb.register_app(app.clone());
+        lb.register_project(app.clone());
 
         let instance = app.allocate_instance();
         instance.set_port(47_831);
@@ -361,14 +361,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_global_load_balancer_keeps_backend_when_port_is_not_bound_yet() {
-        let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+        let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
         let lb = LoadBalancer::new(manager.clone());
 
-        let app = manager.register_app(AppConfig {
+        let app = manager.register_project(ProjectConfig {
             name: "test-app".to_string(),
             ..Default::default()
         });
-        lb.register_app(app.clone());
+        lb.register_project(app.clone());
 
         let instance = app.allocate_instance();
         app.set_instance_state(&instance, InstanceState::Healthy);
@@ -385,14 +385,14 @@ mod tests {
     async fn benchmark_get_backend() {
         use std::time::Instant;
 
-        let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+        let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
         let lb = LoadBalancer::new(manager.clone());
 
-        let app = manager.register_app(AppConfig {
+        let app = manager.register_project(ProjectConfig {
             name: "test-app".to_string(),
             ..Default::default()
         });
-        lb.register_app(app.clone());
+        lb.register_project(app.clone());
 
         for _ in 0..8 {
             let instance = app.allocate_instance();

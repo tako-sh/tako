@@ -125,7 +125,7 @@ pub(super) fn require_full_client(profile: &Profile) -> Result<()> {
 }
 
 /// Full access unless the client is restricted to deploying some scopes.
-pub(super) fn access(deploy: Vec<tako_network::AppEnv>) -> Permissions {
+pub(super) fn access(deploy: Vec<tako_network::ProjectEnv>) -> Permissions {
     if deploy.is_empty() {
         Permissions::Full
     } else {
@@ -306,10 +306,24 @@ pub(super) struct Inventory {
     pub servers: Vec<serde_json::Value>,
     pub resources: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub apps: Vec<serde_json::Value>,
+    pub projects: Vec<InventoryProject>,
 }
 
-pub(super) fn project_inventory(
+#[derive(serde::Serialize)]
+pub(super) struct InventoryProject {
+    pub name: String,
+    pub environments: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<EnvironmentServices>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct EnvironmentServices {
+    pub environment: String,
+    pub items: Vec<tako_core::ServiceSample>,
+}
+
+pub(super) fn network_inventory(
     alias: &crate::config::LocalNetwork,
     profile: &Profile,
 ) -> Result<Inventory> {
@@ -334,7 +348,7 @@ pub(super) fn project_inventory(
         network_id: alias.id.clone(),
         servers,
         resources,
-        apps: Vec::new(),
+        projects: Vec::new(),
     })
 }
 
@@ -353,7 +367,7 @@ fn export(ui: Ui, value: Option<&str>, destination: &Path, inventory: bool) -> R
         );
     }
     if inventory {
-        let document = project_inventory(&alias, &profile)?;
+        let document = network_inventory(&alias, &profile)?;
         network::write_json(destination, &document, false)?;
         return finish(
             ui,

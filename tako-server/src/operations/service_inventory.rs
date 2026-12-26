@@ -22,9 +22,9 @@ struct Workload {
 }
 
 impl Inventory {
-    fn service(&mut self, app: String, name: String, kind: ServiceKind) -> &mut Workload {
+    fn service(&mut self, project: String, name: String, kind: ServiceKind) -> &mut Workload {
         self.services
-            .entry(app)
+            .entry(project)
             .or_default()
             .entry(name)
             .or_insert_with(|| Workload {
@@ -157,16 +157,16 @@ fn scope(membership: &str, id: &str) -> Option<PathBuf> {
 impl crate::ServerState {
     pub(crate) async fn service_inventory(&self) -> Response {
         let mut inventory = Inventory::default();
-        for id in self.app_manager.list_apps() {
-            let Some(app) = self.app_manager.get_app(&id) else {
+        for id in self.project_manager.list_projects() {
+            let Some(project) = self.project_manager.get_project(&id) else {
                 continue;
             };
-            let Some((name, _)) = tako_core::split_deployment_app_id(&id) else {
+            let Some((name, _)) = tako_core::split_project_deployment_id(&id) else {
                 continue;
             };
             let data =
                 crate::release::app_runtime_data_paths(&self.runtime_config().data_dir, &id).app;
-            let config = app.config.read();
+            let config = project.config.read();
             if let Some(group) = &config.compose {
                 inventory
                     .projects
@@ -229,6 +229,25 @@ mod tests {
             total(&[Some("x".into()), Some("y".into())], |_| Some(42)),
             Some(84)
         );
+    }
+
+    #[test]
+    fn reads_cgroup_v2_counters_for_all_instances() {
+        let mut inventory = Inventory::default();
+        let workload = inventory.service("web/dev".into(), "web".into(), ServiceKind::Standalone);
+        let root = tempfile::tempdir().unwrap();
+        for (name, memory) in [("first", "40"), ("second", "60")] {
+            let path = root.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("cpu.stat"), "usage_usec 7000\nuser_usec 2000\n").unwrap();
+            fs::write(path.join("memory.current"), memory).unwrap();
+            workload.tasks.push(Some(path));
+        }
+        let samples = inventory.sample();
+        let web = &samples["web/dev"][0];
+        assert_eq!(web.instances, 2);
+        assert_eq!(web.cpu_millis, Some(0));
+        assert_eq!(web.memory_bytes, Some(100));
     }
 
     #[test]

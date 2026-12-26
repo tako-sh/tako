@@ -361,20 +361,20 @@ text_type!(DeviceName, |s: &str| !s.is_empty()
         .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
 text_type!(NetworkName, |s: &str| segment(s) && !s.contains('_'));
 text_type!(SshUser, |s: &str| segment(s) && s.len() <= 32);
-/// Signed discovery uses app/env for an ingress and app/env/service[:port]
+/// Signed discovery uses project/env for an ingress and project/env/service[:port]
 /// for a named service. A TCP port is part of the signature, never the DNS name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ServiceTarget {
-    app: AppEnv,
+    project: ProjectEnv,
     service: Option<String>,
     tcp_port: Option<u16>,
 }
 
-impl From<AppEnv> for ServiceTarget {
-    fn from(app: AppEnv) -> Self {
+impl From<ProjectEnv> for ServiceTarget {
+    fn from(project: ProjectEnv) -> Self {
         Self {
-            app,
+            project,
             service: None,
             tcp_port: None,
         }
@@ -382,10 +382,10 @@ impl From<AppEnv> for ServiceTarget {
 }
 
 impl ServiceTarget {
-    pub fn tcp(app: &AppEnv, port: u16) -> Result<Self> {
+    pub fn tcp(project: &ProjectEnv, port: u16) -> Result<Self> {
         Self::validate_tcp_port(port)?;
         Ok(Self {
-            app: app.clone(),
+            project: project.clone(),
             service: None,
             tcp_port: Some(port),
         })
@@ -398,7 +398,7 @@ impl ServiceTarget {
         Ok(())
     }
 
-    pub fn named(app: &AppEnv, name: &str, tcp_port: Option<u16>) -> Result<Self> {
+    pub fn named(project: &ProjectEnv, name: &str, tcp_port: Option<u16>) -> Result<Self> {
         if crate::services::server_label(name).as_deref() != Some(name) {
             return Err(invalid("private service", "invalid name"));
         }
@@ -406,27 +406,36 @@ impl ServiceTarget {
             Self::validate_tcp_port(port)?;
         }
         Ok(Self {
-            app: app.clone(),
+            project: project.clone(),
             service: Some(name.to_owned()),
             tcp_port,
         })
     }
 
     pub fn environment(&self) -> &str {
-        self.app.as_str().split_once('/').expect("validated app").1
+        self.project
+            .as_str()
+            .split_once('/')
+            .expect("validated project")
+            .1
     }
 
     pub fn hostname(&self, qualified: bool) -> String {
-        let app = self.app.as_str().split_once('/').expect("validated app").0;
+        let project = self
+            .project
+            .as_str()
+            .split_once('/')
+            .expect("validated project")
+            .0;
         match self.service() {
-            Some(name) if qualified => format!("{name}.{app}.internal"),
+            Some(name) if qualified => format!("{name}.{project}.internal"),
             Some(name) => format!("{name}.internal"),
-            None => format!("{app}.internal"),
+            None => format!("{project}.internal"),
         }
     }
 
-    pub fn app(&self) -> &AppEnv {
-        &self.app
+    pub fn project(&self) -> &ProjectEnv {
+        &self.project
     }
     pub fn service(&self) -> Option<&str> {
         self.service.as_deref()
@@ -451,16 +460,16 @@ impl FromStr for ServiceTarget {
                 (name, Some(port))
             }
         };
-        if let Ok(app) = identity.parse::<AppEnv>() {
+        if let Ok(project) = identity.parse::<ProjectEnv>() {
             return match port {
-                Some(port) => Self::tcp(&app, port),
-                None => Ok(app.into()),
+                Some(port) => Self::tcp(&project, port),
+                None => Ok(project.into()),
             };
         }
-        let (app, name) = identity
+        let (project, name) = identity
             .rsplit_once('/')
-            .ok_or_else(|| invalid("private service", "missing app"))?;
-        Self::named(&app.parse()?, name, port)
+            .ok_or_else(|| invalid("private service", "missing project"))?;
+        Self::named(&project.parse()?, name, port)
     }
 }
 
@@ -473,7 +482,7 @@ impl TryFrom<String> for ServiceTarget {
 
 impl From<ServiceTarget> for String {
     fn from(target: ServiceTarget) -> String {
-        let mut value = target.app.to_string();
+        let mut value = target.project.to_string();
         if let Some(service) = target.service {
             value.push('/');
             value.push_str(&service);
@@ -486,9 +495,9 @@ impl From<ServiceTarget> for String {
     }
 }
 
-text_type!(AppEnv, |s: &str| s
+text_type!(ProjectEnv, |s: &str| s
     .split_once('/')
-    .is_some_and(|(app, env)| segment(app) && segment(env)));
+    .is_some_and(|(project, env)| segment(project) && segment(env)));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]

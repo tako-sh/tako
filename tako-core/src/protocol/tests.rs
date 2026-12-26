@@ -67,7 +67,7 @@ fn app_status_recovery_is_omitted_when_empty_and_roundtrips() {
         "state": "running",
         "last_error": null,
     });
-    let status: AppStatus = serde_json::from_value(quiet.clone()).unwrap();
+    let status: ProjectStatus = serde_json::from_value(quiet.clone()).unwrap();
     assert!(status.recovery.is_none());
     assert_eq!(serde_json::to_value(&status).unwrap(), quiet);
 
@@ -77,7 +77,7 @@ fn app_status_recovery_is_omitted_when_empty_and_roundtrips() {
         "last_exit": {"reason": "failed_to_start", "exit_code": 1, "at_unix_secs": 1_778_220_000},
         "next_restart_at_unix_secs": 1_778_220_004_i64,
     });
-    let status: AppStatus = serde_json::from_value(recovering.clone()).unwrap();
+    let status: ProjectStatus = serde_json::from_value(recovering.clone()).unwrap();
     let recovery = status.recovery.as_ref().unwrap();
     assert_eq!(recovery.restart_count, 3);
     let exit = recovery.last_exit.as_ref().unwrap();
@@ -105,11 +105,11 @@ fn compose_group_status_roundtrips_service_identities() {
             {"name": "shop/production/worker", "service": "worker", "kind": "worker", "sdk": true, "state": "running", "routes": [], "instances": []}
         ]
     });
-    let status: AppStatus = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(status.kind, ApplicationKind::ApplicationGroup);
-    assert_eq!(status.applications.len(), 4);
+    let status: ProjectStatus = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(status.kind, ProjectKind::Compose);
+    assert_eq!(status.managed_services.len(), 4);
     assert_eq!(
-        status.applications[3].kind,
+        status.managed_services[3].kind,
         crate::compose::ComposeServiceKind::Worker
     );
     assert_eq!(serde_json::to_value(status).unwrap(), wire);
@@ -317,27 +317,27 @@ fn test_deploy_command_deserialization_defaults_secrets_when_missing() {
 }
 
 #[test]
-fn test_deployment_app_id_round_trip() {
-    let app_id = deployment_app_id("my-app", "staging");
+fn test_project_deployment_id_round_trip() {
+    let app_id = project_deployment_id("my-app", "staging");
     assert_eq!(app_id, "my-app/staging");
     assert_eq!(
-        split_deployment_app_id(&app_id),
+        split_project_deployment_id(&app_id),
         Some(("my-app", "staging"))
     );
 }
 
 #[test]
-fn test_split_deployment_app_id_rejects_invalid_values() {
-    assert_eq!(split_deployment_app_id("my-app"), None);
-    assert_eq!(split_deployment_app_id("/staging"), None);
-    assert_eq!(split_deployment_app_id("my-app/"), None);
-    assert_eq!(split_deployment_app_id("my-app/staging/blue"), None);
+fn test_split_project_deployment_id_rejects_invalid_values() {
+    assert_eq!(split_project_deployment_id("my-app"), None);
+    assert_eq!(split_project_deployment_id("/staging"), None);
+    assert_eq!(split_project_deployment_id("my-app/"), None);
+    assert_eq!(split_project_deployment_id("my-app/staging/blue"), None);
 }
 
 #[test]
-fn test_deployment_app_id_filename_encodes_separator() {
+fn test_project_deployment_id_filename_encodes_separator() {
     assert_eq!(
-        deployment_app_id_filename("my-app/staging"),
+        project_deployment_id_filename("my-app/staging"),
         "my-app%2Fstaging"
     );
 }
@@ -574,9 +574,12 @@ fn error_reply_reads_an_unknown_code_as_unclassified() {
 
 #[test]
 fn test_app_state_display() {
-    assert_eq!(serde_json::to_value(AppState::Running).unwrap(), "running");
-    assert_eq!(AppState::Running.to_string(), "running");
-    assert_eq!(AppState::Deploying.to_string(), "deploying");
+    assert_eq!(
+        serde_json::to_value(ProjectState::Running).unwrap(),
+        "running"
+    );
+    assert_eq!(ProjectState::Running.to_string(), "running");
+    assert_eq!(ProjectState::Deploying.to_string(), "deploying");
 }
 
 #[test]

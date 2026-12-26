@@ -1,6 +1,8 @@
 //! Only the selected network's inventory may leave this device. Use the same
 //! allowlist as offline export and add only reviewed service metadata and counters.
-use crate::commands::network::{Inventory, project_inventory, require_full_client};
+use crate::commands::network::{
+    EnvironmentServices, Inventory, InventoryProject, network_inventory, require_full_client,
+};
 use crate::config::{LocalNetwork, LocalNetworks};
 use crate::context::Ui;
 use crate::management_http::{ManagementClient, NativeTarget};
@@ -45,7 +47,7 @@ pub(super) fn preview(
         profile
     };
     require_full_client(&profile)?;
-    let mut doc = project_inventory(alias, &profile)?;
+    let mut doc = network_inventory(alias, &profile)?;
     if doc.servers.is_empty() {
         return Err("The network has no active servers.".into());
     }
@@ -57,15 +59,15 @@ pub(super) fn preview(
                 server_id,
                 server_name: member.request.name,
             });
-        doc.apps = rt.block_on(apps(targets));
+        doc.projects = rt.block_on(projects(targets));
     }
     let databases = doc.resources.iter().filter(|r| r["kind"] == "db").count();
     ui.diagnostic(&format!(
-        "{} servers · {} databases · {} KV stores · {} apps",
+        "{} servers · {} databases · {} KV stores · {} projects",
         doc.servers.len(),
         databases,
         doc.resources.len() - databases,
-        doc.apps.len()
+        doc.projects.len()
     ));
     Ok(doc)
 }
@@ -79,7 +81,7 @@ async fn list(target: NativeTarget) -> Option<(Vec<String>, Option<Samples>)> {
         return None;
     }
     let response = client.send(&Command::List).await.ok()?;
-    let names = crate::commands::status::parse_list_apps_response(response).ok()?;
+    let names = crate::commands::status::parse_list_projects_response(response).ok()?;
     let samples = if names.is_empty() {
         Some(Samples::new())
     } else {
@@ -96,7 +98,7 @@ async fn list(target: NativeTarget) -> Option<(Vec<String>, Option<Samples>)> {
     Some((names, samples))
 }
 
-async fn apps(targets: impl Iterator<Item = NativeTarget>) -> Vec<serde_json::Value> {
+async fn projects(targets: impl Iterator<Item = NativeTarget>) -> Vec<InventoryProject> {
     let mut responses = stream::iter(targets)
         .map(|target| async move {
             tokio::time::timeout(Duration::from_secs(12), list(target))
@@ -131,7 +133,7 @@ async fn apps(targets: impl Iterator<Item = NativeTarget>) -> Vec<serde_json::Va
     }
     if skipped > 0 {
         output::warning(&format!(
-            "Couldn’t list applications on {skipped} servers. Skipping service usage to avoid partial totals."
+            "Couldn’t list projects on {skipped} servers. Skipping service usage to avoid partial totals."
         ));
         totals.clear();
     } else if !missing.is_empty() {
@@ -142,7 +144,7 @@ async fn apps(targets: impl Iterator<Item = NativeTarget>) -> Vec<serde_json::Va
             totals.remove(&id);
         }
     }
-    group_apps(&names, &totals)
+    group_projects(&names, &totals)
 }
 
 // An idle replica adds nothing. A missing counter on a running replica
@@ -183,35 +185,37 @@ fn merge(group: &mut BTreeMap<String, ServiceSample>, items: Vec<ServiceSample>)
     true
 }
 
-fn group_apps(names: &[String], totals: &Totals) -> Vec<serde_json::Value> {
+fn group_projects(names: &[String], totals: &Totals) -> Vec<InventoryProject> {
     let mut grouped: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for name in names {
-        if let Some((app, env)) = tako_core::split_deployment_app_id(name) {
-            grouped.entry(app).or_default().insert(env);
+        if let Some((project, env)) = tako_core::split_project_deployment_id(name) {
+            grouped.entry(project).or_default().insert(env);
         }
     }
     grouped
         .into_iter()
         .map(|(name, environments)| {
-            let mut app = serde_json::json!({"name":name,"environments":environments});
-            let services: Vec<_> = environments
+            let services = environments
                 .iter()
                 .filter_map(|environment| {
-                    let group = totals.get(&format!("{name}/{environment}"))?;
-                    let items: Vec<_> = group.values().collect();
-                    Some(serde_json::json!({"environment":environment,"items":items}))
+                    let group = totals.get(&tako_core::project_deployment_id(name, environment))?;
+                    Some(EnvironmentServices {
+                        environment: (*environment).to_owned(),
+                        items: group.values().cloned().collect(),
+                    })
                 })
                 .collect();
-            if !services.is_empty() {
-                app["services"] = services.into();
+            InventoryProject {
+                name: name.to_owned(),
+                environments: environments.into_iter().map(str::to_owned).collect(),
+                services,
             }
-            app
         })
         .collect()
 }
 
 #[test]
-fn app_discovery_deduplicates_replicas_and_omits_unscoped_names() {
+fn project_discovery_deduplicates_replicas_and_omits_unscoped_names() {
     let names = [
         "web/staging",
         "web/production",
@@ -221,8 +225,8 @@ fn app_discovery_deduplicates_replicas_and_omits_unscoped_names() {
     ]
     .map(String::from);
     assert_eq!(
-        group_apps(&names, &Totals::new()),
-        [serde_json::json!({"name":"web","environments":["production","staging"]})]
+        serde_json::to_value(group_projects(&names, &Totals::new())).unwrap(),
+        serde_json::json!([{"name":"web","environments":["production","staging"]}])
     );
 }
 
@@ -254,9 +258,9 @@ fn combines_replica_usage_within_an_environment_and_omits_partial_memory() {
             ..sample
         }]
     ));
-    let docs = group_apps(&["web/production".into(), "web/dev".into()], &totals);
+    let docs = group_projects(&["web/production".into(), "web/dev".into()], &totals);
     assert_eq!(
-        docs[0]["services"],
+        serde_json::to_value(&docs[0].services).unwrap(),
         serde_json::json!([{"environment":"production","items":[{"name":"api","kind":"http","instances":2,"cpuMillis":1400,"memoryBytes":null}]}])
     );
 }

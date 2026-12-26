@@ -404,7 +404,7 @@ impl crate::ServerState {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);
                 }
-                self.stop_app(&app, service.as_deref()).await
+                self.stop_project(&app, service.as_deref()).await
             }
             command @ (Command::CreateDatabase { .. }
             | Command::DeleteDatabase { .. }
@@ -441,7 +441,7 @@ impl crate::ServerState {
                 }
                 self.get_status(&app).await
             }
-            Command::List => self.list_apps().await,
+            Command::List => self.list_projects().await,
             Command::ServiceInventory => self.service_inventory().await,
             Command::ListReleases { app } => {
                 if let Err(msg) = validate_app_name(&app) {

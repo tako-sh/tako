@@ -16,7 +16,7 @@ use std::{io, path::PathBuf};
 use tako_channels::{
     ChannelAuthResponse, ChannelLifecycle, ChannelMessage, ChannelPublishPayload, PresenceMember,
 };
-use tako_network::AppEnv;
+use tako_network::ProjectEnv;
 use tokio::{io::AsyncRead, net::UnixStream};
 #[cfg(any(target_os = "linux", test))]
 use tokio::{
@@ -31,16 +31,16 @@ use tokio::{
 pub(super) enum Request {
     SignInvocation {
         destination: tako_network::DeviceId,
-        caller: AppEnv,
-        target: AppEnv,
+        caller: ProjectEnv,
+        target: ProjectEnv,
         invocation: tako_core::network::NetworkInvocation,
     },
     Register {
-        app: AppEnv,
+        app: ProjectEnv,
         target: ChannelTarget,
     },
     Publish {
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         payload: ChannelPublishPayload,
         ephemeral: bool,
@@ -50,25 +50,25 @@ pub(super) enum Request {
         lifecycle: Option<ChannelLifecycle>,
     },
     SyncChannel {
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         #[serde(serialize_with = "serialize_auth")]
         auth: ChannelAuthResponse,
     },
     Subscribe {
-        app: AppEnv,
+        app: ProjectEnv,
     },
     UpdatePresence {
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         member: PresenceMember,
     },
     Presence {
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
     },
     RemovePresence {
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         connection_id: String,
     },
@@ -184,8 +184,8 @@ impl Client {
     pub(crate) async fn sign_invocation(
         &self,
         destination: tako_network::DeviceId,
-        caller: AppEnv,
-        target: AppEnv,
+        caller: ProjectEnv,
+        target: ProjectEnv,
         invocation: tako_core::network::NetworkInvocation,
     ) -> io::Result<crate::native_invocation::SignedInvocation> {
         match self
@@ -239,7 +239,7 @@ impl Client {
         })
         .await?
     }
-    pub(crate) async fn register(&self, app: AppEnv, target: ChannelTarget) -> io::Result<()> {
+    pub(crate) async fn register(&self, app: ProjectEnv, target: ChannelTarget) -> io::Result<()> {
         // A disconnected proxy may still hold a reader from before a rollout.
         // Never let its reconnect reinstall the retired writer.
         if let Some(resolver) = self.target_resolver.clone() {
@@ -257,7 +257,7 @@ impl Client {
     }
     pub async fn sync_channel(
         &self,
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         auth: ChannelAuthResponse,
     ) -> io::Result<()> {
@@ -267,7 +267,7 @@ impl Client {
     }
     pub async fn publish(
         &self,
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         payload: ChannelPublishPayload,
         ephemeral: bool,
@@ -290,7 +290,7 @@ impl Client {
     }
     pub async fn update_presence(
         &self,
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         member: PresenceMember,
     ) -> io::Result<()> {
@@ -307,7 +307,11 @@ impl Client {
             _ => Err(error("unexpected presence response")),
         }
     }
-    pub async fn presence(&self, app: AppEnv, channel: String) -> io::Result<Vec<PresenceMember>> {
+    pub async fn presence(
+        &self,
+        app: ProjectEnv,
+        channel: String,
+    ) -> io::Result<Vec<PresenceMember>> {
         match self.request(Request::Presence { app, channel }).await?.1 {
             Response::Presence { members } => Ok(members),
             _ => Err(error("unexpected presence response")),
@@ -315,7 +319,7 @@ impl Client {
     }
     pub async fn remove_presence(
         &self,
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         connection_id: String,
     ) -> io::Result<()> {
@@ -332,7 +336,7 @@ impl Client {
             _ => Err(error("unexpected presence response")),
         }
     }
-    pub async fn subscribe(&self, app: AppEnv) -> io::Result<Subscription> {
+    pub async fn subscribe(&self, app: ProjectEnv) -> io::Result<Subscription> {
         let (stream, _) = self.request(Request::Subscribe { app }).await?;
         Ok(Subscription::from_stream(stream))
     }

@@ -238,8 +238,8 @@ async fn through_proxy(
 async fn public_proxy_reuses_get_for_head_and_get_but_bypasses_cookies() {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let temp = TempDir::new().unwrap();
-    let manager = Arc::new(AppManager::new(temp.path().into()));
-    let app = manager.register_app(AppConfig {
+    let manager = Arc::new(ProjectManager::new(temp.path().into()));
+    let app = manager.register_project(ProjectConfig {
         name: "app".into(),
         version: "v1".into(),
         path: temp.path().into(),
@@ -248,9 +248,9 @@ async fn public_proxy_reuses_get_for_head_and_get_but_bypasses_cookies() {
     let instance = app.allocate_instance();
     instance.set_port(origin.local_addr().unwrap().port());
     app.set_instance_state(&instance, InstanceState::Healthy);
-    app.set_state(crate::socket::AppState::Running);
+    app.set_state(crate::socket::ProjectState::Running);
     let lb = Arc::new(LoadBalancer::new(manager));
-    lb.register_app(app);
+    lb.register_project(app);
     let mut routes = RouteTable::default();
     routes.set_app_routes("app".into(), vec!["app.example".into()]);
     let proxy = TakoProxy::new(

@@ -181,11 +181,11 @@ fn lease_bounds_and_canonical_app_order_are_enforced() {
 
 #[test]
 fn private_hosts_never_fall_through_to_public_wildcards() {
-    let app: AppEnv = "api/prod".parse().unwrap();
+    let app: ProjectEnv = "api/prod".parse().unwrap();
     let host = service_hostname(&app);
     assert_eq!(host, "api.prod.tako");
     for authority in [&host, &format!("{}.:80", host.to_uppercase())] {
-        assert_eq!(classify_host(authority), ServiceHost::App(app.clone()));
+        assert_eq!(classify_host(authority), ServiceHost::Project(app.clone()));
     }
     for authority in ["edge-a.tako", "EDGE-A.tako.", "edge-a.tako:22"] {
         assert_eq!(

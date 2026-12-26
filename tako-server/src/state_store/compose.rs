@@ -1,6 +1,6 @@
 use super::schema::{PENDING, PENDING_HTTP, REVISIONS, TOKENS};
 use super::{StateStore, StateStoreError, app_registry::upsert_app_on, encryption};
-use crate::instances::AppConfig;
+use crate::instances::ProjectConfig;
 use redb::{ReadableDatabase, ReadableTable};
 
 impl StateStore {
@@ -108,7 +108,7 @@ impl StateStore {
     /// recovery sees the previous release AND its previous credentials.
     pub(crate) fn commit_deployment(
         &self,
-        config: &AppConfig,
+        config: &ProjectConfig,
         routes: &[String],
         ssl: Option<&tako_core::SslBinding>,
         schedule_revision: Option<i64>,
@@ -188,14 +188,14 @@ mod tests {
         let path = dir.path().join("state.db");
         let store = StateStore::open(path.clone(), [7; 32]).unwrap();
 
-        let mut config = AppConfig {
+        let mut config = ProjectConfig {
             name: "app".into(),
             environment: "production".into(),
             version: "v1".into(),
             compose_token: Some("group-token-value".into()),
             ..Default::default()
         };
-        let commit = |store: &StateStore, config: &AppConfig| {
+        let commit = |store: &StateStore, config: &ProjectConfig| {
             store.commit_deployment(config, &[], None, None).unwrap()
         };
         commit(&store, &config);
@@ -233,7 +233,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::open(dir.path().join("state.db"), [7; 32]).unwrap();
 
-        let mut config = AppConfig {
+        let mut config = ProjectConfig {
             name: "app".into(),
             environment: "production".into(),
             version: "v1".into(),
@@ -317,7 +317,7 @@ mod tests {
         let path = dir.path().join("state.db");
         let store = StateStore::open(path.clone(), [7; 32]).unwrap();
 
-        let config = AppConfig {
+        let config = ProjectConfig {
             name: "app".into(),
             environment: "production".into(),
             version: "v1".into(),

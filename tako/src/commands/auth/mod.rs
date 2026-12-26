@@ -331,7 +331,7 @@ impl Console {
         ui.diagnostic(if cached {
             "Share cached server names and IDs, network ID and database and KV placements. No keys or stored data."
         } else {
-            "Share server names and IDs, network ID, database and KV placements, app and environment names, service names and types, instance counts, CPU and memory usage. No keys, secret values or stored data."
+            "Share server names and IDs, network ID, database and KV placements, project and environment names, service names and types, instance counts, CPU and memory usage. No keys, secret values or stored data."
         });
         if !output::confirm(
             &format!(

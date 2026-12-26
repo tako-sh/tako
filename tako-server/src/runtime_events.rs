@@ -1,7 +1,7 @@
 use crate::ServerState;
-use crate::instances::{App, HealthEvent, Instance, InstanceEvent, effective_instance_limit};
+use crate::instances::{HealthEvent, Instance, InstanceEvent, Project, effective_instance_limit};
 use crate::scaling::IdleEvent;
-use crate::socket::{AppState, InstanceState};
+use crate::socket::{InstanceState, ProjectState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ pub(crate) async fn handle_instance_event(state: &ServerState, event: InstanceEv
 fn instance_ready(state: &ServerState, app: &str, instance_id: &str) {
     crate::metrics::set_instance_health(app, instance_id, true);
 
-    if let Some(app_ref) = state.app_manager.get_app(app) {
+    if let Some(app_ref) = state.project_manager.get_project(app) {
         if !app_ref.is_instance_routing_suppressed(instance_id)
             && app_ref
                 .get_instance(instance_id)
@@ -54,7 +54,7 @@ pub(crate) async fn handle_health_event(state: &ServerState, event: HealthEvent)
         }
         HealthEvent::Dead { app, instance_id } => {
             crate::metrics::remove_instance_metrics(&app, &instance_id);
-            let Some(app_ref) = state.app_manager.get_app(&app) else {
+            let Some(app_ref) = state.project_manager.get_project(&app) else {
                 return;
             };
             // The updater owns candidates until cutover. It removes a failed
@@ -78,7 +78,7 @@ pub(crate) async fn handle_health_event(state: &ServerState, event: HealthEvent)
     }
 }
 
-pub(crate) fn update_instance_count_metric(app_name: &str, app: &App) {
+pub(crate) fn update_instance_count_metric(app_name: &str, app: &Project) {
     let count = app
         .get_instances()
         .iter()
@@ -109,18 +109,18 @@ pub(crate) async fn handle_idle_event(state: &ServerState, event: IdleEvent) {
     let Ok(_guard) = lock.try_lock() else {
         return;
     };
-    let Some(app_ref) = state.app_manager.get_app(name) else {
+    let Some(app_ref) = state.project_manager.get_project(name) else {
         return;
     };
     let Ok(lifecycle) = app_ref.lifecycle_gate.try_write() else {
         return;
     };
-    if app_ref.state() == AppState::Stopped || app_ref.config.read().observe_http {
+    if app_ref.state() == ProjectState::Stopped || app_ref.config.read().observe_http {
         return;
     }
     match event {
         IdleEvent::InstanceIdle { app, instance_id } => {
-            if let Some(app_ref) = state.app_manager.get_app(&app)
+            if let Some(app_ref) = state.project_manager.get_project(&app)
                 && let Some(instance) = app_ref.get_instance(&instance_id)
             {
                 let (min_instances, idle_timeout) = {
@@ -154,7 +154,7 @@ pub(crate) async fn handle_idle_event(state: &ServerState, event: IdleEvent) {
                 let min_instances = app_ref.config.read().min_instances;
 
                 if running_count == 0 && min_instances == 0 {
-                    app_ref.set_state(AppState::Idle);
+                    app_ref.set_state(ProjectState::Idle);
                     state.cold_start.reset(&app);
                 }
 
@@ -172,7 +172,7 @@ pub(crate) async fn handle_idle_event(state: &ServerState, event: IdleEvent) {
             }
         }
         IdleEvent::AppIdle { app } => {
-            if let Some(app_ref) = state.app_manager.get_app(&app) {
+            if let Some(app_ref) = state.project_manager.get_project(&app) {
                 if app_ref.config.read().min_instances != 0
                     || app_ref.get_instances().iter().any(|instance| {
                         matches!(
@@ -183,7 +183,7 @@ pub(crate) async fn handle_idle_event(state: &ServerState, event: IdleEvent) {
                 {
                     return;
                 }
-                app_ref.set_state(AppState::Idle);
+                app_ref.set_state(ProjectState::Idle);
             }
             state.cold_start.reset(&app);
         }
@@ -206,7 +206,7 @@ async fn replace_instance_if_needed(
     if state.is_draining() {
         return;
     }
-    let app = match state.app_manager.get_app(app_name) {
+    let app = match state.project_manager.get_project(app_name) {
         Some(app) => app,
         None => {
             tracing::warn!(app = %app_name, "Cannot replace instance: app not found");
@@ -216,7 +216,7 @@ async fn replace_instance_if_needed(
     let Ok(_lifecycle) = app.lifecycle_gate.try_read() else {
         return;
     };
-    if app.state() == AppState::Stopped {
+    if app.state() == ProjectState::Stopped {
         return;
     }
 
@@ -318,10 +318,10 @@ async fn replace_instance_if_needed(
     start_replacement(state, app_name, &app, new_instance).await;
 }
 
-async fn recover_compose(state: &ServerState, app_name: &str, app: &App) {
+async fn recover_compose(state: &ServerState, app_name: &str, app: &Project) {
     app.record_restart();
     if let Err(error) = state
-        .app_manager
+        .project_manager
         .spawner()
         .reconcile_compose(app, false)
         .await
@@ -343,12 +343,12 @@ async fn recover_compose(state: &ServerState, app_name: &str, app: &App) {
 async fn start_replacement(
     state: &ServerState,
     app_name: &str,
-    app: &App,
+    app: &Project,
     instance: Arc<Instance>,
 ) -> bool {
     app.record_restart();
     match state
-        .app_manager
+        .project_manager
         .spawner()
         .spawn(app, instance.clone())
         .await
@@ -371,7 +371,7 @@ async fn start_replacement(
             // A deploy, scale-down or stop that arrived meanwhile owns this
             // instance and stopped it on purpose; that is not a failed start.
             if app.remove_instance(&instance.id).is_some()
-                && matches!(app.state(), AppState::Running | AppState::Error)
+                && matches!(app.state(), ProjectState::Running | ProjectState::Error)
                 && app.version() == instance.build_version()
             {
                 app.record_instance_exit(instance.exit_report());
@@ -398,7 +398,7 @@ struct Survey {
     limit: u32,
 }
 
-fn survey(app: &App) -> Survey {
+fn survey(app: &Project) -> Survey {
     let (version, min_instances, limit) = {
         let config = app.config.read();
         let limit = if config.compose.is_some() {
@@ -451,24 +451,24 @@ fn survey(app: &App) -> Survey {
 /// replaces them in any state but `Stopped`, and once it backs off it leaves
 /// the next replacement to the reconcile. An app in `Error` with neither was
 /// left stopped on purpose.
-fn reconciles(app: &App) -> bool {
+fn reconciles(app: &Project) -> bool {
     if app.config.read().observe_http {
         return false;
     }
     match app.state() {
-        AppState::Running => true,
-        AppState::Error => app.has_recovery_history() || !app.get_instances().is_empty(),
-        AppState::Idle | AppState::Deploying | AppState::Stopped => false,
+        ProjectState::Running => true,
+        ProjectState::Error => app.has_recovery_history() || !app.get_instances().is_empty(),
+        ProjectState::Idle | ProjectState::Deploying | ProjectState::Stopped => false,
     }
 }
 
 /// Cheap, lock-free look at one app: does it need the reconcile at all?
 /// Also feeds the stable-window observation that forgets an old backoff.
-fn needs_recovery(app: &App, now: Instant) -> bool {
+fn needs_recovery(app: &Project, now: Instant) -> bool {
     let reconciles = reconciles(app);
     // An idle on-demand app is never reconciled, but it is still observed so
     // an old restart report settles instead of lingering until a deploy.
-    if !reconciles && app.state() != AppState::Idle {
+    if !reconciles && app.state() != ProjectState::Idle {
         return false;
     }
     let survey = survey(app);
@@ -495,10 +495,10 @@ pub(crate) fn reconcile_instances(
         return Vec::new();
     }
     state
-        .app_manager
-        .list_apps()
+        .project_manager
+        .list_projects()
         .iter()
-        .filter_map(|name| state.app_manager.get_app(name))
+        .filter_map(|name| state.project_manager.get_project(name))
         .filter(|app| needs_recovery(app, now))
         .map(|app| {
             let state = state.clone();
@@ -542,7 +542,7 @@ pub(crate) struct DeployLockAccess {
 
 /// The per-app deploy lock, held by background work.
 pub(crate) struct BackgroundDeployLock<'a> {
-    app: &'a App,
+    app: &'a Project,
     guard: Option<tokio::sync::MutexGuard<'a, ()>>,
 }
 
@@ -555,7 +555,7 @@ impl Drop for BackgroundDeployLock<'_> {
 /// Take a deploy lock guard for background work and record `work` as its
 /// holder, unless an operator has priority.
 fn take_for_background<G>(
-    app: &App,
+    app: &Project,
     work: BackgroundWork,
     now: Instant,
     try_lock: impl FnOnce() -> Option<G>,
@@ -574,7 +574,7 @@ fn take_for_background<G>(
 
 /// Release and forget the holder at once, so an operator never takes
 /// another holder for background work.
-fn release_for_background<G>(app: &App, guard: &mut Option<G>) {
+fn release_for_background<G>(app: &Project, guard: &mut Option<G>) {
     let mut access = app.deploy_lock_access.lock();
     guard.take();
     access.background = None;
@@ -583,7 +583,7 @@ fn release_for_background<G>(app: &App, guard: &mut Option<G>) {
 /// Try the deploy lock for background work. Never waits: `None` while the
 /// lock is held or an operator has priority, and the caller tries later.
 pub(crate) fn try_lock_deploy_for_background<'a>(
-    app: &'a App,
+    app: &'a Project,
     lock: &'a tokio::sync::Mutex<()>,
     work: BackgroundWork,
     now: Instant,
@@ -609,7 +609,7 @@ impl ServerState {
         let busy = || {
             format!("Deploy already in progress for app '{app_name}'. Please wait and try again.")
         };
-        let Some(app) = self.app_manager.get_app(app_name) else {
+        let Some(app) = self.project_manager.get_project(app_name) else {
             return lock.try_lock().map_err(|_| busy());
         };
         {
@@ -637,7 +637,7 @@ impl ServerState {
 /// lock. `None` while the lock is unavailable; the next tick tries again.
 /// `claim` must not wait: it holds the lock.
 fn claim_instances<T>(
-    app: &App,
+    app: &Project,
     lock: &tokio::sync::Mutex<()>,
     now: Instant,
     claim: impl FnOnce() -> T,
@@ -648,7 +648,7 @@ fn claim_instances<T>(
 }
 
 /// Remove the app's dead instances and report each loss, exactly once.
-fn retire_dead(app: &App, app_name: &str) -> Vec<Arc<Instance>> {
+fn retire_dead(app: &Project, app_name: &str) -> Vec<Arc<Instance>> {
     let mut retired = Vec::new();
     for instance in survey(app).dead {
         let exit = instance.exit_report();
@@ -664,7 +664,7 @@ fn retire_dead(app: &App, app_name: &str) -> Vec<Arc<Instance>> {
 /// One recovery pass for one app. Every gate is only tried: if a drain, stop,
 /// deploy, scale, secrets update or health replacement is in the way, this
 /// pass does nothing and the next tick looks again.
-async fn recover_app(state: &ServerState, app: &Arc<App>, now: Instant) {
+async fn recover_app(state: &ServerState, app: &Arc<Project>, now: Instant) {
     let app_name = app.name();
     // Same gates, in the same order, as `replace_instance_if_needed`.
     let Ok(_spawning) = state.spawn_gate.try_read() else {
@@ -783,16 +783,18 @@ mod tests {
             Arc::new(parking_lot::RwLock::new(HashMap::new())),
         )
         .unwrap();
-        let app = state.app_manager.register_app(crate::instances::AppConfig {
-            name: "health".into(),
-            environment: "production".into(),
-            path: dir.path().into(),
-            // Exercise a failed replacement without leaving a child process running.
-            command: vec!["./missing-app".into()],
-            min_instances: 1,
-            ..Default::default()
-        });
-        app.set_state(AppState::Running);
+        let app = state
+            .project_manager
+            .register_project(crate::instances::ProjectConfig {
+                name: "health".into(),
+                environment: "production".into(),
+                path: dir.path().into(),
+                // Exercise a failed replacement without leaving a child process running.
+                command: vec!["./missing-app".into()],
+                min_instances: 1,
+                ..Default::default()
+            });
+        app.set_state(ProjectState::Running);
         let instance = app.allocate_instance();
         instance.set_state(InstanceState::Healthy);
         let name = "health/production";
@@ -829,19 +831,21 @@ mod tests {
             Arc::new(parking_lot::RwLock::new(HashMap::new())),
         )
         .unwrap();
-        let app = state.app_manager.register_app(crate::instances::AppConfig {
-            name: "rollback".into(),
-            environment: "production".into(),
-            version: "v1".into(),
-            min_instances: 1,
-            path: dir.path().into(),
-            command: vec!["./missing-app".into()],
-            ..Default::default()
-        });
+        let app = state
+            .project_manager
+            .register_project(crate::instances::ProjectConfig {
+                name: "rollback".into(),
+                environment: "production".into(),
+                version: "v1".into(),
+                min_instances: 1,
+                path: dir.path().into(),
+                command: vec!["./missing-app".into()],
+                ..Default::default()
+            });
         let serving = app.allocate_instance();
         app.set_instance_state(&serving, InstanceState::Healthy);
         app.config.write().version = "v2".into();
-        app.set_state(AppState::Deploying);
+        app.set_state(ProjectState::Deploying);
         let candidate = app.allocate_instance();
         app.suppress_instance_routing(&candidate.id);
         app.set_instance_state(&candidate, InstanceState::Stopped);
@@ -887,15 +891,17 @@ mod tests {
                 )
                 .unwrap(),
             );
-            let app = state.app_manager.register_app(crate::instances::AppConfig {
-                name: "idle-routing".into(),
-                min_instances,
-                idle_timeout: Duration::ZERO,
-                ..Default::default()
-            });
+            let app = state
+                .project_manager
+                .register_project(crate::instances::ProjectConfig {
+                    name: "idle-routing".into(),
+                    min_instances,
+                    idle_timeout: Duration::ZERO,
+                    ..Default::default()
+                });
             let name = app.name();
-            state.load_balancer.register_app(app.clone());
-            app.set_state(AppState::Running);
+            state.load_balancer.register_project(app.clone());
+            app.set_state(ProjectState::Running);
             state.cold_start.begin(&name);
             state.cold_start.mark_ready(&name);
             let idle = app.allocate_instance();
@@ -947,10 +953,10 @@ mod tests {
                 // The final idle instance must publish scale-to-zero before
                 // allowing a new cold start; shutdown must not reset it later.
                 let _admission = app.lifecycle_gate.try_read().unwrap();
-                assert_eq!(app.state(), AppState::Idle);
+                assert_eq!(app.state(), ProjectState::Idle);
                 assert!(state.cold_start.begin(&name).leader);
                 let instance = app.allocate_instance();
-                app.set_state(AppState::Running);
+                app.set_state(ProjectState::Running);
                 app.set_instance_state(&instance, InstanceState::Healthy);
                 state.cold_start.mark_ready(&name);
                 instance
@@ -973,7 +979,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(app.get_instance(&idle.id).is_none());
-            assert_eq!(app.state(), AppState::Running);
+            assert_eq!(app.state(), ProjectState::Running);
             assert!(!state.cold_start.begin(&name).leader);
         }
     }
@@ -993,14 +999,16 @@ mod tests {
             Arc::new(parking_lot::RwLock::new(HashMap::new())),
         )
         .unwrap();
-        let app = state.app_manager.register_app(crate::instances::AppConfig {
-            name: "idle-rollout".into(),
-            environment: "production".into(),
-            min_instances: 1,
-            idle_timeout: Duration::ZERO,
-            ..Default::default()
-        });
-        app.set_state(AppState::Deploying);
+        let app = state
+            .project_manager
+            .register_project(crate::instances::ProjectConfig {
+                name: "idle-rollout".into(),
+                environment: "production".into(),
+                min_instances: 1,
+                idle_timeout: Duration::ZERO,
+                ..Default::default()
+            });
+        app.set_state(ProjectState::Deploying);
         let old = app.allocate_instance();
         let new = app.allocate_instance();
         old.set_state(InstanceState::Healthy);
@@ -1015,7 +1023,7 @@ mod tests {
         handle_idle_event(&state, event()).await;
         handle_idle_event(&state, IdleEvent::AppIdle { app: name.into() }).await;
         assert_eq!(old.state(), InstanceState::Healthy);
-        assert_eq!(app.state(), AppState::Deploying);
+        assert_eq!(app.state(), ProjectState::Deploying);
         assert_eq!(app.get_instances().len(), 2);
         drop(guard);
         // Outside a rollout, an actually surplus idle instance is evicted.

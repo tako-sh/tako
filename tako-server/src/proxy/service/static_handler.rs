@@ -50,7 +50,7 @@ impl TakoProxy {
             return Ok(false);
         }
 
-        let Some(app) = self.lb.app_manager().get_app(app_name) else {
+        let Some(app) = self.lb.project_manager().get_project(app_name) else {
             ctx.observation.set_handler("static", "bypass");
             return Ok(false);
         };

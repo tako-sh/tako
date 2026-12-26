@@ -1,11 +1,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use crate::instances::{AppConfig, RollingUpdateConfig, RollingUpdater};
-use crate::socket::{AppState, InstanceState, Response};
+use crate::instances::{ProjectConfig, RollingUpdateConfig, RollingUpdater};
+use crate::socket::{InstanceState, ProjectState, Response};
 
 pub(super) struct ComposeDeployment {
-    pub config: AppConfig,
+    pub config: ProjectConfig,
     pub routes: Vec<String>,
     pub ssl: Option<tako_core::SslBinding>,
     /// A deploy fails when an SDK group has no workflow database; scaling,
@@ -65,7 +65,7 @@ impl crate::ServerState {
             Ok(rollout) => rollout,
             Err(error) => return Response::error(error),
         };
-        rollout.set_readiness_gate(self.app_manager.spawner().readiness.clone());
+        rollout.set_readiness_gate(self.project_manager.spawner().readiness.clone());
         let replicas = rollout.replicas();
         config.min_instances = runtime.ingress_count(&replicas);
         config
@@ -140,25 +140,25 @@ impl crate::ServerState {
                 "Could not record pending Compose deployment: {error}"
             ));
         }
-        let existing = self.app_manager.get_app(&app_name);
+        let existing = self.project_manager.get_project(&app_name);
         let previous = existing
             .as_ref()
             .map(|app| (app.config.read().clone(), app.state()));
         let app = existing.unwrap_or_else(|| {
-            let app = self.app_manager.register_app(config.clone());
-            self.load_balancer.register_app(app.clone());
+            let app = self.project_manager.register_project(config.clone());
+            self.load_balancer.register_project(app.clone());
             app
         });
         let old_instances = app.get_instances();
-        app.set_state(AppState::Deploying);
+        app.set_state(ProjectState::Deploying);
         app.update_config(config.clone());
         app.set_compose_desired_replicas(replicas.clone());
-        // App::update_config supplies the default health Host header. Use that
+        // Project::update_config supplies the default health Host header. Use that
         // normalized config for readiness as the ordinary spawner does.
         let config = app.config.read().clone();
         let mut instances = Vec::new();
         let updater = Arc::new(RollingUpdater::new(
-            self.app_manager.spawner(),
+            self.project_manager.spawner(),
             RollingUpdateConfig::default(),
         ));
         if let Some(prepared) = workflows {
@@ -171,7 +171,7 @@ impl crate::ServerState {
                 let instance = app.allocate_compose_instance(&runtime, &web.service);
                 app.suppress_instance_routing(&instance.id);
                 instances.push(instance.clone());
-                self.app_manager
+                self.project_manager
                     .spawner()
                     .attach_compose(&app, instance, &runtime, web)
                     .await
@@ -227,7 +227,7 @@ impl crate::ServerState {
                 app.update_config(previous_config.clone());
                 if recovery.is_ok() && previous_config.compose.is_some() {
                     recovery = self
-                        .app_manager
+                        .project_manager
                         .spawner()
                         .restore_previous_compose(&app)
                         .await
@@ -236,13 +236,13 @@ impl crate::ServerState {
                 app.set_state(if recovery.is_ok() {
                     previous_state
                 } else {
-                    AppState::Error
+                    ProjectState::Error
                 });
             } else if recovery.is_ok() {
-                self.app_manager.remove_app(&app_name);
+                self.project_manager.remove_project(&app_name);
                 self.load_balancer.unregister_app(&app_name);
             } else {
-                app.set_state(AppState::Error);
+                app.set_state(ProjectState::Error);
             }
             let message = match recovery {
                 Ok(()) => {
@@ -318,9 +318,9 @@ impl crate::ServerState {
         }
         let cleanup_error = (!cleanup_errors.is_empty()).then(|| cleanup_errors.join("; "));
         app.set_state(if config.stopped {
-            AppState::Stopped
+            ProjectState::Stopped
         } else {
-            AppState::Running
+            ProjectState::Running
         });
         app.reset_recovery();
         if let Some(error) = &cleanup_error {
@@ -351,7 +351,7 @@ impl crate::ServerState {
     /// commit and rollback boundary as deployment, including when only a worker changes.
     pub(super) async fn scale_compose(
         &self,
-        mut config: AppConfig,
+        mut config: ProjectConfig,
         requested: Option<u8>,
         service: Option<&str>,
     ) -> Response {
@@ -397,7 +397,7 @@ impl crate::ServerState {
 
     pub(super) async fn set_compose_running(
         &self,
-        mut config: AppConfig,
+        mut config: ProjectConfig,
         service: Option<&str>,
         running: bool,
     ) -> Response {
@@ -436,7 +436,7 @@ impl crate::ServerState {
 
     /// Only SDK containers receive the read-only mount. Compose also needs
     /// a persistent token, so an unchanged service can survive a rollout.
-    pub(crate) fn prepare_container_sdk(&self, config: &mut AppConfig) -> Result<(), String> {
+    pub(crate) fn prepare_container_sdk(&self, config: &mut ProjectConfig) -> Result<(), String> {
         if !config
             .compose
             .as_ref()
@@ -490,7 +490,7 @@ impl crate::ServerState {
         }
     }
 
-    pub(super) async fn apply_compose_config(&self, config: AppConfig) -> Response {
+    pub(super) async fn apply_compose_config(&self, config: ProjectConfig) -> Response {
         let app = config.deployment_id();
         let ssl = match self.state_store.get_ssl(&app) {
             Ok(ssl) => ssl,

@@ -17,7 +17,7 @@ async fn scale_command_rejects_instances_above_app_limit() {
     )
     .unwrap();
 
-    let app = state.app_manager.register_app(AppConfig {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: "my-app/production".to_string(),
         version: "v1".to_string(),
         min_instances: 1,
@@ -66,7 +66,7 @@ async fn standby_scale_still_caps_before_app_limit() {
     )
     .unwrap();
 
-    let app = state.app_manager.register_app(AppConfig {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: "my-app/production".to_string(),
         version: "v1".to_string(),
         min_instances: 1,
@@ -125,7 +125,7 @@ async fn deploy_rejects_persisted_instances_above_app_limit() {
         300,
     );
 
-    let app = state.app_manager.register_app(AppConfig {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: "my-app/production".to_string(),
         version: "v1".to_string(),
         path: current_release,
@@ -210,7 +210,7 @@ async fn restore_clamps_instances_above_app_limit() {
         Some("true"),
         300,
     );
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "my-app/production".to_string(),
         version: "v1".to_string(),
         path: release_dir,
@@ -235,8 +235,8 @@ async fn restore_clamps_instances_above_app_limit() {
     state_b.restore_from_state_store().await.unwrap();
 
     let restored = state_b
-        .app_manager
-        .get_app("my-app/production")
+        .project_manager
+        .get_project("my-app/production")
         .expect("app restored");
     assert_eq!(
         restored.config.read().min_instances,
@@ -258,7 +258,7 @@ async fn scale_rejects_invalid_actions_and_compose_flags_for_native_apps() {
         empty_challenge_tokens(),
     )
     .unwrap();
-    let app = state.app_manager.register_app(AppConfig {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: "native/production".into(),
         ..Default::default()
     });

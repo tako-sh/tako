@@ -32,7 +32,7 @@ impl FakeBroker {
 }
 #[async_trait]
 impl BrokerLink for FakeBroker {
-    async fn register(&self, _: AppEnv, _: ChannelTarget) -> io::Result<()> {
+    async fn register(&self, _: ProjectEnv, _: ChannelTarget) -> io::Result<()> {
         self.calls.lock().push("register");
         if self.reject.load(Ordering::SeqCst) {
             Err(io::Error::other("secret URL must never escape"))
@@ -40,7 +40,7 @@ impl BrokerLink for FakeBroker {
             Ok(())
         }
     }
-    async fn subscribe(&self, _: AppEnv) -> io::Result<Subscription> {
+    async fn subscribe(&self, _: ProjectEnv) -> io::Result<Subscription> {
         self.calls.lock().push("subscribe");
         self.streams
             .lock()
@@ -48,7 +48,7 @@ impl BrokerLink for FakeBroker {
             .pop_front()
             .ok_or_else(|| io::Error::other("offline"))
     }
-    async fn sync(&self, _: AppEnv, _: String, _: ChannelAuthResponse) -> io::Result<()> {
+    async fn sync(&self, _: ProjectEnv, _: String, _: ChannelAuthResponse) -> io::Result<()> {
         self.calls.lock().push("sync");
         if self.reject.load(Ordering::SeqCst) {
             Err(io::Error::other("offline"))
@@ -58,7 +58,7 @@ impl BrokerLink for FakeBroker {
     }
     async fn publish(
         &self,
-        _: AppEnv,
+        _: ProjectEnv,
         channel: String,
         payload: ChannelPublishPayload,
         _: bool,
@@ -82,20 +82,20 @@ impl BrokerLink for FakeBroker {
             data: payload.data,
         })
     }
-    async fn update_presence(&self, _: AppEnv, _: String, _: PresenceMember) -> io::Result<()> {
+    async fn update_presence(&self, _: ProjectEnv, _: String, _: PresenceMember) -> io::Result<()> {
         self.calls.lock().push("update_presence");
         Ok(())
     }
-    async fn presence(&self, _: AppEnv, _: String) -> io::Result<Vec<PresenceMember>> {
+    async fn presence(&self, _: ProjectEnv, _: String) -> io::Result<Vec<PresenceMember>> {
         self.calls.lock().push("presence");
         Ok(Vec::new())
     }
-    async fn remove_presence(&self, _: AppEnv, _: String, _: String) -> io::Result<()> {
+    async fn remove_presence(&self, _: ProjectEnv, _: String, _: String) -> io::Result<()> {
         self.calls.lock().push("remove_presence");
         Ok(())
     }
 }
-fn scope() -> AppEnv {
+fn scope() -> ProjectEnv {
     app_scope("chat/production").unwrap()
 }
 fn auth() -> ChannelAuthResponse {

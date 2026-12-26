@@ -48,7 +48,7 @@ fn invocations_require_server_attestation_and_bind_target_body_and_nonce() {
     directory.replace(&registry, &[services], 10).unwrap();
     let network = registry.network.id.clone();
     let server = keys.device_id(&network, DeviceKind::Server).unwrap();
-    let target: AppEnv = "api/prod".parse().unwrap();
+    let target: ProjectEnv = "api/prod".parse().unwrap();
     let invocation = NetworkInvocation {
         name: "lookup".into(),
         request: NetworkRequest::Call {

@@ -69,8 +69,8 @@ pub fn resolve_address(caller: &str, address: &str) -> Result<(String, String), 
     {
         return Err("invalid app namespace");
     }
-    let target = match crate::split_deployment_app_id(caller) {
-        Some((_, environment)) => crate::deployment_app_id(namespace, environment),
+    let target = match crate::split_project_deployment_id(caller) {
+        Some((_, environment)) => crate::project_deployment_id(namespace, environment),
         None => namespace.to_owned(),
     };
     Ok((target, name.to_owned()))

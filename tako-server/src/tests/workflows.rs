@@ -486,7 +486,7 @@ async fn operator_workflow_commands_inspect_retry_and_cancel_runs() {
         empty_challenge_tokens(),
     )
     .unwrap();
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "wf-ops".to_string(),
         environment: "production".to_string(),
         version: "v1".to_string(),

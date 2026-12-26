@@ -1,13 +1,13 @@
 use crate::instances::{
-    AppConfig, AppLaunch, RollingUpdateConfig, RollingUpdater, default_max_instances_for_host,
-    target_new_instances_for_build, validate_requested_instances,
+    ProjectConfig, ProjectLaunch, RollingUpdateConfig, RollingUpdater,
+    default_max_instances_for_host, target_new_instances_for_build, validate_requested_instances,
 };
 use crate::release::{
     apply_release_runtime_to_config, ensure_app_runtime_data_dirs, inject_app_data_dir_env,
     requested_deployment_identity, validate_app_name, validate_deploy_routes,
     validate_release_path_for_app, validate_release_version,
 };
-use crate::socket::{AppState, Response};
+use crate::socket::{ProjectState, Response};
 use std::collections::HashMap;
 
 pub(crate) struct DeployRequest<'a> {
@@ -125,11 +125,11 @@ impl crate::ServerState {
             let _ = std::fs::set_permissions(&release_path, std::fs::Permissions::from_mode(0o750));
         }
 
-        let existing = self.app_manager.get_app(app_name);
+        let existing = self.project_manager.get_project(app_name);
         let mut config = existing.as_ref().map_or_else(
             || {
                 let (name, environment) = requested_deployment_identity(app_name);
-                AppConfig {
+                ProjectConfig {
                     name,
                     environment,
                     min_instances: 1,
@@ -153,7 +153,7 @@ impl crate::ServerState {
         {
             return Response::error(msg);
         }
-        config.install_key = if let AppLaunch::Container { image, .. } = &config.launch {
+        config.install_key = if let ProjectLaunch::Container { image, .. } = &config.launch {
             match crate::process_output::during_preparation(
                 self.drain_flag(),
                 crate::container_runtime::ensure_release_image(
@@ -237,7 +237,7 @@ impl crate::ServerState {
                 })
                 .await;
         }
-        if matches!(config.launch, AppLaunch::Container { .. }) {
+        if matches!(config.launch, ProjectLaunch::Container { .. }) {
             // The generation changes even when an operator redeploys a
             // version in place with new secrets or database bindings.
             config.http_generation = nanoid::nanoid!(24);
@@ -287,7 +287,7 @@ impl crate::ServerState {
             // Stop with the previous configuration so a Compose -> standalone image
             // transition also tears down untagged dependency containers.
             if existing.is_some()
-                && let Err(error) = self.app_manager.stop_app(app_name).await
+                && let Err(error) = self.project_manager.stop_project(app_name).await
             {
                 self.databases
                     .apply_bindings(app_name, &[&previous_databases]);
@@ -307,9 +307,10 @@ impl crate::ServerState {
             }
             self.databases
                 .apply_bindings(app_name, &[&config.databases]);
-            let app = existing.unwrap_or_else(|| self.app_manager.register_app(config.clone()));
+            let app =
+                existing.unwrap_or_else(|| self.project_manager.register_project(config.clone()));
             app.update_config(config.clone());
-            self.load_balancer.register_app(app.clone());
+            self.load_balancer.register_project(app.clone());
             self.routes
                 .write()
                 .set_config_routes(&config, routes.clone());
@@ -322,7 +323,7 @@ impl crate::ServerState {
             if config.sdk_socket_dir.is_none() {
                 self.retire_sdk_socket(app_name).await;
             }
-            app.set_state(AppState::Stopped);
+            app.set_state(ProjectState::Stopped);
             for route in &routes {
                 self.ensure_route_certificate(app_name, route.split('/').next().unwrap_or(route))
                     .await;
@@ -342,7 +343,7 @@ impl crate::ServerState {
             .await;
         }
 
-        if matches!(config.launch, AppLaunch::Container { .. })
+        if matches!(config.launch, ProjectLaunch::Container { .. })
             && let Err(error) = self
                 .state_store
                 .begin_http_deployment(app_name, &config.http_generation)
@@ -352,15 +353,15 @@ impl crate::ServerState {
             return Response::error(format!("Could not record pending HTTP deployment: {error}"));
         }
         let first_deploy = existing.is_none();
-        let app = existing.unwrap_or_else(|| self.app_manager.prepare_app(config.clone()));
+        let app = existing.unwrap_or_else(|| self.project_manager.prepare_project(config.clone()));
         let previous_compose = app.config.read().compose.is_some();
-        let previous_state = app.set_state(AppState::Deploying);
+        let previous_state = app.set_state(ProjectState::Deploying);
         if previous_compose {
             let _lifecycle = app.lifecycle_gate.write().await;
-            if let Err(error) = self.app_manager.stop_app_locked(&app).await {
+            if let Err(error) = self.project_manager.stop_project_locked(&app).await {
                 self.databases
                     .apply_bindings(app_name, &[&previous_databases]);
-                app.set_state(AppState::Error);
+                app.set_state(ProjectState::Error);
                 if let Err(error) = self
                     .state_store
                     .clear_http_deployment(app_name, &config.http_generation)
@@ -370,15 +371,17 @@ impl crate::ServerState {
                 app.set_last_error(format!("Failed to stop the previous stack: {error}"));
                 return Response::error(format!("Failed to stop the previous stack: {error}"));
             }
-            app.set_state(AppState::Deploying);
+            app.set_state(ProjectState::Deploying);
         }
         // Old and new instances run side by side during the rollout.
         self.databases
             .apply_bindings(app_name, &[&previous_databases, &config.databases]);
         let old_count = app.get_instances().len();
         let target = target_new_instances_for_build(config.min_instances, old_count);
-        let updater =
-            RollingUpdater::new(self.app_manager.spawner(), RollingUpdateConfig::default());
+        let updater = RollingUpdater::new(
+            self.project_manager.spawner(),
+            RollingUpdateConfig::default(),
+        );
         // Old instances can fail to drain after the commit; the committed
         // bindings must then stay served.
         let committed = std::sync::atomic::AtomicBool::new(false);
@@ -397,8 +400,8 @@ impl crate::ServerState {
                 committed.store(true, std::sync::atomic::Ordering::Release);
                 app.update_config(config.clone());
                 if first_deploy {
-                    self.app_manager.publish_app(&app);
-                    self.load_balancer.register_app(app.clone());
+                    self.project_manager.publish_project(&app);
+                    self.load_balancer.register_project(app.clone());
                 }
                 self.routes.write().set_app_routes_with_source_ip(
                     app_name.to_string(),
@@ -446,18 +449,22 @@ impl crate::ServerState {
                 };
                 let _lifecycle = app.lifecycle_gate.write().await;
                 app.set_state(
-                    if previous_state == AppState::Idle && app.healthy_instance_count() > 0 {
-                        AppState::Running
+                    if previous_state == ProjectState::Idle && app.healthy_instance_count() > 0 {
+                        ProjectState::Running
                     } else {
                         previous_state
                     },
                 );
                 app.set_last_error(format!("Rolling update failed: {error}"));
                 if previous_compose
-                    && matches!(previous_state, AppState::Running | AppState::Deploying)
-                    && let Err(restart_error) = self.app_manager.start_app_locked(&app).await
+                    && matches!(
+                        previous_state,
+                        ProjectState::Running | ProjectState::Deploying
+                    )
+                    && let Err(restart_error) =
+                        self.project_manager.start_project_locked(&app).await
                 {
-                    app.set_state(AppState::Error);
+                    app.set_state(ProjectState::Error);
                     let message = format!(
                         "Deploy failed: {error}; previous stack could not restart: {restart_error}"
                     );
@@ -477,7 +484,7 @@ impl crate::ServerState {
         if config.sdk_socket_dir.is_none() {
             self.retire_sdk_socket(app_name).await;
         }
-        app.set_state(AppState::Running);
+        app.set_state(ProjectState::Running);
         let mut response =
             serde_json::json!({ "status": "deployed", "app": app_name, "version": version });
         if old_count == 0 {
@@ -577,7 +584,7 @@ mod signing_key_tests {
         state
             .state_store
             .commit_deployment(
-                &AppConfig {
+                &ProjectConfig {
                     name: "hook".into(),
                     environment: "production".into(),
                     version: "v1".into(),

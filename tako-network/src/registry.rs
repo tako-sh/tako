@@ -1,6 +1,6 @@
 use crate::{
-    AppEnv, BootId, DeviceId, DeviceKind, DeviceName, EnrollmentRequest, Error, KeyFingerprint,
-    NetworkId, Result, RevocationId, SshPublicKey, SshUser, VerifiedEnrollment, error::invalid,
+    BootId, DeviceId, DeviceKind, DeviceName, EnrollmentRequest, Error, KeyFingerprint, NetworkId,
+    ProjectEnv, Result, RevocationId, SshPublicKey, SshUser, VerifiedEnrollment, error::invalid,
 };
 use openssl::x509::X509;
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,7 @@ pub struct NetworkDescriptor {
 #[serde(rename_all = "snake_case")]
 pub enum Permissions {
     Full,
-    Deploy(BTreeSet<AppEnv>),
+    Deploy(BTreeSet<ProjectEnv>),
     /// Membership alone grants nothing. Each request needs a live device grant.
     Platform {
         workspace: String,
@@ -47,7 +47,7 @@ pub enum Permissions {
 pub const SSH_USER: &str = "tako";
 
 impl Permissions {
-    pub fn deploy(scopes: impl IntoIterator<Item = AppEnv>) -> Self {
+    pub fn deploy(scopes: impl IntoIterator<Item = ProjectEnv>) -> Self {
         Self::Deploy(scopes.into_iter().collect())
     }
 
@@ -65,7 +65,7 @@ impl Permissions {
     }
 
     /// Whether this member may release code to `scope`.
-    pub fn can_deploy(&self, scope: &AppEnv) -> bool {
+    pub fn can_deploy(&self, scope: &ProjectEnv) -> bool {
         match self {
             Self::Full => true,
             Self::Deploy(scopes) => scopes.contains(scope),
@@ -83,12 +83,12 @@ impl Permissions {
     }
 
     /// The scopes of a deploy client; `None` for full members.
-    pub fn deploy_scopes(&self) -> Option<&BTreeSet<AppEnv>> {
+    pub fn deploy_scopes(&self) -> Option<&BTreeSet<ProjectEnv>> {
         match self {
             Self::Full => None,
             Self::Deploy(scopes) => Some(scopes),
             Self::Platform { .. } => {
-                static EMPTY: BTreeSet<AppEnv> = BTreeSet::new();
+                static EMPTY: BTreeSet<ProjectEnv> = BTreeSet::new();
                 Some(&EMPTY)
             }
         }

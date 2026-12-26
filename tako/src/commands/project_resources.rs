@@ -1,4 +1,4 @@
-//! What a project's app environments hold in the network state and this
+//! What a project's environments hold in the network state and this
 //! worktree's local state, for `tako status` and `tako doctor`. Never decrypts
 //! or shows a value: secrets appear as counts, credentials by name.
 
@@ -87,9 +87,9 @@ impl EnvResources {
     }
 }
 
-/// A project's app and the resources of each environment it configures.
+/// A project's name and the resources of each environment it configures.
 pub(crate) struct ProjectResources {
-    pub app: String,
+    pub name: String,
     pub config: TakoToml,
     pub secrets: SecretsStore,
     pub envs: Vec<EnvResources>,
@@ -115,7 +115,7 @@ impl ProjectResources {
                     .filter(|env| env.network_id.as_ref() == Some(network_id))
                 {
                     for db in env.databases.iter().filter(|db| db.database == record.name) {
-                        let scope = tako_core::deployment_app_id(&self.app, &env.name);
+                        let scope = tako_core::project_deployment_id(&self.name, &env.name);
                         users.insert(match db.usage {
                             DatabaseUsage::Binding { .. } => scope,
                             DatabaseUsage::ChannelReplay => {
@@ -125,7 +125,7 @@ impl ProjectResources {
                         });
                     }
                     if env.kv.iter().any(|store| store.database == record.name) {
-                        users.insert(tako_core::deployment_app_id(&self.app, &env.name));
+                        users.insert(tako_core::project_deployment_id(&self.name, &env.name));
                     }
                 }
                 homed.push((record.name.clone(), users.into_iter().collect()));
@@ -143,7 +143,7 @@ pub(crate) fn load(
     inventory: &ServerInventory,
 ) -> Result<ProjectResources, Box<dyn std::error::Error>> {
     let config = TakoToml::load_from_file(&context.config_path)?;
-    let app = config.name.clone().unwrap_or_else(|| "app".to_string());
+    let project_name = config.name.clone().unwrap_or_else(|| "app".to_string());
     let secrets = context.load_secrets(ui).unwrap_or_default();
     let aliases = LocalNetworks::load().ok();
     let needs_replay = super::deploy::project_needs_channel_replay(&context.project_dir, &config);
@@ -206,7 +206,7 @@ pub(crate) fn load(
         ));
     }
     Ok(ProjectResources {
-        app,
+        name: project_name,
         config,
         secrets,
         envs,
@@ -398,7 +398,7 @@ fn service_database<'a>(
     if configured.is_some() || !needed {
         return configured;
     }
-    let owner = tako_core::deployment_app_id(config.name.as_deref()?, env);
+    let owner = tako_core::project_deployment_id(config.name.as_deref()?, env);
     records.iter().find_map(|record| {
         let recorded = match service {
             ServiceOwner::Channels => record.channel_owner.as_deref(),
@@ -476,7 +476,7 @@ pub(crate) fn missing_key_grants(
         .select(Some(id))
         .map_err(|error| error.to_string())?;
     let scope = format!("{app}/{}", env.name)
-        .parse::<tako_network::AppEnv>()
+        .parse::<tako_network::ProjectEnv>()
         .map_err(|error| error.to_string())?;
     let cache = if dry_run {
         crate::network::state::read_cache(alias)

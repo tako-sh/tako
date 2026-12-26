@@ -8,7 +8,7 @@ use crate::output;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use tako_network::{
-    AppEnv, DeviceId, DeviceKind, LocalDeviceKeys, NetworkId, Permissions, ServerInfo,
+    DeviceId, DeviceKind, LocalDeviceKeys, NetworkId, Permissions, ProjectEnv, ServerInfo,
     api::{RpcRequest, RpcResponse, SignedRequest},
     platform::{Access, Claims, Grant, Trust},
 };
@@ -18,15 +18,15 @@ use tokio::runtime::Runtime;
 pub struct Enable {
     /// Workspace slug from the Console URL
     workspace: String,
-    /// Allow delegation of deploy and rollback for APP/ENV. Repeat for more.
-    #[arg(long, value_name = "APP/ENV")]
-    deploy: Vec<AppEnv>,
-    /// Allow delegation of application secret reads for APP/ENV
-    #[arg(long, value_name = "APP/ENV")]
-    read_secrets: Vec<AppEnv>,
-    /// Allow delegation of application secret reads and writes for APP/ENV
-    #[arg(long, value_name = "APP/ENV")]
-    write_secrets: Vec<AppEnv>,
+    /// Allow delegation of deploy and rollback for PROJECT/ENV. Repeat for more.
+    #[arg(long, value_name = "PROJECT/ENV")]
+    deploy: Vec<ProjectEnv>,
+    /// Allow delegation of project secret reads for PROJECT/ENV
+    #[arg(long, value_name = "PROJECT/ENV")]
+    read_secrets: Vec<ProjectEnv>,
+    /// Allow delegation of project secret reads and writes for PROJECT/ENV
+    #[arg(long, value_name = "PROJECT/ENV")]
+    write_secrets: Vec<ProjectEnv>,
     /// Display the link without launching a browser
     #[arg(long)]
     no_browser: bool,
@@ -142,8 +142,8 @@ fn describe(access: &Access) -> String {
     let mut lines = Vec::new();
     for (label, scopes) in [
         ("Deploy and roll back", &access.deploy),
-        ("Read app secrets", &access.read),
-        ("Write app secrets", &access.write),
+        ("Read project secrets", &access.read),
+        ("Write project secrets", &access.write),
     ] {
         if !scopes.is_empty() {
             let targets = scopes
@@ -269,7 +269,9 @@ pub(super) fn configure(
             return Err("Platform configuration changed during setup. Review it again.".into());
         }
         install(&profile, Some(trust))?;
-        output::success("Platform enabled. Grant access in Console under Applications → Access.");
+        output::success(
+            "Platform enabled. Grant access in Console under Services → Project → Access.",
+        );
         Ok(())
     })();
     rt.block_on(console.revoke(&session));

@@ -134,7 +134,7 @@ async fn deploy(state: &ServerState, dir: &Path, secret: &str) {
 }
 
 async fn report(state: &ServerState) -> Value {
-    let app = state.app_manager.get_app(APP).unwrap();
+    let app = state.project_manager.get_project(APP).unwrap();
     let instances = app.get_instances();
     assert_eq!(instances.len(), 1);
     let endpoint = instances[0].endpoint().unwrap();
@@ -253,7 +253,7 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     deploy(&server, dir.path(), "first").await;
     let token = server.state_store.get_compose_token(APP).unwrap().unwrap();
     assert_eq!(token.len(), 64);
-    let app = server.app_manager.get_app(APP).unwrap();
+    let app = server.project_manager.get_project(APP).unwrap();
     assert_eq!(app.get_instances()[0].internal_token(), token);
     let env = report(&server).await;
     assert_eq!(env["TAKO_APP_NAME"], APP);
@@ -347,7 +347,7 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
 
     // A restarted server re-binds the socket and re-attaches the containers,
     // which keep matching the stored token.
-    server.app_manager.shutdown_all().await;
+    server.project_manager.shutdown_all().await;
     server.workflows.shutdown_all(Duration::from_secs(1)).await;
     server.stop_databases().await;
     drop(server);
@@ -355,7 +355,7 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     restarted.restore_from_state_store().await.unwrap();
     assert_eq!(container(&runtime, "web").await, web);
     assert_eq!(container(&runtime, "worker").await, worker);
-    let app = restarted.app_manager.get_app(APP).unwrap();
+    let app = restarted.project_manager.get_project(APP).unwrap();
     assert_eq!(app.get_instances()[0].internal_token(), token);
     assert_eq!(report(&restarted).await["socket"], "yes");
     let published = socket_command(&socket, APP).await;
@@ -398,10 +398,10 @@ async fn sdk_bootstrap_carries_sql_and_kv_but_no_server_owned_tokens() {
 
     let dir = tempfile::tempdir().unwrap();
     let server = state(dir.path()).await;
-    let mut config = AppConfig {
+    let mut config = ProjectConfig {
         name: "sdk".into(),
         environment: "production".into(),
-        launch: crate::instances::AppLaunch::Compose,
+        launch: crate::instances::ProjectLaunch::Compose,
         compose: Some(tako_core::compose::ComposeConfig {
             file: "compose.yaml".into(),
             services: serde_json::from_value(serde_json::json!({

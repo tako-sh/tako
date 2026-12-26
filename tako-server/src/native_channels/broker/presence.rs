@@ -17,7 +17,7 @@ impl Broker {
             app.presence.expire(now);
         }
     }
-    fn presence_allowance(&self, app: &AppEnv) -> usize {
+    fn presence_allowance(&self, app: &ProjectEnv) -> usize {
         let other_bytes: usize = self
             .apps
             .iter()
@@ -28,7 +28,7 @@ impl Broker {
     }
     pub(super) async fn update_presence(
         &mut self,
-        app: &AppEnv,
+        app: &ProjectEnv,
         channel: String,
         member: PresenceMember,
     ) -> io::Result<()> {
@@ -70,7 +70,7 @@ impl Broker {
     }
     pub(super) async fn presence(
         &mut self,
-        app: &AppEnv,
+        app: &ProjectEnv,
         channel: String,
     ) -> io::Result<Vec<PresenceMember>> {
         presence::validate_channel(&channel)?;
@@ -106,7 +106,7 @@ impl Broker {
     }
     pub(super) async fn remove_presence(
         &mut self,
-        app: &AppEnv,
+        app: &ProjectEnv,
         channel: String,
         connection_id: String,
     ) -> io::Result<()> {
@@ -135,7 +135,7 @@ impl Broker {
     pub(super) fn remote_presence(
         &mut self,
         peer: &DeviceId,
-        app: &AppEnv,
+        app: &ProjectEnv,
         publication: Publication,
     ) -> io::Result<()> {
         if let Some(application) = self.apps.get_mut(app) {

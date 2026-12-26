@@ -7,7 +7,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
 use tako_core::Command;
 use tako_network::api::{ManagementAction, RpcRequest, SignedRequest};
-use tako_network::{AppEnv, DeviceKind, LocalDeviceKeys, NetworkId, Permissions, ServerInfo};
+use tako_network::{DeviceKind, LocalDeviceKeys, NetworkId, Permissions, ProjectEnv, ServerInfo};
 
 use super::{MANAGEMENT_CONNECT_TIMEOUT, ManagementError, NativeTarget};
 use crate::network;
@@ -146,8 +146,8 @@ fn pinned_client(
         .map_err(error)
 }
 
-pub(super) fn scope(app: &str) -> Result<AppEnv, ManagementError> {
-    if tako_core::split_deployment_app_id(app).is_none() {
+pub(super) fn scope(app: &str) -> Result<ProjectEnv, ManagementError> {
+    if tako_core::split_project_deployment_id(app).is_none() {
         return Err(error(
             "Native management requires an exact app/environment identity",
         ));
@@ -158,7 +158,7 @@ pub(super) fn scope(app: &str) -> Result<AppEnv, ManagementError> {
 pub(super) fn rpc_action(
     command: &Command,
     body: &[u8],
-    preflight_scope: Option<&AppEnv>,
+    preflight_scope: Option<&ProjectEnv>,
 ) -> Result<ManagementAction, ManagementError> {
     let app = match command {
         Command::PrepareRelease { app, .. }

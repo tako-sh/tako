@@ -1,5 +1,5 @@
 use super::*;
-use crate::instances::{AppConfig, HealthChecker, HealthConfig, Instance};
+use crate::instances::{HealthChecker, HealthConfig, Instance, ProjectConfig};
 use crate::socket::{Command, Response};
 use std::collections::HashMap;
 use std::path::Path;
@@ -37,8 +37,8 @@ fn running_app(
     name: &str,
     min_instances: u32,
     command: Vec<String>,
-) -> Arc<App> {
-    let app = state.app_manager.register_app(AppConfig {
+) -> Arc<Project> {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: name.into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -47,18 +47,18 @@ fn running_app(
         min_instances,
         ..Default::default()
     });
-    app.set_state(AppState::Running);
+    app.set_state(ProjectState::Running);
     app
 }
 
-fn healthy_instance(app: &App) -> Arc<Instance> {
+fn healthy_instance(app: &Project) -> Arc<Instance> {
     let instance = app.allocate_instance();
     app.set_instance_state(&instance, InstanceState::Healthy);
     instance
 }
 
 /// What the health checker does when it finds an instance dead.
-fn dead(app: &App, instance: &Arc<Instance>) -> HealthEvent {
+fn dead(app: &Project, instance: &Arc<Instance>) -> HealthEvent {
     app.set_instance_health_state(instance, InstanceState::Stopped);
     HealthEvent::Dead {
         app: app.name(),
@@ -66,7 +66,7 @@ fn dead(app: &App, instance: &Arc<Instance>) -> HealthEvent {
     }
 }
 
-fn live(app: &App) -> usize {
+fn live(app: &Project) -> usize {
     app.get_instances()
         .iter()
         .filter(|instance| {
@@ -93,7 +93,7 @@ async fn tick_after_backoff(state: &Arc<ServerState>) {
     tick(state, Instant::now() + Duration::from_secs(31)).await;
 }
 
-fn restart_count(app: &App) -> u32 {
+fn restart_count(app: &Project) -> u32 {
     app.recovery_status()
         .map_or(0, |status| status.restart_count)
 }
@@ -109,7 +109,7 @@ async fn failed_replacement_is_retried_until_the_app_is_back_at_its_minimum() {
     // The replacement could not start and was removed. Nothing is left for
     // the health loop to notice.
     assert!(app.get_instances().is_empty());
-    assert_eq!(app.state(), AppState::Running);
+    assert_eq!(app.state(), ProjectState::Running);
 
     // The cause goes away (think: a dependency came back). No operator acts.
     app.config.write().command = sh(READY);
@@ -117,7 +117,11 @@ async fn failed_replacement_is_retried_until_the_app_is_back_at_its_minimum() {
 
     assert_eq!(live(&app), 1, "reconcile did not restore the minimum");
     assert_eq!(app.get_instances()[0].state(), InstanceState::Healthy);
-    state.app_manager.stop_app(&app.name()).await.unwrap();
+    state
+        .project_manager
+        .stop_project(&app.name())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -157,7 +161,11 @@ async fn replacement_skipped_under_a_contended_gate_is_retried_later() {
         assert_eq!(status.restart_count, 1, "{gate}");
         assert!(status.last_exit.is_some(), "{gate}");
         assert_eq!(status.next_restart_at_unix_secs, None, "{gate}");
-        state.app_manager.stop_app(&app.name()).await.unwrap();
+        state
+            .project_manager
+            .stop_project(&app.name())
+            .await
+            .unwrap();
     }
 }
 
@@ -231,7 +239,11 @@ async fn repeated_failures_back_off_and_a_stable_app_resets() {
     handle_health_event(&state, dead(&app, &instance)).await;
     assert_eq!(live(&app), 1);
     assert_eq!(restart_count(&app), 1);
-    state.app_manager.stop_app(&app.name()).await.unwrap();
+    state
+        .project_manager
+        .stop_project(&app.name())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -242,12 +254,16 @@ async fn reconcile_leaves_apps_alone_when_it_must_not_act() {
     let name = app.name();
     let now = Instant::now();
 
-    for blocked in [AppState::Deploying, AppState::Stopped, AppState::Error] {
+    for blocked in [
+        ProjectState::Deploying,
+        ProjectState::Stopped,
+        ProjectState::Error,
+    ] {
         app.set_state(blocked);
         tick(&state, now).await;
         assert!(app.get_instances().is_empty(), "spawned while {blocked}");
     }
-    app.set_state(AppState::Running);
+    app.set_state(ProjectState::Running);
 
     // Server drain.
     state
@@ -285,7 +301,7 @@ async fn reconcile_leaves_apps_alone_when_it_must_not_act() {
 
     // On-demand apps are started by requests, never by the reconcile.
     let idle = running_app(&state, dir.path(), "on-demand", 0, sh(READY));
-    for on_demand in [AppState::Idle, AppState::Running] {
+    for on_demand in [ProjectState::Idle, ProjectState::Running] {
         idle.set_state(on_demand);
         tick(&state, now).await;
         assert!(idle.get_instances().is_empty());
@@ -299,7 +315,7 @@ async fn reconcile_leaves_apps_alone_when_it_must_not_act() {
     // The start counts as a restart, but no exit was observed, so none is reported.
     assert_eq!(restart_count(&app), 1);
     assert!(app.recovery_status().unwrap().last_exit.is_none());
-    state.app_manager.stop_app(&name).await.unwrap();
+    state.project_manager.stop_project(&name).await.unwrap();
 }
 
 #[tokio::test]
@@ -313,7 +329,11 @@ async fn reconcile_never_exceeds_the_instance_limit() {
     assert_eq!(live(&app), 2);
     tick(&state, Instant::now()).await;
     assert_eq!(app.get_instances().len(), 2);
-    state.app_manager.stop_app(&app.name()).await.unwrap();
+    state
+        .project_manager
+        .stop_project(&app.name())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -354,7 +374,11 @@ async fn status_reports_restarts_the_real_exit_and_the_next_attempt() {
         "a quiet app must not report recovery"
     );
 
-    state.app_manager.restore_app(&name, true).await.unwrap();
+    state
+        .project_manager
+        .restore_project(&name, true)
+        .await
+        .unwrap();
     release(app.get_instances()[0].pid());
     // Run the real checker so the exit is observed where production observes it.
     // Nothing listens on the reported port, so failed probes must never count
@@ -449,14 +473,14 @@ async fn status_reports_restarts_the_real_exit_and_the_next_attempt() {
     let data = status(state.clone(), name.clone()).await;
     assert_eq!(data["recovery"]["last_exit"]["reason"], "unhealthy");
     assert!(data["recovery"]["last_exit"].get("exit_code").is_none());
-    state.app_manager.stop_app(&name).await.unwrap();
+    state.project_manager.stop_project(&name).await.unwrap();
 }
 
 #[tokio::test]
 async fn operator_and_request_driven_starts_are_not_held_by_a_stale_backoff() {
     let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
     let state = test_state(dir.path());
-    let lost = |app: &App| {
+    let lost = |app: &Project| {
         let instance = app.allocate_instance();
         let exit = instance.exit_report();
         app.remove_instance(&instance.id);
@@ -483,14 +507,18 @@ async fn operator_and_request_driven_starts_are_not_held_by_a_stale_backoff() {
     );
     assert_eq!(live(&app), 2);
     assert!(app.recovery_status().is_none());
-    state.app_manager.stop_app(&app.name()).await.unwrap();
+    state
+        .project_manager
+        .stop_project(&app.name())
+        .await
+        .unwrap();
 
     // Cold start: a waiting request gets its attempt immediately.
     let on_demand = running_app(&state, dir.path(), "cold", 0, sh(READY));
-    on_demand.set_state(AppState::Idle);
-    state.load_balancer.register_app(on_demand.clone());
+    on_demand.set_state(ProjectState::Idle);
+    state.load_balancer.register_project(on_demand.clone());
     lost(&on_demand);
-    let mut instance_events = state.app_manager.take_event_receiver().unwrap();
+    let mut instance_events = state.project_manager.take_event_receiver().unwrap();
     let bridge = tokio::spawn({
         let state = state.clone();
         async move {
@@ -516,7 +544,11 @@ async fn operator_and_request_driven_starts_are_not_held_by_a_stale_backoff() {
         crate::proxy::BackendResolution::Ready { .. }
     ));
     bridge.abort();
-    state.app_manager.stop_app(&on_demand.name()).await.unwrap();
+    state
+        .project_manager
+        .stop_project(&on_demand.name())
+        .await
+        .unwrap();
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -556,7 +588,7 @@ async fn successful_deploy_resets_the_backoff() {
 
     let response = state.handle_command(deploy("v1", release("v1"))).await;
     assert!(response.is_ok(), "initial deploy must succeed");
-    let app = state.app_manager.get_app(name).unwrap();
+    let app = state.project_manager.get_project(name).unwrap();
     let exit = app.get_instances()[0].exit_report();
     for _ in 0..6 {
         app.record_instance_exit(exit.clone());
@@ -571,12 +603,12 @@ async fn successful_deploy_resets_the_backoff() {
     assert!(app.recovery_status().is_some());
 
     // Deploy onto a stopped app so the test skips the rollout stability window.
-    state.app_manager.stop_app(name).await.unwrap();
+    state.project_manager.stop_project(name).await.unwrap();
     let response = state.handle_command(deploy("v3", release("v3"))).await;
     assert!(response.is_ok(), "deploy onto a stopped app must succeed");
     assert!(app.recovery_status().is_none());
     assert_eq!(app.restart_backoff_remaining(Instant::now()), None);
-    state.app_manager.stop_app(name).await.unwrap();
+    state.project_manager.stop_project(name).await.unwrap();
 }
 
 #[tokio::test]
@@ -586,7 +618,7 @@ async fn an_app_in_error_with_live_instances_keeps_recovering_after_repeated_cra
     let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
     let state = test_state(dir.path());
     let app = running_app(&state, dir.path(), "error-live", 1, sh(READY));
-    app.set_state(AppState::Error);
+    app.set_state(ProjectState::Error);
     let instance = healthy_instance(&app);
 
     // First crash: the health path replaces it at once.
@@ -618,7 +650,11 @@ async fn an_app_in_error_with_live_instances_keeps_recovering_after_repeated_cra
         tako_core::InstanceExitReason::FailedToStart
     );
     assert!(status.next_restart_at_unix_secs.is_some());
-    state.app_manager.stop_app(&app.name()).await.unwrap();
+    state
+        .project_manager
+        .stop_project(&app.name())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -626,7 +662,7 @@ async fn an_app_in_error_keeps_its_minimum_after_its_restart_history_settles() {
     let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
     let state = test_state(dir.path());
     let app = running_app(&state, dir.path(), "error-settled", 1, sh(READY));
-    app.set_state(AppState::Error);
+    app.set_state(ProjectState::Error);
     let instance = healthy_instance(&app);
     // Earlier losses were repaired: the app is back at its minimum, healthy,
     // and a stable minute later its history is forgotten.
@@ -647,8 +683,12 @@ async fn an_app_in_error_keeps_its_minimum_after_its_restart_history_settles() {
     tick(&state, start + Duration::from_secs(61)).await;
     assert!(app.get_instance(&instance.id).is_none());
     assert_eq!(live(&app), 1, "an app in Error was left below its minimum");
-    assert_eq!(app.state(), AppState::Error);
-    state.app_manager.stop_app(&app.name()).await.unwrap();
+    assert_eq!(app.state(), ProjectState::Error);
+    state
+        .project_manager
+        .stop_project(&app.name())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -766,14 +806,14 @@ async fn operators_get_through_automatic_recovery_without_waiting_for_it() {
     let resumed = opened + OPERATOR_PRIORITY_WINDOW + Duration::from_secs(1);
     tick(&state, resumed).await;
     assert_eq!(live(&app), 1, "recovery never resumed");
-    state.app_manager.stop_app(&name).await.unwrap();
+    state.project_manager.stop_project(&name).await.unwrap();
 }
 
 #[tokio::test]
 async fn an_idle_scale_to_zero_app_stops_reporting_old_restarts() {
     let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
     let state = test_state(dir.path());
-    for idle_state in [AppState::Idle, AppState::Running] {
+    for idle_state in [ProjectState::Idle, ProjectState::Running] {
         let app = running_app(
             &state,
             dir.path(),

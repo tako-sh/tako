@@ -1,5 +1,5 @@
 use super::*;
-use crate::instances::{AppConfig, AppManager};
+use crate::instances::{ProjectConfig, ProjectManager};
 use crate::lb::LoadBalancer;
 use crate::proxy::{CloudflareIpRanges, ProxyConfig};
 use crate::routing::RouteTable;
@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[tokio::test]
 async fn storage_uses_the_routed_app_binding_without_starting_a_worker() {
     let dir = tempfile::tempdir().unwrap();
-    let manager = Arc::new(AppManager::new(dir.path().into()));
+    let manager = Arc::new(ProjectManager::new(dir.path().into()));
     let binding = StorageBinding {
         provider: StorageProvider::Local,
         resource: None,
@@ -30,7 +30,7 @@ async fn storage_uses_the_routed_app_binding_without_starting_a_worker() {
         if name == "other" {
             binding.signing_key = Some("other-secret".into());
         }
-        manager.register_app(AppConfig {
+        manager.register_project(ProjectConfig {
             name: name.into(),
             min_instances: 0,
             storages: HashMap::from([("uploads".into(), binding)]),
@@ -82,5 +82,11 @@ async fn storage_uses_the_routed_app_binding_without_starting_a_worker() {
             assert!(response.ends_with("hello"));
         }
     }
-    assert!(manager.get_app("app").unwrap().get_instances().is_empty());
+    assert!(
+        manager
+            .get_project("app")
+            .unwrap()
+            .get_instances()
+            .is_empty()
+    );
 }

@@ -12,7 +12,7 @@ use tako_network::shared::{
     PUBLICATION_RETRY_SECONDS, RecordAddress, RecordContent, RecordKind, RecordMutation,
     RecordReceipt, SharedSnapshot,
 };
-use tako_network::{AppEnv, DeviceId, LocalDeviceKeys, NetworkId, RequestId};
+use tako_network::{DeviceId, LocalDeviceKeys, NetworkId, ProjectEnv, RequestId};
 use zeroize::Zeroizing;
 mod local;
 use local::{Row, RowKey, Rows};
@@ -29,7 +29,7 @@ struct Workspace {
 #[serde(deny_unknown_fields)]
 struct EnvironmentState {
     network: NetworkId,
-    scope: AppEnv,
+    scope: ProjectEnv,
     base: Vec<Row>,
     pending: Vec<Pending>,
 }
@@ -95,7 +95,7 @@ pub(crate) fn load_local_with_config(
             let Some(id) = crate::commands::env_network::current_id(config, env) else {
                 continue;
             };
-            let scope: AppEnv = format!("{app}/{env}").parse()?;
+            let scope: ProjectEnv = format!("{app}/{env}").parse()?;
             let network: NetworkId = id.parse()?;
             state
                 .values
@@ -166,7 +166,7 @@ pub(crate) fn save_local(project: &Path, values: &SecretsStore) -> Result<()> {
 fn bind<'a>(
     state: &'a mut Workspace,
     env: &str,
-    scope: &AppEnv,
+    scope: &ProjectEnv,
     network: &NetworkId,
 ) -> Result<&'a mut EnvironmentState> {
     if let Some(entry) = state.environments.get(env)
@@ -260,7 +260,7 @@ pub(crate) fn last_changes(
     ) else {
         return Ok(changes);
     };
-    let scope: AppEnv = format!("{app}/{env}").parse()?;
+    let scope: ProjectEnv = format!("{app}/{env}").parse()?;
     let networks = LocalNetworks::load()?;
     let Some(alias) = networks.networks.get(&id) else {
         return Ok(changes);
@@ -315,7 +315,7 @@ pub(crate) fn last_changes(
 fn merge_remote(
     state: &mut Workspace,
     env: &str,
-    scope: &AppEnv,
+    scope: &ProjectEnv,
     profile: &Profile,
     cache: &SharedSnapshot,
     dry_run: bool,
@@ -396,10 +396,10 @@ fn merge_remote(
 }
 
 /// The environment's network, which the command resolved before acting.
-fn environment_target(app: &str, env: &str) -> Result<(LocalNetwork, AppEnv)> {
+fn environment_target(app: &str, env: &str) -> Result<(LocalNetwork, ProjectEnv)> {
     let alias = crate::commands::env_network::resolved(env)
         .ok_or_else(|| format!("Environment '{env}' has no resolved network"))?;
-    let scope: AppEnv = format!("{app}/{env}").parse()?;
+    let scope: ProjectEnv = format!("{app}/{env}").parse()?;
     Ok((alias, scope))
 }
 
@@ -530,7 +530,7 @@ fn publish_changes(
     project: &Path,
     state: &mut Workspace,
     env: &str,
-    scope: &AppEnv,
+    scope: &ProjectEnv,
     alias: &LocalNetwork,
     profile: &Profile,
     // Publish only changes of this kind; other drafts stay local.

@@ -1,4 +1,4 @@
-use crate::socket::{AppState, InstanceState};
+use crate::socket::{InstanceState, ProjectState};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::collections::HashSet;
@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use super::AppLogHandle;
-use super::config::AppConfig;
+use super::config::ProjectConfig;
 use super::instance::{HealthyInstance, Instance, generate_instance_id, now_unix_millis};
 use super::recovery::Recovery;
 
 /// Manages all instances of an app
-pub struct App {
-    /// App configuration
-    pub config: RwLock<AppConfig>,
+pub struct Project {
+    /// Configuration for this project deployment
+    pub config: RwLock<ProjectConfig>,
     /// Running instances
     instances: DashMap<String, Arc<Instance>>,
     /// Instances currently eligible for request routing, with immutable
@@ -25,7 +25,7 @@ pub struct App {
     /// a new rollout batch inside its stability window.
     routing_suppressed_instances: RwLock<HashSet<String>>,
     /// Current app state
-    state: RwLock<AppState>,
+    state: RwLock<ProjectState>,
     /// Serializes stop against cold starts and health replacements.
     pub(crate) lifecycle_gate: Arc<tokio::sync::RwLock<()>>,
 
@@ -63,9 +63,9 @@ pub enum InstanceEvent {
     Ready { app: String, instance_id: String },
 }
 
-impl App {
+impl Project {
     pub fn new(
-        mut config: AppConfig,
+        mut config: ProjectConfig,
         instance_tx: mpsc::Sender<InstanceEvent>,
         log_handle: AppLogHandle,
     ) -> Self {
@@ -76,7 +76,7 @@ impl App {
             healthy_instances: RwLock::new(Vec::new()),
             instance_transitions: parking_lot::Mutex::new(()),
             routing_suppressed_instances: RwLock::new(HashSet::new()),
-            state: RwLock::new(AppState::Stopped),
+            state: RwLock::new(ProjectState::Stopped),
             lifecycle_gate: Arc::new(tokio::sync::RwLock::new(())),
             recovery_gate: tokio::sync::Mutex::new(()),
             deploy_lock_access: parking_lot::Mutex::default(),
@@ -108,18 +108,18 @@ impl App {
         self.config.read().version.clone()
     }
 
-    pub fn state(&self) -> AppState {
+    pub fn state(&self) -> ProjectState {
         *self.state.read()
     }
 
-    pub fn set_state(&self, state: AppState) -> AppState {
+    pub fn set_state(&self, state: ProjectState) -> ProjectState {
         std::mem::replace(&mut *self.state.write(), state)
     }
 
     /// A cold start of the committed release can finish during a deployment.
-    pub(crate) fn set_state_unless_deploying(&self, state: AppState) {
+    pub(crate) fn set_state_unless_deploying(&self, state: ProjectState) {
         let mut current = self.state.write();
-        if *current != AppState::Deploying {
+        if *current != ProjectState::Deploying {
             *current = state;
         }
     }
@@ -547,7 +547,7 @@ impl App {
     }
 
     /// Update configuration (for reloads/deploys)
-    pub fn update_config(&self, mut config: AppConfig) {
+    pub fn update_config(&self, mut config: ProjectConfig) {
         config.apply_internal_defaults();
         if config.compose.is_none() {
             self.stop_compose_logs();
@@ -572,8 +572,8 @@ mod tests {
     #[test]
     fn backend_lookup_releases_config_before_waiting_for_cutover() {
         let (tx, _) = mpsc::channel(1);
-        let app = Arc::new(App::new(
-            AppConfig::default(),
+        let app = Arc::new(Project::new(
+            ProjectConfig::default(),
             tx,
             super::super::logger::noop_log_handle(),
         ));

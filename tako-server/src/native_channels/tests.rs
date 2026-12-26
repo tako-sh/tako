@@ -18,7 +18,7 @@ use tako_channels::{
     ChannelStore,
 };
 use tako_network::{
-    AppEnv, DeviceId, DeviceKind, LocalDeviceKeys, Member, MemberKind, NetworkId, Permissions,
+    DeviceId, DeviceKind, LocalDeviceKeys, Member, MemberKind, NetworkId, Permissions, ProjectEnv,
     ServerInfo,
 };
 use tokio::{
@@ -35,7 +35,7 @@ fn remote_id() -> DeviceId {
 fn local_id() -> DeviceId {
     "00".repeat(32).parse().unwrap()
 }
-fn app() -> AppEnv {
+fn app() -> ProjectEnv {
     "chat/production".parse().unwrap()
 }
 fn payload(n: usize) -> ChannelPublishPayload {
@@ -547,7 +547,7 @@ async fn closing_replicates_the_marker_once_and_closed_streams_reject_publishes(
 #[tokio::test]
 async fn unknown_remote_app_never_creates_database_state() {
     let (replay, mut broker) = new_broker().await;
-    let unknown: AppEnv = "unknown/production".parse().unwrap();
+    let unknown: ProjectEnv = "unknown/production".parse().unwrap();
     for publication in [
         ChannelPublication::Wake {
             channel: "events".into(),
@@ -846,7 +846,7 @@ fn sync_auth_lifecycle_serializes_without_loss_and_rejects_path_traversal() {
         "chat/production/more",
         "/tmp/db",
     ] {
-        assert!(scope.parse::<AppEnv>().is_err());
+        assert!(scope.parse::<ProjectEnv>().is_err());
     }
 }
 
@@ -1462,7 +1462,7 @@ async fn unresponsive_backend_registration_ends_at_the_deadline_without_stalling
         tokio::time::sleep(Duration::from_millis(1500)).await;
         drop(socket);
     });
-    let stalled: AppEnv = "stalled/production".parse().unwrap();
+    let stalled: ProjectEnv = "stalled/production".parse().unwrap();
     let started = tokio::time::Instant::now();
     let reply = broker
         .local_until(
@@ -1478,7 +1478,7 @@ async fn unresponsive_backend_registration_ends_at_the_deadline_without_stalling
     assert!(started.elapsed() < Duration::from_secs(1));
     assert!(!broker.apps.contains_key(&stalled));
     // Other applications keep registering and publishing meanwhile.
-    let other: AppEnv = "other/production".parse().unwrap();
+    let other: ProjectEnv = "other/production".parse().unwrap();
     assert!(matches!(
         tokio::time::timeout(
             Duration::from_secs(2),

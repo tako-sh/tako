@@ -31,7 +31,7 @@ const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct PersistedApp {
-    pub config: crate::instances::AppConfig,
+    pub config: crate::instances::ProjectConfig,
     pub routes: Vec<String>,
 }
 

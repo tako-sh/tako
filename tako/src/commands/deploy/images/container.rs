@@ -211,7 +211,7 @@ pub(super) async fn build_images(
         let result = (|| -> Result<u64, String> {
             let bytes = serde_json::to_vec_pretty(&target).map_err(|e| e.to_string())?;
             std::fs::write(stage.path().join("app.json"), &bytes).map_err(|e| e.to_string())?;
-            let app = tako_core::deployment_app_id(&target.app_name, &target.environment);
+            let app = tako_core::project_deployment_id(&target.app_name, &target.environment);
             Ok(
                 tako_compose::image_bundle::transfer::prepare(stage.path(), &app, &target.version)?
                     .size,

@@ -24,7 +24,7 @@ use tako_core::{
 use tako_db::{Binding, DatabaseHost, DatabaseId, Home, HostConfig};
 
 use crate::ServerState;
-use crate::instances::AppConfig;
+use crate::instances::ProjectConfig;
 use crate::state_store::{AppDatabase, DatabaseSecrets, StoredDatabase};
 
 pub(crate) mod backups;
@@ -437,7 +437,7 @@ impl Databases {
         &self,
         previous: &HashMap<String, AppDatabase>,
         requested: HashMap<String, DatabaseBinding>,
-        config: &AppConfig,
+        config: &ProjectConfig,
     ) -> Result<HashMap<String, AppDatabase>, String> {
         if requested.is_empty() {
             return Ok(HashMap::new());
@@ -519,7 +519,7 @@ impl Databases {
     pub(crate) fn begin_release(
         &self,
         app: &str,
-        config: &AppConfig,
+        config: &ProjectConfig,
         requested: HashMap<String, DatabaseBinding>,
     ) -> Result<ReleaseConnections, String> {
         // Release commands get their own tokens, and the environment's peer
@@ -1392,7 +1392,7 @@ impl ServerState {
             .strip_suffix("#channels")
             .or_else(|| app.strip_suffix("#workflows"))
             .unwrap_or(app);
-        base.parse::<tako_network::AppEnv>()
+        base.parse::<tako_network::ProjectEnv>()
             .map_err(|_| "Grants name an app environment as `<app>/<env>`.".to_owned())?;
         crate::release::validate_app_name(base)?;
         // Pinned while the grant is stored, so a delete cannot pass its
@@ -1427,7 +1427,7 @@ impl ServerState {
 
     /// Only application SQL bindings and grants authorize deploy-time SQL.
     fn app_uses_database(&self, app: &str, id: &str) -> bool {
-        if app.parse::<tako_network::AppEnv>().is_err() {
+        if app.parse::<tako_network::ProjectEnv>().is_err() {
             return false;
         }
         let bound = self
@@ -1764,7 +1764,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let databases = Databases::new(dir.path());
         *databases.server_id.write() = Some("this".into());
-        let mut config = AppConfig::default();
+        let mut config = ProjectConfig::default();
         config.databases.insert(
             "main".into(),
             AppDatabase {
@@ -1793,21 +1793,21 @@ mod tests {
 
     #[test]
     fn only_sdk_releases_can_bind_hosted_replay_and_app_sql() {
-        use crate::instances::AppLaunch;
+        use crate::instances::ProjectLaunch;
         let dir = tempfile::tempdir().unwrap();
         let databases = Databases::new(dir.path());
         *databases.server_id.write() = Some("edge".into());
-        let prepare = |alias: &str, config: &AppConfig| {
+        let prepare = |alias: &str, config: &ProjectConfig| {
             databases.prepare_bindings(
                 &HashMap::new(),
                 HashMap::from([(alias.to_owned(), binding("other", Some("issued")))]),
                 config,
             )
         };
-        let mut config = AppConfig::default();
+        let mut config = ProjectConfig::default();
         assert!(prepare(CHANNEL_REPLAY_BINDING, &config).is_ok());
         assert!(prepare("main", &config).is_ok());
-        config.launch = AppLaunch::Container {
+        config.launch = ProjectLaunch::Container {
             image: "app".into(),
             port: 3000,
         };
@@ -1816,7 +1816,7 @@ mod tests {
         config.container_options.sdk = false;
         assert!(prepare("main", &config).is_err());
         assert!(prepare(CHANNEL_REPLAY_BINDING, &config).is_err());
-        config.launch = AppLaunch::Compose;
+        config.launch = ProjectLaunch::Compose;
         config.compose = Some(Default::default());
         assert!(prepare(CHANNEL_REPLAY_BINDING, &config).is_err());
         config.compose.as_mut().unwrap().services.insert(

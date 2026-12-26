@@ -477,7 +477,7 @@ async fn committed_replay_bindings_survive_restart_without_authorizing_applicati
         .as_str()
         .unwrap()
         .to_owned();
-    let mut config = AppConfig {
+    let mut config = ProjectConfig {
         name: "web".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -2231,7 +2231,7 @@ async fn bindings_keep_their_token_only_for_the_same_home() {
             token: "old-token".into(),
         },
     )]);
-    let config = crate::instances::AppConfig::default();
+    let config = crate::instances::ProjectConfig::default();
     let prepare = |server: &str| {
         state
             .databases
@@ -2676,7 +2676,7 @@ async fn container_sql_socket_is_pinned_to_the_app_and_checks_each_grant() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, ID, None).await;
-    let mut config = crate::instances::AppConfig {
+    let mut config = crate::instances::ProjectConfig {
         name: "web".into(),
         environment: "production".into(),
         ..Default::default()

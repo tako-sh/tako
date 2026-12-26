@@ -9,13 +9,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Component, Path};
 use tako_core::{Command, CommandClass, DatabaseBinding, StorageBinding, StorageProvider};
-use tako_network::{AppEnv, Permissions};
+use tako_network::{Permissions, ProjectEnv};
 
 /// The database bindings this server holds for one app environment. Never
 /// construct from request metadata or substitute empty values when reading
 /// server state fails.
 pub(crate) struct ProvisionedApp<'a> {
-    pub scope: &'a AppEnv,
+    pub scope: &'a ProjectEnv,
     pub databases: &'a HashMap<String, DatabaseBinding>,
 }
 
@@ -80,7 +80,7 @@ const DEPLOY_ONLY: Denial =
 /// Uploads still require version, managed-path, and archive validation.
 pub(crate) fn authorize_app(
     permissions: &Permissions,
-    scope: &AppEnv,
+    scope: &ProjectEnv,
     app: &str,
 ) -> Result<(), Denial> {
     permissions
@@ -89,7 +89,7 @@ pub(crate) fn authorize_app(
     if app != scope.as_str() {
         return Err(SCOPE_MISMATCH);
     }
-    // AppEnv permits a few names that existing server release handlers reject.
+    // ProjectEnv permits a few names that existing server release handlers reject.
     crate::release::validate_app_name(scope.as_str())
         .map_err(|_| Denial("App/environment scope is not a valid managed deployment name."))?;
     if !permissions.can_deploy(scope) {
@@ -100,7 +100,7 @@ pub(crate) fn authorize_app(
 
 pub(crate) fn authorize_command(
     permissions: &Permissions,
-    scope: Option<&AppEnv>,
+    scope: Option<&ProjectEnv>,
     command: &Command,
     context: &PolicyContext<'_>,
 ) -> Result<(), Denial> {
@@ -129,7 +129,7 @@ pub(crate) fn authorize_command(
                 authorize_app(permissions, scope, scope.as_str())
             };
         }
-        CommandClass::Application { app, .. } => {
+        CommandClass::Project { app, .. } => {
             let scope = scope.ok_or(SCOPE_REQUIRED)?;
             authorize_app(permissions, scope, app)?;
             if !permissions.is_full() && !deploy_client_command(command) {
@@ -314,7 +314,7 @@ pub(crate) fn authorize_command(
 
 fn provisioned_app<'a, 'b>(
     context: &'a PolicyContext<'b>,
-    scope: &AppEnv,
+    scope: &ProjectEnv,
 ) -> Result<&'a ProvisionedApp<'b>, Denial> {
     context
         .app
@@ -353,7 +353,7 @@ fn validate_version_path(data_dir: &Path, releases: &Path, version: &str) -> Res
 
 fn validate_local_storages(
     data_dir: &Path,
-    scope: &AppEnv,
+    scope: &ProjectEnv,
     storages: &HashMap<String, StorageBinding>,
 ) -> Result<(), Denial> {
     let denied = Denial(
@@ -384,7 +384,7 @@ fn validate_local_storages(
     Ok(())
 }
 
-fn validate_release_path(data_dir: &Path, scope: &AppEnv, path: &str) -> Result<(), Denial> {
+fn validate_release_path(data_dir: &Path, scope: &ProjectEnv, path: &str) -> Result<(), Denial> {
     let supplied = Path::new(path);
     if !supplied.is_absolute()
         || supplied
@@ -434,7 +434,7 @@ mod tests {
 
     struct Fixture {
         dir: TempDir,
-        scope: AppEnv,
+        scope: ProjectEnv,
         permissions: Permissions,
         routes: Vec<String>,
         databases: HashMap<String, DatabaseBinding>,
@@ -451,7 +451,7 @@ mod tests {
                 std::fs::write(archive.join("image-release"), b"oci").unwrap();
                 std::fs::write(archive.join("app.json"), b"original").unwrap();
             }
-            let scope: AppEnv = tako_core::deployment_app_id("demo", "staging")
+            let scope: ProjectEnv = tako_core::project_deployment_id("demo", "staging")
                 .parse()
                 .unwrap();
             let permissions = Permissions::Deploy([scope.clone()].into_iter().collect());
@@ -580,7 +580,7 @@ mod tests {
         }))
         .unwrap();
         assert!(
-            matches!(release.class(), CommandClass::Application { .. }),
+            matches!(release.class(), CommandClass::Project { .. }),
             "{:?}",
             release.class()
         );
@@ -593,7 +593,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             migrations.class(),
-            CommandClass::Application {
+            CommandClass::Project {
                 app: "demo/staging",
                 allow_internal: false
             }
@@ -787,7 +787,7 @@ mod tests {
             let command = f.command(name);
             assert_eq!(
                 command.class(),
-                CommandClass::Application {
+                CommandClass::Project {
                     app: f.scope.as_str(),
                     allow_internal: matches!(*name, "enqueue_run" | "signal")
                 }
@@ -826,7 +826,7 @@ mod tests {
     fn selecting_another_scope_does_not_manufacture_a_grant() {
         let f = Fixture::new();
         for app in ["demo/production", "other/staging"] {
-            let scope: AppEnv = app.parse().unwrap();
+            let scope: ProjectEnv = app.parse().unwrap();
             let command = Command::Status { app: app.into() };
             assert_eq!(
                 authorize_command(&f.permissions, Some(&scope), &command, &f.context()),

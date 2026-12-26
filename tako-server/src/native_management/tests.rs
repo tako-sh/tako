@@ -383,7 +383,7 @@ async fn upload_verifies_digest_and_accepts_only_image_control_data() {
 #[test]
 fn deploy_clients_make_first_deploys_and_failed_state_reads_deny() {
     let (dir, state) = state();
-    let scope: AppEnv = "demo/production".parse().unwrap();
+    let scope: ProjectEnv = "demo/production".parse().unwrap();
     let release = dir.path().join("apps/demo/production/releases/v1");
     std::fs::create_dir_all(&release).unwrap();
     std::fs::write(

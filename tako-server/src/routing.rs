@@ -101,7 +101,7 @@ impl RouteTable {
 
     pub(crate) fn set_config_routes(
         &mut self,
-        config: &crate::instances::AppConfig,
+        config: &crate::instances::ProjectConfig,
         routes: Vec<String>,
     ) {
         let app = config.deployment_id();

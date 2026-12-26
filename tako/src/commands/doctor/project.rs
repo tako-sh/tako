@@ -57,11 +57,11 @@ pub(super) async fn gather(ctx: &crate::context::Ctx) -> Option<ProjectReport> {
         };
     let checks = tokio::task::block_in_place(|| {
         checks(&project, |env| {
-            project_resources::missing_key_grants(ctx.is_dry_run(), env, &project.app, &inventory)
+            project_resources::missing_key_grants(ctx.is_dry_run(), env, &project.name, &inventory)
         })
     });
     Some(ProjectReport {
-        app: project.app.clone(),
+        app: project.name.clone(),
         checks,
     })
 }
@@ -289,7 +289,7 @@ mod tests {
                 EncryptedSecretValue::new("ciphertext".into(), Some("2001-01-01".into())),
             );
         ProjectResources {
-            app: "shop".into(),
+            name: "shop".into(),
             config,
             secrets,
             envs,

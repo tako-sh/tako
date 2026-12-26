@@ -66,8 +66,8 @@ async fn feed_app() -> u16 {
 }
 
 fn proxy_for_feed(root: &std::path::Path, app_port: u16) -> Arc<TakoProxy> {
-    let manager = Arc::new(AppManager::new(root.into()));
-    let app = manager.register_app(AppConfig {
+    let manager = Arc::new(ProjectManager::new(root.into()));
+    let app = manager.register_project(ProjectConfig {
         name: "feed-app".into(),
         version: "v1".into(),
         path: root.into(),
@@ -77,8 +77,8 @@ fn proxy_for_feed(root: &std::path::Path, app_port: u16) -> Arc<TakoProxy> {
     instance.set_port(app_port);
     app.set_instance_state(&instance, InstanceState::Healthy);
     let lb = Arc::new(LoadBalancer::new(manager));
-    app.set_state(crate::socket::AppState::Running);
-    lb.register_app(app);
+    app.set_state(crate::socket::ProjectState::Running);
+    lb.register_project(app);
     let mut routes = RouteTable::default();
     routes.set_app_routes("feed-app".into(), vec!["feed.example".into()]);
     let proxy = Arc::new(TakoProxy::new(

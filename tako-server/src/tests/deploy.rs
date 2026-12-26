@@ -105,7 +105,7 @@ async fn exercise_deployment() {
             .unwrap()
             .contains("injected app commit failure")
     );
-    assert!(state.app_manager.get_app(app_id).is_none());
+    assert!(state.project_manager.get_project(app_id).is_none());
     assert!(state.routes.read().routes_for_app(app_id).is_empty());
     assert!(state.state_store.load_apps().unwrap().is_empty());
     assert!(state.state_store.get_secrets(app_id).unwrap().is_empty());
@@ -113,7 +113,7 @@ async fn exercise_deployment() {
 
     let baseline = crate::management_rpc::handle_rpc_command(state.clone(), deploy("v1")).await;
     assert!(baseline.is_ok(), "initial deployment should succeed");
-    let app = state.app_manager.get_app(app_id).unwrap();
+    let app = state.project_manager.get_project(app_id).unwrap();
     let backend = state.load_balancer.get_backend(app_id).unwrap();
     let predecessor = app.get_instance(backend.instance_id()).unwrap();
     assert_eq!(served_build(&backend).await, "v1:original");
@@ -194,11 +194,11 @@ async fn exercise_deployment() {
     let handover = state.load_balancer.get_backend(app_id).unwrap();
     assert_eq!(handover.instance_id(), predecessor.id);
     assert_eq!(served_build(&handover).await, "v1:original");
-    state.app_manager.shutdown_all().await;
+    state.project_manager.shutdown_all().await;
     drop(state);
     let restarted = open_server();
     restarted.resume_apps_from_state_store().await.unwrap();
-    let restored = restarted.app_manager.get_app(app_id).unwrap();
+    let restored = restarted.project_manager.get_project(app_id).unwrap();
     assert_eq!(restored.version(), "v1");
     assert_eq!(restored.config.read().secrets["SECRET"], "v1");
     assert_eq!(
@@ -212,9 +212,13 @@ async fn exercise_deployment() {
 
     // Once scaled to zero, a request can cold-start v1 while v2 is preparing.
     // The late v1 process must be included in the final cutover and drain.
-    restarted.app_manager.stop_app(app_id).await.unwrap();
+    restarted
+        .project_manager
+        .stop_project(app_id)
+        .await
+        .unwrap();
     restored.config.write().min_instances = 0;
-    restored.set_state(AppState::Idle);
+    restored.set_state(ProjectState::Idle);
     let candidate = release("v2").join("gate");
     std::fs::write(&candidate, "").unwrap();
     let request_during_deploy = async {
@@ -229,7 +233,7 @@ async fn exercise_deployment() {
         })
         .await
         .unwrap();
-        let mut events = restarted.app_manager.take_event_receiver().unwrap();
+        let mut events = restarted.project_manager.take_event_receiver().unwrap();
         let request = crate::proxy::resolve_app_backend(
             &restarted.load_balancer,
             &restarted.cold_start,
@@ -352,7 +356,7 @@ async fn exercise_deployment() {
         restarted.routes.read().routes_for_app(app_id),
         ["v1.localhost"]
     );
-    restarted.app_manager.shutdown_all().await;
+    restarted.project_manager.shutdown_all().await;
 }
 
 #[test]
@@ -381,7 +385,7 @@ async fn container_deploy_must_stop_previous_compose_even_without_http_instances
     std::fs::create_dir_all(&release).unwrap();
     write_release_manifest(&release, "go", "app", &[], None, 300);
     std::fs::write(release.join("app"), "unused").unwrap();
-    let previous = state.app_manager.register_app(AppConfig {
+    let previous = state.project_manager.register_project(ProjectConfig {
         name: "compose".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -735,7 +739,7 @@ async fn deploy_rejects_protocol_mismatch_before_registering_app() {
         message.contains("Protocol version mismatch"),
         "got: {message}"
     );
-    assert!(state.app_manager.get_app(app_id).is_none());
+    assert!(state.project_manager.get_project(app_id).is_none());
     assert!(!app_root.join("data").exists());
 }
 
@@ -798,7 +802,7 @@ async fn list_releases_reports_the_sdk_recorded_in_each_manifest() {
     )
     .unwrap();
     let app_id = "api/production";
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "api".into(),
         environment: "production".into(),
         version: "with-sdk".into(),
@@ -887,7 +891,7 @@ async fn deploy_clients_cannot_add_a_route_overlapping_another_app_environment()
     )
     .unwrap();
     retain_test_release(&release);
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "shop".into(),
         environment: "staging".into(),
         version: "v1".into(),
@@ -899,7 +903,7 @@ async fn deploy_clients_cannot_add_a_route_overlapping_another_app_environment()
         .state_store
         .upsert_app(&config, &["shop.example.com".to_string()])
         .unwrap();
-    state.app_manager.register_app(config);
+    state.project_manager.register_project(config);
     {
         let mut routes = state.routes.write();
         routes.set_app_routes("shop/production".into(), vec!["*.example.com".into()]);

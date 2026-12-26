@@ -2,7 +2,7 @@ use super::*;
 
 fn deployment(app: &str, env: &str, server: &str) -> RemoteDeployment {
     RemoteDeployment {
-        remote_app_id: tako_core::deployment_app_id(app, env),
+        remote_app_id: tako_core::project_deployment_id(app, env),
         app: app.to_string(),
         env: env.to_string(),
         server_name: server.to_string(),

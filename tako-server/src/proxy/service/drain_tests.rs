@@ -1,6 +1,6 @@
 //! Include from service/mod.rs with `#[cfg(test)] mod drain_tests;`.
 use super::*;
-use crate::instances::AppManager;
+use crate::instances::ProjectManager;
 use crate::lb::LoadBalancer;
 use crate::proxy::{CloudflareIpRanges, ProxyConfig};
 use crate::routing::RouteTable;
@@ -15,7 +15,7 @@ fn proxy(path: std::path::PathBuf) -> TakoProxy {
         ..Default::default()
     };
     TakoProxy::new(
-        Arc::new(LoadBalancer::new(Arc::new(AppManager::new(path)))),
+        Arc::new(LoadBalancer::new(Arc::new(ProjectManager::new(path)))),
         Arc::new(parking_lot::RwLock::new(RouteTable::default())),
         config,
         Arc::new(ColdStartManager::new(ColdStartConfig::default())),
@@ -279,13 +279,13 @@ async fn only_an_upgrade_response_releases_the_instance_drain() {
         (false, 200, Some("text/event-stream"), false),
         (false, 200, None, false),
     ] {
-        let manager = Arc::new(AppManager::new(temp.path().into()));
+        let manager = Arc::new(ProjectManager::new(temp.path().into()));
         let lb = Arc::new(LoadBalancer::new(manager.clone()));
-        let app = manager.register_app(crate::instances::AppConfig {
+        let app = manager.register_project(crate::instances::ProjectConfig {
             name: "drain-app".to_string(),
             ..Default::default()
         });
-        lb.register_app(app.clone());
+        lb.register_project(app.clone());
         let instance = app.allocate_instance();
         app.set_instance_state(&instance, crate::socket::InstanceState::Healthy);
         let proxy = TakoProxy::new(

@@ -48,8 +48,8 @@ impl crate::ServerState {
     #[cfg(target_os = "linux")]
     pub(crate) async fn retained_image_archives(&self, app: &str) -> Vec<PathBuf> {
         let active = self
-            .app_manager
-            .get_app(app)
+            .project_manager
+            .get_project(app)
             .map(|current| current.version());
         let data_dir = self.runtime.data_dir.clone();
         let app = app.to_owned();
@@ -65,7 +65,7 @@ impl crate::ServerState {
             Ok(paths) => paths,
             Err(error) => return Response::error(error),
         };
-        let current = self.app_manager.get_app(app);
+        let current = self.project_manager.get_project(app);
         let active = current.as_ref().map(|app| app.version());
         let already_active = match self.is_release_active(app, version) {
             Ok(active) => active,
@@ -291,7 +291,7 @@ impl crate::ServerState {
     ) -> Result<(), String> {
         let lock = self.get_deploy_lock(app).await;
         let _guard = lock.lock().await;
-        if let Some(current) = self.app_manager.get_app(app)
+        if let Some(current) = self.project_manager.get_project(app)
             && current.version() != version
         {
             return Err("Cannot finalize a release that is not active".into());
@@ -510,7 +510,7 @@ impl crate::ServerState {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("inspect current release: {error}")),
         };
-        let active = if let Some(app) = self.app_manager.get_app(app_name) {
+        let active = if let Some(app) = self.project_manager.get_project(app_name) {
             let paths = self.release_paths(app_name, &app.version())?;
             // A nonempty marker belongs to a rollback that may be waiting
             // for other servers, even if this server already runs the version.
@@ -590,8 +590,8 @@ impl crate::ServerState {
 
     fn is_release_active(&self, app: &str, version: &str) -> Result<bool, String> {
         if self
-            .app_manager
-            .get_app(app)
+            .project_manager
+            .get_project(app)
             .is_some_and(|current| current.version() == version)
         {
             return Ok(true);
@@ -622,7 +622,7 @@ impl crate::ServerState {
         for version in self.durable_active_release_versions(app)? {
             paths.insert(app_release_root(&self.runtime.data_dir, app, &version));
         }
-        let Some(app) = self.app_manager.get_app(app) else {
+        let Some(app) = self.project_manager.get_project(app) else {
             return Ok(paths);
         };
         let config = app.config.read().clone();
@@ -687,7 +687,7 @@ impl crate::ServerState {
 /// The shared blob store is private. Neither upload negotiation nor the
 /// receiver can use it as a global index of other tenants' layer digests.
 fn retained_image_archives(data_dir: &Path, app: &str, active: Option<&str>) -> Vec<PathBuf> {
-    let Some((name, environment)) = tako_core::split_deployment_app_id(app) else {
+    let Some((name, environment)) = tako_core::split_project_deployment_id(app) else {
         return Vec::new();
     };
     let relative = Path::new("apps").join(app).join("archives");

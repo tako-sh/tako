@@ -44,7 +44,7 @@ impl TakoProxy {
             return write_image_error(session, 405, "Method Not Allowed").await;
         }
 
-        let Some(app) = self.lb.app_manager().get_app(app_name) else {
+        let Some(app) = self.lb.project_manager().get_project(app_name) else {
             ctx.observation.set_handler_result("error");
             return write_image_error(session, 404, "Not Found").await;
         };

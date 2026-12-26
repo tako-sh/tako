@@ -62,7 +62,7 @@ async fn assert_replicas(
         .filter(|c| c.service == "web" && c.running())
         .collect();
     assert_eq!(web.len(), count);
-    let app = state.app_manager.get_app(APP).unwrap();
+    let app = state.project_manager.get_project(APP).unwrap();
     let instances = app.get_instances();
     assert_eq!(instances.len(), count);
     assert_eq!(app.config.read().min_instances, count as u32);
@@ -157,8 +157,8 @@ async fn rotate_dependency_secret(
 ) {
     let data_dir = state.runtime.data_dir.clone();
     let version = state
-        .app_manager
-        .get_app(APP)
+        .project_manager
+        .get_project(APP)
         .expect("deployed app")
         .config
         .read()
@@ -322,7 +322,7 @@ volumes:
 
     deploy(&server, dir.path(), "v2").await;
     assert_eq!(assert_replicas(&server, runtime, 5).await, five);
-    server.app_manager.shutdown_all().await;
+    server.project_manager.shutdown_all().await;
     drop(server);
     let server = state(dir.path(), true);
     server.restore_from_state_store().await.unwrap();
@@ -332,7 +332,7 @@ volumes:
     assert_eq!(assert_replicas(&server, runtime, 5).await, five);
 
     // Removing one HTTP replica through health recovery adopts its siblings.
-    let app = server.app_manager.get_app(APP).unwrap();
+    let app = server.project_manager.get_project(APP).unwrap();
     let failed = app.get_instances()[0].clone();
     failed.kill().await.unwrap();
     crate::runtime_events::handle_health_event(
@@ -438,7 +438,7 @@ volumes:
     );
     deploy(&server, dir.path(), "v1").await;
     assert_eq!(assert_replicas(&server, runtime, 1).await, initial);
-    server.app_manager.stop_app(APP).await.unwrap();
+    server.project_manager.stop_project(APP).await.unwrap();
 }
 
 #[tokio::test]
@@ -664,8 +664,8 @@ services:
     server.state_store.fail_app_commits(false);
     assert!(
         server
-            .app_manager
-            .get_app(APP)
+            .project_manager
+            .get_project(APP)
             .unwrap()
             .config
             .read()
@@ -708,7 +708,7 @@ services:
             .iter()
             .all(|c| c.service != "api")
     );
-    server.app_manager.shutdown_all().await;
+    server.project_manager.shutdown_all().await;
     drop(server);
     let restarted = state(dir.path(), false);
     restarted.restore_from_state_store().await.unwrap();
@@ -728,8 +728,8 @@ services:
         .await);
     assert!(
         restarted
-            .app_manager
-            .get_app(APP)
+            .project_manager
+            .get_project(APP)
             .unwrap()
             .get_instances()
             .is_empty()
@@ -767,17 +767,17 @@ services:
         })
         .await);
     assert_eq!(
-        restarted.app_manager.get_app(APP).unwrap().state(),
-        AppState::Stopped
+        restarted.project_manager.get_project(APP).unwrap().state(),
+        ProjectState::Stopped
     );
     assert!(runtime.containers().await.unwrap().is_empty());
-    restarted.app_manager.shutdown_all().await;
+    restarted.project_manager.shutdown_all().await;
     drop(restarted);
     let restarted = state(dir.path(), false);
     restarted.restore_from_state_store().await.unwrap();
     assert_eq!(
-        restarted.app_manager.get_app(APP).unwrap().state(),
-        AppState::Stopped
+        restarted.project_manager.get_project(APP).unwrap().state(),
+        ProjectState::Stopped
     );
     assert!(runtime.containers().await.unwrap().is_empty());
     ok(restarted
@@ -818,8 +818,8 @@ services:
     );
     assert_eq!(
         restarted
-            .app_manager
-            .get_app(APP)
+            .project_manager
+            .get_project(APP)
             .unwrap()
             .config
             .read()
@@ -882,29 +882,33 @@ services:
     );
     assert_eq!(
         restarted
-            .app_manager
-            .get_app(APP)
+            .project_manager
+            .get_project(APP)
             .unwrap()
             .config
             .read()
             .min_instances,
         0
     );
-    restarted.app_manager.shutdown_all().await;
+    restarted.project_manager.shutdown_all().await;
     drop(restarted);
     let private_server = state(dir.path(), false);
     private_server.restore_from_state_store().await.unwrap();
     let status = ok(private_server.get_status(APP).await);
     assert_eq!(status["kind"], "application_group");
     assert!(
-        serde_json::from_value::<tako_core::AppStatus>(status)
+        serde_json::from_value::<tako_core::ProjectStatus>(status)
             .unwrap()
-            .applications
+            .managed_services
             .is_empty()
     );
     assert_eq!(
-        private_server.app_manager.get_app(APP).unwrap().state(),
-        AppState::Running
+        private_server
+            .project_manager
+            .get_project(APP)
+            .unwrap()
+            .state(),
+        ProjectState::Running
     );
     let containers = private_runtime.containers().await.unwrap();
     assert_eq!(containers.len(), 1);
@@ -926,5 +930,9 @@ services:
             .select_with_route("web.localhost", "/")
             .is_none()
     );
-    private_server.app_manager.stop_app(APP).await.unwrap();
+    private_server
+        .project_manager
+        .stop_project(APP)
+        .await
+        .unwrap();
 }

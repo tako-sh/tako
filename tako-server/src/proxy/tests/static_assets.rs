@@ -48,7 +48,7 @@ fn test_static_lookup_paths_includes_prefix_stripped_candidate() {
 
 #[test]
 fn static_server_for_app_reuses_cached_server_for_same_root() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager));
     let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
     let cold_start = Arc::new(ColdStartManager::new(ColdStartConfig::default()));
@@ -69,7 +69,7 @@ fn static_server_for_app_reuses_cached_server_for_same_root() {
 
 #[test]
 fn static_server_for_app_replaces_cached_server_when_root_changes() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager));
     let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
     let cold_start = Arc::new(ColdStartManager::new(ColdStartConfig::default()));

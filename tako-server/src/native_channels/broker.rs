@@ -14,7 +14,7 @@ pub(super) use commands::{Commands, CommandsReceiver, commands};
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, io, sync::Arc};
 use tako_channels::{ChannelMessage, ChannelPublication, ChannelStore};
-use tako_network::{AppEnv, DeviceId};
+use tako_network::{DeviceId, ProjectEnv};
 use tokio::sync::{broadcast, broadcast::error::TryRecvError, mpsc, oneshot, watch};
 
 pub(super) enum Command {
@@ -128,7 +128,7 @@ pub(super) struct Application {
     presence_queried: std::collections::BTreeSet<DeviceId>,
 }
 pub(super) struct Broker {
-    pub apps: BTreeMap<AppEnv, Application>,
+    pub apps: BTreeMap<ProjectEnv, Application>,
     pub peers: live::Peers,
     live: Arc<Mutex<live::Live>>,
     pub generation: u64,
@@ -136,7 +136,7 @@ pub(super) struct Broker {
     local: DeviceId,
 }
 impl Broker {
-    fn refresh_live(&self, app: &AppEnv) {
+    fn refresh_live(&self, app: &ProjectEnv) {
         if let Some(application) = self.apps.get(app) {
             self.live.lock().apps.insert(
                 app.clone(),
@@ -212,7 +212,7 @@ impl Broker {
     }
     async fn register(
         &mut self,
-        app: AppEnv,
+        app: ProjectEnv,
         target: ChannelTarget,
         deadline: tokio::time::Instant,
     ) -> io::Result<()> {
@@ -440,7 +440,7 @@ impl Broker {
     }
     pub(super) async fn committed(
         &mut self,
-        app: &AppEnv,
+        app: &ProjectEnv,
         message: &ChannelMessage,
         ephemeral: bool,
         publication: Option<ChannelPublication>,
@@ -476,7 +476,7 @@ impl Broker {
         });
         complete
     }
-    fn notify(&mut self, app: &AppEnv, notification: Notification) -> bool {
+    fn notify(&mut self, app: &ProjectEnv, notification: Notification) -> bool {
         let Some(application) = self.apps.get_mut(app) else {
             return true;
         };
@@ -505,7 +505,7 @@ impl Broker {
         }
         Ok(())
     }
-    fn fence_app(&mut self, app: &AppEnv) {
+    fn fence_app(&mut self, app: &ProjectEnv) {
         if let Some(application) = self.apps.get_mut(app) {
             application.presence.clear_remote(&self.local);
             application.presence_queried.clear();

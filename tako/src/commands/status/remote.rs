@@ -1,8 +1,8 @@
 use super::time::format_duration_human;
-use super::{GlobalAppStatusResult, GlobalServerStatusResult, ServerStatusResult};
+use super::{GlobalProjectStatusResult, GlobalServerStatusResult, ServerStatusResult};
 use crate::management_http::{self, ManagementClient};
 use crate::output;
-use tako_core::{AppStatus, Command, ListReleasesResponse, ReleaseInfo, Response, UpgradeMode};
+use tako_core::{Command, ListReleasesResponse, ProjectStatus, ReleaseInfo, Response, UpgradeMode};
 use time::OffsetDateTime;
 
 #[cfg(test)]
@@ -68,44 +68,48 @@ pub(super) async fn query_global_server_status(
     };
 
     let mut effective_service_status = service_status.clone();
-    let mut apps = Vec::new();
+    let mut projects = Vec::new();
     let mut error = None;
 
     if service_status == "active" || service_status == "unknown" {
         let listed = match scoped_apps {
-            Some(apps) => Ok(apps),
+            Some(projects) => Ok(projects),
             None => client
                 .send(&Command::List)
                 .await
                 .map_err(|error| format!("Remote management query failed: {error}"))
-                .and_then(parse_list_apps_response),
+                .and_then(parse_list_projects_response),
         };
         match listed {
-            Ok(app_names) => {
-                tracing::debug!("Found {} app(s)", app_names.len());
+            Ok(project_names) => {
+                tracing::debug!("Found {} project(s)", project_names.len());
                 if service_status == "unknown" {
                     effective_service_status = "active".to_string();
                 }
 
-                for remote_app_name in app_names {
-                    let (display_app_name, env_from_name) = parse_remote_app_name(&remote_app_name);
-                    let status = query_connected_app_status(
+                for remote_project_name in project_names {
+                    let (display_project_name, env_from_name) =
+                        parse_remote_project_name(&remote_project_name);
+                    let status = query_connected_project_status(
                         &mut client,
                         &effective_service_status,
                         server_version.clone(),
-                        &remote_app_name,
+                        &remote_project_name,
                     )
                     .await;
                     for mut build_status in expand_status_by_running_builds(status) {
-                        let app_version = build_status
-                            .app_status
+                        let project_version = build_status
+                            .project_status
                             .as_ref()
                             .map(|app| app.version.clone());
 
-                        let env_name = if let Some(app_version) = app_version {
-                            build_status.deployed_at_unix_secs =
-                                fetch_app_deployed_at(&mut client, &remote_app_name, &app_version)
-                                    .await;
+                        let env_name = if let Some(project_version) = project_version {
+                            build_status.deployed_at_unix_secs = fetch_project_deployed_at(
+                                &mut client,
+                                &remote_project_name,
+                                &project_version,
+                            )
+                            .await;
                             env_from_name
                                 .clone()
                                 .unwrap_or_else(|| "unknown".to_string())
@@ -115,8 +119,8 @@ pub(super) async fn query_global_server_status(
                                 .unwrap_or_else(|| "unknown".to_string())
                         };
 
-                        apps.push(GlobalAppStatusResult {
-                            app_name: display_app_name.clone(),
+                        projects.push(GlobalProjectStatusResult {
+                            project_name: display_project_name.clone(),
                             env_name,
                             status: build_status,
                         });
@@ -136,7 +140,7 @@ pub(super) async fn query_global_server_status(
         process_uptime,
         resources: info.host,
         routes,
-        apps,
+        projects,
         error,
     }
 }
@@ -149,7 +153,7 @@ pub(super) fn status_error(message: String) -> GlobalServerStatusResult {
         process_uptime: None,
         resources: None,
         routes: Vec::new(),
-        apps: Vec::new(),
+        projects: Vec::new(),
         error: Some(message),
     }
 }
@@ -174,7 +178,7 @@ async fn fetch_routes(client: &mut ManagementClient) -> Vec<(String, String)> {
                         .get("app")
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
-                    let app = format_remote_app_label(app);
+                    let app = format_remote_project_label(app);
                     if let Some(patterns) = entry.get("routes").and_then(|v| v.as_array()) {
                         for pattern in patterns {
                             if let Some(p) = pattern.as_str() {
@@ -190,59 +194,61 @@ async fn fetch_routes(client: &mut ManagementClient) -> Vec<(String, String)> {
     }
 }
 
-pub(super) fn sort_global_apps(apps: &mut [GlobalAppStatusResult]) {
-    apps.sort_by(|a, b| {
+pub(super) fn sort_global_projects(projects: &mut [GlobalProjectStatusResult]) {
+    projects.sort_by(|a, b| {
         let a_version = a
             .status
-            .app_status
+            .project_status
             .as_ref()
             .map(|s| s.version.as_str())
             .unwrap_or_default();
         let b_version = b
             .status
-            .app_status
+            .project_status
             .as_ref()
             .map(|s| s.version.as_str())
             .unwrap_or_default();
-        (&a.app_name, &a.env_name, a_version).cmp(&(&b.app_name, &b.env_name, b_version))
+        (&a.project_name, &a.env_name, a_version).cmp(&(&b.project_name, &b.env_name, b_version))
     });
 }
 
-pub(super) fn parse_remote_app_name(app_name: &str) -> (String, Option<String>) {
-    match tako_core::split_deployment_app_id(app_name) {
-        Some((base_app_name, env_name)) => (base_app_name.to_string(), Some(env_name.to_string())),
-        None => (app_name.to_string(), None),
+pub(super) fn parse_remote_project_name(project_name: &str) -> (String, Option<String>) {
+    match tako_core::split_project_deployment_id(project_name) {
+        Some((base_project_name, env_name)) => {
+            (base_project_name.to_string(), Some(env_name.to_string()))
+        }
+        None => (project_name.to_string(), None),
     }
 }
 
-pub(super) fn format_remote_app_label(app_name: &str) -> String {
-    let (base_app_name, env_name) = parse_remote_app_name(app_name);
+pub(super) fn format_remote_project_label(project_name: &str) -> String {
+    let (base_project_name, env_name) = parse_remote_project_name(project_name);
     match env_name {
-        Some(env_name) => format!("{base_app_name} ({env_name})"),
-        None => base_app_name,
+        Some(env_name) => format!("{base_project_name} ({env_name})"),
+        None => base_project_name,
     }
 }
 
-async fn query_connected_app_status(
+async fn query_connected_project_status(
     client: &mut ManagementClient,
     service_status: &str,
     server_version: Option<String>,
-    app_name: &str,
+    project_name: &str,
 ) -> ServerStatusResult {
-    let mut app_status = None;
+    let mut project_status = None;
     let deployed_at_unix_secs = None;
     let mut error = None;
 
     if service_status == "active" {
         match client
             .send(&Command::Status {
-                app: app_name.to_string(),
+                app: project_name.to_string(),
             })
             .await
         {
-            Ok(Response::Ok { data }) => match serde_json::from_value::<AppStatus>(data) {
+            Ok(Response::Ok { data }) => match serde_json::from_value::<ProjectStatus>(data) {
                 Ok(status) => {
-                    app_status = Some(status);
+                    project_status = Some(status);
                 }
                 Err(e) => {
                     error = Some(format!("Failed to parse app status: {}", e));
@@ -262,20 +268,20 @@ async fn query_connected_app_status(
     ServerStatusResult {
         service_status: service_status.to_string(),
         server_version,
-        app_status,
+        project_status,
         deployed_at_unix_secs,
         error,
     }
 }
 
-async fn fetch_app_deployed_at(
+async fn fetch_project_deployed_at(
     client: &mut ManagementClient,
-    app_name: &str,
+    project_name: &str,
     version: &str,
 ) -> Option<i64> {
     let response = client
         .send(&Command::ListReleases {
-            app: app_name.to_string(),
+            app: project_name.to_string(),
         })
         .await
         .ok()?;
@@ -289,18 +295,16 @@ async fn fetch_app_deployed_at(
 pub(super) fn expand_status_by_running_builds(
     status: ServerStatusResult,
 ) -> Vec<ServerStatusResult> {
-    let Some(app_status) = status.app_status.as_ref() else {
+    let Some(project_status) = status.project_status.as_ref() else {
         return vec![status];
     };
 
-    if app_status.kind == tako_core::ApplicationKind::ApplicationGroup
-        || app_status.builds.is_empty()
-    {
+    if project_status.kind == tako_core::ProjectKind::Compose || project_status.builds.is_empty() {
         return vec![status];
     }
 
     let mut per_build = Vec::new();
-    for build in &app_status.builds {
+    for build in &project_status.builds {
         if build.instances.is_empty() {
             continue;
         }
@@ -308,24 +312,24 @@ pub(super) fn expand_status_by_running_builds(
         per_build.push(ServerStatusResult {
             service_status: status.service_status.clone(),
             server_version: status.server_version.clone(),
-            app_status: Some(AppStatus {
+            project_status: Some(ProjectStatus {
                 service_urls: Default::default(),
-                kind: app_status.kind,
-                applications: app_status.applications.clone(),
-                replica_overrides: app_status.replica_overrides.clone(),
-                services: app_status.services.clone(),
-                services_error: app_status.services_error.clone(),
-                name: app_status.name.clone(),
+                kind: project_status.kind,
+                managed_services: project_status.managed_services.clone(),
+                replica_overrides: project_status.replica_overrides.clone(),
+                services: project_status.services.clone(),
+                services_error: project_status.services_error.clone(),
+                name: project_status.name.clone(),
                 version: build.version.clone(),
                 instances: build.instances.clone(),
                 builds: Vec::new(),
                 state: build.state,
-                last_error: app_status.last_error.clone(),
+                last_error: project_status.last_error.clone(),
                 // Recovery is about the instances of the current release.
-                recovery: app_status
+                recovery: project_status
                     .recovery
                     .clone()
-                    .filter(|_| build.version == app_status.version),
+                    .filter(|_| build.version == project_status.version),
             }),
             deployed_at_unix_secs: status.deployed_at_unix_secs,
             error: status.error.clone(),
@@ -339,7 +343,7 @@ pub(super) fn expand_status_by_running_builds(
     }
 }
 
-pub(in crate::commands) fn parse_list_apps_response(
+pub(in crate::commands) fn parse_list_projects_response(
     response: Response,
 ) -> Result<Vec<String>, String> {
     match response {
@@ -347,8 +351,9 @@ pub(in crate::commands) fn parse_list_apps_response(
             let mut names = data
                 .get("apps")
                 .and_then(|value| value.as_array())
-                .map(|apps| {
-                    apps.iter()
+                .map(|projects| {
+                    projects
+                        .iter()
                         .filter_map(|app| {
                             app.get("name")
                                 .and_then(|name| name.as_str())

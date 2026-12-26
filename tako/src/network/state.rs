@@ -4,7 +4,7 @@ use super::{Profile, Result};
 use crate::config::LocalNetwork;
 use tako_network::api::{RpcRequest, RpcResponse};
 use tako_network::shared::SharedSnapshot;
-use tako_network::{AppEnv, DeviceId};
+use tako_network::{DeviceId, ProjectEnv};
 
 fn cache_path(alias: &LocalNetwork) -> Result<std::path::PathBuf> {
     // The cache keeps the file name it had when it held only secrets.
@@ -54,7 +54,7 @@ pub(crate) fn cache_merge(
 /// Pulling never publishes any worktree's drafts.
 pub(crate) fn pull(
     alias: &LocalNetwork,
-    scope: Option<AppEnv>,
+    scope: Option<ProjectEnv>,
 ) -> Result<(Profile, SharedSnapshot)> {
     let profile = super::client::refresh(alias)?;
     let first = super::client::available_server(&profile)?;
@@ -83,7 +83,7 @@ fn pull_from(
     alias: &LocalNetwork,
     profile: &Profile,
     server: &DeviceId,
-    scope: &Option<AppEnv>,
+    scope: &Option<ProjectEnv>,
 ) -> Result<SharedSnapshot> {
     let RpcResponse::Records(incoming) = super::client::call(
         profile,
@@ -99,7 +99,7 @@ fn pull_from(
 }
 
 /// Whether a sealed record in `scope` lacks this device's key.
-fn missing_keys(cache: &SharedSnapshot, device: &DeviceId, scope: Option<&AppEnv>) -> bool {
+fn missing_keys(cache: &SharedSnapshot, device: &DeviceId, scope: Option<&ProjectEnv>) -> bool {
     cache.records.iter().any(|record| {
         scope.is_none_or(|scope| &record.address.scope == scope)
             && record.value.is_some()

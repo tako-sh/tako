@@ -2,7 +2,7 @@ use super::{IO_TIMEOUT, broker::Command, error, wire};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io, net::IpAddr};
 use tako_channels::ChannelPublication;
-use tako_network::{AppEnv, DeviceId, LocalDeviceKeys, Member, MemberKind, NetworkId};
+use tako_network::{DeviceId, LocalDeviceKeys, Member, MemberKind, NetworkId, ProjectEnv};
 #[cfg(target_os = "linux")]
 use tako_network::{NodeConfig, RegistrySnapshot};
 #[cfg(target_os = "linux")]
@@ -60,14 +60,14 @@ struct Proof {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Frame {
     Publication {
-        app: AppEnv,
+        app: ProjectEnv,
         publication: ChannelPublication,
     },
     Gap {
-        app: AppEnv,
+        app: ProjectEnv,
     },
     Presence {
-        app: AppEnv,
+        app: ProjectEnv,
         publication: super::presence::Publication,
     },
     Keepalive,

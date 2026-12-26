@@ -6,7 +6,9 @@ mod health_probe;
 mod readiness;
 mod spawn_command;
 
-use super::{App, AppConfig, AppLaunch, Instance, InstanceError, InstanceEvent, InstanceState};
+use super::{
+    Instance, InstanceError, InstanceEvent, InstanceState, Project, ProjectConfig, ProjectLaunch,
+};
 use health_probe::probe_endpoint_tcp;
 #[cfg(test)]
 use readiness::wait_for_ready;
@@ -42,16 +44,16 @@ impl Spawner {
 
 impl Spawner {
     /// Spawn a new instance
-    pub async fn spawn(&self, app: &App, instance: Arc<Instance>) -> Result<(), InstanceError> {
+    pub async fn spawn(&self, app: &Project, instance: Arc<Instance>) -> Result<(), InstanceError> {
         let config = app.config.read().clone();
         self.spawn_with_config(app, instance, &config).await
     }
 
     pub(super) async fn spawn_with_config(
         &self,
-        app: &App,
+        app: &Project,
         instance: Arc<Instance>,
-        config: &AppConfig,
+        config: &ProjectConfig,
     ) -> Result<(), InstanceError> {
         instance.set_health_probe(
             config.health_check_host.clone(),
@@ -62,7 +64,7 @@ impl Spawner {
                 "Compose instances must be started by stack reconciliation".into(),
             ));
         }
-        if let AppLaunch::Container { image, port } = config.launch.clone() {
+        if let ProjectLaunch::Container { image, port } = config.launch.clone() {
             if config.observe_http {
                 return Err(InstanceError::HealthCheckFailed(
                     "Standby cannot launch HTTP replicas".into(),
@@ -85,9 +87,9 @@ impl Spawner {
     #[cfg(test)]
     async fn spawn_test_process(
         &self,
-        app: &App,
+        app: &Project,
         instance: Arc<Instance>,
-        config: &AppConfig,
+        config: &ProjectConfig,
     ) -> Result<(), InstanceError> {
         let app_name = config.deployment_id();
         let instance_id = instance.id.clone();
@@ -173,9 +175,9 @@ impl Spawner {
 
     async fn spawn_container(
         &self,
-        app: &App,
+        app: &Project,
         instance: Arc<Instance>,
-        config: &AppConfig,
+        config: &ProjectConfig,
         image: String,
         container_port: u16,
     ) -> Result<(), InstanceError> {
@@ -258,9 +260,9 @@ impl Spawner {
     // an existing healthy generation remains independent of local retirement.
     async fn wait_for_new_container(
         &self,
-        app: &App,
+        app: &Project,
         instance: Arc<Instance>,
-        config: &AppConfig,
+        config: &ProjectConfig,
     ) -> Result<(), InstanceError> {
         tokio::select! {
             biased;
@@ -271,7 +273,7 @@ impl Spawner {
 
     #[cfg(test)]
     /// Run health check on an instance
-    pub async fn health_check(&self, app: &App, instance: &Instance) -> bool {
+    pub async fn health_check(&self, app: &Project, instance: &Instance) -> bool {
         let (health_check_path, health_check_host) = {
             let config = app.config.read();
             (
@@ -329,9 +331,9 @@ fn readiness_cancelled() -> InstanceError {
 }
 
 async fn wait_for_container_health(
-    app: &App,
+    app: &Project,
     instance: Arc<Instance>,
-    config: &AppConfig,
+    config: &ProjectConfig,
 ) -> Result<(), InstanceError> {
     let mut retry = tako_compose::ReadinessBackoff::new(Duration::from_millis(64));
     loop {

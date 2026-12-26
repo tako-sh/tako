@@ -3,7 +3,7 @@
 use super::*;
 use crate::container_runtime::{self, DetachedContainer};
 
-fn adoptable(replica: &DetachedContainer, config: &AppConfig) -> bool {
+fn adoptable(replica: &DetachedContainer, config: &ProjectConfig) -> bool {
     let valid_id = |value: &str, len| {
         value.len() == len
             && value
@@ -26,7 +26,7 @@ fn adoptable(replica: &DetachedContainer, config: &AppConfig) -> bool {
 
 impl Spawner {
     pub(super) async fn attach_http(
-        app: &App,
+        app: &Project,
         instance: &Arc<Instance>,
         container: &DetachedContainer,
         owned: bool,
@@ -45,8 +45,8 @@ impl Spawner {
 
     pub(in crate::instances) async fn adopt_http(
         &self,
-        app: &App,
-        config: &AppConfig,
+        app: &Project,
+        config: &ProjectConfig,
         cold_start: bool,
     ) -> Result<(), InstanceError> {
         let Some(data) = config.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV) else {
@@ -61,8 +61,8 @@ impl Spawner {
     }
 
     async fn adopt_replicas(
-        app: &App,
-        config: &AppConfig,
+        app: &Project,
+        config: &ProjectConfig,
         cold_start: bool,
         replicas: Vec<DetachedContainer>,
     ) -> Result<(), InstanceError> {
@@ -117,8 +117,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn committed() -> (AppConfig, DetachedContainer) {
-        let mut cfg = AppConfig {
+    fn committed() -> (ProjectConfig, DetachedContainer) {
+        let mut cfg = ProjectConfig {
             name: "demo".into(),
             version: "v1".into(),
             http_generation: "committed".into(),
@@ -164,7 +164,12 @@ mod tests {
         assert!(!adoptable(&replica, &config));
     }
 
-    async fn awaiting_sdk() -> (AppConfig, App, Arc<Instance>, tokio::net::TcpListener) {
+    async fn awaiting_sdk() -> (
+        ProjectConfig,
+        Project,
+        Arc<Instance>,
+        tokio::net::TcpListener,
+    ) {
         let (mut config, mut replica) = committed();
         config.apply_internal_defaults();
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -172,7 +177,7 @@ mod tests {
             .unwrap();
         replica.port = listener.local_addr().unwrap().port();
         let (tx, _) = tokio::sync::mpsc::channel(2);
-        let app = App::new(
+        let app = Project::new(
             config.clone(),
             tx,
             crate::instances::logger::noop_log_handle(),
@@ -335,7 +340,7 @@ mod tests {
                 .unwrap();
         });
         let (tx, _) = tokio::sync::mpsc::channel(2);
-        let app = App::new(
+        let app = Project::new(
             config.clone(),
             tx,
             crate::instances::logger::noop_log_handle(),

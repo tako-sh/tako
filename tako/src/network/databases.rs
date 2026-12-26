@@ -13,7 +13,7 @@ use tako_network::sealed::SealedValue;
 use tako_network::shared::{
     DATABASE_SCOPE, RecordAddress, RecordContent, RecordKind, RecordMutation,
 };
-use tako_network::{AppEnv, LocalDeviceKeys, RequestId};
+use tako_network::{LocalDeviceKeys, ProjectEnv, RequestId};
 use zeroize::Zeroizing;
 
 use super::Result;
@@ -50,7 +50,7 @@ pub(crate) struct DatabaseRecord {
     pub workflows_owner: Option<String>,
 }
 
-fn scope() -> Result<AppEnv> {
+fn scope() -> Result<ProjectEnv> {
     Ok(DATABASE_SCOPE.parse()?)
 }
 

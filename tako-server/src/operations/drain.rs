@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde::Serialize;
-use tako_core::{AppState, InstanceState, Response};
+use tako_core::{InstanceState, ProjectState, Response};
 use tokio::time::Instant;
 
 const MAX_DRAIN_SECONDS: u64 = 3600;
@@ -145,7 +145,7 @@ impl crate::ServerState {
         cleanup_deadline: Instant,
     ) -> DrainReport {
         self.drain_requested.store(true, Ordering::Release);
-        self.app_manager.spawner().readiness.suspend();
+        self.project_manager.spawner().readiness.suspend();
         self.proxy_requests.begin_drain();
         // In-flight cold starts and replacements finish under the read side first;
         // later ones observe the flag and never spawn. A spawn still waiting for
@@ -157,14 +157,14 @@ impl crate::ServerState {
             .ok();
         self.workflows.begin_server_drain();
         let apps: Vec<_> = self
-            .app_manager
-            .list_apps()
+            .project_manager
+            .list_projects()
             .iter()
-            .filter_map(|name| self.app_manager.get_app(name))
+            .filter_map(|name| self.project_manager.get_project(name))
             .collect();
         let mut instances = Vec::new();
         for app in &apps {
-            app.set_state(AppState::Stopped);
+            app.set_state(ProjectState::Stopped);
             for instance in app.get_instances() {
                 app.set_instance_state(&instance, InstanceState::Draining);
                 instances.push((app.clone(), instance));
@@ -351,13 +351,13 @@ impl crate::ServerState {
             .map_err(|error| error.to_string())?
             .ok_or("Server remains drained; activity lease is busy")?;
         *self.drain_activity.lock() = Some(activity);
-        for name in self.app_manager.list_apps() {
-            self.app_manager.remove_app(&name);
+        for name in self.project_manager.list_projects() {
+            self.project_manager.remove_project(&name);
             self.load_balancer.unregister_app(&name);
             self.routes.write().remove_app_routes(&name);
             self.cold_start.reset(&name);
         }
-        self.app_manager.spawner().readiness.resume();
+        self.project_manager.spawner().readiness.resume();
         if let Err(error) = self.resume_apps_from_state_store().await {
             let cleanup = self.retry_runtime_drain().await;
             return Err(format!(

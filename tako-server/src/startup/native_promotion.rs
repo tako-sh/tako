@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tako_core::{AppState, InstanceState, UpgradeMode};
+use tako_core::{InstanceState, ProjectState, UpgradeMode};
 use tokio::time::Instant;
 
 use crate::{SIGNAL_PARENT_ON_READY_ENV, ServerState};
@@ -135,11 +135,11 @@ async fn retire_local_runtime(state: &ServerState, deadline: Instant) -> Result<
         ));
     }
 
-    for name in state.app_manager.list_apps() {
-        let Some(app) = state.app_manager.get_app(&name) else {
+    for name in state.project_manager.list_projects() {
+        let Some(app) = state.project_manager.get_project(&name) else {
             continue;
         };
-        app.set_state(AppState::Stopped);
+        app.set_state(ProjectState::Stopped);
         for instance in app.get_instances() {
             app.set_instance_state(&instance, InstanceState::Draining);
             // The fresh primary adopts the detached containers.
@@ -243,14 +243,16 @@ mod tests {
     async fn retirement_waits_for_active_spawns_before_snapshotting_instances() {
         let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
         let state = runtime_state(dir.path(), false);
-        let app = state.app_manager.register_app(crate::instances::AppConfig {
-            name: "app".into(),
-            environment: "production".into(),
-            version: "v1".into(),
-            min_instances: 0,
-            ..Default::default()
-        });
-        state.load_balancer.register_app(app.clone());
+        let app = state
+            .project_manager
+            .register_project(crate::instances::ProjectConfig {
+                name: "app".into(),
+                environment: "production".into(),
+                version: "v1".into(),
+                min_instances: 0,
+                ..Default::default()
+            });
+        state.load_balancer.register_project(app.clone());
         // A replacement holds the read side while it allocates its instance.
         let spawning = state.spawn_gate.read().await;
         let instance = app.allocate_instance();

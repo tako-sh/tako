@@ -500,14 +500,14 @@ fn handle_command(
     use tako_core::CommandClass;
     let app = match cmd.class() {
         CommandClass::InternalWorker { app }
-        | CommandClass::Application {
+        | CommandClass::Project {
             app,
             allow_internal: true,
         } => app.to_string(),
         CommandClass::AuthenticatedProbe
         | CommandClass::DeploymentPreflight
         | CommandClass::ServerAdmin
-        | CommandClass::Application {
+        | CommandClass::Project {
             allow_internal: false,
             ..
         } => {

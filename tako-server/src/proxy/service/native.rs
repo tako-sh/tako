@@ -133,7 +133,7 @@ impl TakoProxy {
         {
             return route
                 .proxy
-                .http_route(&route.target, route.peer, self.lb.app_manager());
+                .http_route(&route.target, route.peer, self.lb.project_manager());
         }
         let host = request_host(session.req_header());
         match &self.native_services {
@@ -244,7 +244,7 @@ pub(crate) async fn invoke_network_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::instances::{AppConfig, AppManager};
+    use crate::instances::{ProjectConfig, ProjectManager};
     use crate::lb::LoadBalancer;
     use crate::proxy::{CloudflareIpRanges, ProxyConfig};
     use crate::routing::RouteTable;
@@ -252,7 +252,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn proxy(data_dir: std::path::PathBuf) -> TakoProxy {
-        let manager = Arc::new(AppManager::new(data_dir));
+        let manager = Arc::new(ProjectManager::new(data_dir));
         let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
         routes
             .write()
@@ -339,11 +339,11 @@ mod tests {
     async fn drain_between_backend_selection_and_admission_releases_the_counter() {
         let temp = tempfile::tempdir().unwrap();
         let proxy = proxy(temp.path().into());
-        let app = proxy.lb.app_manager().register_app(AppConfig {
+        let app = proxy.lb.project_manager().register_project(ProjectConfig {
             name: "api".into(),
             ..Default::default()
         });
-        proxy.lb.register_app(app.clone());
+        proxy.lb.register_project(app.clone());
         let instance = app.allocate_instance();
         app.set_instance_state(&instance, crate::socket::InstanceState::Healthy);
         let mut context = proxy.new_ctx();

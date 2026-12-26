@@ -51,7 +51,7 @@ struct DevApp {
 fn store_key(app_id: &str) -> String {
     let app_id = app_id.trim();
     let app_id = if app_id.is_empty() { "app" } else { app_id };
-    tako_core::deployment_app_id_filename(app_id)
+    tako_core::project_deployment_id_filename(app_id)
 }
 
 impl DevChannelStore {

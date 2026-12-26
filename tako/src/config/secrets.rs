@@ -163,7 +163,7 @@ pub struct SecretsStore {
     pub(crate) loaded: Option<HashMap<String, EnvironmentSecrets>>,
     /// Targets selected when loading this edit, including uncached environments.
     #[serde(skip)]
-    pub(crate) targets: HashMap<String, (tako_network::AppEnv, tako_network::NetworkId)>,
+    pub(crate) targets: HashMap<String, (tako_network::ProjectEnv, tako_network::NetworkId)>,
     /// Record versions the last synchronization published, so a deploy can
     /// pin a snapshot that includes them.
     #[serde(skip)]

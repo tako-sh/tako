@@ -1,5 +1,5 @@
 use super::*;
-use crate::instances::AppConfig;
+use crate::instances::ProjectConfig;
 use crate::isolation::fixture::TestDataDir as TempDir;
 use crate::operations::{command_policy, dispatch::DuringDrain};
 use crate::tls::{CertManager, CertManagerConfig};
@@ -36,15 +36,15 @@ fn fixture() -> (TempDir, Arc<ServerState>) {
     (dir, state)
 }
 
-fn app(state: &ServerState, name: &str) -> Arc<crate::instances::App> {
-    let app = state.app_manager.register_app(AppConfig {
+fn app(state: &ServerState, name: &str) -> Arc<crate::instances::Project> {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: name.into(),
         environment: "production".into(),
         version: "v1".into(),
         min_instances: 0,
         ..Default::default()
     });
-    state.load_balancer.register_app(app.clone());
+    state.load_balancer.register_project(app.clone());
     app
 }
 
@@ -177,7 +177,7 @@ async fn restart_preserves_gate_and_resume_failure_stays_drained() {
     let state = open_state(dir.path());
     assert!(state.is_draining());
     state.restore_from_state_store().await.unwrap();
-    assert!(state.app_manager.list_apps().is_empty());
+    assert!(state.project_manager.list_projects().is_empty());
     assert!(!state.workflows.has(&config.deployment_id()));
     let response = state.resume_server().await;
     assert!(!response.is_ok());
@@ -337,11 +337,14 @@ async fn resume_restores_persisted_idle_config_routes_and_secrets() {
     drop(state);
     let state = open_state(dir.path());
     state.restore_from_state_store().await.unwrap();
-    assert!(state.app_manager.list_apps().is_empty());
+    assert!(state.project_manager.list_projects().is_empty());
     let response = state.resume_server().await;
     assert!(response.is_ok(), "{response:?}");
-    let app = state.app_manager.get_app("idle/production").unwrap();
-    assert_eq!(app.state(), AppState::Idle);
+    let app = state
+        .project_manager
+        .get_project("idle/production")
+        .unwrap();
+    assert_eq!(app.state(), ProjectState::Idle);
     assert!(app.get_instances().is_empty());
     assert_eq!(app.config.read().secrets["TOKEN"], "stored");
     assert_eq!(
@@ -394,7 +397,7 @@ async fn resume_does_not_reactivate_uncommitted_app_configuration() {
     );
     state.drain_server(0).await;
     assert!(state.resume_server().await.is_ok());
-    assert!(state.app_manager.list_apps().is_empty());
+    assert!(state.project_manager.list_projects().is_empty());
     assert!(
         state
             .routes
@@ -518,7 +521,7 @@ async fn restart_during_shared_drain_is_gated_and_cannot_reopen_activity() {
     assert!(restarted.is_draining());
     assert!(restarted.drain_activity.lock().is_none());
     restarted.restore_from_state_store().await.unwrap();
-    assert!(restarted.app_manager.list_apps().is_empty());
+    assert!(restarted.project_manager.list_projects().is_empty());
     drop(second);
     assert_eq!(
         first.drain_server(0).await.data().unwrap()["completed"],
@@ -554,7 +557,7 @@ async fn competing_operation_returns_without_waiting_under_local_management_lock
 async fn prelock_drain_persists_and_closes_gate_while_preparation_owns_management() {
     let (_dir, state) = fixture();
     let management = state.management_lock.lock().await;
-    let gate = state.app_manager.spawner().readiness.clone();
+    let gate = state.project_manager.spawner().readiness.clone();
     let cancel = gate.cancelled();
     tokio::pin!(cancel);
     assert!(futures_util::poll!(&mut cancel).is_pending());

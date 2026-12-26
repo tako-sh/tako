@@ -74,7 +74,7 @@ pub(super) enum AgentCommand {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SecretsRequest {
-    pub secrets_scope: tako_network::AppEnv,
+    pub secrets_scope: tako_network::ProjectEnv,
     #[serde(default)]
     pub published: Vec<tako_network::shared::PublishedVersion>,
 }

@@ -31,7 +31,7 @@ fn private_rate_limit_key(
 ) -> RateLimitKey {
     RateLimitKey::Private {
         identity,
-        app: target.app().as_str().to_owned(),
+        app: target.project().as_str().to_owned(),
         service: target.service().map(str::to_owned),
         host: target.hostname(true),
         port: target.tcp_port().unwrap_or(80),
@@ -147,7 +147,7 @@ impl TakoProxy {
         let route_match = private_app
             .as_ref()
             .map(|target| crate::routing::SelectedRoute {
-                app: target.app().as_str().into(),
+                app: target.project().as_str().into(),
                 service: target.service().map(Arc::from),
                 path: None,
                 source_ip: tako_core::SourceIpMode::Direct,
@@ -337,12 +337,14 @@ impl TakoProxy {
         }
 
         if path.starts_with(tako_storage::local_http::PREFIX) {
-            let Some(app) = self.lb.app_manager().get_app(&app_name) else {
+            let Some(app) = self.lb.project_manager().get_project(&app_name) else {
                 return native::reject(session, 404).await;
             };
             let bindings = app.config.read().storages.clone();
-            let paths =
-                crate::release::app_runtime_data_paths(self.lb.app_manager().data_dir(), &app_name);
+            let paths = crate::release::app_runtime_data_paths(
+                self.lb.project_manager().data_dir(),
+                &app_name,
+            );
             ctx.observation.set_handler("storage", "local");
             ctx.start_request_metrics(&app_name, self.metrics_enabled());
             return tako_storage::local_http::serve(

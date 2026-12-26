@@ -26,7 +26,7 @@ async fn operator_stop_survives_scale_deploy_and_server_restart() {
         Some("true"),
         300,
     );
-    let app = state.app_manager.register_app(AppConfig {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: "paused".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -34,7 +34,7 @@ async fn operator_stop_survives_scale_deploy_and_server_restart() {
         min_instances: 1,
         ..Default::default()
     });
-    state.load_balancer.register_app(app.clone());
+    state.load_balancer.register_project(app.clone());
     state
         .routes
         .write()
@@ -48,7 +48,7 @@ async fn operator_stop_survives_scale_deploy_and_server_restart() {
             .await,
         Response::Ok { .. }
     ));
-    assert_eq!(app.state(), AppState::Stopped);
+    assert_eq!(app.state(), ProjectState::Stopped);
     assert_eq!(app.config.read().min_instances, 1);
     assert!(matches!(
         state
@@ -63,7 +63,7 @@ async fn operator_stop_survives_scale_deploy_and_server_restart() {
     ));
     assert_eq!(
         app.state(),
-        AppState::Stopped,
+        ProjectState::Stopped,
         "scale-to-zero must not re-enable cold starts"
     );
     assert!(matches!(state.handle_command(serde_json::from_value(serde_json::json!({
@@ -78,8 +78,11 @@ async fn operator_stop_survives_scale_deploy_and_server_restart() {
     let restored =
         ServerState::new(temp.path().into(), certs, None, empty_challenge_tokens()).unwrap();
     restored.restore_from_state_store().await.unwrap();
-    let app = restored.app_manager.get_app("paused/production").unwrap();
-    assert_eq!(app.state(), AppState::Stopped);
+    let app = restored
+        .project_manager
+        .get_project("paused/production")
+        .unwrap();
+    assert_eq!(app.state(), ProjectState::Stopped);
     assert!(app.config.read().stopped);
     assert_eq!(app.config.read().min_instances, 0);
     assert!(restored.load_balancer.get_backend(&app.name()).is_none());
@@ -118,7 +121,7 @@ async fn failed_start_of_an_idle_app_keeps_cold_starts_enabled() {
         Some("true"),
         300,
     );
-    let app = state.app_manager.register_app(AppConfig {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: "idle".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -127,7 +130,7 @@ async fn failed_start_of_an_idle_app_keeps_cold_starts_enabled() {
         min_instances: 0,
         ..Default::default()
     });
-    app.set_state(AppState::Idle);
+    app.set_state(ProjectState::Idle);
     assert!(matches!(
         state
             .handle_command(Command::Start {
@@ -140,7 +143,7 @@ async fn failed_start_of_an_idle_app_keeps_cold_starts_enabled() {
     assert!(!app.config.read().stopped);
     assert_eq!(
         app.state(),
-        AppState::Idle,
+        ProjectState::Idle,
         "a failed start must not stop an app the operator never stopped"
     );
 }
@@ -158,7 +161,7 @@ async fn deleting_a_compose_child_preserves_the_group_and_files() {
         empty_challenge_tokens(),
     )
     .unwrap();
-    let app = state.app_manager.register_app(AppConfig {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: "shop".into(),
         environment: "production".into(),
         compose: Some(
@@ -184,7 +187,7 @@ async fn deleting_a_compose_child_preserves_the_group_and_files() {
     assert!(message.contains("whole group"));
     assert!(message.contains("Compose file"));
     assert!(root.join("keep").is_file());
-    assert!(state.app_manager.get_app(&app.name()).is_some());
+    assert!(state.project_manager.get_project(&app.name()).is_some());
     assert_eq!(state.state_store.load_apps().unwrap().len(), 1);
 }
 
@@ -220,7 +223,7 @@ async fn scale_command_persists_zero_instances_across_restore() {
         300,
     );
 
-    let app = state_a.app_manager.register_app(AppConfig {
+    let app = state_a.project_manager.register_project(ProjectConfig {
         name: "my-app/production".to_string(),
         version: "v1".to_string(),
         path: release_dir.clone(),
@@ -234,7 +237,7 @@ async fn scale_command_persists_zero_instances_across_restore() {
         idle_timeout: Duration::from_secs(300),
         ..Default::default()
     });
-    state_a.load_balancer.register_app(app.clone());
+    state_a.load_balancer.register_project(app.clone());
     {
         let mut route_table = state_a.routes.write();
         route_table.set_app_routes(
@@ -272,11 +275,11 @@ async fn scale_command_persists_zero_instances_across_restore() {
     state_b.restore_from_state_store().await.unwrap();
 
     let restored = state_b
-        .app_manager
-        .get_app("my-app/production")
+        .project_manager
+        .get_project("my-app/production")
         .expect("app restored");
     assert_eq!(restored.config.read().min_instances, 0);
-    assert_eq!(restored.state(), AppState::Idle);
+    assert_eq!(restored.state(), ProjectState::Idle);
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -311,7 +314,7 @@ async fn deploy_preserves_scaled_instance_count() {
         300,
     );
 
-    let app = state.app_manager.register_app(AppConfig {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: "my-app/production".to_string(),
         version: "v1".to_string(),
         path: current_release.clone(),
@@ -325,7 +328,7 @@ async fn deploy_preserves_scaled_instance_count() {
         idle_timeout: Duration::from_secs(300),
         ..Default::default()
     });
-    state.load_balancer.register_app(app.clone());
+    state.load_balancer.register_project(app.clone());
     {
         let mut route_table = state.routes.write();
         route_table.set_app_routes(
@@ -402,7 +405,7 @@ async fn rollback_extracts_a_removed_release_from_its_archive() {
         .store_uploaded_release_images(app_id, "v1", &archive_path)
         .unwrap();
     std::fs::remove_dir_all(&release).unwrap();
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v2".into(),
@@ -429,7 +432,7 @@ async fn rollback_extracts_a_removed_release_from_its_archive() {
         .unwrap(),
         std::fs::read(archive_path.join("app.json")).unwrap(),
     );
-    state.app_manager.stop_app(app_id).await.unwrap();
+    state.project_manager.stop_project(app_id).await.unwrap();
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -463,7 +466,7 @@ async fn delete_command_removes_persisted_state_for_next_boot() {
         Some("true"),
         300,
     );
-    let app = state_a.app_manager.register_app(AppConfig {
+    let app = state_a.project_manager.register_project(ProjectConfig {
         name: "my-app/production".to_string(),
         version: "v1".to_string(),
         path: release_dir.clone(),
@@ -475,7 +478,7 @@ async fn delete_command_removes_persisted_state_for_next_boot() {
         min_instances: 0,
         ..Default::default()
     });
-    state_a.load_balancer.register_app(app);
+    state_a.load_balancer.register_project(app);
     {
         let mut route_table = state_a.routes.write();
         route_table.set_app_routes(
@@ -503,7 +506,12 @@ async fn delete_command_removes_persisted_state_for_next_boot() {
     )
     .unwrap();
     state_b.restore_from_state_store().await.unwrap();
-    assert!(state_b.app_manager.get_app("my-app/production").is_none());
+    assert!(
+        state_b
+            .project_manager
+            .get_project("my-app/production")
+            .is_none()
+    );
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -574,15 +582,15 @@ async fn instance_idle_event_resets_cold_start_when_app_scales_to_zero() {
     )
     .unwrap();
 
-    let app = state.app_manager.register_app(AppConfig {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: "idle-app".to_string(),
         version: "v1".to_string(),
         min_instances: 0,
         idle_timeout: Duration::ZERO,
         ..Default::default()
     });
-    state.load_balancer.register_app(app.clone());
-    app.set_state(AppState::Running);
+    state.load_balancer.register_project(app.clone());
+    app.set_state(ProjectState::Running);
 
     let instance = app.allocate_instance();
     app.set_instance_state(&instance, InstanceState::Healthy);
@@ -604,7 +612,7 @@ async fn instance_idle_event_resets_cold_start_when_app_scales_to_zero() {
     .await;
 
     assert!(app.get_instances().is_empty());
-    assert_eq!(app.state(), AppState::Idle);
+    assert_eq!(app.state(), ProjectState::Idle);
     assert!(state.cold_start.begin("idle-app").leader);
 }
 
@@ -623,14 +631,14 @@ async fn instance_ready_event_sets_health_metric() {
     )
     .unwrap();
 
-    let app = state.app_manager.register_app(AppConfig {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: "metrics-app".to_string(),
         version: "v1".to_string(),
         min_instances: 1,
         ..Default::default()
     });
-    state.load_balancer.register_app(app.clone());
-    app.set_state(AppState::Running);
+    state.load_balancer.register_project(app.clone());
+    app.set_state(ProjectState::Running);
 
     let instance = app.allocate_instance();
     // Spawner marks the instance serving before emitting Ready.
@@ -677,7 +685,7 @@ async fn status_includes_running_builds_for_each_version() {
     )
     .unwrap();
 
-    let app = state.app_manager.register_app(AppConfig {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: "my-app/production".to_string(),
         version: "v1".to_string(),
         min_instances: 0,
@@ -733,7 +741,7 @@ async fn failed_scale_persistence_leaves_memory_and_disk_unchanged() {
     )
     .unwrap();
     let app_id = "my-app/production";
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -742,8 +750,8 @@ async fn failed_scale_persistence_leaves_memory_and_disk_unchanged() {
         ..Default::default()
     };
     state.state_store.upsert_app(&config, &[]).unwrap();
-    let app = state.app_manager.register_app(config);
-    app.set_state(AppState::Running);
+    let app = state.project_manager.register_project(config);
+    app.set_state(ProjectState::Running);
 
     state.state_store.fail_app_commits(true);
     let response = state

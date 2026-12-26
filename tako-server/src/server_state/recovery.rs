@@ -106,8 +106,8 @@ impl ServerState {
         if mode == Restore::Promotion {
             // Standby observations may be stale after an intervening deploy,
             // stop or delete. Detach them and reload the committed generation.
-            for name in self.app_manager.list_apps() {
-                if let Some(app) = self.app_manager.get_app(&name)
+            for name in self.project_manager.list_projects() {
+                if let Some(app) = self.project_manager.get_project(&name)
                     && app.config.read().observe_http
                 {
                     let _gate = app.lifecycle_gate.write().await;
@@ -116,7 +116,7 @@ impl ServerState {
                         let _ = instance.kill().await;
                         app.remove_instance(&instance.id);
                     }
-                    self.app_manager.remove_app(&name);
+                    self.project_manager.remove_project(&name);
                     self.load_balancer.unregister_app(&name);
                     self.routes.write().remove_app_routes(&name);
                     self.workflows_waiting.lock().remove(&name);
@@ -205,8 +205,8 @@ impl ServerState {
             // Re-read deferred releases after the handover, preserving
             // already restored apps and their running instances.
             apps.retain(|app| {
-                self.app_manager
-                    .get_app(&app.config.deployment_id())
+                self.project_manager
+                    .get_project(&app.config.deployment_id())
                     .is_none()
             });
         }
@@ -259,7 +259,10 @@ impl ServerState {
                     );
                 }
             }
-            let http = matches!(config.launch, crate::instances::AppLaunch::Container { .. });
+            let http = matches!(
+                config.launch,
+                crate::instances::ProjectLaunch::Container { .. }
+            );
             config.observe_http = http && !authoritative;
             // An on-demand replica may still be serving traffic despite its
             // minimum of zero. Reconnect it before deciding the app is idle.
@@ -377,8 +380,8 @@ impl ServerState {
                     continue;
                 }
             }
-            let app = self.app_manager.register_app(config.clone());
-            self.load_balancer.register_app(app.clone());
+            let app = self.project_manager.register_project(config.clone());
+            self.load_balancer.register_project(app.clone());
 
             {
                 let mut route_table = self.routes.write();
@@ -386,7 +389,7 @@ impl ServerState {
             }
 
             if config.stopped && config.compose.is_none() {
-                app.set_state(AppState::Stopped);
+                app.set_state(ProjectState::Stopped);
                 self.cold_start.mark_failed(&app_name, "app_stopped");
                 if let Err(error) = self
                     .finalize_release_inner(&app_name, &config.version)
@@ -423,7 +426,7 @@ impl ServerState {
             // unregistered again, as if its state had failed to read: nothing
             // has started it yet, and a cold start must not.
             if errors.len() > errors_before {
-                self.app_manager.remove_app(&app_name);
+                self.project_manager.remove_project(&app_name);
                 self.load_balancer.unregister_app(&app_name);
                 self.routes.write().remove_app_routes(&app_name);
                 self.databases.remove_bindings(&app_name);
@@ -439,18 +442,22 @@ impl ServerState {
                 } else {
                     mode == Restore::Startup(RecoveryMode::Primary)
                 };
-                match self.app_manager.restore_app(&app_name, cold_start).await {
+                match self
+                    .project_manager
+                    .restore_project(&app_name, cold_start)
+                    .await
+                {
                     Ok(()) => {
                         app.set_state(if config.stopped {
-                            AppState::Stopped
+                            ProjectState::Stopped
                         } else if http
                             && config.min_instances == 0
                             && app.get_instances().is_empty()
                         {
                             self.cold_start.reset(&app_name);
-                            AppState::Idle
+                            ProjectState::Idle
                         } else {
-                            AppState::Running
+                            ProjectState::Running
                         });
                         if let Err(error) = self
                             .finalize_release_inner(&app_name, &config.version)
@@ -468,14 +475,14 @@ impl ServerState {
                         tracing::info!(app = %app_name, "Restored and started app");
                     }
                     Err(e) => {
-                        app.set_state(AppState::Error);
+                        app.set_state(ProjectState::Error);
                         app.set_last_error(format!("Restore startup failed: {}", e));
                         tracing::error!(app = %app_name, "Failed to start restored app: {}", e);
                         errors.push(format!("{app_name}: {e}"));
                     }
                 }
             } else {
-                app.set_state(AppState::Idle);
+                app.set_state(ProjectState::Idle);
                 self.cold_start.reset(&app_name);
                 if let Err(error) = self
                     .finalize_release_inner(&app_name, &config.version)
@@ -521,7 +528,7 @@ impl ServerState {
 
     fn record_persisted_restore_failure(
         &self,
-        config: &crate::instances::AppConfig,
+        config: &crate::instances::ProjectConfig,
         error: &impl std::fmt::Display,
     ) {
         self.record_restore_failure(
@@ -533,7 +540,7 @@ impl ServerState {
     }
 
     pub async fn persist_app_state(&self, app_name: &str) -> Result<(), StateStoreError> {
-        let Some(app) = self.app_manager.get_app(app_name) else {
+        let Some(app) = self.project_manager.get_project(app_name) else {
             return Ok(());
         };
         let config = app.config.read().clone();

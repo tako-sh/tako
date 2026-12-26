@@ -71,7 +71,7 @@ async fn reconnect_required(client: &mut TcpStream, id: &str) {
 async fn compose_subscriptions_keep_the_handshake_service() {
     let temp = TempDir::new().unwrap();
     let proxy = proxy_for_feed(temp.path(), feed_app().await);
-    let app = proxy.lb.app_manager().get_app("feed-app").unwrap();
+    let app = proxy.lb.project_manager().get_project("feed-app").unwrap();
     let mut config = app.config.read().clone();
     config.compose = Some(
         serde_json::from_value(json!({
@@ -117,7 +117,7 @@ async fn compose_subscriptions_keep_the_handshake_service() {
 async fn channel_routes_of_plain_compose_services_explain_sdk_true() {
     let temp = TempDir::new().unwrap();
     let proxy = proxy_for_feed(temp.path(), feed_app().await);
-    let app = proxy.lb.app_manager().get_app("feed-app").unwrap();
+    let app = proxy.lb.project_manager().get_project("feed-app").unwrap();
     let mut config = app.config.read().clone();
     config.compose = Some(
         serde_json::from_value(json!({

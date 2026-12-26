@@ -189,12 +189,12 @@ fn long_lived_requests_are_counted_in_flight_but_not_short() {
 #[test]
 fn test_app_allocate_instances() {
     let (tx, _rx) = mpsc::channel(16);
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "test-app".to_string(),
         version: "v1".to_string(),
         ..Default::default()
     };
-    let app = App::new(config, tx, noop_log_handle());
+    let app = Project::new(config, tx, noop_log_handle());
 
     let i1 = app.allocate_instance();
     assert!(!i1.id.is_empty());
@@ -210,12 +210,12 @@ fn test_app_allocate_instances() {
 #[test]
 fn test_allocate_instance_tracks_build_version() {
     let (tx, _rx) = mpsc::channel(16);
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "test-app".to_string(),
         version: "v1".to_string(),
         ..Default::default()
     };
-    let app = App::new(config, tx, noop_log_handle());
+    let app = Project::new(config, tx, noop_log_handle());
 
     let v1_instance = app.allocate_instance();
     assert_eq!(v1_instance.build_version(), "v1");
@@ -239,8 +239,8 @@ fn test_instance_internal_token_is_stable() {
 #[test]
 fn app_config_defaults_internal_host_to_app_scoped_tako_host() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(
-        AppConfig {
+    let app = Project::new(
+        ProjectConfig {
             name: "demo".to_string(),
             version: "v1".to_string(),
             ..Default::default()
@@ -267,21 +267,21 @@ fn test_instance_port_round_trips() {
 
 #[tokio::test]
 async fn test_app_manager_register() {
-    let manager = AppManager::new(PathBuf::from("/tmp/tako-test"));
+    let manager = ProjectManager::new(PathBuf::from("/tmp/tako-test"));
 
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "my-app".to_string(),
         version: "1.0.0".to_string(),
         ..Default::default()
     };
 
-    manager.register_app(config);
+    manager.register_project(config);
 
-    let app = manager.get_app("my-app").unwrap();
+    let app = manager.get_project("my-app").unwrap();
     assert_eq!(app.name(), "my-app");
     assert_eq!(app.version(), "1.0.0");
 
-    let apps = manager.list_apps();
+    let apps = manager.list_projects();
     assert_eq!(apps.len(), 1);
     assert!(apps.contains(&"my-app".to_string()));
 }
@@ -289,9 +289,9 @@ async fn test_app_manager_register() {
 #[tokio::test]
 async fn app_manager_shutdown_all_stops_registered_instances() {
     let dir = tempfile::tempdir().unwrap();
-    let manager = AppManager::new(dir.path().to_path_buf());
+    let manager = ProjectManager::new(dir.path().to_path_buf());
 
-    let app = manager.register_app(AppConfig {
+    let app = manager.register_project(ProjectConfig {
         name: "my-app".to_string(),
         version: "1.0.0".to_string(),
         ..Default::default()
@@ -310,17 +310,17 @@ async fn app_manager_shutdown_all_stops_registered_instances() {
     manager.shutdown_all().await;
 
     assert!(app.get_instances().is_empty());
-    assert_eq!(app.state(), AppState::Stopped);
+    assert_eq!(app.state(), ProjectState::Stopped);
 }
 
 #[test]
 fn test_get_healthy_instances() {
     let (tx, _rx) = mpsc::channel(16);
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "test-app".to_string(),
         ..Default::default()
     };
-    let app = App::new(config, tx, noop_log_handle());
+    let app = Project::new(config, tx, noop_log_handle());
 
     let i1 = app.allocate_instance();
     let i2 = app.allocate_instance();
@@ -337,7 +337,7 @@ fn test_get_healthy_instances() {
 #[test]
 fn healthy_instance_count_ignores_non_healthy_instances() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
 
     let healthy = app.allocate_instance();
     app.set_instance_state(&healthy, InstanceState::Healthy);
@@ -352,7 +352,7 @@ fn healthy_instance_count_ignores_non_healthy_instances() {
 #[test]
 fn completed_health_probe_cannot_restore_a_draining_instance() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
     let instance = app.allocate_instance();
     app.set_instance_state(&instance, InstanceState::Healthy);
     app.set_instance_state(&instance, InstanceState::Draining);
@@ -367,7 +367,7 @@ fn completed_health_probe_cannot_restore_a_draining_instance() {
 #[test]
 fn active_instance_list_tracks_state_changes_and_removal() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
 
     let instance = app.allocate_instance();
     assert_eq!(app.healthy_instance_count(), 0);
@@ -391,7 +391,7 @@ fn active_instance_list_tracks_state_changes_and_removal() {
 #[test]
 fn routing_suppression_keeps_healthy_instance_out_of_request_pool() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
 
     let instance = app.allocate_instance();
     app.suppress_instance_routing(&instance.id);
@@ -405,7 +405,7 @@ fn routing_suppression_keeps_healthy_instance_out_of_request_pool() {
 #[test]
 fn rollout_cutover_leaves_all_candidates_suppressed_if_any_have_died() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
     let candidates = [app.allocate_instance(), app.allocate_instance()];
     for candidate in &candidates {
         app.suppress_instance_routing(&candidate.id);
@@ -428,7 +428,11 @@ fn rollout_cutover_leaves_all_candidates_suppressed_if_any_have_died() {
 #[test]
 fn rollout_cutover_publishes_all_healthy_candidates() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = std::sync::Arc::new(App::new(AppConfig::default(), tx, noop_log_handle()));
+    let app = std::sync::Arc::new(Project::new(
+        ProjectConfig::default(),
+        tx,
+        noop_log_handle(),
+    ));
     let candidates = [app.allocate_instance(), app.allocate_instance()];
     for candidate in &candidates {
         app.suppress_instance_routing(&candidate.id);
@@ -457,7 +461,7 @@ fn rollout_cutover_publishes_all_healthy_candidates() {
 #[test]
 fn enabling_routing_adds_suppressed_healthy_instance_to_request_pool() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
 
     let instance = app.allocate_instance();
     app.suppress_instance_routing(&instance.id);
@@ -475,7 +479,7 @@ fn enabling_routing_adds_suppressed_healthy_instance_to_request_pool() {
 #[test]
 fn routing_enable_and_health_failure_leave_no_unhealthy_backend() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
     let instance = app.allocate_instance();
     let barrier = std::sync::Barrier::new(3);
     let mut invalid_backends = 0;
@@ -511,7 +515,7 @@ fn routing_enable_and_health_failure_leave_no_unhealthy_backend() {
 #[test]
 fn routing_suppression_and_health_success_leave_no_suppressed_backend() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
     let instance = app.allocate_instance();
     let barrier = std::sync::Barrier::new(3);
     let mut invalid_backends = 0;
@@ -547,7 +551,7 @@ fn routing_suppression_and_health_success_leave_no_suppressed_backend() {
 #[test]
 fn healthy_instance_at_returns_only_healthy_instances() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
 
     let ready = app.allocate_instance();
     app.set_instance_state(&ready, InstanceState::Ready);
@@ -567,7 +571,7 @@ fn healthy_instance_at_returns_only_healthy_instances() {
 #[test]
 fn has_starting_instance_detects_startup_states_without_snapshotting() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
 
     assert!(!app.has_starting_instance());
 
@@ -581,7 +585,7 @@ fn has_starting_instance_detects_startup_states_without_snapshotting() {
 #[test]
 fn has_starting_instance_keeps_fast_probes_for_suppressed_rollout_instances() {
     let (tx, _rx) = mpsc::channel(16);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
 
     let instance = app.allocate_instance();
     app.suppress_instance_routing(&instance.id);
@@ -597,7 +601,7 @@ fn has_starting_instance_keeps_fast_probes_for_suppressed_rollout_instances() {
 #[test]
 fn app_last_error_roundtrip() {
     let (tx, _rx) = mpsc::channel(1);
-    let app = App::new(AppConfig::default(), tx, noop_log_handle());
+    let app = Project::new(ProjectConfig::default(), tx, noop_log_handle());
     assert_eq!(app.last_error(), None);
 
     app.set_last_error("boom");

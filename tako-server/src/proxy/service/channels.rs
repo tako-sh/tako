@@ -207,7 +207,7 @@ impl TakoProxy {
         // Only an SDK service can authorize channels and load stores. Say so
         // instead of failing authorization against a plain service.
         if let Some(service) = ctx.compose_service.as_deref()
-            && let Some(app) = self.lb.app_manager().get_app(app_name)
+            && let Some(app) = self.lb.project_manager().get_project(app_name)
             && app
                 .config
                 .read()

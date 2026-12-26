@@ -1,7 +1,7 @@
 //! A Platform credential never replaces native proof of device possession.
 //! Trust is installed independently by a full client on each target server.
 use crate::{
-    AppEnv, DeviceId, NetworkId, Permissions,
+    DeviceId, NetworkId, Permissions, ProjectEnv,
     api::{RuntimeError, RuntimeResult},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -20,9 +20,9 @@ fn identifier(value: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Access {
-    pub deploy: BTreeSet<AppEnv>,
-    pub read: BTreeSet<AppEnv>,
-    pub write: BTreeSet<AppEnv>,
+    pub deploy: BTreeSet<ProjectEnv>,
+    pub read: BTreeSet<ProjectEnv>,
+    pub write: BTreeSet<ProjectEnv>,
 }
 impl Access {
     pub fn validate(&self) -> RuntimeResult<()> {

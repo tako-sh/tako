@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tako_network::services::{MAX_LEASE_SECONDS, ServiceHost, ServiceLease, classify_host};
-use tako_network::{AppEnv, DeviceId, MemberKind, NetworkId, RegistrySnapshot, ServiceTarget};
+use tako_network::{DeviceId, MemberKind, NetworkId, ProjectEnv, RegistrySnapshot, ServiceTarget};
 
 const MAX_SERVERS: usize = 256;
 const MAX_PRIVATE_SERVICES_PER_ENV: usize = 127;
@@ -370,7 +370,7 @@ impl ServiceDirectory {
     }
 
     /// Pick a placement for a server-attested invocation, rotating per target.
-    pub(crate) fn select_placement(&self, app: &AppEnv, now: u64) -> Option<Placement> {
+    pub(crate) fn select_placement(&self, app: &ProjectEnv, now: u64) -> Option<Placement> {
         let target: ServiceTarget = app.clone().into();
         let mut placements = self.service_placements(&target, now);
         self.rotate_placements(&target, &mut placements);
@@ -487,7 +487,7 @@ impl ServiceDirectory {
         ))
     }
 
-    pub fn placements(&self, app: &AppEnv, now: u64) -> Vec<Placement> {
+    pub fn placements(&self, app: &ProjectEnv, now: u64) -> Vec<Placement> {
         self.service_placements(&app.clone().into(), now)
     }
 
@@ -512,7 +512,7 @@ impl ServiceDirectory {
     pub(crate) fn invocation_key(
         &self,
         call: &crate::native_invocation::SignedInvocation,
-        target: &AppEnv,
+        target: &ProjectEnv,
         peer: IpAddr,
         now: u64,
     ) -> Option<tako_network::EnrollmentRequest> {
@@ -582,7 +582,7 @@ impl ServiceDirectory {
         let app = match classify_host(authority) {
             ServiceHost::Public => return PrivateRoute::Public,
             ServiceHost::Reserved | ServiceHost::Server(_) => return PrivateRoute::Forbidden,
-            ServiceHost::App(app) => app,
+            ServiceHost::Project(app) => app,
         };
         if !self.admits(destination, peer, now) {
             return PrivateRoute::Forbidden;

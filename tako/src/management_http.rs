@@ -43,7 +43,7 @@ pub(crate) struct ManagementClient {
     http: reqwest::Client,
     deploy_http: reqwest::Client,
     identity: native::Identity,
-    preflight_scope: Option<tako_network::AppEnv>,
+    preflight_scope: Option<tako_network::ProjectEnv>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

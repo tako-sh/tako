@@ -1,8 +1,8 @@
 //! Idle timeout management - stops instances after period of inactivity
 
-use crate::instances::App;
 #[cfg(test)]
 use crate::instances::Instance;
+use crate::instances::Project;
 use crate::socket::InstanceState;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,7 +50,7 @@ impl IdleMonitor {
     }
 
     /// Start monitoring an app for idle instances
-    pub async fn monitor_app(&self, app: Arc<App>) {
+    pub async fn monitor_app(&self, app: Arc<Project>) {
         let mut check_interval = interval(self.config.check_interval);
 
         loop {

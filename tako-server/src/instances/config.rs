@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use super::internal_app_host;
 
-/// Configuration for an app
+/// Configuration for one project deployment
 #[derive(Clone)]
-pub struct AppConfig {
-    /// App name
+pub struct ProjectConfig {
+    /// Project name
     pub name: String,
     /// Deployment environment
     pub environment: String,
@@ -27,14 +27,14 @@ pub struct AppConfig {
     #[cfg(test)]
     pub command: Vec<String>,
     /// How instances for this release are launched.
-    pub launch: AppLaunch,
+    pub launch: ProjectLaunch,
     pub container_options: tako_core::container::ContainerOptions,
     pub compose: Option<tako_core::compose::ComposeConfig>,
     /// Persistent CLI replica overrides, separate from release defaults.
     pub compose_replicas: BTreeMap<String, u32>,
     /// Explicit operator stop, distinct from on-demand scaling.
     pub stopped: bool,
-    /// Individually stopped Compose apps; replica overrides remain intact.
+    /// Individually stopped Compose services; replica overrides remain intact.
     pub compose_stopped: BTreeSet<String>,
     /// The Compose group's SDK token, loaded from encrypted server state.
     pub compose_token: Option<String>,
@@ -66,9 +66,9 @@ pub struct AppConfig {
     pub idle_timeout: Duration,
 }
 
-impl std::fmt::Debug for AppConfig {
+impl std::fmt::Debug for ProjectConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AppConfig")
+        f.debug_struct("ProjectConfig")
             .field("name", &self.name)
             .field("environment", &self.environment)
             .field("version", &self.version)
@@ -79,7 +79,7 @@ impl std::fmt::Debug for AppConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AppLaunch {
+pub enum ProjectLaunch {
     #[cfg(test)]
     TestProcess,
     Compose,
@@ -89,12 +89,12 @@ pub enum AppLaunch {
     },
 }
 
-impl AppConfig {
+impl ProjectConfig {
     pub fn deployment_id(&self) -> String {
         if self.environment.is_empty() {
             return self.name.clone();
         }
-        tako_core::deployment_app_id(&self.name, &self.environment)
+        tako_core::project_deployment_id(&self.name, &self.environment)
     }
 
     fn internal_host(&self) -> String {
@@ -108,7 +108,7 @@ impl AppConfig {
     }
 }
 
-impl Default for AppConfig {
+impl Default for ProjectConfig {
     fn default() -> Self {
         Self {
             name: String::new(),
@@ -121,9 +121,9 @@ impl Default for AppConfig {
             #[cfg(test)]
             command: vec![],
             #[cfg(test)]
-            launch: AppLaunch::TestProcess,
+            launch: ProjectLaunch::TestProcess,
             #[cfg(not(test))]
-            launch: AppLaunch::Container {
+            launch: ProjectLaunch::Container {
                 image: String::new(),
                 port: 3000,
             },
@@ -171,7 +171,7 @@ pub(crate) fn effective_instance_limit(max_instances: u32) -> u32 {
     max_instances.min(default_max_instances_for_host())
 }
 
-pub(crate) fn clamp_instances_to_limit(config: &mut AppConfig) -> Option<(u32, u32)> {
+pub(crate) fn clamp_instances_to_limit(config: &mut ProjectConfig) -> Option<(u32, u32)> {
     let limit = effective_instance_limit(config.max_instances);
     if config.min_instances <= limit {
         return None;

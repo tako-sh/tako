@@ -181,7 +181,7 @@ impl Instance {
         decode_instance_state(self.state.load(Ordering::Acquire))
     }
 
-    /// Set raw lifecycle state. Use `App::set_instance_state` for transitions
+    /// Set raw lifecycle state. Use `Project::set_instance_state` for transitions
     /// that can add or remove the instance from request routing.
     pub fn set_state(&self, state: InstanceState) -> InstanceState {
         if state == InstanceState::Healthy {
@@ -214,7 +214,7 @@ impl Instance {
     /// `kill`, which detaches Compose containers.
     pub(crate) fn exit_report(&self) -> tako_core::InstanceExit {
         let observed = *self.observed_exit.read();
-        // Compose task status is reported by AppStatus.services. The log
+        // Compose task status is reported by ProjectStatus.services. The log
         // subscription can be replaced independently of the running task.
         let status = observed
             .map(|(status, _)| status)
@@ -353,7 +353,7 @@ impl Instance {
         }
     }
 
-    /// A server shutdown only closes this process's wait/log clients. App
+    /// A server shutdown only closes this process's wait/log clients. Project
     /// stop, delete and drain retain the default destructive ownership.
     pub(crate) fn detach_containers(&self) {
         self.own_compose_container(false);

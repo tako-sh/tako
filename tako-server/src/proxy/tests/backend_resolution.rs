@@ -3,16 +3,16 @@ use super::*;
 #[tokio::test]
 async fn stopped_on_demand_app_cannot_be_cold_started() {
     let temp = TempDir::new().unwrap();
-    let manager = Arc::new(AppManager::new(temp.path().to_path_buf()));
+    let manager = Arc::new(ProjectManager::new(temp.path().to_path_buf()));
     let lb = Arc::new(LoadBalancer::new(manager.clone()));
-    let app = manager.register_app(AppConfig {
+    let app = manager.register_project(ProjectConfig {
         name: "stopped".into(),
         min_instances: 0,
         ..Default::default()
     });
-    app.set_state(crate::socket::AppState::Idle);
-    lb.register_app(app.clone());
-    manager.stop_app("stopped").await.unwrap();
+    app.set_state(crate::socket::ProjectState::Idle);
+    lb.register_project(app.clone());
+    manager.stop_project("stopped").await.unwrap();
     let proxy = TakoProxy::new(
         lb,
         Arc::new(RwLock::new(RouteTable::default())),
@@ -27,7 +27,7 @@ async fn stopped_on_demand_app_cannot_be_cold_started() {
         proxy.resolve_backend("stopped").await,
         BackendResolution::Unavailable
     ));
-    assert_eq!(app.state(), crate::socket::AppState::Stopped);
+    assert_eq!(app.state(), crate::socket::ProjectState::Stopped);
     assert!(app.get_instances().is_empty());
     assert!(app.last_error().is_none());
 }
@@ -35,15 +35,15 @@ async fn stopped_on_demand_app_cannot_be_cold_started() {
 #[tokio::test]
 async fn lifecycle_mutation_blocks_routing_and_waits_for_admitted_spawns() {
     let temp = TempDir::new().unwrap();
-    let manager = Arc::new(AppManager::new(temp.path().to_path_buf()));
+    let manager = Arc::new(ProjectManager::new(temp.path().to_path_buf()));
     let lb = Arc::new(LoadBalancer::new(manager.clone()));
-    let app = manager.register_app(AppConfig {
+    let app = manager.register_project(ProjectConfig {
         name: "gated".into(),
         min_instances: 0,
         ..Default::default()
     });
-    app.set_state(crate::socket::AppState::Idle);
-    lb.register_app(app.clone());
+    app.set_state(crate::socket::ProjectState::Idle);
+    lb.register_project(app.clone());
     let proxy = TakoProxy::new(
         lb,
         Arc::new(RwLock::new(RouteTable::default())),
@@ -59,7 +59,7 @@ async fn lifecycle_mutation_blocks_routing_and_waits_for_admitted_spawns() {
     drop(mutation);
     // The same request arriving at deployment cutover waits for the new
     // backend. Lifecycle stops above retain immediate refusal.
-    app.set_state(crate::socket::AppState::Deploying);
+    app.set_state(crate::socket::ProjectState::Deploying);
     let cutover = app.lifecycle_gate.write().await;
     let request = proxy.resolve_backend("gated");
     tokio::pin!(request);
@@ -71,14 +71,14 @@ async fn lifecycle_mutation_blocks_routing_and_waits_for_admitted_spawns() {
     let candidate = app.allocate_instance();
     app.set_instance_state(&candidate, crate::socket::InstanceState::Healthy);
     drop(cutover);
-    app.set_state(crate::socket::AppState::Running);
+    app.set_state(crate::socket::ProjectState::Running);
     let BackendResolution::Ready { backend, .. } = request.await else {
         panic!("cutover should release the request to the new backend");
     };
     assert_eq!(backend.instance_id(), candidate.id);
 
     let spawning = app.lifecycle_gate.read().await;
-    let stopping = tokio::spawn(async move { manager.stop_app("gated").await });
+    let stopping = tokio::spawn(async move { manager.stop_project("gated").await });
     tokio::task::yield_now().await;
     assert!(!stopping.is_finished());
     app.allocate_instance();
@@ -93,16 +93,16 @@ async fn lifecycle_mutation_blocks_routing_and_waits_for_admitted_spawns() {
 
 #[tokio::test]
 async fn resolve_backend_waits_for_ready_on_on_demand_apps() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager.clone()));
-    let app = manager.register_app(AppConfig {
+    let app = manager.register_project(ProjectConfig {
         name: "test-app".to_string(),
         version: "v1".to_string(),
         min_instances: 0,
         ..Default::default()
     });
-    app.set_state(crate::socket::AppState::Idle);
-    lb.register_app(app.clone());
+    app.set_state(crate::socket::ProjectState::Idle);
+    lb.register_project(app.clone());
 
     let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
     let cold_start = Arc::new(ColdStartManager::new(ColdStartConfig {
@@ -135,16 +135,16 @@ async fn resolve_backend_waits_for_ready_on_on_demand_apps() {
 
 #[tokio::test]
 async fn resolve_backend_returns_startup_timeout_after_wait_timeout() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager.clone()));
-    let app = manager.register_app(AppConfig {
+    let app = manager.register_project(ProjectConfig {
         name: "test-app".to_string(),
         version: "v1".to_string(),
         min_instances: 0,
         ..Default::default()
     });
-    app.set_state(crate::socket::AppState::Idle);
-    lb.register_app(app);
+    app.set_state(crate::socket::ProjectState::Idle);
+    lb.register_project(app);
 
     let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
     let cold_start = Arc::new(ColdStartManager::new(ColdStartConfig {
@@ -167,16 +167,16 @@ async fn resolve_backend_returns_startup_timeout_after_wait_timeout() {
 
 #[tokio::test]
 async fn resolve_backend_returns_startup_failed_when_cold_start_fails() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager.clone()));
-    let app = manager.register_app(AppConfig {
+    let app = manager.register_project(ProjectConfig {
         name: "test-app".to_string(),
         version: "v1".to_string(),
         min_instances: 0,
         ..Default::default()
     });
-    app.set_state(crate::socket::AppState::Idle);
-    lb.register_app(app);
+    app.set_state(crate::socket::ProjectState::Idle);
+    lb.register_project(app);
 
     let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
     let cold_start = Arc::new(ColdStartManager::new(ColdStartConfig {
@@ -204,16 +204,16 @@ async fn resolve_backend_returns_startup_failed_when_cold_start_fails() {
 
 #[tokio::test]
 async fn resolve_backend_returns_queue_full_when_cold_start_queue_is_full() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager.clone()));
-    let app = manager.register_app(AppConfig {
+    let app = manager.register_project(ProjectConfig {
         name: "test-app".to_string(),
         version: "v1".to_string(),
         min_instances: 0,
         ..Default::default()
     });
-    app.set_state(crate::socket::AppState::Idle);
-    lb.register_app(app);
+    app.set_state(crate::socket::ProjectState::Idle);
+    lb.register_project(app);
 
     let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
     let cold_start = Arc::new(ColdStartManager::new(ColdStartConfig {
@@ -244,16 +244,16 @@ async fn resolve_backend_returns_queue_full_when_cold_start_queue_is_full() {
 
 #[tokio::test]
 async fn resolve_backend_returns_unavailable_for_non_on_demand_apps_without_backend() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager.clone()));
-    let app = manager.register_app(AppConfig {
+    let app = manager.register_project(ProjectConfig {
         name: "test-app".to_string(),
         version: "v1".to_string(),
         min_instances: 1,
         ..Default::default()
     });
-    app.set_state(crate::socket::AppState::Idle);
-    lb.register_app(app);
+    app.set_state(crate::socket::ProjectState::Idle);
+    lb.register_project(app);
 
     let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
     let cold_start = Arc::new(ColdStartManager::new(ColdStartConfig::default()));
@@ -271,7 +271,7 @@ async fn resolve_backend_returns_unavailable_for_non_on_demand_apps_without_back
 
 #[tokio::test]
 async fn resolve_backend_returns_app_missing_when_app_not_registered() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager));
 
     let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
@@ -290,7 +290,7 @@ async fn resolve_backend_returns_app_missing_when_app_not_registered() {
 
 #[tokio::test]
 async fn load_balancer_cleanup_removes_stale_routes_for_app() {
-    let manager = Arc::new(AppManager::new(PathBuf::from("/tmp/tako-test")));
+    let manager = Arc::new(ProjectManager::new(PathBuf::from("/tmp/tako-test")));
     let lb = Arc::new(LoadBalancer::new(manager));
     let routes = Arc::new(parking_lot::RwLock::new(RouteTable::default()));
     {

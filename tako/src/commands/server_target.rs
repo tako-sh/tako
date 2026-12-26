@@ -59,7 +59,7 @@ pub(crate) fn resolve_env_target(
     Ok(EnvTarget {
         app_name: app_name.to_string(),
         env: env.clone(),
-        remote_app_name: tako_core::deployment_app_id(app_name, &env),
+        remote_app_name: tako_core::project_deployment_id(app_name, &env),
         server_names,
     })
 }

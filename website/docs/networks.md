@@ -169,12 +169,12 @@ tako auth status --json
 ```
 
 1. Match the code in your terminal with **Tako Console**, check the account and approve the sign-in. A code lasts ten minutes.
-2. Confirm the recipient in the terminal before sharing. The CLI refreshes membership and database and KV placements, asks reachable servers for project, environment and service names, service types, instance counts and CPU and memory usage, then sends a preview to that browser through Console. It lists each app once across replicas. Declining leaves you signed in without sharing any inventory.
+2. Confirm the recipient in the terminal before sharing. The CLI refreshes membership and database and KV placements, asks reachable servers for project, environment and service names, service types, instance counts and CPU and memory usage, then sends a preview to that browser through Console. It lists each project once across replicas. Declining leaves you signed in without sharing any inventory.
 3. Select a workspace you own or administer, or create one. Check the network ID and any matches with manually added servers. Confirm the import. Check **Servers**, **Services**, **Databases** and **KV**.
 
-Each workspace stays linked to one network even if you remove every server record. Running the flow again adds missing devices, apps and data records. It refreshes service snapshots on matching projects and environments. It skips existing resource names and leaves new environments on existing projects for you to add. CPU is sampled over half a second (100% is one core). RAM includes file cache. Both are summed across running replicas. Reimport to refresh the snapshot. It leaves permissions, stored data and deployments alone. Host metrics require a [separate connection](/servers/#connect-to-tako-console).
+Each workspace stays linked to one network even if you remove every server record. Running the flow again adds missing devices, projects and data records. It refreshes service snapshots on matching projects and environments. It skips existing resource names and leaves new environments on existing projects for you to add. CPU is sampled over half a second (100% is one core). RAM includes file cache. Both are summed across running replicas. Reimport to refresh the snapshot. It leaves permissions, stored data and deployments alone. Host metrics require a [separate connection](/servers/#connect-to-tako-console).
 
-Use `tako auth login --no-import` to sign in only. If native servers are unreachable, `tako auth login --cached` offers saved server and data records without live app discovery. Use `tako auth logout` to revoke the Console session on this device. Native credentials remain usable.
+Use `tako auth login --no-import` to sign in only. If native servers are unreachable, `tako auth login --cached` offers saved server and data records without live project discovery. Use `tako auth logout` to revoke the Console session on this device. Native credentials remain usable.
 
 #### Import a file
 
@@ -197,7 +197,7 @@ See [Secrets](/secrets/) for worktree isolation, publication, and key recovery f
 
 A workspace owner with a full client can set a maximum set of permissions for one network. Import the network first and keep a separate full client for recovery. Upgrade every server and CLI before enabling this experimental protocol. The Console operator must configure a dedicated Platform signing key.
 
-In **Applications → Access → Configure**, choose permissions for the application and copy the command. For example, to allow deployment and secret reads for staging only, run the following from a full client. Replace the example slug and network alias.
+In **Services → Project → Access → Configure**, choose permissions for the project and copy the command. For example, to allow deployment and secret reads for staging only, run the following from a full client. Replace the example slug and network alias.
 
 ```bash
 tako auth enable studio-OAaEq --network fleet --deploy website/staging --read-secrets website/staging
@@ -205,7 +205,7 @@ tako auth enable studio-OAaEq --network fleet --deploy website/staging --read-se
 
 Match the browser code and check the workspace, public signing key, enrollment endpoint and permissions before confirming. The CLI shares a server’s public identity and contacts each current server directly. Each server stores the signing public key, workspace and allowed scopes locally. Setup **replaces the whole network policy**. Include every desired scope, including other apps. Repeat flags as needed. Changing an environment’s policy clears saved CLI grants for it. Repeat setup after adding a server, changing enrollment endpoints or rotating the signing key. If only some servers accepted the change, retry with every server reachable.
 
-Invite a teammate as a workspace **Member**. An owner or admin can assign the **Contributor** role in **Applications → Access** or **People**. Select environments and explicitly grant CLI permissions. Selecting all future environments never grants them CLI access automatically.
+Invite a teammate as a workspace **Member**. An owner or admin can assign the **Contributor** role in **Services → Project → Access** or **People**. Select environments and explicitly grant CLI permissions. Selecting all future environments never grants them CLI access automatically.
 
 - `--deploy` allows the [scoped deployment operations](#enroll-another-laptop-or-sandbox), including release listing and rollback. Deploying a new version and rolling back to a retained version use the same permission for that app and environment. **Deployed code can read the environment’s secrets.** Only grant deployment to people trusted with those values.
 - `--read-secrets` lets a teammate sync published application secrets to their own device. `--write-secrets` includes reads and permits publishing changes with `tako secret sync --env staging`. Deployments use server-side values and skip local secret drafts. Browser drafts, provider credentials, storage keys and database backup keys stay separate.

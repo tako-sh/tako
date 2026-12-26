@@ -1,11 +1,11 @@
-use super::remote::{display_server_version, sort_global_apps};
+use super::remote::{display_server_version, sort_global_projects};
 use super::time::{format_deployed_at, format_duration_human};
 use super::{GlobalServerStatusResult, ServerStatusResult};
 use crate::config::ServerInventory;
 use crate::context::Ui;
 use crate::output;
 use tako_core::compose::ComposeServiceKind;
-use tako_core::{AppState, InstanceState, RecoveryStatus};
+use tako_core::{InstanceState, ProjectState, RecoveryStatus};
 
 #[derive(Clone, Copy)]
 pub(super) enum StatusColor {
@@ -89,10 +89,10 @@ fn format_server_status_lines(
         lines.extend(format_route_lines(&global.routes));
     }
 
-    if !global.apps.is_empty() && global.service_status == "active" {
+    if !global.projects.is_empty() && global.service_status == "active" {
         lines.push(String::new());
-        lines.push(format!("{}Apps", output::INDENT));
-        lines.extend(format_app_lines(&global.apps));
+        lines.push(format!("{}Projects", output::INDENT));
+        lines.extend(format_server_projects(&global.projects));
     }
 
     if !databases.is_empty() {
@@ -238,27 +238,27 @@ fn format_route_lines(routes: &[(String, String)]) -> Vec<String> {
     indent_key_values(2, &pairs)
 }
 
-fn format_app_lines(apps: &[super::GlobalAppStatusResult]) -> Vec<String> {
-    let mut apps = apps.to_vec();
-    sort_global_apps(&mut apps);
+fn format_server_projects(projects: &[super::GlobalProjectStatusResult]) -> Vec<String> {
+    let mut projects = projects.to_vec();
+    sort_global_projects(&mut projects);
 
-    let details: Vec<String> = apps
+    let details: Vec<String> = projects
         .iter()
-        .map(|app| {
-            let (state, color) = app_state_summary(Some(&app.status));
+        .map(|project| {
+            let (state, color) = project_state_summary(Some(&project.status));
             let mut segments = vec![colorize(&state, Some(color))];
 
-            if app.env_name != "unknown" {
-                segments.push(app.env_name.clone());
+            if project.env_name != "unknown" {
+                segments.push(project.env_name.clone());
             }
 
-            if let Some(ref app_status) = app.status.app_status
-                && !app_status.version.is_empty()
+            if let Some(ref project_status) = project.status.project_status
+                && !project_status.version.is_empty()
             {
-                segments.push(app_status.version.clone());
+                segments.push(project_status.version.clone());
             }
 
-            if let Some(unix_secs) = app.status.deployed_at_unix_secs
+            if let Some(unix_secs) = project.status.deployed_at_unix_secs
                 && let Some(formatted) = format_deployed_at(unix_secs)
             {
                 segments.push(format!("deployed {formatted}"));
@@ -267,24 +267,24 @@ fn format_app_lines(apps: &[super::GlobalAppStatusResult]) -> Vec<String> {
             segments.join("  ")
         })
         .collect();
-    let pairs: Vec<(&str, &str)> = apps
+    let pairs: Vec<(&str, &str)> = projects
         .iter()
         .zip(&details)
-        .map(|(app, detail)| (app.app_name.as_str(), detail.as_str()))
+        .map(|(project, detail)| (project.project_name.as_str(), detail.as_str()))
         .collect();
     let rendered_rows = tako_ui::key_values::render_key_values(&pairs);
     let mut lines = Vec::new();
 
-    for (app, row) in apps.iter().zip(rendered_rows) {
+    for (project, row) in projects.iter().zip(rendered_rows) {
         lines.push(format!("{}{row}", output::INDENT.repeat(2)));
-        if let Some(status) = &app.status.app_status {
+        if let Some(status) = &project.status.project_status {
             for url in status.service_urls.values() {
                 lines.push(format!("{}{}", output::INDENT.repeat(3), url));
             }
-            for child in &status.applications {
+            for child in &status.managed_services {
                 let label = match (child.kind, child.sdk) {
-                    (ComposeServiceKind::Http, true) => "HTTP app, SDK",
-                    (ComposeServiceKind::Http, false) => "HTTP app",
+                    (ComposeServiceKind::Http, true) => "HTTP service, SDK",
+                    (ComposeServiceKind::Http, false) => "HTTP service",
                     (ComposeServiceKind::Tcp, _) => "private TCP",
                     (ComposeServiceKind::Worker, _) => "SDK worker",
                 };
@@ -310,9 +310,9 @@ fn format_app_lines(apps: &[super::GlobalAppStatusResult]) -> Vec<String> {
             }
             for service in status.services.iter().filter(|service| {
                 !status
-                    .applications
+                    .managed_services
                     .iter()
-                    .any(|app| app.service == service.service)
+                    .any(|project| project.service == service.service)
             }) {
                 lines.push(format!(
                     "{}{} (Docker service)  {}  {}",
@@ -387,25 +387,25 @@ pub(super) fn service_status_display(status: &str) -> (String, StatusColor) {
     }
 }
 
-pub(super) fn app_state_summary(status: Option<&ServerStatusResult>) -> (String, StatusColor) {
+pub(super) fn project_state_summary(status: Option<&ServerStatusResult>) -> (String, StatusColor) {
     let Some(result) = status else {
         return ("unknown".into(), StatusColor::Warning);
     };
 
-    if let Some(app_status) = &result.app_status {
-        let healthy = app_status
+    if let Some(project_status) = &result.project_status {
+        let healthy = project_status
             .instances
             .iter()
             .filter(|i| i.state == InstanceState::Healthy || i.state == InstanceState::Ready)
             .count();
-        let total = app_status.instances.len();
+        let total = project_status.instances.len();
 
-        return match app_status.state {
-            AppState::Running => (format!("healthy {healthy}/{total}"), StatusColor::Success),
-            AppState::Idle => ("idle".into(), StatusColor::Warning),
-            AppState::Deploying => ("deploying".into(), StatusColor::Warning),
-            AppState::Stopped => ("stopped".into(), StatusColor::Warning),
-            AppState::Error => ("error".into(), StatusColor::Error),
+        return match project_status.state {
+            ProjectState::Running => (format!("healthy {healthy}/{total}"), StatusColor::Success),
+            ProjectState::Idle => ("idle".into(), StatusColor::Warning),
+            ProjectState::Deploying => ("deploying".into(), StatusColor::Warning),
+            ProjectState::Stopped => ("stopped".into(), StatusColor::Warning),
+            ProjectState::Error => ("error".into(), StatusColor::Error),
         };
     }
 
@@ -416,7 +416,7 @@ pub(super) fn app_state_summary(status: Option<&ServerStatusResult>) -> (String,
     }
 }
 
-/// One line per database homed on a server, naming the app environments of
+/// One line per database homed on a server, naming the project environments of
 /// this project that bind it.
 fn format_database_lines(databases: &[(String, Vec<String>)]) -> Vec<String> {
     let details: Vec<String> = databases
@@ -449,7 +449,7 @@ fn indent_key_values(indent_levels: usize, pairs: &[(&str, &str)]) -> Vec<String
         .collect()
 }
 
-/// The project's app environments and what each holds, after the servers.
+/// The project's environments and what each holds, after the servers.
 pub(super) fn render_project(
     ui: Ui,
     project: &crate::commands::project_resources::ProjectResources,
@@ -463,7 +463,7 @@ fn format_project_lines(
     project: &crate::commands::project_resources::ProjectResources,
 ) -> Vec<String> {
     use crate::commands::project_resources::Access;
-    let mut lines = vec![format!("App {}", output::strong(&project.app))];
+    let mut lines = vec![format!("Project {}", output::strong(&project.name))];
     let width = project
         .envs
         .iter()
@@ -544,9 +544,9 @@ fn format_project_lines(
 
 #[cfg(test)]
 mod tests {
-    use super::super::GlobalAppStatusResult;
+    use super::super::GlobalProjectStatusResult;
     use super::*;
-    use tako_core::{AppStatus, InstanceExitReason, InstanceStatus};
+    use tako_core::{InstanceExitReason, InstanceStatus, ProjectStatus};
 
     #[test]
     fn format_server_status_lines_uses_compact_sections() {
@@ -566,16 +566,16 @@ mod tests {
                     "*.web.example.com".to_string(),
                 ),
             ],
-            apps: vec![super::super::GlobalAppStatusResult {
-                app_name: "web".to_string(),
+            projects: vec![super::super::GlobalProjectStatusResult {
+                project_name: "web".to_string(),
                 env_name: "production".to_string(),
                 status: ServerStatusResult {
                     service_status: "active".to_string(),
                     server_version: Some("0.1.0".to_string()),
-                    app_status: Some(AppStatus {
+                    project_status: Some(ProjectStatus {
                         service_urls: Default::default(),
                         kind: Default::default(),
-                        applications: Vec::new(),
+                        managed_services: Vec::new(),
                         replica_overrides: Default::default(),
                         services: Vec::new(),
                         services_error: None,
@@ -589,7 +589,7 @@ mod tests {
                             requests_total: 10,
                         }],
                         builds: vec![],
-                        state: AppState::Running,
+                        state: ProjectState::Running,
                         last_error: None,
                         recovery: None,
                     }),
@@ -612,7 +612,7 @@ mod tests {
                 "    web (production)  web.example.com",
                 "                      *.web.example.com",
                 "",
-                "  Apps",
+                "  Projects",
                 "    web  healthy 1/1  production  abc123",
             ]
         );
@@ -678,16 +678,16 @@ mod tests {
             process_uptime: None,
             resources: None,
             routes: Vec::new(),
-            apps: vec![super::super::GlobalAppStatusResult {
-                app_name: "web".to_string(),
+            projects: vec![super::super::GlobalProjectStatusResult {
+                project_name: "web".to_string(),
                 env_name: "production".to_string(),
                 status: ServerStatusResult {
                     service_status: "active".to_string(),
                     server_version: None,
-                    app_status: Some(AppStatus {
+                    project_status: Some(ProjectStatus {
                         service_urls: Default::default(),
                         kind: Default::default(),
-                        applications: Vec::new(),
+                        managed_services: Vec::new(),
                         replica_overrides: Default::default(),
                         services: Vec::new(),
                         services_error: None,
@@ -695,7 +695,7 @@ mod tests {
                         version: "abc123".to_string(),
                         instances: vec![],
                         builds: vec![],
-                        state: AppState::Running,
+                        state: ProjectState::Running,
                         last_error: Some("Instance marked dead".to_string()),
                         recovery: Some(RecoveryStatus {
                             restart_count: 2,
@@ -719,7 +719,12 @@ mod tests {
             ]
         );
 
-        global.apps[0].status.app_status.as_mut().unwrap().recovery = None;
+        global.projects[0]
+            .status
+            .project_status
+            .as_mut()
+            .unwrap()
+            .recovery = None;
         let lines = format_server_status_lines("prod-a", None, &global, &[]);
         assert_eq!(
             lines.last().unwrap(),
@@ -736,7 +741,7 @@ mod tests {
             process_uptime: None,
             resources: None,
             routes: Vec::new(),
-            apps: Vec::new(),
+            projects: Vec::new(),
             error: Some("Remote management failed".to_string()),
         };
 
@@ -752,7 +757,7 @@ mod tests {
         envs: Vec<crate::commands::project_resources::EnvResources>,
     ) -> crate::commands::project_resources::ProjectResources {
         crate::commands::project_resources::ProjectResources {
-            app: "shop".into(),
+            name: "shop".into(),
             config: crate::config::TakoToml::default(),
             secrets: crate::config::SecretsStore::default(),
             envs,
@@ -812,7 +817,7 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "App shop",
+                "Project shop",
                 "  production  network main  servers edge-a",
                 "    3 secrets  credentials ssl.cloudflare  storage uploads → media (no credentials)",
                 "    databases main → orders on edge-a, channel replay → events on edge-b",
@@ -865,7 +870,7 @@ mod tests {
             process_uptime: Some("4d 6h".into()),
             resources: host,
             routes: vec![],
-            apps: vec![],
+            projects: vec![],
             error: None,
         }
     }
@@ -950,24 +955,24 @@ mod tests {
         let status = ServerStatusResult {
             service_status: "active".into(),
             server_version: None,
-            app_status: None,
+            project_status: None,
             deployed_at_unix_secs: None,
             error: None,
         };
-        let apps = vec![
-            GlobalAppStatusResult {
-                app_name: "api".into(),
+        let projects = vec![
+            GlobalProjectStatusResult {
+                project_name: "api".into(),
                 env_name: "production".into(),
                 status: status.clone(),
             },
-            GlobalAppStatusResult {
-                app_name: "frontend".into(),
+            GlobalProjectStatusResult {
+                project_name: "frontend".into(),
                 env_name: "staging".into(),
                 status,
             },
         ];
         assert_eq!(
-            plain(format_app_lines(&apps)),
+            plain(format_server_projects(&projects)),
             [
                 "    api       not deployed  production",
                 "    frontend  not deployed  staging",
@@ -984,7 +989,7 @@ mod tests {
             process_uptime: None,
             resources: None,
             routes: vec![],
-            apps: vec![],
+            projects: vec![],
             error: None,
         };
         let databases = vec![

@@ -8,13 +8,13 @@ use std::{
 };
 use tako_channels::{ChannelLifecycle, ChannelMessage, ChannelPublishPayload, TrustedPublication};
 use tako_core::{ErrorCode, SocketError};
-use tako_network::AppEnv;
+use tako_network::ProjectEnv;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_PAYLOAD: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(20);
 struct Publication {
-    app: AppEnv,
+    app: ProjectEnv,
     channel: String,
     payload: ChannelPublishPayload,
     lifecycle: Option<ChannelLifecycle>,

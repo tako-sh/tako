@@ -474,7 +474,7 @@ async fn bindings_split_by_engine_and_serve_apps_through_their_tokens() {
     let state = state(&temp);
     create(&state, "sessions", DatabaseEngine::Kv).await;
     create(&state, "main", DatabaseEngine::Sql).await;
-    let config = AppConfig::default();
+    let config = ProjectConfig::default();
     let bindings = state
         .databases
         .prepare_bindings(
@@ -858,7 +858,7 @@ async fn standby_borrows_primary_sdk_sockets_until_it_opens_the_stores() {
     )
     .unwrap();
     retain_test_release(&release);
-    let mut config = AppConfig {
+    let mut config = ProjectConfig {
         name: "web".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -891,7 +891,7 @@ async fn standby_borrows_primary_sdk_sockets_until_it_opens_the_stores() {
     std::fs::create_dir_all(&pending_path).unwrap();
     std::fs::copy(config.path.join("app.json"), pending_path.join("app.json")).unwrap();
     retain_test_release(&pending_path);
-    let pending = AppConfig {
+    let pending = ProjectConfig {
         name: "api".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -929,7 +929,7 @@ async fn standby_borrows_primary_sdk_sockets_until_it_opens_the_stores() {
     );
     standby.ensure_internal_socket_started().unwrap();
     standby.restore_from_state_store().await.unwrap();
-    assert!(standby.app_manager.get_app(pending_app).is_none());
+    assert!(standby.project_manager.get_project(pending_app).is_none());
     assert_eq!(
         standby.state_store.pending_compose_deployments().unwrap(),
         vec![(pending_app.to_owned(), project)]
@@ -938,7 +938,7 @@ async fn standby_borrows_primary_sdk_sockets_until_it_opens_the_stores() {
         .state_store
         .clear_compose_deployment(pending_app)
         .unwrap();
-    let restored = standby.app_manager.get_app(app).unwrap();
+    let restored = standby.project_manager.get_project(app).unwrap();
     assert_eq!(restored.config.read().sdk_socket_dir.as_ref(), Some(mount));
     assert!(standby.workflows.pinned_socket_path(app).is_none());
     assert_eq!(inodes(), before);
@@ -976,7 +976,7 @@ async fn standby_borrows_primary_sdk_sockets_until_it_opens_the_stores() {
 
     primary.shutdown_runtime().await;
     standby.promote_standby_services().await.unwrap();
-    assert!(standby.app_manager.get_app(pending_app).is_some());
+    assert!(standby.project_manager.get_project(pending_app).is_some());
     assert_eq!(
         standby.workflows.pinned_socket_path(app).as_ref(),
         Some(&internal)

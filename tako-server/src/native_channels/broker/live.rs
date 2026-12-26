@@ -11,7 +11,7 @@ pub(super) struct Application {
 }
 #[derive(Default)]
 pub(super) struct Live {
-    pub apps: BTreeMap<AppEnv, Application>,
+    pub apps: BTreeMap<ProjectEnv, Application>,
     pub peers: Peers,
 }
 impl Live {
@@ -68,7 +68,7 @@ impl Live {
     }
     pub fn publish(
         &self,
-        app: &AppEnv,
+        app: &ProjectEnv,
         channel: &str,
         payload: &ChannelPublishPayload,
     ) -> Response {
@@ -98,7 +98,7 @@ impl Live {
         Self::notify(application, message.clone());
         Response::Published { message }
     }
-    pub fn remote(&self, app: &AppEnv, event: &ChannelEvent) -> io::Result<()> {
+    pub fn remote(&self, app: &ProjectEnv, event: &ChannelEvent) -> io::Result<()> {
         let Some(application) = self.apps.get(app) else {
             return Ok(());
         };

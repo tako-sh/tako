@@ -16,14 +16,14 @@ use tako_channels::{
     ChannelAuthResponse, ChannelError, ChannelLifecycle, ChannelMessage, ChannelPublishPayload,
     ChannelStore,
 };
-use tako_network::AppEnv;
+use tako_network::ProjectEnv;
 use tokio::{sync::watch, task::JoinHandle};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
 
-pub(crate) fn app_scope(app: &str) -> Result<AppEnv, ChannelError> {
+pub(crate) fn app_scope(app: &str) -> Result<ProjectEnv, ChannelError> {
     let app = if app.contains('/') {
         app.to_owned()
     } else {
@@ -38,13 +38,17 @@ fn unavailable() -> ChannelError {
 
 #[async_trait]
 trait BrokerLink: Send + Sync {
-    async fn register(&self, app: AppEnv, target: ChannelTarget) -> io::Result<()>;
-    async fn subscribe(&self, app: AppEnv) -> io::Result<Subscription>;
-    async fn sync(&self, app: AppEnv, channel: String, auth: ChannelAuthResponse)
-    -> io::Result<()>;
+    async fn register(&self, app: ProjectEnv, target: ChannelTarget) -> io::Result<()>;
+    async fn subscribe(&self, app: ProjectEnv) -> io::Result<Subscription>;
+    async fn sync(
+        &self,
+        app: ProjectEnv,
+        channel: String,
+        auth: ChannelAuthResponse,
+    ) -> io::Result<()>;
     async fn publish(
         &self,
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         payload: ChannelPublishPayload,
         ephemeral: bool,
@@ -52,29 +56,29 @@ trait BrokerLink: Send + Sync {
     ) -> io::Result<ChannelMessage>;
     async fn update_presence(
         &self,
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         member: PresenceMember,
     ) -> io::Result<()>;
-    async fn presence(&self, app: AppEnv, channel: String) -> io::Result<Vec<PresenceMember>>;
+    async fn presence(&self, app: ProjectEnv, channel: String) -> io::Result<Vec<PresenceMember>>;
     async fn remove_presence(
         &self,
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         connection_id: String,
     ) -> io::Result<()>;
 }
 #[async_trait]
 impl BrokerLink for Client {
-    async fn register(&self, app: AppEnv, target: ChannelTarget) -> io::Result<()> {
+    async fn register(&self, app: ProjectEnv, target: ChannelTarget) -> io::Result<()> {
         self.register(app, target).await
     }
-    async fn subscribe(&self, app: AppEnv) -> io::Result<Subscription> {
+    async fn subscribe(&self, app: ProjectEnv) -> io::Result<Subscription> {
         self.subscribe(app).await
     }
     async fn sync(
         &self,
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         auth: ChannelAuthResponse,
     ) -> io::Result<()> {
@@ -82,7 +86,7 @@ impl BrokerLink for Client {
     }
     async fn publish(
         &self,
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         payload: ChannelPublishPayload,
         ephemeral: bool,
@@ -93,18 +97,18 @@ impl BrokerLink for Client {
     }
     async fn update_presence(
         &self,
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         member: PresenceMember,
     ) -> io::Result<()> {
         self.update_presence(app, channel, member).await
     }
-    async fn presence(&self, app: AppEnv, channel: String) -> io::Result<Vec<PresenceMember>> {
+    async fn presence(&self, app: ProjectEnv, channel: String) -> io::Result<Vec<PresenceMember>> {
         self.presence(app, channel).await
     }
     async fn remove_presence(
         &self,
-        app: AppEnv,
+        app: ProjectEnv,
         channel: String,
         connection_id: String,
     ) -> io::Result<()> {
@@ -119,7 +123,7 @@ enum Readiness {
 }
 struct Native {
     link: Arc<dyn BrokerLink>,
-    app: AppEnv,
+    app: ProjectEnv,
     readiness: watch::Receiver<Readiness>,
     task: JoinHandle<()>,
 }
@@ -148,7 +152,7 @@ impl Deref for ProxyChannelStore {
 }
 impl ProxyChannelStore {
     pub(crate) async fn open(
-        app: AppEnv,
+        app: ProjectEnv,
         target: ChannelTarget,
         native: Option<Client>,
         direct: Arc<DirectChannelStores>,
@@ -167,7 +171,7 @@ impl ProxyChannelStore {
         })
     }
     async fn open_with_link(
-        app: AppEnv,
+        app: ProjectEnv,
         target: ChannelTarget,
         link: Arc<dyn BrokerLink>,
     ) -> Result<Self, ChannelError> {
@@ -183,7 +187,7 @@ impl ProxyChannelStore {
     }
     async fn subscribe(
         store: Arc<ChannelStore>,
-        app: AppEnv,
+        app: ProjectEnv,
         target: ChannelTarget,
         link: Arc<dyn BrokerLink>,
     ) -> Result<Self, ChannelError> {
@@ -395,7 +399,7 @@ impl Drop for ResetOnDrop {
 async fn notifications(
     store: Weak<ChannelStore>,
     link: Arc<dyn BrokerLink>,
-    app: AppEnv,
+    app: ProjectEnv,
     target: ChannelTarget,
     mut subscription: Subscription,
     ready: watch::Sender<Readiness>,

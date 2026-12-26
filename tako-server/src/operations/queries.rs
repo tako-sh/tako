@@ -1,8 +1,8 @@
 use crate::release::collect_running_build_statuses;
-use crate::socket::{AppStatus, InstanceStatus, Response};
+use crate::socket::{InstanceStatus, ProjectStatus, Response};
 
 fn service_urls(
-    config: &crate::instances::AppConfig,
+    config: &crate::instances::ProjectConfig,
     hostname: impl Fn(&tako_network::ServiceTarget) -> String,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
     use tako_network::ServiceTarget;
@@ -43,7 +43,7 @@ fn service_urls(
 
 impl crate::ServerState {
     pub(crate) async fn get_status(&self, app_name: &str) -> Response {
-        let app = match self.app_manager.get_app(app_name) {
+        let app = match self.project_manager.get_project(app_name) {
             Some(app) => app,
             None => {
                 if let Some(failure) = self.restore_failures.read().get(app_name) {
@@ -58,9 +58,9 @@ impl crate::ServerState {
         let builds = collect_running_build_statuses(&app);
         let config = app.config.read().clone();
         let kind = if config.compose.is_some() {
-            tako_core::ApplicationKind::ApplicationGroup
+            tako_core::ProjectKind::Compose
         } else {
-            tako_core::ApplicationKind::Application
+            tako_core::ProjectKind::Standalone
         };
         let (services, services_error) = if let Some(compose) = config.compose.clone() {
             let mut env = config.env_vars.clone();
@@ -92,7 +92,7 @@ impl crate::ServerState {
         } else {
             (Vec::new(), None)
         };
-        let applications = config
+        let managed_services = config
             .compose
             .as_ref()
             .map(|compose| {
@@ -117,18 +117,20 @@ impl crate::ServerState {
                                     .or_else(|| config.compose_replicas.get(service).copied()),
                             ),
                         };
-                        tako_core::ComposeApplicationStatus {
+                        tako_core::ManagedServiceStatus {
                             name: format!("{}/{}", app.name(), service),
                             service: service.clone(),
                             kind,
                             sdk: settings.sdk,
                             state: if config.stopped || config.compose_stopped.contains(service) {
-                                tako_core::AppState::Stopped
+                                tako_core::ProjectState::Stopped
                             } else if running {
-                                tako_core::AppState::Running
+                                tako_core::ProjectState::Running
                             } else {
                                 match app.state() {
-                                    tako_core::AppState::Running => tako_core::AppState::Error,
+                                    tako_core::ProjectState::Running => {
+                                        tako_core::ProjectState::Error
+                                    }
                                     state => state,
                                 }
                             },
@@ -163,10 +165,10 @@ impl crate::ServerState {
         // Prefer the runtime status error when present; otherwise surface a
         // service naming/scope error instead of silently dropping URLs.
         let services_error = services_error.or(service_urls_error);
-        let status = AppStatus {
+        let status = ProjectStatus {
             service_urls,
             kind,
-            applications,
+            managed_services,
             replica_overrides: config.compose_replicas.clone(),
             services,
             services_error,
@@ -182,13 +184,13 @@ impl crate::ServerState {
         Response::ok(status)
     }
 
-    pub(crate) async fn list_apps(&self) -> Response {
+    pub(crate) async fn list_projects(&self) -> Response {
         let mut apps: Vec<serde_json::Value> = self
-            .app_manager
-            .list_apps()
+            .project_manager
+            .list_projects()
             .iter()
             .filter_map(|name| {
-                self.app_manager.get_app(name).map(|app| {
+                self.project_manager.get_project(name).map(|app| {
                     serde_json::json!({
                         "name": app.name(),
                         "kind": if app.config.read().compose.is_some() { "application_group" } else { "application" },
@@ -204,7 +206,7 @@ impl crate::ServerState {
             .restore_failures
             .read()
             .iter()
-            .filter(|(name, _)| self.app_manager.get_app(name).is_none())
+            .filter(|(name, _)| self.project_manager.get_project(name).is_none())
             .map(|(name, failure)| (name.clone(), failure.clone()))
             .collect();
         failed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -213,7 +215,7 @@ impl crate::ServerState {
                 "name": name,
                 "kind": if failure.compose { "application_group" } else { "application" },
                 "version": failure.version,
-                "state": tako_core::AppState::Error,
+                "state": tako_core::ProjectState::Error,
                 "instances": 0
             })
         }));
@@ -224,8 +226,8 @@ impl crate::ServerState {
     pub(crate) async fn list_routes(&self) -> Response {
         let route_table = self.routes.read();
         let routes: Vec<serde_json::Value> = self
-            .app_manager
-            .list_apps()
+            .project_manager
+            .list_projects()
             .iter()
             .map(|app| {
                 let patterns = route_table.routes_for_app(app);
@@ -241,15 +243,15 @@ impl crate::ServerState {
 fn restore_failure_status(
     app_name: &str,
     failure: &crate::server_state::RestoreFailure,
-) -> AppStatus {
-    AppStatus {
+) -> ProjectStatus {
+    ProjectStatus {
         service_urls: Default::default(),
         kind: if failure.compose {
-            tako_core::ApplicationKind::ApplicationGroup
+            tako_core::ProjectKind::Compose
         } else {
-            tako_core::ApplicationKind::Application
+            tako_core::ProjectKind::Standalone
         },
-        applications: Vec::new(),
+        managed_services: Vec::new(),
         replica_overrides: Default::default(),
         services: Vec::new(),
         services_error: None,
@@ -257,7 +259,7 @@ fn restore_failure_status(
         version: failure.version.clone(),
         instances: Vec::new(),
         builds: Vec::new(),
-        state: tako_core::AppState::Error,
+        state: tako_core::ProjectState::Error,
         last_error: Some(failure.error.clone()),
         recovery: None,
     }
@@ -285,7 +287,7 @@ mod tests {
     #[test]
     fn invalid_compose_private_service_names_are_reported_instead_of_omitted() {
         use tako_core::compose::{ComposeConfig, ComposeServiceConfig};
-        let mut config = crate::instances::AppConfig {
+        let mut config = crate::instances::ProjectConfig {
             name: "data".into(),
             environment: "production".into(),
             ..Default::default()

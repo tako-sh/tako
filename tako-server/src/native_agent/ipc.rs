@@ -140,7 +140,7 @@ pub async fn recheck_authority(data_dir: &Path, signed: &SignedRequest) -> Resul
 /// never through the public HTTP relay.
 pub async fn scope_secrets(
     data_dir: &Path,
-    scope: tako_network::AppEnv,
+    scope: tako_network::ProjectEnv,
     published: Vec<tako_network::shared::PublishedVersion>,
 ) -> Result<tako_network::shared::ScopeSecrets> {
     let response = exchange(

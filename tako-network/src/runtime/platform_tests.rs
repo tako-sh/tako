@@ -10,8 +10,8 @@ fn platform_grants_require_local_trust_live_membership_and_exact_scopes() {
     let laptop = LocalDeviceKeys::generate().unwrap();
     let network = f.config.network.id.clone();
     let device = laptop.device_id(&network, DeviceKind::Laptop).unwrap();
-    let staging: crate::AppEnv = "shop/staging".parse().unwrap();
-    let production: crate::AppEnv = "shop/production".parse().unwrap();
+    let staging: crate::ProjectEnv = "shop/staging".parse().unwrap();
+    let production: crate::ProjectEnv = "shop/production".parse().unwrap();
     let mut claims = Claims {
         network: network.clone(),
         device: device.clone(),

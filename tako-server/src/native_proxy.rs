@@ -215,7 +215,7 @@ impl NativeProxy {
         let now = now();
         let directory = Directory::open(&self.path, true).map_err(|error| error.to_string())?;
         if let Some(owner) = &self.export_owner {
-            let export = local_services(state.app_manager().as_ref(), draining, now);
+            let export = local_services(state.project_manager().as_ref(), draining, now);
             export.validate(now).map_err(str::to_string)?;
             let bytes = serde_json::to_vec(&export).map_err(|error| error.to_string())?;
             let published =
@@ -341,14 +341,14 @@ fn publish_export(directory: &Directory, owner: &str, bytes: &[u8]) -> tako_netw
 }
 
 fn local_services(
-    manager: &crate::instances::AppManager,
+    manager: &crate::instances::ProjectManager,
     draining: bool,
     now: u64,
 ) -> LocalServices {
     let mut apps = std::collections::BTreeSet::new();
     if !draining {
-        for name in manager.list_apps() {
-            let Some(app) = manager.get_app(&name) else {
+        for name in manager.list_projects() {
+            let Some(app) = manager.get_project(&name) else {
                 continue;
             };
             let Ok(scope) = crate::native_channel_client::app_scope(&name) else {
@@ -356,7 +356,7 @@ fn local_services(
             };
             if matches!(
                 app.state(),
-                crate::socket::AppState::Running | crate::socket::AppState::Deploying
+                crate::socket::ProjectState::Running | crate::socket::ProjectState::Deploying
             ) {
                 let compose = app.config.read().compose.clone();
                 if let Some(group) = compose {
@@ -388,10 +388,10 @@ fn local_services(
                 }
             }
             let eligible = match app.state() {
-                crate::socket::AppState::Running | crate::socket::AppState::Deploying => {
+                crate::socket::ProjectState::Running | crate::socket::ProjectState::Deploying => {
                     app.healthy_backend_for_request(0).is_some()
                 }
-                crate::socket::AppState::Idle => app.config.read().min_instances == 0,
+                crate::socket::ProjectState::Idle => app.config.read().min_instances == 0,
                 _ => false,
             };
             if eligible {

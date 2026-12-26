@@ -63,7 +63,7 @@ async fn run_async(
 
     let app_name = crate::app::require_app_name_from_config_path(&context.config_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-    let remote_app_name = tako_core::deployment_app_id(&app_name, &env);
+    let remote_app_name = tako_core::project_deployment_id(&app_name, &env);
 
     if !tako_config.envs.contains_key(env.as_str()) {
         let available: Vec<_> = tako_config.envs.keys().collect();

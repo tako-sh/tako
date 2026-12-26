@@ -136,7 +136,7 @@ fn authoritative(
         _ => None,
     };
     let (address, placements) = match (view, scope) {
-        (DnsView::Native, ServiceHost::App(ref app)) => (None, directory.placements(app, now)),
+        (DnsView::Native, ServiceHost::Project(ref app)) => (None, directory.placements(app, now)),
         _ => scoped
             .map(|(ip, placements)| (Some(ip), placements))
             .unwrap_or_default(),

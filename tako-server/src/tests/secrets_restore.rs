@@ -235,7 +235,7 @@ async fn restore_from_state_store_rehydrates_apps_routes_and_secrets() {
         .set_secrets(app_id, &app_secrets)
         .unwrap();
 
-    let app = state_a.app_manager.register_app(AppConfig {
+    let app = state_a.project_manager.register_project(ProjectConfig {
         name: "my-app".to_string(),
         environment: "production".to_string(),
         version: "v1".to_string(),
@@ -251,7 +251,7 @@ async fn restore_from_state_store_rehydrates_apps_routes_and_secrets() {
         idle_timeout: Duration::from_secs(300),
         ..Default::default()
     });
-    state_a.load_balancer.register_app(app);
+    state_a.load_balancer.register_project(app);
     {
         let mut route_table = state_a.routes.write();
         route_table.set_app_routes_with_source_ip(
@@ -275,13 +275,16 @@ async fn restore_from_state_store_rehydrates_apps_routes_and_secrets() {
     .unwrap();
     state_b.restore_from_state_store().await.unwrap();
 
-    let restored = state_b.app_manager.get_app(app_id).expect("app restored");
+    let restored = state_b
+        .project_manager
+        .get_project(app_id)
+        .expect("app restored");
     assert_eq!(restored.version(), "v1");
     assert_eq!(
         restored.config.read().source_ip,
         tako_core::SourceIpMode::CloudflareProxy
     );
-    assert_eq!(restored.state(), crate::socket::AppState::Idle);
+    assert_eq!(restored.state(), crate::socket::ProjectState::Idle);
     let route_table = state_b.routes.read();
     assert_eq!(
         route_table.routes_for_app(app_id),
@@ -337,7 +340,7 @@ async fn restore_does_not_start_an_app_whose_secrets_cannot_be_read() {
             &HashMap::from([("DATABASE_URL".to_string(), "libsql://db".to_string())]),
         )
         .unwrap();
-    let app = state_a.app_manager.register_app(AppConfig {
+    let app = state_a.project_manager.register_project(ProjectConfig {
         name: "my-app".to_string(),
         environment: "production".to_string(),
         version: "v1".to_string(),
@@ -347,7 +350,7 @@ async fn restore_does_not_start_an_app_whose_secrets_cannot_be_read() {
         max_instances: 4,
         ..Default::default()
     });
-    state_a.load_balancer.register_app(app);
+    state_a.load_balancer.register_project(app);
     state_a.persist_app_state(app_id).await.unwrap();
     state_a.state_store.corrupt_secrets(app_id);
     drop(state_a);
@@ -364,7 +367,7 @@ async fn restore_does_not_start_an_app_whose_secrets_cannot_be_read() {
     // Unregistered, so neither a cold start nor an operator can start it
     // without its secrets; status still reports it.
     assert!(
-        state_b.app_manager.get_app(app_id).is_none(),
+        state_b.project_manager.get_project(app_id).is_none(),
         "an app must not be startable without its secrets"
     );
     assert!(state_b.routes.read().routes_for_app(app_id).is_empty());
@@ -376,8 +379,8 @@ async fn restore_does_not_start_an_app_whose_secrets_cannot_be_read() {
     else {
         panic!("an app that failed to restore must have a status");
     };
-    let status: tako_core::AppStatus = serde_json::from_value(data).unwrap();
-    assert_eq!(status.state, AppState::Error);
+    let status: tako_core::ProjectStatus = serde_json::from_value(data).unwrap();
+    assert_eq!(status.state, ProjectState::Error);
     let error = status.last_error.unwrap();
     assert!(error.starts_with("Restore failed: "), "{error}");
     assert!(
@@ -416,9 +419,9 @@ async fn restore_reports_an_interrupted_compose_deployment_it_cannot_remove() {
     else {
         panic!("the interrupted deployment must have a status");
     };
-    let status: tako_core::AppStatus = serde_json::from_value(data).unwrap();
-    assert_eq!(status.state, AppState::Error);
-    assert_eq!(status.kind, tako_core::ApplicationKind::ApplicationGroup);
+    let status: tako_core::ProjectStatus = serde_json::from_value(data).unwrap();
+    assert_eq!(status.state, ProjectState::Error);
+    assert_eq!(status.kind, tako_core::ProjectKind::Compose);
     let error = status.last_error.unwrap();
     assert!(
         error.starts_with("Restore failed: could not remove an interrupted Compose deployment"),
@@ -452,7 +455,7 @@ async fn restore_uses_the_image_command_for_http_instances() {
     state
         .state_store
         .upsert_app(
-            &AppConfig {
+            &ProjectConfig {
                 name: "demo".to_string(),
                 environment: "production".to_string(),
                 version: "v1".to_string(),
@@ -465,9 +468,12 @@ async fn restore_uses_the_image_command_for_http_instances() {
 
     state.restore_from_state_store().await.unwrap();
 
-    let app = state.app_manager.get_app("demo/production").unwrap();
+    let app = state
+        .project_manager
+        .get_project("demo/production")
+        .unwrap();
     assert_eq!(app.config.read().command[0], "/bin/true");
-    assert_eq!(app.state(), AppState::Idle);
+    assert_eq!(app.state(), ProjectState::Idle);
 
     // A missing image command prevents this release from being restored.
     std::fs::remove_file(command).unwrap();
@@ -483,7 +489,12 @@ async fn restore_uses_the_image_command_for_http_instances() {
     )
     .unwrap();
     state.restore_from_state_store().await.unwrap();
-    assert!(state.app_manager.get_app("demo/production").is_none());
+    assert!(
+        state
+            .project_manager
+            .get_project("demo/production")
+            .is_none()
+    );
     assert!(
         state
             .routes
@@ -501,8 +512,8 @@ async fn restore_uses_the_image_command_for_http_instances() {
     else {
         panic!("an app that failed to restore must have a status");
     };
-    let status: tako_core::AppStatus = serde_json::from_value(data).unwrap();
-    assert_eq!(status.state, AppState::Error);
+    let status: tako_core::ProjectStatus = serde_json::from_value(data).unwrap();
+    assert_eq!(status.state, ProjectState::Error);
     assert_eq!(status.version, "v1");
     assert!(status.instances.is_empty());
     let error = status.last_error.unwrap();
@@ -578,7 +589,7 @@ async fn restore_from_state_store_restarts_internal_socket_for_apps_with_workflo
         300,
     );
 
-    let app = state_a.app_manager.register_app(AppConfig {
+    let app = state_a.project_manager.register_project(ProjectConfig {
         name: "workflow-app".to_string(),
         environment: "production".to_string(),
         version: "v1".to_string(),
@@ -593,7 +604,7 @@ async fn restore_from_state_store_restarts_internal_socket_for_apps_with_workflo
         idle_timeout: Duration::from_secs(300),
         ..Default::default()
     });
-    state_a.load_balancer.register_app(app);
+    state_a.load_balancer.register_project(app);
     state_a.persist_app_state(app_id).await.unwrap();
     drop(state_a);
 
@@ -608,7 +619,7 @@ async fn restore_from_state_store_restarts_internal_socket_for_apps_with_workflo
     state_b.restore_from_state_store().await.unwrap();
 
     assert!(
-        state_b.app_manager.get_app(app_id).is_some(),
+        state_b.project_manager.get_project(app_id).is_some(),
         "restored workflow app should be present in the app manager"
     );
     assert!(
@@ -651,7 +662,7 @@ async fn restored_apps_serve_while_their_workflow_database_is_unreachable() {
         Some("true"),
         300,
     );
-    let app = state_a.app_manager.register_app(AppConfig {
+    let app = state_a.project_manager.register_project(ProjectConfig {
         name: "workflow-app".to_string(),
         environment: "production".to_string(),
         version: "v1".to_string(),
@@ -662,7 +673,7 @@ async fn restored_apps_serve_while_their_workflow_database_is_unreachable() {
         idle_timeout: Duration::from_secs(300),
         ..Default::default()
     });
-    state_a.load_balancer.register_app(app);
+    state_a.load_balancer.register_project(app);
     state_a.persist_app_state(app_id).await.unwrap();
     drop(state_a);
 
@@ -689,7 +700,7 @@ async fn restored_apps_serve_while_their_workflow_database_is_unreachable() {
     }));
     state_b.restore_from_state_store().await.unwrap();
     assert!(
-        state_b.app_manager.get_app(app_id).is_some(),
+        state_b.project_manager.get_project(app_id).is_some(),
         "an unreachable workflow database must not take the app's routes away"
     );
     assert!(!state_b.workflows.has(app_id));
@@ -793,7 +804,7 @@ async fn restore_isolates_one_apps_persistence_failure_and_restores_the_other() 
             )
             .unwrap();
         }
-        let config = AppConfig {
+        let config = ProjectConfig {
             name: name.into(),
             environment: "production".into(),
             version: "v1".into(),
@@ -816,9 +827,17 @@ async fn restore_isolates_one_apps_persistence_failure_and_restores_the_other() 
         ServerState::new(temp.path().into(), certs, None, empty_challenge_tokens()).unwrap();
     state_b.state_store.fail_app_commits(true);
     state_b.restore_from_state_store().await.unwrap();
-    assert!(state_b.app_manager.get_app("bad/production").is_none());
     assert!(
-        state_b.app_manager.get_app("good/production").is_some(),
+        state_b
+            .project_manager
+            .get_project("bad/production")
+            .is_none()
+    );
+    assert!(
+        state_b
+            .project_manager
+            .get_project("good/production")
+            .is_some(),
         "restore failures: {:?}",
         state_b
             .restore_failures

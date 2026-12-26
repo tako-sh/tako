@@ -19,7 +19,7 @@ use tako_socket::serve_jsonl_connection;
 
 // Re-export protocol types from tako-core for shared use
 pub use tako_core::{
-    AppState, AppStatus, BuildStatus, Command, InstanceState, InstanceStatus, Response,
+    BuildStatus, Command, InstanceState, InstanceStatus, ProjectState, ProjectStatus, Response,
 };
 
 /// The installer records the service user, home and socket on separate lines.

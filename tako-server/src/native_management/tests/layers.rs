@@ -187,12 +187,14 @@ async fn signed_upload_reuses_older_releases_only_within_the_same_app_and_enviro
     let next = Image::new(42, "next");
     old.publish(&state, APP, "v1", &Inventory::new()).await;
     active.publish(&state, APP, "v2", &Inventory::new()).await;
-    state.app_manager.register_app(crate::instances::AppConfig {
-        name: "demo".into(),
-        environment: "production".into(),
-        version: "v2".into(),
-        ..Default::default()
-    });
+    state
+        .project_manager
+        .register_project(crate::instances::ProjectConfig {
+            name: "demo".into(),
+            environment: "production".into(),
+            version: "v2".into(),
+            ..Default::default()
+        });
     let cached = inventory(&state, APP).await;
     assert!(cached.contains_key(&old.diff));
     assert!(cached.contains_key(&active.diff));

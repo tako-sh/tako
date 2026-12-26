@@ -232,7 +232,7 @@ pub fn deny(
     snapshot.revocations.push(revocation);
 }
 
-pub fn scopes(values: &[&str]) -> BTreeSet<AppEnv> {
+pub fn scopes(values: &[&str]) -> BTreeSet<ProjectEnv> {
     values.iter().map(|value| value.parse().unwrap()).collect()
 }
 

@@ -80,8 +80,8 @@ fn proxy_for_chat(
     Arc<TakoProxy>,
     Arc<crate::channels::test_replay::TestReplay>,
 ) {
-    let manager = Arc::new(AppManager::new(root.into()));
-    let app = manager.register_app(AppConfig {
+    let manager = Arc::new(ProjectManager::new(root.into()));
+    let app = manager.register_project(ProjectConfig {
         name: "chat-app".into(),
         version: "v1".into(),
         path: root.into(),
@@ -91,8 +91,8 @@ fn proxy_for_chat(
     instance.set_port(app_port);
     app.set_instance_state(&instance, InstanceState::Healthy);
     let lb = Arc::new(LoadBalancer::new(manager));
-    app.set_state(crate::socket::AppState::Running);
-    lb.register_app(app);
+    app.set_state(crate::socket::ProjectState::Running);
+    lb.register_project(app);
     let mut routes = RouteTable::default();
     routes.set_app_routes("chat-app".into(), vec!["chat.example".into()]);
     let proxy = Arc::new(TakoProxy::new(

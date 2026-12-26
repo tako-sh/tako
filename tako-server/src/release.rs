@@ -2,8 +2,8 @@ mod public_assets;
 
 use crate::app_command::{ReleaseKind, load_release_manifest};
 use crate::container_runtime::{prepare_release_image, release_image};
-use crate::instances::{AppConfig, AppLaunch};
-use crate::socket::{AppState, BuildStatus, InstanceState, InstanceStatus};
+use crate::instances::{ProjectConfig, ProjectLaunch};
+use crate::socket::{BuildStatus, InstanceState, InstanceStatus, ProjectState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -42,7 +42,7 @@ pub(crate) struct AppRuntimeDataPaths {
     pub shared: PathBuf,
 }
 
-pub(crate) fn collect_running_build_statuses(app: &crate::instances::App) -> Vec<BuildStatus> {
+pub(crate) fn collect_running_build_statuses(app: &crate::instances::Project) -> Vec<BuildStatus> {
     let mut instances_by_build: HashMap<String, Vec<InstanceStatus>> = HashMap::new();
     for instance in app.get_instances() {
         instances_by_build
@@ -210,14 +210,14 @@ pub(crate) fn app_release_root(data_dir: &Path, app_name: &str, version: &str) -
     app_root(data_dir, app_name).join("releases").join(version)
 }
 
-pub(crate) fn release_app_path(data_dir: &Path, config: &AppConfig) -> PathBuf {
+pub(crate) fn release_app_path(data_dir: &Path, config: &ProjectConfig) -> PathBuf {
     app_root(data_dir, &config.deployment_id())
         .join("releases")
         .join(&config.version)
 }
 
 pub(crate) fn apply_release_runtime_to_config(
-    config: &mut AppConfig,
+    config: &mut ProjectConfig,
     release_path: PathBuf,
 ) -> Result<(), String> {
     // Release metadata can fail validation part-way through. Apply it to a
@@ -229,13 +229,13 @@ pub(crate) fn apply_release_runtime_to_config(
 }
 
 fn apply_release_runtime_to_config_inner(
-    config: &mut AppConfig,
+    config: &mut ProjectConfig,
     release_path: PathBuf,
 ) -> Result<(), String> {
     let manifest = load_release_manifest(&release_path)?;
     if config.compose.is_some() && manifest.release_kind != ReleaseKind::Compose {
         config.max_instances = crate::instances::default_max_instances_for_host();
-        config.startup_timeout = AppConfig::default().startup_timeout;
+        config.startup_timeout = ProjectConfig::default().startup_timeout;
     }
     if manifest.release_kind != ReleaseKind::Compose {
         config.compose_replicas.clear();
@@ -250,7 +250,7 @@ fn apply_release_runtime_to_config_inner(
             .clone()
             .ok_or("Compose release is missing compose settings")?;
         compose.validate()?;
-        config.launch = AppLaunch::Compose;
+        config.launch = ProjectLaunch::Compose;
         config.container_options = Default::default();
         // Compose owns health checks; no application HTTP path is assumed.
         config.health_check_path.clear();
@@ -271,7 +271,7 @@ fn apply_release_runtime_to_config_inner(
             .health_host
             .clone()
             .unwrap_or_default();
-        config.launch = AppLaunch::Container {
+        config.launch = ProjectLaunch::Container {
             image: release_image(&manifest)?,
             port: manifest.container_options.port,
         };
@@ -285,7 +285,7 @@ fn apply_release_runtime_to_config_inner(
         let fixture =
             std::fs::read(release_path.join("test-command.json")).map_err(|e| e.to_string())?;
         config.command = serde_json::from_slice(&fixture).map_err(|e| e.to_string())?;
-        config.launch = AppLaunch::TestProcess;
+        config.launch = ProjectLaunch::TestProcess;
     }
     config.env_vars = manifest.env_vars;
     config.images = manifest.images;
@@ -306,26 +306,26 @@ pub(crate) fn directory_modified_unix_secs(path: &Path) -> Option<i64> {
     i64::try_from(unix.as_secs()).ok()
 }
 
-fn derive_build_state(instances: &[InstanceStatus]) -> AppState {
+fn derive_build_state(instances: &[InstanceStatus]) -> ProjectState {
     if instances
         .iter()
         .any(|i| i.state == InstanceState::Healthy || i.state == InstanceState::Ready)
     {
-        return AppState::Running;
+        return ProjectState::Running;
     }
     if instances
         .iter()
         .any(|i| i.state == InstanceState::Starting || i.state == InstanceState::Draining)
     {
-        return AppState::Deploying;
+        return ProjectState::Deploying;
     }
     if instances
         .iter()
         .any(|i| i.state == InstanceState::Unhealthy)
     {
-        return AppState::Error;
+        return ProjectState::Error;
     }
-    AppState::Stopped
+    ProjectState::Stopped
 }
 
 pub(crate) async fn prepare_release_runtime(
@@ -356,7 +356,7 @@ pub(crate) async fn prepare_release_runtime(
 
 pub(crate) async fn restore_public_cache(
     data_dir: &Path,
-    config: &AppConfig,
+    config: &ProjectConfig,
 ) -> Result<(), String> {
     if config.compose.is_some() || config.path.is_dir() {
         return Ok(());
@@ -437,7 +437,7 @@ fn validate_app_name_segment(app_name: &str) -> Result<(), String> {
 }
 
 pub(crate) fn validate_app_name(app_name: &str) -> Result<(), String> {
-    if let Some((app, env)) = tako_core::split_deployment_app_id(app_name) {
+    if let Some((app, env)) = tako_core::split_project_deployment_id(app_name) {
         validate_app_name_segment(app)?;
         validate_app_name_segment(env)?;
         return Ok(());
@@ -447,7 +447,7 @@ pub(crate) fn validate_app_name(app_name: &str) -> Result<(), String> {
 }
 
 pub(crate) fn requested_deployment_identity(app_id: &str) -> (String, String) {
-    if let Some((name, environment)) = tako_core::split_deployment_app_id(app_id) {
+    if let Some((name, environment)) = tako_core::split_project_deployment_id(app_id) {
         return (name.to_string(), environment.to_string());
     }
     (app_id.to_string(), "production".to_string())

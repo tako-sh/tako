@@ -57,7 +57,7 @@ struct StoredStorageCredentials {
 
 impl Resolved {
     fn from_scope(app_id: &str, scope: ScopeSecrets) -> Result<Self, String> {
-        let env = tako_core::split_deployment_app_id(app_id)
+        let env = tako_core::split_project_deployment_id(app_id)
             .map(|(_, env)| env.to_string())
             .unwrap_or_default();
         let today = today();
@@ -225,7 +225,7 @@ pub(crate) async fn resolve(
     expected: Option<&str>,
     published: &[PublishedSecret],
 ) -> Result<Resolved, String> {
-    let scope: tako_network::AppEnv = app_id
+    let scope: tako_network::ProjectEnv = app_id
         .parse()
         .map_err(|_| format!("'{app_id}' is not an app environment."))?;
     let published = published_versions(published)?;
@@ -254,7 +254,7 @@ pub(crate) async fn resolve(
 
 async fn read(
     data_dir: &Path,
-    scope: &tako_network::AppEnv,
+    scope: &tako_network::ProjectEnv,
     published: &[PublishedVersion],
 ) -> Result<ScopeSecrets, String> {
     #[cfg(test)]
@@ -267,7 +267,7 @@ async fn read(
 #[cfg(target_os = "linux")]
 async fn read_native(
     data_dir: &Path,
-    scope: &tako_network::AppEnv,
+    scope: &tako_network::ProjectEnv,
     published: &[PublishedVersion],
 ) -> Result<ScopeSecrets, String> {
     crate::native_agent::scope_secrets(data_dir, scope.clone(), published.to_vec())
@@ -278,7 +278,7 @@ async fn read_native(
 #[cfg(not(target_os = "linux"))]
 async fn read_native(
     _: &Path,
-    _: &tako_network::AppEnv,
+    _: &tako_network::ProjectEnv,
     _: &[PublishedVersion],
 ) -> Result<ScopeSecrets, String> {
     Err("Reading an app environment's secrets requires a Linux server.".to_string())
@@ -335,7 +335,7 @@ pub(crate) mod test_file {
 
     pub(super) fn read(
         data_dir: &Path,
-        scope: &tako_network::AppEnv,
+        scope: &tako_network::ProjectEnv,
     ) -> Result<Option<ScopeSecrets>, String> {
         let path = data_dir.join(NAME);
         let Ok(bytes) = std::fs::read(&path) else {

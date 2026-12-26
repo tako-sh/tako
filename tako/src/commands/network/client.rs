@@ -14,7 +14,7 @@ pub enum ClientCommands {
         name: tako_network::DeviceName,
         /// Restrict the client to deploying this app/environment; repeat for more
         #[arg(long, value_name = "APP/ENV")]
-        deploy: Vec<tako_network::AppEnv>,
+        deploy: Vec<tako_network::ProjectEnv>,
         /// Invitation validity in seconds (at most one day)
         #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(u64).range(60..=86400))]
         expires_in: u64,
@@ -307,7 +307,7 @@ pub(super) fn run(ctx: &Ctx, command: ClientCommands) -> Result<()> {
 fn add(
     ui: Ui,
     name: &tako_network::DeviceName,
-    deploy: Vec<tako_network::AppEnv>,
+    deploy: Vec<tako_network::ProjectEnv>,
     expires_in: u64,
     yes: bool,
     identity: bool,

@@ -169,7 +169,7 @@ fn strict_parsing_rejects_ambiguous_keys_ids_commands_and_unknown_fields() {
         assert!(name.parse::<SshUser>().is_err());
     }
     for scope in ["app", "app/../prod", "App/prod", "app/*", "app/prod/extra"] {
-        assert!(scope.parse::<AppEnv>().is_err());
+        assert!(scope.parse::<ProjectEnv>().is_err());
     }
     let keys = LocalDeviceKeys::generate().unwrap();
     assert!(

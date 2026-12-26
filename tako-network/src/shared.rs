@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{
-    AppEnv, DeviceId, LocalDeviceKeys, NetworkId, Permissions, RegistrySnapshot, RequestId,
+    DeviceId, LocalDeviceKeys, NetworkId, Permissions, ProjectEnv, RegistrySnapshot, RequestId,
     api::{RuntimeError, RuntimeResult},
     sealed::{Ciphertext, SealedValue, random_content_key},
 };
@@ -89,7 +89,7 @@ pub struct PublishedVersion {
 
 impl SharedSnapshot {
     /// The digest of `scope`'s current record versions, deletions included.
-    pub fn scope_digest(&self, scope: &AppEnv) -> RuntimeResult<String> {
+    pub fn scope_digest(&self, scope: &ProjectEnv) -> RuntimeResult<String> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         for (address, record) in self.latest()? {
@@ -170,7 +170,7 @@ pub const DATABASE_SCOPE: &str = "tako/databases";
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordAddress {
-    pub scope: AppEnv,
+    pub scope: ProjectEnv,
     pub kind: RecordKind,
     pub name: String,
 }

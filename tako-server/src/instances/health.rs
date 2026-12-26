@@ -4,7 +4,7 @@
 //! `/status` on each instance.
 //! This replaces passive heartbeat-only detection with active probing.
 
-use super::{App, INTERNAL_TOKEN_HEADER, Instance, InstanceState};
+use super::{INTERNAL_TOKEN_HEADER, Instance, InstanceState, Project};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -112,7 +112,7 @@ impl HealthChecker {
     /// falls back to `check_interval` once all instances are stable. The
     /// spawner checks Starting instances separately, including the first
     /// request after scale-to-zero.
-    pub async fn monitor_app(&self, app: Arc<App>) {
+    pub async fn monitor_app(&self, app: Arc<Project>) {
         let concurrency = Self::effective_probe_concurrency(self.config.max_probe_concurrency);
         let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
 
@@ -146,7 +146,7 @@ impl HealthChecker {
     }
 
     /// Check health of a single instance via HTTP probe
-    async fn check_instance(&self, app: &App, instance: &Arc<Instance>) {
+    async fn check_instance(&self, app: &Project, instance: &Arc<Instance>) {
         let current_state = instance.state();
 
         // Skip instances that are starting, draining, or already stopped
@@ -313,7 +313,7 @@ impl HealthChecker {
 /// True if any of the app's instances is in a startup state — i.e. it has
 /// been spawned but not yet observed Healthy by a probe. Drives the choice
 /// between fast and steady-state probe intervals.
-fn app_has_starting_instance(app: &App) -> bool {
+fn app_has_starting_instance(app: &Project) -> bool {
     app.has_starting_instance()
 }
 

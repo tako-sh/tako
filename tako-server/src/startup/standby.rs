@@ -29,10 +29,10 @@ impl ServerState {
         self.start_databases(None).await?;
         self.ensure_internal_socket_started()
             .map_err(|e| e.to_string())?;
-        for app in self.app_manager.list_apps() {
+        for app in self.project_manager.list_projects() {
             if self
-                .app_manager
-                .get_app(&app)
+                .project_manager
+                .get_project(&app)
                 .is_some_and(|app| app.config.read().sdk_socket_dir.is_some())
             {
                 self.prepare_sdk_socket(&app)?;

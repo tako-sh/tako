@@ -8,9 +8,9 @@ use tako_core::SourceIpMode;
 use super::{
     PersistedApp, PersistedRelease, ReleaseRouting, StateStore, StateStoreError, schema::*,
 };
-use crate::instances::AppConfig;
+use crate::instances::ProjectConfig;
 
-// Only the durable parts of AppConfig belong here. In particular, credentials
+// Only the durable parts of ProjectConfig belong here. In particular, credentials
 // have their own encrypted records and must never enter this value.
 #[derive(Serialize, Deserialize)]
 struct AppRecord {
@@ -43,7 +43,7 @@ pub(crate) fn load_persisted_releases_read_only(
             let (name, environment) = key.value();
             let record: AppRecord = serde_json::from_slice(value.value())?;
             Ok(PersistedRelease {
-                app_id: tako_core::deployment_app_id(name, environment),
+                app_id: tako_core::project_deployment_id(name, environment),
                 version: record.version,
             })
         })
@@ -51,7 +51,11 @@ pub(crate) fn load_persisted_releases_read_only(
 }
 
 impl StateStore {
-    pub fn upsert_app(&self, config: &AppConfig, routes: &[String]) -> Result<(), StateStoreError> {
+    pub fn upsert_app(
+        &self,
+        config: &ProjectConfig,
+        routes: &[String],
+    ) -> Result<(), StateStoreError> {
         self.write_app(|tx| upsert_app_on(tx, config, routes))
     }
 
@@ -59,7 +63,7 @@ impl StateStore {
         let app = if environment.is_empty() {
             name.to_owned()
         } else {
-            tako_core::deployment_app_id(name, environment)
+            tako_core::project_deployment_id(name, environment)
         };
         self.write_app(|tx| {
             for table in [SECRETS, TOKENS, STORAGES, BINDINGS, SSL] {
@@ -86,7 +90,7 @@ impl StateStore {
                 let (key, value) = entry?;
                 let (name, environment) = key.value();
                 let row: AppRecord = serde_json::from_slice(value.value())?;
-                let config = AppConfig {
+                let config = ProjectConfig {
                     name: name.into(),
                     environment: environment.into(),
                     version: row.version,
@@ -111,7 +115,7 @@ impl StateStore {
 
 pub(super) fn upsert_app_on(
     tx: &WriteTransaction,
-    config: &AppConfig,
+    config: &ProjectConfig,
     routes: &[String],
 ) -> Result<(), StateStoreError> {
     let app = config.deployment_id();

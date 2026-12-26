@@ -5,9 +5,9 @@ use super::release::{
     should_use_self_signed_route_cert, validate_app_name, validate_deploy_routes,
 };
 use super::{Args, SIGNAL_PARENT_ON_READY_ENV, ServerRuntimeConfig, ServerState};
-use crate::instances::AppConfig;
+use crate::instances::ProjectConfig;
 use crate::runtime_events::{handle_idle_event, handle_instance_event};
-use crate::socket::{AppState, Command, InstanceState, Response};
+use crate::socket::{Command, InstanceState, ProjectState, Response};
 use crate::tls::{CertManager, CertManagerConfig, ChallengeTokens};
 use clap::Parser;
 use serde_json::Value;

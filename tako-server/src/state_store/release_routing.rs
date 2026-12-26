@@ -60,14 +60,14 @@ impl StateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::instances::AppConfig;
+    use crate::instances::ProjectConfig;
 
     #[test]
     fn release_bindings_survive_private_deploy_restart_and_failed_commit() {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::open(dir.path().join("state.redb"), [0; 32]).unwrap();
 
-        let public = AppConfig {
+        let public = ProjectConfig {
             name: "demo".into(),
             environment: "production".into(),
             version: "public".into(),
@@ -75,7 +75,7 @@ mod tests {
             ..Default::default()
         };
         store.upsert_app(&public, &["demo.example".into()]).unwrap();
-        let private = AppConfig {
+        let private = ProjectConfig {
             version: "private".into(),
             ..public.clone()
         };

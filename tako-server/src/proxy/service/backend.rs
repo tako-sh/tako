@@ -58,24 +58,24 @@ pub(crate) async fn resolve_service_backend(
     if draining.load(std::sync::atomic::Ordering::Acquire) {
         return BackendResolution::Unavailable;
     }
-    let Some(app) = lb.app_manager().get_app(app_name) else {
+    let Some(app) = lb.project_manager().get_project(app_name) else {
         return BackendResolution::AppMissing;
     };
-    let lifecycle = if app.state() == crate::socket::AppState::Deploying {
+    let lifecycle = if app.state() == crate::socket::ProjectState::Deploying {
         // A request arriving at cutover waits for the committed backend set.
         app.lifecycle_gate.clone().read_owned().await
     } else {
         match app.lifecycle_gate.clone().try_read_owned() {
             Ok(admission) => admission,
             // A deploy may have started between the state check and admission.
-            Err(_) if app.state() == crate::socket::AppState::Deploying => {
+            Err(_) if app.state() == crate::socket::ProjectState::Deploying => {
                 app.lifecycle_gate.clone().read_owned().await
             }
             Err(_) => return BackendResolution::Unavailable,
         }
     };
     if draining.load(std::sync::atomic::Ordering::Acquire)
-        || app.state() == crate::socket::AppState::Stopped
+        || app.state() == crate::socket::ProjectState::Stopped
     {
         return BackendResolution::Unavailable;
     }
@@ -102,7 +102,7 @@ pub(crate) async fn resolve_service_backend(
     if begin.leader {
         let app_name = app_name.to_string();
         let app = app.clone();
-        let spawner = lb.app_manager().spawner();
+        let spawner = lb.project_manager().spawner();
         let cold_start = cold_start.clone();
         let draining = draining.clone();
         let spawn_gate = spawn_gate.clone();
@@ -122,11 +122,11 @@ pub(crate) async fn resolve_service_backend(
                 cold_start.mark_failed(&app_name, "server_draining");
                 return;
             }
-            app.set_state_unless_deploying(crate::socket::AppState::Running);
+            app.set_state_unless_deploying(crate::socket::ProjectState::Running);
             let instance = app.allocate_instance();
             if let Err(e) = spawner.spawn(&app, instance.clone()).await {
                 tracing::error!(app = %app_name, "cold start spawn failed: {}", e);
-                app.set_state_unless_deploying(crate::socket::AppState::Error);
+                app.set_state_unless_deploying(crate::socket::ProjectState::Error);
                 app.set_last_error(format!("Cold start failed: {}", e));
                 app.remove_instance(&instance.id);
                 cold_start.mark_failed(&app_name, "spawn_failed");

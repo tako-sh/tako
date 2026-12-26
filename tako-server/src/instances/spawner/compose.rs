@@ -3,7 +3,10 @@ use super::*;
 impl Spawner {
     /// A drain can interrupt a candidate. Finish restoring its predecessor
     /// before releasing the deployment lock to the drain operation.
-    pub(crate) async fn restore_previous_compose(&self, app: &App) -> Result<(), InstanceError> {
+    pub(crate) async fn restore_previous_compose(
+        &self,
+        app: &Project,
+    ) -> Result<(), InstanceError> {
         Self::new()
             .with_data_dir(self.data_dir.clone())
             .reconcile_compose(app, false)
@@ -14,7 +17,7 @@ impl Spawner {
     /// at startup, after health failures, and to restore a failed deployment.
     pub(crate) async fn reconcile_compose(
         &self,
-        app: &App,
+        app: &Project,
         cold_start: bool,
     ) -> Result<(), InstanceError> {
         let mut config = app.config.read().clone();
@@ -102,7 +105,7 @@ impl Spawner {
 
     pub(crate) async fn attach_compose(
         &self,
-        app: &App,
+        app: &Project,
         instance: Arc<Instance>,
         runtime: &crate::compose_runtime::ComposeRuntime,
         web: &tako_compose::ServiceContainer,

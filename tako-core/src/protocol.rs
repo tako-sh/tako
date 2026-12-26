@@ -95,7 +95,7 @@ impl KvRequest {
     }
 }
 
-const DEPLOYMENT_APP_ID_SEPARATOR: char = '/';
+const PROJECT_DEPLOYMENT_ID_SEPARATOR: char = '/';
 
 pub fn release_images_upload_auth_body(
     app: &str,
@@ -137,21 +137,23 @@ pub struct ReleaseUploadPlan {
     pub cached_layers: std::collections::BTreeMap<String, u64>,
 }
 
-pub fn deployment_app_id(app_name: &str, env_name: &str) -> String {
-    format!("{app_name}{DEPLOYMENT_APP_ID_SEPARATOR}{env_name}")
+pub fn project_deployment_id(project_name: &str, env_name: &str) -> String {
+    format!("{project_name}{PROJECT_DEPLOYMENT_ID_SEPARATOR}{env_name}")
 }
 
-pub fn split_deployment_app_id(app_id: &str) -> Option<(&str, &str)> {
-    let (app_name, env_name) = app_id.split_once(DEPLOYMENT_APP_ID_SEPARATOR)?;
-    if app_name.is_empty() || env_name.is_empty() || env_name.contains(DEPLOYMENT_APP_ID_SEPARATOR)
+pub fn split_project_deployment_id(deployment_id: &str) -> Option<(&str, &str)> {
+    let (project_name, env_name) = deployment_id.split_once(PROJECT_DEPLOYMENT_ID_SEPARATOR)?;
+    if project_name.is_empty()
+        || env_name.is_empty()
+        || env_name.contains(PROJECT_DEPLOYMENT_ID_SEPARATOR)
     {
         return None;
     }
-    Some((app_name, env_name))
+    Some((project_name, env_name))
 }
 
-pub fn deployment_app_id_filename(app_id: &str) -> String {
-    app_id.replace(DEPLOYMENT_APP_ID_SEPARATOR, "%2F")
+pub fn project_deployment_id_filename(deployment_id: &str) -> String {
+    deployment_id.replace(PROJECT_DEPLOYMENT_ID_SEPARATOR, "%2F")
 }
 
 /// Multi-server rollback prepares all targets before switching any of them.
@@ -788,7 +790,7 @@ pub enum CommandClass<'a> {
     DeploymentPreflight,
     ServerAdmin,
     InternalWorker { app: &'a str },
-    Application { app: &'a str, allow_internal: bool },
+    Project { app: &'a str, allow_internal: bool },
 }
 
 impl Command {
@@ -826,7 +828,7 @@ impl Command {
             // Before its release command, a deployer may snapshot a database its
             // app environment uses; the handler checks that relationship.
             Command::SnapshotDatabase { app: Some(app), .. }
-            | Command::MigrateDatabase { app: Some(app), .. } => CommandClass::Application {
+            | Command::MigrateDatabase { app: Some(app), .. } => CommandClass::Project {
                 app,
                 allow_internal: false,
             },
@@ -847,7 +849,7 @@ impl Command {
             | Command::Kv { app, .. }
             | Command::ChannelClose { app, .. } => CommandClass::InternalWorker { app },
             Command::EnqueueRun { app, .. } | Command::Signal { app, .. } => {
-                CommandClass::Application {
+                CommandClass::Project {
                     app,
                     allow_internal: true,
                 }
@@ -873,7 +875,7 @@ impl Command {
             | Command::ListWorkflowRuns { app, .. }
             | Command::GetWorkflowRun { app, .. }
             | Command::RetryWorkflowRun { app, .. }
-            | Command::CancelWorkflowRun { app, .. } => CommandClass::Application {
+            | Command::CancelWorkflowRun { app, .. } => CommandClass::Project {
                 app,
                 allow_internal: false,
             },
@@ -1425,16 +1427,21 @@ impl From<crate::SocketError> for Response {
     }
 }
 
-/// App status information
+/// Status of a project in one environment
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AppStatus {
+pub struct ProjectStatus {
     /// Private URLs in the caller's deployment environment.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub service_urls: std::collections::BTreeMap<String, String>,
     #[serde(default)]
-    pub kind: ApplicationKind,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub applications: Vec<ComposeApplicationStatus>,
+    pub kind: ProjectKind,
+    /// Managed services share their project's release. Keep the status wire key.
+    #[serde(
+        rename = "applications",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub managed_services: Vec<ManagedServiceStatus>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub replica_overrides: std::collections::BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1445,7 +1452,7 @@ pub struct AppStatus {
     pub version: String,
     pub instances: Vec<InstanceStatus>,
     pub builds: Vec<BuildStatus>,
-    pub state: AppState,
+    pub state: ProjectState,
 
     pub last_error: Option<String>,
     /// Present only while there is instance recovery activity to report.
@@ -1455,23 +1462,25 @@ pub struct AppStatus {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ApplicationKind {
+pub enum ProjectKind {
     #[default]
-    Application,
-    ApplicationGroup,
+    #[serde(rename = "application")]
+    Standalone,
+    #[serde(rename = "application_group")]
+    Compose,
 }
 
 /// An x-tako service within a Compose group. Identity and replicas are service-scoped;
 /// releases, networks, volumes and lifecycle transactions belong to the group.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ComposeApplicationStatus {
+pub struct ManagedServiceStatus {
     pub name: String,
     pub service: String,
     /// `http` for apps with a backend pool, `worker` for SDK workers and jobs.
     pub kind: crate::compose::ComposeServiceKind,
     /// Whether the service receives the Tako SDK runtime (`x-tako.sdk`).
     pub sdk: bool,
-    pub state: AppState,
+    pub state: ProjectState,
     pub routes: Vec<String>,
     pub instances: Vec<InstanceStatus>,
 }
@@ -1534,7 +1543,7 @@ pub struct ComposeServiceStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildStatus {
     pub version: String,
-    pub state: AppState,
+    pub state: ProjectState,
     pub instances: Vec<InstanceStatus>,
 }
 
@@ -1548,10 +1557,10 @@ pub struct InstanceStatus {
     pub requests_total: u64,
 }
 
-/// App state
+/// Project deployment state
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AppState {
+pub enum ProjectState {
     Running,
     Idle,
     Deploying,
@@ -1559,14 +1568,14 @@ pub enum AppState {
     Error,
 }
 
-impl std::fmt::Display for AppState {
+impl std::fmt::Display for ProjectState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AppState::Running => write!(f, "running"),
-            AppState::Idle => write!(f, "idle"),
-            AppState::Deploying => write!(f, "deploying"),
-            AppState::Stopped => write!(f, "stopped"),
-            AppState::Error => write!(f, "error"),
+            ProjectState::Running => write!(f, "running"),
+            ProjectState::Idle => write!(f, "idle"),
+            ProjectState::Deploying => write!(f, "deploying"),
+            ProjectState::Stopped => write!(f, "stopped"),
+            ProjectState::Error => write!(f, "error"),
         }
     }
 }
@@ -1599,7 +1608,7 @@ impl std::fmt::Display for InstanceState {
 /// Server list response - list of app statuses
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListResponse {
-    pub apps: Vec<AppStatus>,
+    pub apps: Vec<ProjectStatus>,
 }
 
 /// The Tako SDK a release was built against, as its manifest records it.

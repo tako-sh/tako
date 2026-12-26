@@ -66,8 +66,8 @@ impl ServerState {
         } else {
             None
         };
-        let app_manager = Arc::new(AppManager::new(data_dir.clone()));
-        let load_balancer = Arc::new(LoadBalancer::new(app_manager.clone()));
+        let project_manager = Arc::new(ProjectManager::new(data_dir.clone()));
+        let load_balancer = Arc::new(LoadBalancer::new(project_manager.clone()));
         let device_key = load_or_create_device_key(&data_dir.join("secret.key"))?;
         let state_store = Arc::new(StateStore::open(
             data_dir.join(crate::state_store::STATE_FILE),
@@ -230,7 +230,7 @@ impl ServerState {
         }
 
         Ok(Self {
-            app_manager,
+            project_manager,
             load_balancer,
             native_services: Default::default(),
             cert_manager,

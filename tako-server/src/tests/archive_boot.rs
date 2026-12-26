@@ -146,7 +146,7 @@ async fn release_upload_lifecycle_extracts_and_finalizes_release() {
         std::fs::read(archive_path.join("app.json")).unwrap()
     );
 
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v2".into(),
@@ -235,7 +235,7 @@ async fn periodic_cleanup_expires_archives_without_another_deployment() {
         }
     }
     std::fs::remove_dir_all(root.join("releases/archived")).unwrap();
-    let app = state.app_manager.register_app(AppConfig {
+    let app = state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "referenced".into(),
@@ -307,7 +307,7 @@ async fn periodic_cleanup_finds_interrupted_first_deployments() {
     filetime::set_file_mtime(&outside_archive, expired).unwrap();
     std::os::unix::fs::symlink(temp.path().join("outside"), temp.path().join("apps/linked"))
         .unwrap();
-    assert!(state.app_manager.list_apps().is_empty());
+    assert!(state.project_manager.list_projects().is_empty());
 
     let management = state.management_lock.lock().await;
     state.compact_inactive_releases(false).await;
@@ -384,7 +384,7 @@ async fn interrupted_release_deletion_restores_from_the_unchanged_archive() {
         std::fs::read(root.join("archives/v1/app.json")).unwrap(),
         std::fs::read(upload.join("app.json")).unwrap(),
     );
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -424,7 +424,7 @@ async fn standby_recovery_and_compaction_preserve_the_primarys_releases() {
     std::fs::create_dir_all(&release).unwrap();
     write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
     std::fs::write(root.join("archives/v2/pending"), []).unwrap();
-    let config = AppConfig {
+    let config = ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v2".into(),
@@ -436,7 +436,7 @@ async fn standby_recovery_and_compaction_preserve_the_primarys_releases() {
         .state_store
         .upsert_app(&config, &["my-app.localhost".into()])
         .unwrap();
-    primary.app_manager.register_app(config);
+    primary.project_manager.register_project(config);
     let mut runtime = ServerRuntimeConfig::for_defaults(temp.path().into());
     runtime.standby = true;
     let standby = ServerState::new_with_runtime(
@@ -448,7 +448,7 @@ async fn standby_recovery_and_compaction_preserve_the_primarys_releases() {
     )
     .unwrap();
     standby.restore_from_state_store().await.unwrap();
-    assert!(standby.app_manager.get_app(app).is_some());
+    assert!(standby.project_manager.get_project(app).is_some());
     standby.compact_app_releases(app).await.unwrap();
     primary.compact_app_releases(app).await.unwrap();
     assert!(root.join("releases/v1/app.json").is_file());
@@ -487,7 +487,7 @@ fn release_finalization_and_compaction_use_the_blocking_pool() {
         state
             .store_uploaded_release_images(app, "v2", &upload)
             .unwrap();
-        state.app_manager.register_app(AppConfig {
+        state.project_manager.register_project(ProjectConfig {
             name: "my-app".into(),
             environment: "production".into(),
             version: "v2".into(),
@@ -544,7 +544,7 @@ async fn directory_only_releases_are_not_history_or_rollback_targets() {
             .to_string(),
     )
     .unwrap();
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "current".into(),
@@ -602,7 +602,7 @@ async fn failed_rollback_preserves_existing_working_files_and_preparation_state(
     let working_file = Path::new(&old.path).join("scratch/results");
     std::fs::create_dir_all(working_file.parent().unwrap()).unwrap();
     std::fs::write(&working_file, "created before rollback").unwrap();
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v2".into(),
@@ -665,7 +665,7 @@ async fn release_finalization_succeeds_when_compaction_fails_and_cleanup_retries
     );
     assert!(!root.join("archives/v2/pending").exists());
     assert!(abandoned.join("app.json").is_file());
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v2".into(),
@@ -709,7 +709,7 @@ async fn release_finalization_succeeds_when_pending_cleanup_fails_and_retries() 
     let pending = root.join("archives/v1/pending");
     std::fs::remove_file(&pending).unwrap();
     std::fs::create_dir(&pending).unwrap();
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -758,7 +758,7 @@ fn archive_restoration_queues_on_the_blocking_pool_for_upload_and_rollback() {
         let old = state
             .store_uploaded_release_images(app, "v1", &upload)
             .unwrap();
-        state.app_manager.register_app(AppConfig {
+        state.project_manager.register_project(ProjectConfig {
             name: "my-app".into(),
             environment: "production".into(),
             version: "v2".into(),
@@ -825,7 +825,7 @@ async fn release_compaction_bounds_slow_runtime_inspection_for_waiting_operators
     let release = crate::release::app_release_root(temp.path(), app, "v1");
     std::fs::create_dir_all(&release).unwrap();
     std::fs::write(release.join("compose.yaml"), "services: {}\n").unwrap();
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -886,7 +886,7 @@ async fn corrupt_archived_rollback_preserves_current_release_and_original_archiv
             .await
             .is_ok()
     );
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v2".into(),
@@ -900,8 +900,8 @@ async fn corrupt_archived_rollback_preserves_current_release_and_original_archiv
     assert!(!response.is_ok(), "{response:?}");
     assert_eq!(
         state
-            .app_manager
-            .get_app("my-app/production")
+            .project_manager
+            .get_project("my-app/production")
             .unwrap()
             .version(),
         "v2"
@@ -948,7 +948,7 @@ async fn archived_rollback_invalid_image_keeps_current_release_and_history() {
         .store_uploaded_release_images(app_id, "v2", &upload)
         .unwrap();
     assert!(state.finalize_release(app_id, "v2").await.is_ok());
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v2".into(),
@@ -962,7 +962,10 @@ async fn archived_rollback_invalid_image_keeps_current_release_and_history() {
         panic!("rollback must fail when the image id is invalid");
     };
     assert!(message.to_lowercase().contains("image"), "{message}");
-    assert_eq!(state.app_manager.get_app(app_id).unwrap().version(), "v2");
+    assert_eq!(
+        state.project_manager.get_project(app_id).unwrap().version(),
+        "v2"
+    );
     assert!(Path::new(&current.path).is_dir());
     assert!(!Path::new(&old.path).exists());
     let retained = temp
@@ -1239,7 +1242,7 @@ async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
     assert_eq!(count.load(Ordering::SeqCst), 1);
     // A lost record is repaired once, even when multiple replicas wake up.
     std::fs::remove_file(root.join(crate::container_runtime::install::MARKER)).unwrap();
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -1256,7 +1259,7 @@ async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
     assert_ne!(repaired, key);
     assert_eq!(b.unwrap().unwrap(), repaired);
     assert_eq!(count.load(Ordering::SeqCst), 2);
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v2".into(),
@@ -1275,7 +1278,10 @@ async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
         "{response:?}"
     );
     assert_eq!(count.load(Ordering::SeqCst), 3);
-    assert_eq!(state.app_manager.get_app(app).unwrap().version(), "v2");
+    assert_eq!(
+        state.project_manager.get_project(app).unwrap().version(),
+        "v2"
+    );
     assert_eq!(
         crate::container_runtime::install::read_key(root)
             .unwrap()
@@ -1299,7 +1305,10 @@ async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
     let prepared = data["token"].as_str().unwrap().to_owned();
     assert_eq!(prepared.len(), 32);
     assert_eq!(count.load(Ordering::SeqCst), 4);
-    assert_eq!(state.app_manager.get_app(app).unwrap().version(), "v2");
+    assert_eq!(
+        state.project_manager.get_project(app).unwrap().version(),
+        "v2"
+    );
     assert!(
         !stage(RollbackPhase::Activate {
             token: "x".repeat(32)
@@ -1320,7 +1329,10 @@ async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
             .is_ok()
     );
     assert_eq!(count.load(Ordering::SeqCst), 4);
-    assert_eq!(state.app_manager.get_app(app).unwrap().version(), "v2");
+    assert_eq!(
+        state.project_manager.get_project(app).unwrap().version(),
+        "v2"
+    );
 
     // A cancelled installation cannot replace the committed generation
     // when its original layer is lost. Repairs have their own record.
@@ -1354,7 +1366,7 @@ async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
     };
     let plan: tako_core::ReleaseUploadPlan = serde_json::from_value(data).unwrap();
     assert!(!plan.upload_required && plan.preparation_required);
-    state.app_manager.register_app(AppConfig {
+    state.project_manager.register_project(ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v1".into(),
@@ -1400,7 +1412,7 @@ async fn cleanup_release_protects_persisted_active_release_without_registered_ap
     state
         .state_store
         .upsert_app(
-            &AppConfig {
+            &ProjectConfig {
                 name: "my-app".into(),
                 environment: "production".into(),
                 version: "v1".into(),
@@ -1468,7 +1480,7 @@ async fn compaction_preserves_persisted_active_release_without_app_or_current_li
     state
         .state_store
         .upsert_app(
-            &AppConfig {
+            &ProjectConfig {
                 name: "my-app".into(),
                 environment: "production".into(),
                 version: "v1".into(),

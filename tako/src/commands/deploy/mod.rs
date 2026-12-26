@@ -353,7 +353,7 @@ async fn run_async(
         }
     }
 
-    let deployment_app_name = tako_core::deployment_app_id(&app_name, &env);
+    let deployment_app_name = tako_core::project_deployment_id(&app_name, &env);
     let needs_replay =
         config::needs_channel_replay(&project_dir, &tako_config, preflight_runtime_adapter);
     let needs_workflows = config::needs_workflows(
@@ -514,7 +514,7 @@ async fn run_async(
         deploy_task_tree.mark_build_target_running(&format_build_plan_target_label(group));
     }
 
-    let preflight_deploy_app_name = tako_core::deployment_app_id(&app_name, &env);
+    let preflight_deploy_app_name = tako_core::project_deployment_id(&app_name, &env);
     let mut preflight_handle = tokio::spawn(run_server_preflight_checks(
         server_names.clone(),
         servers.clone(),

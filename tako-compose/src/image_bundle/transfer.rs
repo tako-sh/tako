@@ -58,7 +58,7 @@ struct Manifest {
 impl Manifest {
     fn check(&self, app: &str, version: &str) -> Result<(), String> {
         if self.protocol_version != tako_core::PROTOCOL_VERSION
-            || tako_core::split_deployment_app_id(app)
+            || tako_core::split_project_deployment_id(app)
                 != Some((self.app_name.as_str(), self.environment.as_str()))
             || self.version != version
             || self.settings.keys().any(|name| {

@@ -1,4 +1,4 @@
-use super::super::{AppConfig, Instance};
+use super::super::{Instance, ProjectConfig};
 use crate::container_runtime::{
     ContainerRunConfig, DetachedContainer, build_container_run_env, start_http,
 };
@@ -14,7 +14,7 @@ use tokio::process::Command;
 
 #[cfg(test)]
 pub(super) fn build_instance_env(
-    config: &AppConfig,
+    config: &ProjectConfig,
     instance: &Instance,
     internal_socket: Option<&Path>,
 ) -> HashMap<String, String> {
@@ -41,7 +41,7 @@ pub(super) fn build_instance_env(
 }
 
 pub(super) fn build_container_env(
-    config: &AppConfig,
+    config: &ProjectConfig,
     container_port: u16,
 ) -> HashMap<String, String> {
     let mut env = config.env_vars.clone();
@@ -62,7 +62,7 @@ fn create_fd_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 
 #[cfg(test)]
 fn build_child_command(
-    config: &AppConfig,
+    config: &ProjectConfig,
     env: &HashMap<String, String>,
     #[cfg(unix)] isolation: ProcessIsolation,
     readiness_fd: Option<RawFd>,
@@ -101,7 +101,7 @@ fn build_child_command(
 
 #[cfg(test)]
 pub(super) fn spawn_child_process(
-    config: &AppConfig,
+    config: &ProjectConfig,
     env: &HashMap<String, String>,
     #[cfg(unix)] isolation: ProcessIsolation,
     token: &str,
@@ -125,7 +125,7 @@ pub(super) fn spawn_child_process(
 }
 
 pub(super) async fn spawn_container_process(
-    config: &AppConfig,
+    config: &ProjectConfig,
     image: &str,
     container_port: u16,
     host_port: u16,

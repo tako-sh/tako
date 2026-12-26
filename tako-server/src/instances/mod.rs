@@ -2,7 +2,6 @@
 //!
 //! Manages app instances - spawning, health checking, and cleanup.
 
-mod app;
 mod config;
 mod error;
 mod health;
@@ -10,18 +9,18 @@ mod instance;
 pub mod logger;
 mod manager;
 mod network;
+mod project;
 mod recovery;
 mod rolling;
 mod spawner;
 
-#[cfg(test)]
-pub(crate) use crate::socket::AppState;
 pub(crate) use crate::socket::InstanceState;
-pub use app::{App, InstanceEvent};
+#[cfg(test)]
+pub(crate) use crate::socket::ProjectState;
 #[cfg(test)]
 pub(crate) use config::host_instance_limit_for_parallelism;
 pub(crate) use config::{
-    AppConfig, AppLaunch, clamp_instances_to_limit, default_max_instances_for_host,
+    ProjectConfig, ProjectLaunch, clamp_instances_to_limit, default_max_instances_for_host,
     effective_instance_limit, validate_requested_instances,
 };
 pub use error::InstanceError;
@@ -33,8 +32,9 @@ pub use logger::{
     AppLogHandle, LogStream, app_log_tracing_layer, register_app_logger, spawn_app_logger,
     unregister_app_logger,
 };
-pub use manager::AppManager;
+pub use manager::ProjectManager;
 pub use network::*;
+pub use project::{InstanceEvent, Project};
 pub use rolling::*;
 pub use spawner::*;
 
@@ -48,7 +48,7 @@ pub fn internal_app_host(app_name: &str) -> String {
 }
 
 pub fn internal_app_host_for_app_id(app_id: &str) -> String {
-    let app_name = tako_core::split_deployment_app_id(app_id)
+    let app_name = tako_core::split_project_deployment_id(app_id)
         .map(|(name, _)| name)
         .unwrap_or(app_id);
     internal_app_host(app_name)

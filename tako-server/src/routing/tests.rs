@@ -642,7 +642,7 @@ fn compose_routes_select_app_services_and_inherit_source_ip() {
             "private":{"http":true}
         }
     })).unwrap();
-    let config = crate::instances::AppConfig {
+    let config = crate::instances::ProjectConfig {
         name: "shop".into(),
         environment: "production".into(),
         source_ip: tako_core::SourceIpMode::CloudflareProxy,

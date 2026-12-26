@@ -6,7 +6,7 @@ use crate::instances::{INTERNAL_TOKEN_HEADER, Instance, internal_app_host_for_ap
 /// handle, including its memory-only notifications and presence.
 #[derive(Default)]
 pub(crate) struct DirectChannelStores(
-    parking_lot::Mutex<std::collections::HashMap<tako_network::AppEnv, DirectStore>>,
+    parking_lot::Mutex<std::collections::HashMap<tako_network::ProjectEnv, DirectStore>>,
 );
 
 struct DirectStore {
@@ -18,7 +18,7 @@ impl DirectChannelStores {
     /// The app's writer for `target`. Blocking: opening reaches the database.
     pub(crate) fn open(
         &self,
-        app: &tako_network::AppEnv,
+        app: &tako_network::ProjectEnv,
         target: &ChannelTarget,
     ) -> Result<std::sync::Arc<ChannelStore>, ChannelError> {
         if let Some(cached) = self.0.lock().get(app)
@@ -53,7 +53,7 @@ impl DirectChannelStores {
 
     /// Forgets a deleted app's store. Its maintenance worker stops once the
     /// last request still holding the store finishes.
-    pub(crate) fn remove(&self, app: &tako_network::AppEnv) {
+    pub(crate) fn remove(&self, app: &tako_network::ProjectEnv) {
         if let Some(old) = self.0.lock().remove(app) {
             old.store.signal_gap(None);
         }
@@ -120,7 +120,7 @@ impl ChannelTarget {
         Ok(())
     }
 
-    pub(crate) fn config(&self, app: &tako_network::AppEnv) -> ChannelStoreConfig {
+    pub(crate) fn config(&self, app: &tako_network::ProjectEnv) -> ChannelStoreConfig {
         let Self::Hosted { token } = self;
         ChannelStoreConfig::hosted(Self::hosted_url(token), token.as_str(), app.as_str())
     }
