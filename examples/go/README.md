@@ -23,10 +23,10 @@ go run .
 Example values are not stored in Git. Set local development values as needed:
 
 ```bash
-tako -c examples/go/basic/tako.toml secret set API_KEY --env development
-tako -c examples/go/basic/tako.toml secret set DATABASE_URL --env development
-tako -c examples/go/basic/tako.toml secret set EXAMPLE_SECRET --env development
-tako -c examples/go/basic/tako.toml generate
+tako -f examples/go/basic/tako.toml secret set API_KEY --env development
+tako -f examples/go/basic/tako.toml secret set DATABASE_URL --env development
+tako -f examples/go/basic/tako.toml secret set EXAMPLE_SECRET --env development
+tako -f examples/go/basic/tako.toml generate
 ```
 
 For deployment, enroll this machine with a network invitation and put the network

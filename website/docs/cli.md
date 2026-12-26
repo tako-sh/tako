@@ -4,7 +4,7 @@ description: "Look up Tako command groups, global options, environment selection
 ---
 
 ```bash
-tako [--version] [-v|--verbose] [--ci] [--json] [--dry-run] [-c|--config <CONFIG>] [--ssh-passphrase <PASSPHRASE>] [--network <NETWORK>] <command>
+tako [--version] [-v|--verbose] [--ci] [--json] [--dry-run] [-f|--file <FILE>] [--ssh-passphrase <PASSPHRASE>] [--network <NETWORK>] <command>
 ```
 
 Progress, prompts, and diagnostics normally go to stderr. Command results and machine-readable data go to stdout. Interactive `tako dev` owns stdout for its live interface and logs; `tako run` preserves child stdout.
@@ -20,11 +20,11 @@ Use `tako <command> --help` or the connected MCP tool's schema for the exact arg
 | `--ci`                          | Deterministic non-interactive output: no colors, spinners, raw mode, or prompts.                         |
 | `--json`                        | Emit structured JSON on stdout. Progress, diagnostics, and errors stay on stderr.                        |
 | `--dry-run`                     | Preview supported changes. A command that cannot preview its changes exits with an error before running. |
-| `-c`, `--config <CONFIG>`       | Select a [Tako project file](/tako-toml/) (default `./tako.toml`). The `.toml` suffix is optional.       |
+| `-f`, `--file <FILE>`           | Select a [Tako project file](/tako-toml/) (default `./tako.toml`). The `.toml` suffix is optional.       |
 | `--ssh-passphrase <PASSPHRASE>` | Use a passphrase for encrypted local SSH keys.                                                           |
 | `--network <NETWORK>`           | Network to act on, by local alias or stable ID. See [Choosing a network](#choosing-a-network).           |
 
-Project commands that honor `-c`: `agents`, `mcp`, `init`, `dev`, `run`, `logs`, `deploy`, `release`, `delete`, `secret`, `credential`, `storage`, `db`, `kv`, `generate`, and project-context `scale`, `status`, and `doctor`.
+Project commands that honor `-f`: `agents`, `mcp`, `init`, `dev`, `run`, `logs`, `deploy`, `release`, `delete`, `secret`, `credential`, `storage`, `db`, `kv`, `generate`, and project-context `scale`, `status`, and `doctor`.
 
 Preview changes with `--dry-run` on `agents`, `deploy`, `scale`, `delete`, `connect`, `disconnect`, `ssh`, `secret sync`, `secret clear`, `db create/backup/restore/import/export/delete`, `kv create/backup/restore/import/export/delete`, and `workflow retry/cancel`. Network membership commands also support previews, including server add, revoke, remove, drain, and resume. Read-only commands still report their results.
 
@@ -76,7 +76,7 @@ tako init
 
 Creates the [Tako project file](/tako-toml/) (`tako.toml` by default), updates `.gitignore` so `.tako/` stays ignored, detects runtime and preset, and asks for the project name and production route. Install project dependencies, including the SDK, separately. If the production route is a wildcard route, init can collect and encrypt the Cloudflare credential required for Let's Encrypt DNS-01. Interactive init then offers coding agent setup with a default of yes; non-interactive init leaves agent settings alone.
 
-For generated images, `tako init` checks the runtime version in the directory that will contain `tako.toml`. This also applies when you pass `-c apps/web/tako.toml`. It checks mise first, then the runtime on `PATH` if mise cannot locate it. It records a value such as `runtime = "bun@1.4.5"`. If the tool is missing or returns an unsupported version, init uses Tako’s stable version. Reinitializing the same runtime preserves an existing version pin.
+For generated images, `tako init` checks the runtime version in the directory that will contain `tako.toml`. This also applies when you pass `-f apps/web/tako.toml`. It checks mise first, then the runtime on `PATH` if mise cannot locate it. It records a value such as `runtime = "bun@1.4.5"`. If the tool is missing or returns an unsupported version, init uses Tako’s stable version. Reinitializing the same runtime preserves an existing version pin.
 
 ```bash
 tako generate
@@ -114,7 +114,7 @@ refresh after upgrading Tako. See [Coding agents](/agents/).
 
 ```bash
 tako mcp
-tako mcp -c /path/to/project/tako.toml
+tako mcp -f /path/to/project/tako.toml
 ```
 
 Serves Tako tools, bundled docs, and SDK skills over MCP stdio. Designed to be
@@ -361,7 +361,7 @@ Run the [server installer](/servers/#server-setup) on the Linux machine first. `
 
 `status` prints a deployment snapshot grouped by server, with compact server summary, resources, routes, and app rows. The summary shows how long the host and the Tako server have been up. `Resources` shows the CPU count and load average, memory use (and swap, when the host has any), and free space on the filesystem holding the server's data directory. Memory and disk use turn yellow at 80% and red at 90%; the 1-minute load turns yellow once it reaches the CPU count. `--json` reports the raw figures under `resources` on each server (`host` stays the server's address), `null` when the server reports none: `{"uptime_secs", "cpu": {"cores", "load_average": [<1m>, <5m>, <15m>]}, "memory": {"total_bytes", "available_bytes", "swap_total_bytes", "swap_free_bytes"}, "disk": {"path", "total_bytes", "used_bytes", "available_bytes"}}`. Disk sizes follow `df`: `used_bytes` excludes the blocks reserved for root. A part the server can't read is left out. With several networks, an interactive terminal (without `--json`) asks for all networks or one; `--network` narrows it to one, and without a terminal it shows every network. An app whose instances the server had to replace shows a `Restarts` row with the restart count, the last exit (crashed, unhealthy, or failed to start, with its exit code or signal), and when the next restart is due while restarts are backing off. `--json` reports the same under `recovery` in each app status.
 
-Inside a project (the current directory's `tako.toml`, or `-c`), `status` also shows its resources without reading or showing any value. Under each server, `Databases` lists the Tako-hosted databases and KV stores homed there and which of the project's app environments bind them. After the servers, an `App` block lists each environment: its configured network and target servers, the number of app secrets (`tako secret list` shows their names), which provider credentials are set, its storage bindings and whether S3 credentials exist, and each database and KV store binding with its server. A deploy client sees the databases, KV stores, and servers and a note that secrets need a full client. `--json` adds `databases` (`name`, `bound_by`) to each server and a top-level `project` object, `null` outside a project: `{"app", "environments": [{"name", "network", "access": "local"|"full"|"deploy"|"unknown", "servers", "secrets": <count>|null, "credentials": [<name>]|null, "storages": [{"binding", "resource", "credentials": true|false|null}], "databases": [{"binding", "database", "server"}], "kv": [{"binding", "database", "server"}], "note"}]}`. `null` means this device can't see that value.
+Inside a project (the current directory's `tako.toml`, or `-f`), `status` also shows its resources without reading or showing any value. Under each server, `Databases` lists the Tako-hosted databases and KV stores homed there and which of the project's app environments bind them. After the servers, an `App` block lists each environment: its configured network and target servers, the number of app secrets (`tako secret list` shows their names), which provider credentials are set, its storage bindings and whether S3 credentials exist, and each database and KV store binding with its server. A deploy client sees the databases, KV stores, and servers and a note that secrets need a full client. `--json` adds `databases` (`name`, `bound_by`) to each server and a top-level `project` object, `null` outside a project: `{"app", "environments": [{"name", "network", "access": "local"|"full"|"deploy"|"unknown", "servers", "secrets": <count>|null, "credentials": [<name>]|null, "storages": [{"binding", "resource", "credentials": true|false|null}], "databases": [{"binding", "database", "server"}], "kv": [{"binding", "database", "server"}], "note"}]}`. `null` means this device can't see that value.
 
 Maintenance commands accept the exact selector shown by `network server list --json`, `<alias>/<server>`, which names its own network by this machine's alias. Two servers with the same name in one network get `<alias>/<server>/<device-id>`. A bare server name resolves in `--network`, or in the only network; with several networks, pass `--network`. `upgrade` without a name upgrades every server in that network. Without a name, `revoke` and `remove` prompt with that network's servers, or with every `<alias>/<server>` when the machine has several networks and no `--network`; see [Server maintenance](/servers/#server-maintenance). `network server reload` performs a zero-downtime service reload by default. Its `--force` flag performs a full restart. `network server upgrade` restores and restarts the previous binary if the upgrade fails. `network server revoke` revokes the server's network membership without deleting app data; clients it approved keep theirs. `network server remove` (alias `rm`) takes the server out of the network for good over maintenance SSH: it lists the apps on the server, publishes the revocation, then deletes every app, its releases, volumes, databases, and backups on the server, and the server's network identity and state. Tako stays installed, so running its installer can issue a fresh token for enrollment; `--uninstall` also removes the service, binaries, and service files. Revocation failure stops before deletion; cleanup failure after revocation reports removal as incomplete and names the helper to finish it over SSH. Offline peers enforce the revocation when they reconnect. The last server of a network cannot be removed or revoked; add another server first. Non-interactive runs require `--yes`. `--dry-run` performs neither revocation nor deletion. `--json` reports `{"network", "server", "apps", "uninstalled"}`; `apps` is `null` when the server could not list them.
 
@@ -522,7 +522,7 @@ tako version
 
 `completions` installs bash, zsh, and fish completion scripts for shells that are on `PATH`. zsh is installed only when a writable directory is already on `fpath`; otherwise Tako prints how to add one.
 
-When `tako upgrade` installs a new release, it asks the local dev server to shut down across all environments. If the daemon acknowledges shutdown but needs more than a minute to finish, the upgrade succeeds and shutdown continues in the background. Let it finish before running `tako dev` again in each project (with the original `--config` and `--env`, if used). If the CLI is already current, running apps keep serving.
+When `tako upgrade` installs a new release, it asks the local dev server to shut down across all environments. If the daemon acknowledges shutdown but needs more than a minute to finish, the upgrade succeeds and shutdown continues in the background. Let it finish before running `tako dev` again in each project (with the original `--file` and `--env`, if used). If the CLI is already current, running apps keep serving.
 
 For Compose apps, the daemon logs Docker cleanup errors in `dev-server.log` in the Tako data directory. Containers can remain running after such an error; use `docker ps` to check.
 

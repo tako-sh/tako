@@ -199,7 +199,7 @@ fn mcp_serves_tools_documentation_and_cli_results_over_stdio() {
 fn mcp_startup_errors_keep_stdout_reserved_for_protocol_even_with_json() {
     let project = TempDir::new().unwrap();
     let result = run_tako(
-        &["mcp", "--json", "-c", "missing/project.toml"],
+        &["mcp", "--json", "-f", "missing/project.toml"],
         project.path(),
     );
     assert!(!result.status.success());
@@ -208,28 +208,25 @@ fn mcp_startup_errors_keep_stdout_reserved_for_protocol_even_with_json() {
 }
 
 #[test]
-fn agents_use_explicit_config_directory_and_require_confirmation_in_ci() {
+fn agents_use_explicit_project_directory_and_require_confirmation_in_ci() {
     let project = TempDir::new().unwrap();
     fs::create_dir(project.path().join("app")).unwrap();
     let result = run_tako(
-        &["agents", "-c", "app/preview", "--agent", "codex", "--ci"],
+        &["agents", "-f", "app/preview", "--agent", "codex", "--ci"],
         project.path(),
     );
     assert!(!result.status.success());
     assert!(!project.path().join("app/.codex").exists());
     let result = run_tako(
-        &["agents", "-c", "app/preview", "--agent", "codex", "--yes"],
+        &["agents", "-f", "app/preview", "--agent", "codex", "--yes"],
         project.path(),
     );
     assert!(result.status.success(), "{}", stderr_str(&result));
     let config: toml::Value =
         toml::from_str(&fs::read_to_string(project.path().join("app/.codex/config.toml")).unwrap())
             .unwrap();
-    assert!(
-        config["mcp_servers"]["tako"]["args"][2]
-            .as_str()
-            .unwrap()
-            .ends_with("app/preview.toml")
-    );
+    let args = &config["mcp_servers"]["tako"]["args"];
+    assert_eq!(args[1].as_str(), Some("--file"));
+    assert!(args[2].as_str().unwrap().ends_with("app/preview.toml"));
     assert!(!project.path().join(".codex").exists());
 }

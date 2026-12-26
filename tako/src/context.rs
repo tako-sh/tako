@@ -96,7 +96,7 @@ impl Ctx {
         }
         Self {
             ui: Ui { mode },
-            config: cli.config.clone(),
+            config: cli.project_file.clone(),
             policy,
         }
     }

@@ -80,7 +80,7 @@ network = "0123456789abcdef0123456789abcdef"
 route = "app.example.com"
 ```
 
-Set the ID yourself or let Tako record it on first deploy. Commit the config so every clone deploys each environment to the same network. Recording preserves comments and formatting and honors `--config`; alternate config files have their own environment networks. `.tako/`, including `state.local.json`, stays local and ignored.
+Set the ID yourself or let Tako record it on first deploy. Commit the config so every clone deploys each environment to the same network. Recording preserves comments and formatting and honors `--file`; alternate project files have their own environment networks. `.tako/`, including `state.local.json`, stays local and ignored.
 
 A project command picks the environment's network in this order:
 

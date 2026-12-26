@@ -511,7 +511,7 @@ fn secret_network_recording_uses_only_the_selected_config() {
     let preview = run_tako_with_env(
         &[
             "--ci",
-            "--config",
+            "--file",
             "release",
             "--network",
             "fleet",
@@ -532,7 +532,7 @@ fn secret_network_recording_uses_only_the_selected_config() {
     let set = run_tako_with_stdin_and_env(
         &[
             "--ci",
-            "--config",
+            "--file",
             "release",
             "--network",
             "fleet",
@@ -559,7 +559,7 @@ fn secret_network_recording_uses_only_the_selected_config() {
     assert!(!project.join(".tako/project.json").exists());
 
     let list = run_tako_with_env(
-        &["--ci", "--config", "release", "--json", "secret", "list"],
+        &["--ci", "--file", "release", "--json", "secret", "list"],
         project,
         &fixture.home,
         &fixture.tako_home,

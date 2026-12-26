@@ -66,6 +66,23 @@ fn schemas_and_argument_translation_follow_cli_definitions() {
 }
 
 #[test]
+fn tools_use_the_project_file_selected_at_mcp_startup() {
+    let catalog = catalog::catalog();
+    for tool in catalog.values() {
+        assert!(
+            tool.tool.input_schema["properties"]
+                .get("project_file")
+                .is_none()
+        );
+    }
+    assert!(
+        catalog["tako_deploy"]
+            .arguments(json!({"project_file":"other.toml"}).as_object().unwrap())
+            .is_err()
+    );
+}
+
+#[test]
 fn run_keeps_script_arguments_as_literal_values() {
     let catalog = catalog::catalog();
     let args = catalog["tako_run"]

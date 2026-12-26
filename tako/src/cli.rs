@@ -53,8 +53,8 @@ pub struct Cli {
     pub dry_run: bool,
 
     /// Select the Tako project file (default ./tako.toml, .toml extension optional)
-    #[arg(short = 'c', long, global = true, value_name = "CONFIG")]
-    pub config: Option<std::path::PathBuf>,
+    #[arg(short = 'f', long = "file", global = true, value_name = "FILE")]
+    pub project_file: Option<std::path::PathBuf>,
 
     /// Passphrase for encrypted local SSH private keys
     #[arg(long, global = true, value_name = "PASSPHRASE")]

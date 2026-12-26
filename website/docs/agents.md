@@ -69,7 +69,7 @@ Select clients explicitly for reproducible setup:
 tako agents --agent codex,claude-code --yes
 tako agents --agent cursor --dry-run --json
 tako agents --agent github-copilot --yes
-tako agents -c configs/preview --agent codex --yes
+tako agents -f configs/preview --agent codex --yes
 ```
 
 `--agent` accepts repeated flags or comma-separated names. Without an explicit
@@ -108,7 +108,7 @@ The server runs locally over stdio:
 
 ```bash
 tako mcp
-tako mcp -c /absolute/path/to/project/tako.toml
+tako mcp -f /absolute/path/to/project/tako.toml
 ```
 
 For clients with an `mcpServers` JSON configuration, add:
@@ -118,7 +118,7 @@ For clients with an `mcpServers` JSON configuration, add:
   "mcpServers": {
     "tako": {
       "command": "tako",
-      "args": ["mcp", "--config", "/absolute/path/to/project/tako.toml"]
+      "args": ["mcp", "--file", "/absolute/path/to/project/tako.toml"]
     }
   }
 }

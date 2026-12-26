@@ -95,7 +95,7 @@ pub(super) fn plan(
     let mut files = Vec::new();
     let args = [
         "mcp".to_string(),
-        "--config".to_string(),
+        "--file".to_string(),
         config.to_string_lossy().into_owned(),
     ];
     for agent in agents {

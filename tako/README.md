@@ -95,7 +95,7 @@ cargo run -p tako-cli --bin tako -- deploy --help
 ## Config Requirements
 
 - `tako.toml` is required for `dev`, `deploy`, `logs`, and `secret` workflows.
-- App-scoped commands default to `./tako.toml`; `-c/--config CONFIG` selects another config file and uses its parent directory as project context. Omitting the `.toml` suffix is supported and recommended for brevity.
+- Project commands use `./tako.toml` by default. Select another Tako project file with `-f FILE` or `--file FILE`. Its parent directory becomes the project root. The `.toml` suffix is optional.
 - Top-level `name` in `tako.toml` is optional; when omitted, app identity falls back to sanitized project directory name.
 - Setting `name` explicitly is recommended for stable identity and uniqueness per server; renaming identity later creates a new app path and requires manual cleanup of old deployments.
 - Non-development environments must define `route` or `routes`; development defaults to `{app}.test`.

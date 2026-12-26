@@ -5,7 +5,7 @@ description: "Use the Tako project file to define services, environments, builds
 
 `tako.toml` is the default **Tako project file**. It defines one project, which can run a single service or a [Docker Compose stack](/docker-compose/). Use it to set the project name, runtime, builds, routes, environments, target servers, and resource bindings.
 
-Project commands look for `./tako.toml` by default. Use `-c path/to/preview.toml` to select another project file. Its parent directory is the project root.
+Project commands look for `./tako.toml` by default. Use `-f path/to/preview.toml` to select another project file. Its parent directory is the project root.
 
 Keep secret values and credentials out of the project file. Tako encrypts them in local or network state.
 

@@ -557,15 +557,9 @@ fn deploy_and_secret_commands_materialize_the_selected_config() {
             server.network,
         )).unwrap();
         let args = if command == "deploy" {
-            vec![
-                "--config",
-                "alternate.toml",
-                "deploy",
-                "--env",
-                "production",
-            ]
+            vec!["--file", "alternate.toml", "deploy", "--env", "production"]
         } else {
-            vec!["--config", "alternate.toml", "secret", "list"]
+            vec!["--file", "alternate.toml", "secret", "list"]
         };
         let result = server.run(&server.owner_home, &project, &args, None);
         if command == "deploy" {
@@ -590,7 +584,7 @@ fn deploy_and_secret_commands_materialize_the_selected_config() {
             &server.owner_home,
             &project,
             &[
-                "--config",
+                "--file",
                 "alternate.toml",
                 "secret",
                 "set",
@@ -611,7 +605,7 @@ fn deploy_and_secret_commands_materialize_the_selected_config() {
             &server.owner_home,
             &project,
             &[
-                "--config",
+                "--file",
                 "alternate.toml",
                 "secret",
                 "sync",

@@ -49,7 +49,7 @@ fn resolve_from_cwd(
 
     if requested_path.exists() && requested_path.is_dir() {
         return Err(format!(
-            "--config must point to a Tako project file, got directory '{}'",
+            "--file must point to a Tako project file, got directory '{}'",
             requested_path.display()
         )
         .into());

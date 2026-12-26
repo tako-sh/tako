@@ -19,7 +19,7 @@ const SKIP: &[&str] = &[
     "ci",
     "json",
     "verbose",
-    "config",
+    "project_file",
     "background",
 ];
 

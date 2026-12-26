@@ -49,7 +49,7 @@ fn test_init_creates_tako_toml() {
 }
 
 #[test]
-fn test_init_accepts_config_flag_for_subdirectory() {
+fn test_init_accepts_file_flag_for_subdirectory() {
     let temp = TempDir::new().unwrap();
     let root_dir = temp.path().to_path_buf();
     let project_dir = root_dir.join("my-app");
@@ -88,14 +88,14 @@ fn test_init_accepts_config_flag_for_subdirectory() {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let output = run_tako_with_extra_env(
-        &["-c", "my-app/tako.toml", "init"],
+        &["-f", "my-app/tako.toml", "init"],
         &root_dir,
         &[("PATH", bin.to_str().unwrap())],
     );
 
     assert!(
         output.status.success(),
-        "tako -c DIR/tako.toml init failed: {}",
+        "tako -f DIR/tako.toml init failed: {}",
         stderr_str(&output)
     );
 
@@ -112,7 +112,7 @@ fn test_init_accepts_config_flag_for_subdirectory() {
 }
 
 #[test]
-fn test_init_accepts_config_flag_without_toml_suffix() {
+fn test_init_accepts_file_flag_without_toml_suffix() {
     let temp = TempDir::new().unwrap();
     let project_dir = temp.path().to_path_buf();
 
@@ -128,11 +128,11 @@ fn test_init_accepts_config_flag_without_toml_suffix() {
     )
     .unwrap();
 
-    let output = run_tako(&["-c", "preview", "init"], &project_dir);
+    let output = run_tako(&["-f", "preview", "init"], &project_dir);
 
     assert!(
         output.status.success(),
-        "tako -c preview init failed: {}",
+        "tako -f preview init failed: {}",
         stderr_str(&output)
     );
 

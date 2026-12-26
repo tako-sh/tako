@@ -177,21 +177,50 @@ fn json_flag_parses_globally_after_subcommand() {
 }
 
 #[test]
-fn config_flag_parses_globally_before_subcommand() {
-    let cli = Cli::try_parse_from(["tako", "--config", "configs/preview", "deploy"]).unwrap();
+fn file_flag_parses_globally_before_subcommand() {
+    let cli = Cli::try_parse_from(["tako", "--file", "configs/preview", "deploy"]).unwrap();
     assert_eq!(
-        cli.config.as_deref(),
+        cli.project_file.as_deref(),
         Some(std::path::Path::new("configs/preview"))
     );
 }
 
 #[test]
-fn config_flag_parses_globally_after_subcommand() {
-    let cli = Cli::try_parse_from(["tako", "deploy", "-c", "configs/preview"]).unwrap();
+fn file_flag_parses_globally_after_subcommand() {
+    let cli = Cli::try_parse_from(["tako", "deploy", "-f", "configs/preview"]).unwrap();
     assert_eq!(
-        cli.config.as_deref(),
+        cli.project_file.as_deref(),
         Some(std::path::Path::new("configs/preview"))
     );
+}
+
+#[test]
+fn project_file_is_independent_of_import_and_export_paths() {
+    for resource in ["db", "kv"] {
+        for action in ["import", "export"] {
+            let cli = Cli::try_parse_from([
+                "tako",
+                resource,
+                action,
+                "store",
+                "data.db",
+                "--file",
+                "preview.toml",
+            ])
+            .unwrap();
+            assert_eq!(
+                cli.project_file.as_deref(),
+                Some(std::path::Path::new("preview.toml"))
+            );
+        }
+    }
+}
+
+#[test]
+fn removed_project_flags_are_rejected() {
+    for flag in ["-c", "--config"] {
+        assert!(Cli::try_parse_from(["tako", "deploy", flag, "preview.toml"]).is_err());
+    }
 }
 
 #[test]

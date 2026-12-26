@@ -197,7 +197,7 @@ try {
   writeFileSync(badProject, "not valid toml [");
   for (const args of [["connect"], ["ssh", "edge"]]) {
     runIn(home, false, "--dry-run", ...args);
-    runIn(home, false, "--dry-run", "--config", join(root, "missing.toml"), ...args);
+    runIn(home, false, "--dry-run", "--file", join(root, "missing.toml"), ...args);
   }
   unlinkSync(badProject);
   const config = join(home, "networks", "identities.json");

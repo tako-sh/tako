@@ -46,7 +46,7 @@ pub(super) async fn execute(
 ) -> Result<Value, String> {
     let mut command = Command::new(executable);
     command
-        .args(["--ci", "--json", "--config"])
+        .args(["--ci", "--json", "--file"])
         .arg(config)
         .args(args)
         .current_dir(project)

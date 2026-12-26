@@ -20,7 +20,7 @@ checks exercise the same configuration the application deploys with.
 ## Find the right context
 
 1. Read `AGENTS.md` and the selected Tako project file (`tako.toml` by default).
-   Respect the selected environment and any `--config` override.
+   Respect the selected environment and any `--file` override.
 2. Use the Tako MCP tools when connected. Their schemas describe the current
    command arguments. Tools use the installed CLI's credentials and permissions.
 3. Read bundled docs through `tako_docs` (list topics with no arguments, then pass
@@ -211,7 +211,7 @@ them too when needed. Recovery requires intact server state, keys, and a running
 network agent. It cannot restore a network after every copy and key is lost.
 
 Deploy loads membership and cached values only for its selected environment's
-network; an unrelated inactive membership must not block it. Honor `--config`:
+network; an unrelated inactive membership must not block it. Honor `--file`:
 the selected file holds environment networks; its parent determines the project and draft store.
 Configs sharing a directory share drafts, and unpublished
 drafts cannot move to another app/network. Use a separate worktree for a different target.

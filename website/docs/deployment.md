@@ -35,7 +35,7 @@ tako deploy --env production
 tako deploy --env staging
 ```
 
-Use `tako --config release.toml deploy --env production` to deploy with a different Tako project file. That file supplies and records environment networks; its parent directory supplies the project root and local secret drafts. Deploy loads cached secrets and resolves server inventory only for the selected environment and network; an expired membership in an unrelated staging network does not block a production deploy. Unpublished drafts cannot silently move to another app or network when you switch project files. See [alternate configurations](/secrets/#use-an-alternate-configuration).
+Use `tako --file release.toml deploy --env production` to deploy with a different Tako project file. That file supplies and records environment networks; its parent directory supplies the project root and local secret drafts. Deploy loads cached secrets and resolves server inventory only for the selected environment and network; an expired membership in an unrelated staging network does not block a production deploy. Unpublished drafts cannot silently move to another app or network when you switch project files. See [alternate configurations](/secrets/#use-an-alternate-configuration).
 
 When `--env` is omitted, deploy targets `production`. In an interactive terminal, an implicit production deploy asks for confirmation — but only if `tako.toml` declares more than one deployable environment (`development` doesn't count). With a single environment, there's nothing the deploy could have implicitly missed, so it proceeds without asking. Passing `--env production`, `--yes`, or `-y` also skips the prompt by making the target explicit.
 

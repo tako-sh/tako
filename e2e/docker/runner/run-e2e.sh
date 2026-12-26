@@ -349,14 +349,14 @@ fixture_has_secrets_for_env() {
 
 seed_fixture_secrets() {
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
-    printf '%s' 'available-at-import' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret set FIXTURE_BINDING --env production
+    printf '%s' 'available-at-import' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret set FIXTURE_BINDING --env production
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/compose/sdk" ]]; then
-    printf '%s' 'compose-sdk-secret' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret set SDK_FIXTURE_SECRET --env production
+    printf '%s' 'compose-sdk-secret' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret set SDK_FIXTURE_SECRET --env production
   fi
   if [[ "$FIXTURE_REL" == examples/go/* ]]; then
     for name in API_KEY DATABASE_URL EXAMPLE_SECRET; do
-      printf '%s' 'tako-example-secret' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret set "$name" --env production
+      printf '%s' 'tako-example-secret' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret set "$name" --env production
     done
   fi
 }
@@ -559,7 +559,7 @@ const vars = Bun.TOML.parse(readFileSync(process.argv[2], "utf8")).vars?.product
 appendFileSync(process.argv[3], "\n[vars.production]\n" + Object.entries(vars).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join("\n") + "\n");
 JS
   (cd "$caller_dir" && git init -q && bun_install)
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$caller_dir/tako.toml" deploy --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$caller_dir/tako.toml" deploy --env production --yes
   test ! -e "$caller_dir/src/channels/demo.ts"
   test ! -e "$caller_dir/src/workflows/demo.ts"
   run_channels_workflows_checks "$server_host" "$ROUTE_HOST" "network-caller-e2e.example.com"
@@ -668,7 +668,7 @@ run_store_checks() {
 create_fixture_databases() {
   local server_host=$1
   local database databases
-  local -a tako=(env HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml")
+  local -a tako=(env HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml")
   databases=$(bun -e '
     const env = Bun.TOML.parse(await Bun.file(process.argv[1]).text()).envs.production;
     console.log([...new Set([...Object.values(env.db ?? {}), env.channels?.db, env.workflows?.db].filter(Boolean))].join("\n"));
@@ -698,7 +698,7 @@ run_database_checks() {
   local query_json="$TMP_ROOT/sql-query-${server_host}.json"
   local export_file="$TMP_ROOT/messages-${server_host}.db"
   local log="$TMP_ROOT/sql-${server_host}.log"
-  local -a tako=(env HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml")
+  local -a tako=(env HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml")
 
   echo "Running hosted database checks after deploying to $server_host"
   if ! "${tako[@]}" --json db status messages >"$status_json" 2>"$log"; then
@@ -769,7 +769,7 @@ run_cli_post_deploy_checks() {
   require_file_contains "$status_log" "$route_host" "tako status"
   require_file_contains "$status_log" "healthy" "tako status"
 
-  if ! HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --config "$PROJECT_DIR/tako.toml" release list --env production >"$releases_log" 2>&1; then
+  if ! HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --file "$PROJECT_DIR/tako.toml" release list --env production >"$releases_log" 2>&1; then
     echo "tako release list failed on $server_host" >&2
     cat "$releases_log" >&2 || true
     exit 1
@@ -779,7 +779,7 @@ run_cli_post_deploy_checks() {
 
   ssh_exec "$server_host" "mkdir -p '$remote_log_dir' && printf '%s [out] [e2e] ${log_marker}\n' \"\$(date -u '+%Y-%m-%dT%H:%M:%S.000Z')\" >> '$remote_log_file' && grep -F '$log_marker' '$remote_log_file' >/dev/null"
 
-  if ! HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" logs --env production --json --days 1 >"$logs_log" 2>&1; then
+  if ! HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" logs --env production --json --days 1 >"$logs_log" 2>&1; then
     echo "tako logs failed on $server_host" >&2
     cat "$logs_log" >&2 || true
     exit 1
@@ -859,7 +859,7 @@ run_pruned_container_cold_start_check() {
   image=$(ssh_exec "$host" "cat '$release_dir/app.json'" | jq -er '.container_image_id')
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
 
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 0 --env production
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" scale 0 --env production
   install=$(ssh_exec "$host" "cat '$release_dir/.tako-install'")
   [[ "$install" =~ ^[0-9a-f]{64}$ ]]
   # Remove exactly the inactive fixture image and check it really is absent.
@@ -904,7 +904,7 @@ run_bun_image_lifecycle_checks() {
     done
   "
   deploy_image_release() {
-    HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+    HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes
   }
 
   assert_release_response "$host" "$route" first
@@ -933,14 +933,14 @@ run_bun_image_lifecycle_checks() {
 SH
   local logs="$TMP_ROOT/native-instance-logs.json"
   for _ in $(seq 1 20); do
-    HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" logs --env production --json --days 1 > "$logs"
+    HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" logs --env production --json --days 1 > "$logs"
     if grep -Fq 'Bun image fixture ready' "$logs"; then break; fi
     sleep 0.25
   done
   require_file_contains "$logs" 'Bun image fixture ready' 'image startup log'
   start_tako_server "$host"
   assert_release_response "$host" "$route" first
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 0 --env production
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" scale 0 --env production
   assert_release_response "$host" "$route" first
 
   for failure in fail-hook fail-ready; do
@@ -967,7 +967,7 @@ SH
   printf '%s\n' second > "$input"
   deploy_image_release
   assert_release_response "$host" "$route" second
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   assert_release_response "$host" "$route" first
   printf '%s\n' first > "$input"
 }
@@ -978,10 +978,10 @@ run_go_image_rollback_check() {
   local source="$PROJECT_DIR/main.go" backup="$TMP_ROOT/go-main.go"
   cp "$source" "$backup"
   sed -i 's/Tako Go app/Tako Go updated/' "$source"
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes
   [[ "$(fetch_route_path "$host" "$route" / "$headers" "$body")" == 200 ]]
   require_file_contains "$body" 'Tako Go updated' 'Go image update'
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   [[ "$(fetch_route_path "$host" "$route" / "$headers" "$body")" == 200 ]]
   require_file_contains "$body" 'Tako Go app' 'Go image rollback'
   mv "$backup" "$source"
@@ -1073,7 +1073,7 @@ run_compose_lifecycle_checks() {
   [[ "$first_web_image" =~ ^(sha256:)?[0-9a-f]{64}$ ]]
   compose_assert_response 'Hello from Bun!'
   compose_probe_start
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 5 --env production
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" scale 5 --env production
   compose_probe_finish
   compose_assert_redis_unchanged
   # Scaling retains slot zero and creates independent routed HTTP instances.
@@ -1083,16 +1083,16 @@ run_compose_lifecycle_checks() {
   # Exercise secret-only updates without changing the public example.
   sed -i '/REDIS_URL:/a\      ROTATION_TOKEN: ${ROTATION_TOKEN:-initial}' "$PROJECT_DIR/compose.yaml"
   compose_probe_start
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes
   compose_probe_finish
   compose_assert_redis_unchanged
   [[ $(compose_container_id web) != "$web_id" ]]
   compose_assert_response 'Updated Bun release!'
   web_id=$(compose_container_id web)
   # Secret changes apply on the next deploy: publish one and redeploy the same release.
-  printf '%s' 'rotated$VALUE' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret set ROTATION_TOKEN --env production
+  printf '%s' 'rotated$VALUE' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret set ROTATION_TOKEN --env production
   compose_probe_start
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes
   compose_probe_finish
   compose_assert_redis_unchanged
   [[ $(compose_container_id web) != "$web_id" ]]
@@ -1126,7 +1126,7 @@ run_compose_lifecycle_checks() {
   fi
   ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl image-remove '$first_web_image' >/dev/null && ! /usr/local/bin/tako-server runtime-ctl image '$first_web_image' >/dev/null 2>&1 && /usr/local/bin/tako-server runtime-ctl check"
   compose_probe_start
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   compose_probe_finish
   compose_assert_redis_unchanged
   compose_assert_release
@@ -1135,7 +1135,7 @@ run_compose_lifecycle_checks() {
   # A failed HTTP health check must recover the old release with its data.
   sed -i 's#127.0.0.1:3000/health#127.0.0.1:3000/missing#' "$PROJECT_DIR/compose.yaml"
   compose_probe_start
-  if HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes >"$TMP_ROOT/compose-failed-deploy.log" 2>&1; then
+  if HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes >"$TMP_ROOT/compose-failed-deploy.log" 2>&1; then
     echo "Compose deployment with a failing health check unexpectedly succeeded" >&2
     return 1
   fi
@@ -1148,7 +1148,7 @@ run_compose_lifecycle_checks() {
   # Kill the daemon after a candidate exists but before HTTP readiness/commit.
   # Startup must adopt the committed web container and clean the candidate.
   web_id=$(compose_container_id web)
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes >"$TMP_ROOT/compose-interrupted-deploy.log" 2>&1 &
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes >"$TMP_ROOT/compose-interrupted-deploy.log" 2>&1 &
   deployment_pid=$!
   local candidate_seen=0
   for _ in $(seq 1 240); do
@@ -1168,11 +1168,11 @@ run_compose_lifecycle_checks() {
   sed -i '/ROTATION_TOKEN:/d' "$PROJECT_DIR/compose.yaml"
   # Drop the rotation secret too, so later runs of this fixture don't treat it
   # as an app with injected secrets. The next deploy publishes the removal.
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret rm ROTATION_TOKEN --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret rm ROTATION_TOKEN --env production --yes
 
   desired_web=2
   compose_probe_start
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale 2 --service web --env production
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" scale 2 --service web --env production
   compose_probe_finish
   compose_assert_redis_unchanged
   while IFS= read -r replica_id; do
@@ -1180,7 +1180,7 @@ run_compose_lifecycle_checks() {
   done < <(compose_container_id web)
   desired_web=1
   compose_probe_start
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" scale --service web --reset --env production
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" scale --service web --reset --env production
   compose_probe_finish
   compose_assert_redis_unchanged
   compose_assert_response 'Hello from Bun!'
@@ -1199,14 +1199,14 @@ run_archive_rollback_checks() {
   # running app serves so the new image and each rollback are observable.
   local input="$PROJECT_DIR/migrations/input.txt"
   printf '%s\n' archive > "$input"
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes
   second_release=$(basename "$(resolve_current_release_link "$server_host")")
   [[ "$second_release" != "$first_release" ]]
   assert_release_response "$server_host" "$route_host" archive
   ssh_exec "$server_host" "test ! -e '$root/releases/$first_release' && test -f '$root/archives/$second_release/image-release'"
   [[ "$(ssh_exec "$server_host" "sha256sum '$archive'/*")" == "$original_hash" ]]
 
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$first_release" ]]
   ssh_exec "$server_host" "test ! -e '$root/releases/$second_release' && test -f '$root/releases/$first_release/app.json'"
   release_dir=$(verify_image_release_layout "$server_host" "$root/releases/$first_release")
@@ -1215,12 +1215,12 @@ run_archive_rollback_checks() {
   run_universal_http_checks "$server_host" "$route_host" "$release_dir"
 
   # Reusing the compacted release must restore its image without reuploading.
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$second_release" ]]
   release_dir=$(verify_image_release_layout "$server_host" "$root/releases/$second_release")
   assert_release_response "$server_host" "$route_host" archive
   run_universal_http_checks "$server_host" "$route_host" "$release_dir"
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   assert_release_response "$server_host" "$route_host" first
   printf '%s\n' first > "$input"
 }
@@ -1256,7 +1256,7 @@ run_compose_sdk_checks() {
     local since
     since=$(date +%s%3N)
     for _ in $(seq 1 60); do
-      HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" \
+      HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" \
         --json workflow list --env production --name tick --status succeeded --limit 1 >"$body"
       if jq -e --argjson since "$since" \
         'any(.runs[]; (.id | startswith("cron:tick:")) and .created_at_ms >= $since)' "$body" >/dev/null; then
@@ -1298,7 +1298,7 @@ run_compose_sdk_checks() {
 
   # A deploy replaces SDK services and keeps the data directory.
   echo "// redeploy $(date +%s%N)" >> "$PROJECT_DIR/index.ts"
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes
   sdk_assert_data
   run_channels_workflows_checks "$server_host" "$route_host"
 
@@ -1313,8 +1313,8 @@ run_compose_sdk_checks() {
   worker_id=$(sdk_container_ids worker)
   redis_id=$(sdk_container_ids redis)
   nginx_id=$(sdk_container_ids nginx)
-  printf '%s' "rotated-$(date +%s%N)" | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret set SDK_FIXTURE_SECRET --env production
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  printf '%s' "rotated-$(date +%s%N)" | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret set SDK_FIXTURE_SECRET --env production
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes
   [[ $(sdk_container_ids web) != "$web_id" ]]
   [[ $(sdk_container_ids worker) != "$worker_id" ]]
   [[ $(sdk_container_ids redis) == "$redis_id" ]]
@@ -1323,7 +1323,7 @@ run_compose_sdk_checks() {
   run_channels_workflows_checks "$server_host" "$route_host"
 
   # Rollback restores the first release, its runtime, and the same data.
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   [[ "$(basename "$(resolve_current_release_link "$server_host")")" == "$first_release" ]]
   sdk_get /
   jq -e --arg build "$first_release" '.build == $build' "$body" >/dev/null
@@ -1338,8 +1338,8 @@ run_compose_sdk_checks() {
   cp -R "$PROJECT_DIR"/{Dockerfile,compose.yaml,index.ts,isolation.ts,nginx,package.json,src,tako-sdk.tgz,tako.toml} "$peer/"
   sed -i 's/^name = "compose-sdk"$/name = "compose-peer"/' "$peer/tako.toml"
   sed -i "s/compose-sdk.example.com/$peer_route/g" "$peer/compose.yaml"
-  printf '%s' 'peer-only' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$peer/tako.toml" secret set PEER_FIXTURE_SECRET --env production
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$peer/tako.toml" deploy --env production --yes
+  printf '%s' 'peer-only' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$peer/tako.toml" secret set PEER_FIXTURE_SECRET --env production
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$peer/tako.toml" deploy --env production --yes
   lifecycle_host "$server_host" isolation
   sdk_get /secret
   jq -e '.has_secret and .has_peer_secret == false' "$body" >/dev/null
@@ -1495,8 +1495,8 @@ run_admin_recovery_checks() {
   mkdir -p "$source"
   printf 'name = "admin-recovery"\n[envs.production]\nroute = "recovery.example.test"\nnetwork = "%s"\n' "$NETWORK_ID" > "$source/tako.toml"
   printf '%s' 'recovery-fixture-value' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" \
-    "$TAKO_BIN" --ci --config "$source/tako.toml" secret set RECOVERY_TOKEN --env production
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$source/tako.toml" secret sync --env production
+    "$TAKO_BIN" --ci --file "$source/tako.toml" secret set RECOVERY_TOKEN --env production
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$source/tako.toml" secret sync --env production
   for host in server-ubuntu server-alma; do
     if ssh_exec "$host" /usr/local/bin/tako-server client invite "recovered-$host" >/dev/null 2>&1; then
       echo "Service account issued a recovery invitation" >&2
@@ -1526,9 +1526,9 @@ run_admin_recovery_checks() {
     deadline=$((SECONDS + 60))
     while :; do
       HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci \
-        --config "$project/tako.toml" secret sync --env production
+        --file "$project/tako.toml" secret sync --env production
       HOME="$client_home" TAKO_HOME="$client_home/tako" "$TAKO_BIN" --ci --json \
-        --config "$project/tako.toml" secret list > "$client_home/secrets.json"
+        --file "$project/tako.toml" secret list > "$client_home/secrets.json"
       if jq -e 'any(.secrets[]; .name == "RECOVERY_TOKEN")' "$client_home/secrets.json" >/dev/null; then
         break
       fi
@@ -1679,7 +1679,7 @@ JS
     (cd "$PROJECT_DIR" && bun_install)
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
-    HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" gen
+    HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" gen
   fi
 fi
 
@@ -1712,7 +1712,7 @@ if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
   replica_host=${SERVERS[1]%%:*}
   bind_fixture_target "$PROJECT_DIR/tako.toml" "$DATABASE_SERVER"
   ssh_admin "$replica_host" sudo -n systemctl stop tako-network-agent.service
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" secret sync --env production
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret sync --env production
   ssh_admin "$replica_host" sudo -n systemctl start tako-network-agent.service
   wait_tako_management_http "$replica_host"
   for entry in "${SERVERS[@]}"; do
@@ -1733,7 +1733,7 @@ for entry in "${SERVERS[@]}"; do
 
   DEPLOY_LOG="$TMP_ROOT/deploy-${server}.log"
 
-  if ! HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --config "$PROJECT_DIR/tako.toml" deploy --env production --yes --verbose >"$DEPLOY_LOG" 2>&1; then
+  if ! HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --file "$PROJECT_DIR/tako.toml" deploy --env production --yes --verbose >"$DEPLOY_LOG" 2>&1; then
     cat "$DEPLOY_LOG" >&2 || true
     echo "--- tako-server log from $server ---" >&2
     ssh_exec "$server" "cat /tmp/tako-server.log 2>/dev/null | tail -50" >&2 || true
@@ -1809,7 +1809,7 @@ if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" && "${#SERVERS[@]}" -gt 1 
   for target in "${SERVERS[@]}"; do multi_servers+=("${target%%:*}"); done
   bind_fixture_target "$PROJECT_DIR/tako.toml" "${multi_servers[@]}"
   printf '%s\n' multi > "$PROJECT_DIR/migrations/input.txt"
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes
   hook_runs=0
   for server in "${multi_servers[@]}"; do
     status=$(fetch_route_path "$server" "$ROUTE_HOST" /release-check "$TMP_ROOT/multi-headers" "$TMP_ROOT/multi-body")
@@ -1823,13 +1823,13 @@ if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" && "${#SERVERS[@]}" -gt 1 
   echo "Checking multi-server rollback without repeating the release hook"
   multi_version=$(basename "$(resolve_current_release_link "${multi_servers[0]}")")
   printf '%s\n' after-multi > "$PROJECT_DIR/migrations/input.txt"
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" deploy --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes
   for server in "${multi_servers[@]}"; do
     assert_release_response "$server" "$ROUTE_HOST" after-multi
     status=$(fetch_route_path "$server" "$ROUTE_HOST" /hook-check "$TMP_ROOT/multi-headers" "$TMP_ROOT/hook-before-$server")
     [[ "$status" == 200 ]]
   done
-  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --config "$PROJECT_DIR/tako.toml" release rollback "$multi_version" --env production --yes
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" release rollback "$multi_version" --env production --yes
   for server in "${multi_servers[@]}"; do
     assert_release_response "$server" "$ROUTE_HOST" multi
     status=$(fetch_route_path "$server" "$ROUTE_HOST" /hook-check "$TMP_ROOT/multi-headers" "$TMP_ROOT/multi-body")

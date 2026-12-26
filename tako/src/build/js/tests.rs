@@ -463,7 +463,7 @@ fn write_tako_declarations_with_config_type_the_selected_configs_bindings() {
         "[envs.production]\ndb = { stale = \"shop\" }\n",
     )
     .unwrap();
-    // As with `tako --config release.toml`, which binds other names.
+    // As with `tako --file release.toml`, which binds other names.
     let config = crate::config::TakoToml::parse(
         "[envs.production]\nroute = \"app.example.com\"\ndb = { main = \"shop\" }\n",
     )

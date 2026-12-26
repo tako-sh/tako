@@ -266,7 +266,7 @@ pub(super) fn inject_dev_data_dir(
 }
 
 /// Uses the session's selected config rather than `<project>/tako.toml`, so
-/// `tako dev -c <file>` works for projects without a default config.
+/// `tako dev -f <file>` works for projects without a default config.
 pub(super) fn load_dev_secrets(
     project_dir: &Path,
     config: &TakoToml,

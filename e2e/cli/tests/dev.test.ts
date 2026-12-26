@@ -374,7 +374,7 @@ export default async function fetch(request: Request) {
 `,
     );
     async function cli(args: string[], stdin?: string) {
-      const proc = Bun.spawn([TAKO_BIN, "-c", "app.toml", ...args, "--json"], {
+      const proc = Bun.spawn([TAKO_BIN, "-f", "app.toml", ...args, "--json"], {
         cwd: pd,
         env: { ...process.env, NO_COLOR: "1" },
         stdin: stdin === undefined ? "ignore" : new Blob([stdin]),

@@ -15,6 +15,7 @@ describe("tako --help", () => {
     expect(screen).toContain("secret");
     expect(screen).toContain("gen");
     expect(screen).toContain("Options:");
+    expect(screen).toContain("-f, --file <FILE>");
     expect(screen).toContain("Select the Tako project file");
     expect(screen).toContain("--verbose");
     expect(screen).toContain("--ci");
