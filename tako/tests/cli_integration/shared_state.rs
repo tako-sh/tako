@@ -1936,3 +1936,79 @@ fn first_pairing_recovers_a_lost_install_response_without_a_token_or_issuer() {
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["members"].as_object().unwrap().len(), 2);
 }
+
+#[test]
+fn workspace_rotation_refuses_a_stale_binding_and_supports_targeted_restore() {
+    let server = ApiServer::new();
+    let shop = server.project("shop");
+    let jobs = server.project("jobs");
+    fs::write(
+        jobs.join("tako.toml"),
+        format!(
+            "name='jobs'\n[envs.production]\nnetwork='{}'\nroute='jobs.example.test'\n",
+            server.network
+        ),
+    )
+    .unwrap();
+    let run = |dir: &Path, args: &[&str], value: Option<&str>| {
+        server.ok(&server.owner_home, dir, args, value)
+    };
+    let sync = ["secret", "sync", "--env", "production"];
+    let set = ["secret", "set", "token", "--env", "production"];
+    run(&shop, &set, Some("original"));
+    run(&shop, &sync, None);
+    let listed = run(&jobs, &["secret", "list"], None);
+    assert_eq!(
+        listed["secrets"][0]["bindings"]["production"],
+        serde_json::json!({"demo":[]})
+    );
+    run(
+        &jobs,
+        &[
+            "secret",
+            "bind",
+            "token",
+            "--env",
+            "production",
+            "--service",
+            "worker",
+        ],
+        None,
+    );
+    run(&jobs, &sync, None);
+    run(&shop, &set, Some("stale"));
+    let conflict = server.run(&server.owner_home, &shop, &sync, None);
+    assert!(!conflict.status.success());
+    assert!(
+        stderr_str(&conflict).contains("discard-local")
+            || String::from_utf8_lossy(&conflict.stdout).contains("discard-local")
+    );
+    run(
+        &shop,
+        &[
+            "secret",
+            "sync",
+            "--env",
+            "production",
+            "--discard-local",
+            "token",
+        ],
+        None,
+    );
+    let listed = run(&shop, &["secret", "list"], None);
+    assert_eq!(
+        listed["secrets"][0]["bindings"]["production"],
+        serde_json::json!({"demo":[],"jobs":["worker"]})
+    );
+    run(
+        &shop,
+        &["secret", "rm", "token", "--env", "production", "--yes"],
+        None,
+    );
+    run(&shop, &sync, None);
+    run(&jobs, &sync, None);
+    assert_eq!(
+        run(&jobs, &["secret", "list"], None)["secrets"],
+        serde_json::json!([])
+    );
+}

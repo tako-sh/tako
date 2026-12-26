@@ -193,6 +193,7 @@ pub(super) async fn sync_secrets(
     context: &crate::commands::project_context::ProjectContext,
     target_env: Option<&str>,
     retry_expired: bool,
+    discard_local: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = crate::config::TakoToml::load_from_file(&context.config_path)?;
     let app = resolve_app_name(&context.config_path)?;
@@ -223,6 +224,21 @@ pub(super) async fn sync_secrets(
             &env,
             crate::commands::env_network::Purpose::Record,
         )?;
+        if let Some(name) = discard_local {
+            if ui.mode.dry_run {
+                return ctx.preview(vec![format!("Discard the local draft of {name} in {env}")]);
+            }
+            tokio::task::block_in_place(|| {
+                crate::network::secrets::restore_draft(&context.project_dir, &app, &env, name)
+            })?;
+            super::refresh_generated_files_after_secret_change(
+                &context.project_dir,
+                &context.config_path,
+                Some(&env),
+            );
+            output::success(&format!("Restored {name} from the network in {env}"));
+            return Ok(());
+        }
         if ui.mode.dry_run {
             actions.push(format!("Publish secret drafts for {env}"));
             continue;
@@ -241,7 +257,12 @@ pub(super) async fn sync_secrets(
     if ui.mode.dry_run {
         return ctx.preview(actions);
     }
-    output::hint("Values in the network state apply to apps on their next deployment.");
+    super::refresh_generated_files_after_secret_change(
+        &context.project_dir,
+        &context.config_path,
+        target_env,
+    );
+    output::hint("Values in the network state apply to bound projects on their next deployment.");
     Ok(())
 }
 

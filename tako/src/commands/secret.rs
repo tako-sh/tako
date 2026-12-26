@@ -129,6 +129,9 @@ pub enum SecretCommands {
         /// Publish current drafts as new operations when a previous retry expired
         #[arg(long)]
         retry_expired: bool,
+        /// Restore one draft from the network without publishing any local edits
+        #[arg(long,value_parser=tako_network::shared::secret_name,requires="env",conflicts_with="retry_expired",value_name="NAME")]
+        discard_local: Option<String>,
     },
 
     /// Delete every workspace secret and binding in an environment from its network now
@@ -291,8 +294,19 @@ async fn run_async(
             remove_secret(ui, &context, &name, env.as_deref(), yes).await
         }
         SecretCommands::List => list_secrets(ui, &context).await,
-        SecretCommands::Sync { env, retry_expired } => {
-            sync_secrets(ctx, &context, env.as_deref(), retry_expired).await
+        SecretCommands::Sync {
+            env,
+            retry_expired,
+            discard_local,
+        } => {
+            sync_secrets(
+                ctx,
+                &context,
+                env.as_deref(),
+                retry_expired,
+                discard_local.as_deref(),
+            )
+            .await
         }
         SecretCommands::Clear { env, yes } => clear::clear_secrets(ui, &context, &env, yes).await,
         SecretCommands::Key(SecretKeyCommands::Export { env }) => {

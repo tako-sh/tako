@@ -375,7 +375,7 @@ tako secret import <file> [--yes]
 tako secret add <NAME> ...
 tako secret rm <NAME> [--env <env>] [--yes]
 tako secret list
-tako secret sync [--env <env>] [--network <alias-or-id>] [--retry-expired]
+tako secret sync [--env <env>] [--network <alias-or-id>] [--retry-expired | --discard-local <NAME>]
 tako secret clear --env <env> [--yes]
 tako secret key export [--env <env>]
 tako secret key import [--env <env>] [--passphrase]
@@ -386,6 +386,8 @@ tako secret key import [--env <env>] [--passphrase]
 Secrets are strings in the app’s runtime environment. Generated SDK accessors read the same values. Values are encrypted in ignored worktree-local `.tako/state.local.json`; keys are stored outside the project. Interactive prompts accept pasted multiline values and ask before trimming surrounding whitespace; non-interactive commands read the full stdin stream. Set/remove commands only edit local drafts. An environment without a network keeps them as drafts until its first deploy or `secret sync` picks a network, records it, and publishes them; `--network` on set or remove binds the draft to that network instead, recording it when the environment has none. Deploy and `secret sync` pull published state, preserve local edits, and publish per-key changes for the selected environment. `secret sync` without `--env` syncs every environment that has a recorded network. Sync does not restart running apps; deploy to apply values. `secret list` reads local state only. For each environment it shows `[set] by <device>` with the device that published the current value, `[draft]` for a change in this worktree that is not published yet, or `[set]` when the environment has no network; `--json` adds the same per environment as `last_changed`. Network-bound secrets, provider credentials, and storage credentials are replicated as ciphertext between servers. Authorized clients cache them through HTTPS.
 
 `secret clear` immediately deletes all workspace secrets and their bindings for an environment, including those used by other projects. Preview with `--dry-run`. Credentials and databases are unaffected.
+
+To resolve a conflict, review the local value first. Run `tako secret sync --env production --discard-local API_KEY` to restore that one name and its bindings from the network. Other drafts stay local.
 
 Secret state retains the current value per key and versioned deletions. Pending publication requests expire after seven days; `--retry-expired` explicitly replaces expired requests with the current local drafts as new changes. Review the drafts first, since they can overwrite remote changes to those keys.
 

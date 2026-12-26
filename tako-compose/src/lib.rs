@@ -307,6 +307,7 @@ impl ComposeRuntime {
                 .insert(name.into(), value.clone());
         }
         if self.development {
+            self.env.retain(|k, _| !k.starts_with("TAKO_DEV_BOUND_"));
             for (i, entries) in self.bound.values().enumerate() {
                 for (key, value) in entries {
                     self.env
@@ -345,15 +346,29 @@ impl ComposeRuntime {
             // the project directory never holds the envelope.
             self.env
                 .insert(DEV_BOOTSTRAP_ENV.into(), sdk.envelope.clone());
+            for name in self.config.services.keys() {
+                if self.config.is_sdk(name) && self.bound.contains_key(name) {
+                    // The override only contains references. Malformed SDK
+                    // metadata is rejected when generating the override.
+                    if let Ok(envelope) = self.service_envelope(name, &sdk) {
+                        self.env.insert(Self::dev_envelope_key(name), envelope);
+                    }
+                }
+            }
         }
         self.sdk = Some(sdk);
         self
     }
 
+    fn dev_envelope_key(name: &str) -> String {
+        format!("{DEV_BOOTSTRAP_ENV}_{}", hex::encode(name))
+    }
+
     /// Drop the Tako runtime, for a reloaded group with no `sdk: true`
     /// services left.
     pub fn without_sdk(mut self) -> Self {
-        self.env.remove(DEV_BOOTSTRAP_ENV);
+        self.env
+            .retain(|key, _| !key.starts_with(DEV_BOOTSTRAP_ENV));
         if let Some(sdk) = self.sdk.take() {
             for key in sdk.secrets.keys() {
                 self.env.remove(&format!("TAKO_DEV_SECRET_{key}"));
@@ -398,9 +413,18 @@ impl ComposeRuntime {
                         .environment
                         .push((key.clone(), format!("${{TAKO_DEV_SECRET_{key}}}")));
                 }
+                let variable = if self.bound.contains_key(name) {
+                    let key = Self::dev_envelope_key(name);
+                    if !self.env.contains_key(&key) {
+                        return Err("Missing service SDK metadata".into());
+                    }
+                    key
+                } else {
+                    DEV_BOOTSTRAP_ENV.to_string()
+                };
                 service.environment.push((
                     tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV.into(),
-                    format!("${{{DEV_BOOTSTRAP_ENV}}}"),
+                    format!("${{{variable}}}"),
                 ));
                 service.volumes.extend(sdk_mounts(sdk).map(|mut mount| {
                     let source = literal(mount["source"].as_str().unwrap_or_default());
@@ -1542,6 +1566,10 @@ mod tests {
             "sdk-test",
         )
         .unwrap()
+        .with_bound_secrets(&HashMap::from([
+            ("API_KEY".into(), "top-secret".into()),
+            ("worker/WORKER_KEY".into(), "jobs-only".into()),
+        ]))
         .with_sdk(SdkRuntime {
             app_name: "shop".into(),
             token: "dev-token".into(),
@@ -1553,6 +1581,9 @@ mod tests {
             data_dir: directory.path().join(".tako/data/app"),
             health_host: "shop.tako".into(),
         });
+        let worker = &runtime.env[&ComposeRuntime::dev_envelope_key("worker")];
+        assert!(worker.contains("WORKER_KEY") && !worker.contains("jobs-only"));
+        assert!(!runtime.env[DEV_BOOTSTRAP_ENV].contains("WORKER_KEY"));
         // Only the development client carries the envelope.
         assert!(!runtime.env[DEV_BOOTSTRAP_ENV].contains("top-secret"));
         assert_eq!(runtime.env["TAKO_DEV_SECRET_API_KEY"], "top-secret");

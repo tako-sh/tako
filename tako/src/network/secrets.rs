@@ -1,4 +1,4 @@
-//! App environment secrets: an independent draft journal in each worktree,
+//! Workspace secrets and project credentials: an independent draft journal in each worktree,
 //! published to and merged from the network state.
 use super::state::{pull, read_cache};
 use super::{Profile, Result};
@@ -31,6 +31,9 @@ struct EnvironmentState {
     network: NetworkId,
     scope: ProjectEnv,
     base: Vec<Row>,
+    // Version identities survive re-encryption and removing the last local
+    // value (which also drops the worktree's encryption key reference).
+    versions: BTreeMap<String, RequestId>,
     pending: Vec<Pending>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -192,6 +195,7 @@ fn bind<'a>(
             network: network.clone(),
             scope: scope.clone(),
             base: vec![],
+            versions: BTreeMap::new(),
             pending: vec![],
         });
     Ok(entry)
@@ -364,6 +368,7 @@ fn merge_remote(
         }
         None => return Err("Existing encrypted secrets need their original local key; import it before synchronizing".into()),
     };
+    let mut versions = BTreeMap::new();
     let mut remote = Rows::new();
     for record in records {
         let Some(bytes) = record.open(cache, &keys, &device)? else {
@@ -374,6 +379,9 @@ fn merge_remote(
             kind: record.address.kind,
             name: record.address.name.clone(),
         };
+        if key.kind == RecordKind::WorkspaceSecret {
+            versions.insert(key.name.clone(), record.id.clone());
+        }
         remote.insert(key.clone(), local::encrypted(key, content, &encryption)?);
     }
     let mut merged = remote.clone();
@@ -384,20 +392,10 @@ fn merge_remote(
                 .pending
                 .iter()
                 .any(|p| p.mutation.address.kind == key.kind && p.mutation.address.name == key.name)
+            && entry.versions.get(&key.name) != versions.get(&key.name)
+            && (current.contains_key(&key) || remote.contains_key(&key))
         {
-            // Re-encryption uses a fresh nonce. Compare the actual baseline,
-            // never ciphertext, to avoid granting stale access on rotation.
-            let open = |r: &Row| local::plaintext(r, &encryption);
-            let base = entry
-                .base
-                .iter()
-                .find(|r| r.key == key)
-                .map(open)
-                .transpose()?;
-            let fresh = remote.get(&key).map(open).transpose()?;
-            if base != fresh && current.get(&key).map(open).transpose()? != fresh {
-                return Err(format!("Workspace secret {} changed elsewhere. Discard or reconcile the local draft before publishing.",key.name).into());
-            }
+            return Err(format!("Workspace secret {} changed elsewhere. Review the draft. To discard it, run `tako secret sync --env {env} --discard-local {}`.",key.name,key.name).into());
         }
         match current.get(&key) {
             Some(value) => {
@@ -413,7 +411,9 @@ fn merge_remote(
         e.project_values(tako_network::shared::project(scope));
         e
     });
-    bind(state, env, scope, &cache.network)?.base = remote.into_values().collect();
+    let entry = bind(state, env, scope, &cache.network)?;
+    entry.versions = versions;
+    entry.base = remote.into_values().collect();
     Ok(())
 }
 
@@ -423,6 +423,78 @@ fn environment_target(app: &str, env: &str) -> Result<(LocalNetwork, ProjectEnv)
         .ok_or_else(|| format!("Environment '{env}' has no resolved network"))?;
     let scope: ProjectEnv = format!("{app}/{env}").parse()?;
     Ok((alias, scope))
+}
+
+/// Restore only the selected name. Never publish or re-encrypt other drafts.
+pub(crate) fn restore_draft(project: &Path, app: &str, env: &str, name: &str) -> Result<()> {
+    let (alias, scope) = environment_target(app, env)?;
+    let _lock = lock(project)?;
+    let mut state = read_workspace(project)?;
+    let (profile, cache) = pull(&alias, Some(scope.clone()))?;
+    let device = profile.request().device_id_for(&cache.network)?;
+    if !profile.snapshot().is_full(&device, super::now()?)? {
+        return Err("Restoring a workspace draft requires a full network client.".into());
+    }
+    let key = RowKey {
+        kind: RecordKind::WorkspaceSecret,
+        name: name.into(),
+    };
+    bind(&mut state, env, &scope, &cache.network)?;
+    let mut rows = local::rows(state.values.environments.get(env))?;
+    let entry = &state.environments[env];
+    if !unpublished(entry, &rows).contains(&key) {
+        return Err(format!("No unpublished draft of {name} in {env}").into());
+    }
+    if entry
+        .pending
+        .iter()
+        .any(|p| p.mutation.address.name == name && p.mutation.address.kind == key.kind)
+    {
+        return Err("Cannot discard an unconfirmed publication. Sync it first.".into());
+    }
+    let key_id = state.values.ensure_env_key_id(env)?;
+    let address = RecordAddress {
+        scope: key.kind.scope_for(&scope),
+        kind: key.kind,
+        name: name.into(),
+    };
+    let mut replacement = None;
+    if let Some(record) = cache.latest()?.get(&address) {
+        let keys = LocalDeviceKeys::load(&super::keys_path(&profile.request().request_id)?)?;
+        if let Some(bytes) = record.open(&cache, &keys, &device)? {
+            let store = crate::crypto::KeyStore::for_key_id(&key_id)?;
+            let encryption = match store.load_key_optional()? {
+                Some(key) => key,
+                None if !state.values.env_has_encrypted_values(env) => {
+                    let key = crate::crypto::EncryptionKey::generate()?;
+                    store.save_key(&key)?;
+                    key
+                }
+                None => {
+                    return Err(
+                        "Import the existing environment key before restoring this draft".into(),
+                    );
+                }
+            };
+            replacement = Some((
+                record.id.clone(),
+                local::encrypted(key.clone(), serde_json::from_slice(&bytes)?, &encryption)?,
+            ));
+        }
+    }
+    let entry = bind(&mut state, env, &scope, &cache.network)?;
+    entry.base.retain(|r| r.key != key);
+    rows.remove(&key);
+    entry.versions.remove(name);
+    if let Some((version, row)) = replacement {
+        entry.versions.insert(name.to_string(), version);
+        entry.base.push(row.clone());
+        rows.insert(key, row);
+    }
+    let mut values = local::environment(key_id, &rows)?;
+    values.project_values(app);
+    state.values.environments.insert(env.into(), values);
+    write_workspace(project, &state)
 }
 
 pub(crate) fn sync_environment(
@@ -620,6 +692,13 @@ fn publish_changes(
             name: pending.mutation.address.name,
         };
         entry.base.retain(|row| row.key != key);
+        if key.kind == RecordKind::WorkspaceSecret {
+            if pending.local.is_some() {
+                entry.versions.insert(key.name.clone(), record.id.clone());
+            } else {
+                entry.versions.remove(&key.name);
+            }
+        }
         if let Some(row) = pending.local {
             entry.base.push(row);
         }
