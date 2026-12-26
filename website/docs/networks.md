@@ -169,10 +169,10 @@ tako auth status --json
 ```
 
 1. Match the code in your terminal with **Tako Console**, check the account and approve the sign-in. A code lasts ten minutes.
-2. Confirm the recipient in the terminal before sharing. The CLI refreshes membership and database and KV placements, asks reachable servers for deployed application and environment names and sends a preview to that browser through Console. It lists each app once across replicas. Declining leaves you signed in without sharing any inventory.
-3. Select a workspace you own or administer, or create one. Check the network ID and any matches with manually added servers. Confirm the import. Check **Servers**, **Applications**, **Databases** and **KV**.
+2. Confirm the recipient in the terminal before sharing. The CLI refreshes membership and database and KV placements, asks reachable servers for project, environment and service names, service types, instance counts and CPU and memory usage, then sends a preview to that browser through Console. It lists each app once across replicas. Declining leaves you signed in without sharing any inventory.
+3. Select a workspace you own or administer, or create one. Check the network ID and any matches with manually added servers. Confirm the import. Check **Servers**, **Services**, **Databases** and **KV**.
 
-Each workspace stays linked to one network even if you remove every server record. Running the flow again adds missing devices, apps and data records. It skips existing app and resource names, including existing apps with new environments. It leaves permissions, stored data and deployments alone. Host metrics require a [separate connection](/servers/#connect-to-tako-console).
+Each workspace stays linked to one network even if you remove every server record. Running the flow again adds missing devices, apps and data records. It refreshes service snapshots on matching projects and environments. It skips existing resource names and leaves new environments on existing projects for you to add. CPU is sampled over half a second (100% is one core). RAM includes file cache. Both are summed across running replicas. Reimport to refresh the snapshot. It leaves permissions, stored data and deployments alone. Host metrics require a [separate connection](/servers/#connect-to-tako-console).
 
 Use `tako auth login --no-import` to sign in only. If native servers are unreachable, `tako auth login --cached` offers saved server and data records without live app discovery. Use `tako auth logout` to revoke the Console session on this device. Native credentials remain usable.
 

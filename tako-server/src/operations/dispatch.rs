@@ -114,6 +114,7 @@ pub(crate) fn command_policy(command: &Command) -> (ManagementLock, DuringDrain)
         | Command::CheckDeploySpace { .. }
         | Command::Status { .. }
         | Command::List
+        | Command::ServiceInventory
         | Command::ListReleases { .. }
         | Command::Routes
         | Command::GetSecretsHash { .. }
@@ -441,6 +442,7 @@ impl crate::ServerState {
                 self.get_status(&app).await
             }
             Command::List => self.list_apps().await,
+            Command::ServiceInventory => self.service_inventory().await,
             Command::ListReleases { app } => {
                 if let Err(msg) = validate_app_name(&app) {
                     return Response::error(msg);

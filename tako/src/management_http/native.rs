@@ -196,6 +196,7 @@ pub(super) fn rpc_action(
         Command::Hello { .. }
         | Command::ServerInfo
         | Command::List
+        | Command::ServiceInventory
         | Command::Routes
         | Command::DrainServer { .. }
         | Command::ResumeServer

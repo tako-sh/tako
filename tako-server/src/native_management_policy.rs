@@ -267,6 +267,7 @@ pub(crate) fn authorize_command(
         | Command::ResumeServer
         | Command::CheckDeploySpace { .. }
         | Command::List
+        | Command::ServiceInventory
         | Command::Routes
         | Command::EnterUpgrading { .. }
         | Command::ExitUpgrading { .. }
@@ -885,6 +886,7 @@ mod tests {
         let admin = Permissions::Full;
         for command in [
             Command::List,
+            Command::ServiceInventory,
             Command::Routes,
             Command::DrainServer {
                 timeout_seconds: 30,

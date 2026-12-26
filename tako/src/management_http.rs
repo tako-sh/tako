@@ -263,6 +263,7 @@ fn management_rpc_timeout_for_command(command: &Command) -> Duration {
         Command::Hello { .. }
         | Command::ServerInfo
         | Command::List
+        | Command::ServiceInventory
         | Command::Routes
         | Command::EnterUpgrading { .. }
         | Command::ExitUpgrading { .. }

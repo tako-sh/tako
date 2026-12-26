@@ -163,6 +163,29 @@ pub enum RollbackPhase {
     Cancel { token: String },
 }
 
+/// Only workload identity and resource counters leave the runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceKind {
+    Standalone,
+    Http,
+    Tcp,
+    Worker,
+    Dependency,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceSample {
+    pub name: String,
+    pub kind: ServiceKind,
+    pub instances: u32,
+    /// Millicores consumed over the sampling interval. 1000 = one CPU.
+    pub cpu_millis: Option<u64>,
+    /// Current cgroup memory charge, including file cache.
+    pub memory_bytes: Option<u64>,
+}
+
 /// Commands that can be sent to the server
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -463,6 +486,8 @@ pub enum Command {
 
     /// List all apps
     List,
+    /// Sample service usage on this server (full client only).
+    ServiceInventory,
 
     /// List release/build history for an app
     ListReleases { app: String },
@@ -773,6 +798,7 @@ impl Command {
             Command::Hello { .. } | Command::ServerInfo => CommandClass::AuthenticatedProbe,
             Command::CheckDeploySpace { .. } => CommandClass::DeploymentPreflight,
             Command::List
+            | Command::ServiceInventory
             | Command::Routes
             | Command::DrainServer { .. }
             | Command::ResumeServer

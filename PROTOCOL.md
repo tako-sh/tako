@@ -289,6 +289,15 @@ with `version: 0`, `networkId`, `servers` (each with `id` and `name`) and
 the native lowercase hex encoding. This file is an inventory hint only. It
 cannot establish membership, authorize reports or replace a trusted profile.
 
+During interactive login, a full client can call the server-admin
+`service_inventory` command. It returns a map of deployment IDs to service
+samples. Each sample carries `name`, `kind` (standalone, http, worker, tcp or
+dependency), running `instances`, nullable `cpuMillis` (1000 per core) and
+nullable `memoryBytes`. The reviewed Console projection adds `apps` with
+`name`, `environments` and optional `services` groups (`environment`, `items`).
+It aggregates replicas by project, environment and service. Incomplete discovery
+omits affected snapshots. The offline export remains unchanged.
+
 ## Internal socket error replies
 
 Every reply is `tako_core::Response`: `{"status":"ok","data":...}` or `{"status":"error","message":"...","code":"..."}`. `message` is free text for logs and is not a contract. `code` is present only where an SDK or app must branch; a reply without it is unclassified, and management replies never carry one. Readers treat a code they do not know as unclassified. Codes are the entry names of the `socket` scope in `errkit.json` (generated into `tako-core/src/error_codes.rs`, named by `tako_core::ErrorCode::name`):

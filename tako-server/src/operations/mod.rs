@@ -22,5 +22,6 @@ mod retired_archives;
 #[cfg(test)]
 pub(crate) use releases::ReleaseRun;
 pub(crate) use retired_archives::sweep_retired_archive_state;
+mod service_inventory;
 mod tls;
 mod workflows;
