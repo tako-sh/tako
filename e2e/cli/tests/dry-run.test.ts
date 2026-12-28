@@ -121,7 +121,7 @@ describe("deploy --dry-run", () => {
     expect(result.error.message).toContain("route");
   });
 
-  test("previews channel, workflow, and SQL databases without editing the config", async () => {
+  test("previews the workflow broker and channel and SQL databases without editing the config", async () => {
     await setupProject({ servers: { solo: { host: "10.0.0.1" } } });
     const configPath = join(tempDir, "tako.toml");
     await appendFile(configPath, 'db = { main = "orders" }\n');
@@ -148,11 +148,10 @@ describe("deploy --dry-run", () => {
     if (exitCode !== 0) throw new Error(`deploy --dry-run exited ${exitCode}\n${stderr}`);
     const result = JSON.parse(stdout);
     expect(result.channel_database).toMatchObject({ implicit: true, server: "solo" });
-    expect(result.workflows_database).toMatchObject({ implicit: true, server: "solo" });
+    expect(result.workflow_broker).toBe(true);
     expect(result.create_databases).toEqual([
       { name: result.channel_database.name, server: "solo" },
       { name: "orders", server: "solo" },
-      { name: result.workflows_database.name, server: "solo" },
     ]);
     expect(await readFile(configPath, "utf8")).toBe(config);
   });

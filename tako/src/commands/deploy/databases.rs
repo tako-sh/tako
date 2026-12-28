@@ -91,8 +91,6 @@ pub(super) async fn provision(
         use crate::network::databases::ServiceOwner;
         let owner = if generated(&plan.replay) {
             Some((ServiceOwner::Channels, app))
-        } else if generated(&plan.workflows) {
-            Some((ServiceOwner::Workflows, app))
         } else {
             None
         };
@@ -134,7 +132,6 @@ pub(super) struct Granted {
     /// device ID.
     pub peer_keys: HashMap<String, String>,
     pub replay_peer_keys: HashMap<String, String>,
-    pub workflows_peer_keys: HashMap<String, String>,
     /// The exact grant each database server should end with. Grants are only
     /// widened before the rollout, since the previous release keeps serving
     /// until it succeeds; [`narrow_grants`] applies these afterwards.
@@ -157,7 +154,6 @@ pub(super) async fn prepare(prep: Preparation<'_>) -> Result<Granted, Box<dyn st
     Ok(Granted {
         peer_keys: prepared.keys,
         replay_peer_keys: prepared.replay_keys,
-        workflows_peer_keys: prepared.workflows_keys,
         narrow: prepared.narrow,
     })
 }
@@ -199,7 +195,6 @@ struct Prepared {
     /// Peer keys of the grants, by server device ID.
     keys: HashMap<String, String>,
     replay_keys: HashMap<String, String>,
-    workflows_keys: HashMap<String, String>,
     warnings: Vec<String>,
     /// One line per binding that applied migrations.
     migrated: Vec<String>,
@@ -250,13 +245,6 @@ async fn run(prep: &Preparation<'_>) -> Result<Prepared, Box<dyn std::error::Err
             prep,
             &tako_core::channel_replay_grant_scope(prep.app),
             prep.plan.replay.binding.iter(),
-            &mut prepared,
-        )
-        .await?;
-        prepared.workflows_keys = grant(
-            prep,
-            &tako_core::workflows_grant_scope(prep.app),
-            prep.plan.workflows.binding.iter(),
             &mut prepared,
         )
         .await?;

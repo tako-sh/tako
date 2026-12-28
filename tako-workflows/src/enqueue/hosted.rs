@@ -1,17 +1,7 @@
-//! Workflow runs in a Tako-hosted Limebase database, shared by every server
-//! that runs the app.
-//!
-//! Each operation is one request holding one transaction ([`Client::batch`]
-//! or [`Client::read_batch`]). The database writer is never held across
-//! network round trips, so no Rust runs between the statements of a
-//! transaction. Every decision is made in SQL instead: guarded writes,
-//! `INSERT ... SELECT ... WHERE`, upserts and `RETURNING`, and later
-//! statements that are no-ops when an earlier guard failed. Rust only reads
-//! the returned rows to tell the outcomes apart.
-//!
-//! Leases are written and judged by the database clock; scheduling and
-//! history timestamps use this server's clock. Every table is scoped by
-//! `app`.
+//! Shared transactional workflow queries. On a native network the journal
+//! runs each batch on its local index and atomically appends the row changes.
+//! Local development uses a database pipeline. Both engines use the same
+//! guarded SQL mutations for leases, deduplication and scheduling.
 
 mod schema;
 pub use schema::statements as schema_statements;
@@ -45,7 +35,7 @@ const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 /// with it, never with a server's own clock: servers sharing a store can
 /// disagree about the time, and a lease judged by a clock ahead of the one
 /// that wrote it is reclaimed while its worker still runs.
-const DB_NOW_MS: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
+pub(super) const DB_NOW_MS: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 
 /// Marks the runs one reclaim takes back until the same transaction settles
 /// them. The database clock writes no negative lease.
@@ -74,7 +64,7 @@ const LOST_RUNS: &str = "SELECT id, 'dead', result, ?3 FROM tako_workflow_runs
 type Rows = Vec<Vec<Value>>;
 
 pub(super) struct HostedRunsDb {
-    client: Client,
+    client: super::journal::Backend,
     app: String,
     /// This server's clock, in Unix milliseconds, for scheduling and history
     /// timestamps. Leases use [`DB_NOW_MS`] instead. Tests replace it to
@@ -184,6 +174,20 @@ fn wake_run_waiters(targets: &str, args: &[Value]) -> [Statement; 3] {
 }
 
 impl HostedRunsDb {
+    pub(super) fn broker(
+        bus: &tako_broker::Bus,
+        app: &str,
+        create: bool,
+    ) -> Result<Self, RunsDbError> {
+        Ok(Self {
+            client: super::journal::Backend::Journal(super::journal::Journal::open(
+                bus, app, create,
+            )?),
+            app: app.to_owned(),
+            clock: now_ms,
+        })
+    }
+
     pub(super) fn open(url: &str, token: &str, app: &str) -> Result<Self, RunsDbError> {
         Self::open_with_clock(url, token, app, now_ms)
     }
@@ -195,7 +199,7 @@ impl HostedRunsDb {
         clock: fn() -> i64,
     ) -> Result<Self, RunsDbError> {
         let db = Self {
-            client: Client::new(url, token)?,
+            client: super::journal::Backend::Database(Client::new(url, token)?),
             app: app.to_string(),
             clock,
         };

@@ -50,9 +50,9 @@ refreshed read. Store loaders are never called during type generation.
 
 `mise run e2e e2e/fixtures/javascript/channels-workflows` deploys `cw-e2e/production`
 first to Ubuntu, then to AlmaLinux in the same two-member network. The full client
-creates `channel-replay` and `workflow-runs` on Ubuntu once (`tako db create <name> --server server-ubuntu`).
-`[envs.production.channels].db` and `[envs.production.workflows].db` select them
-on both deployments, so both servers share replay and workflow runs. App
+creates the channel replay database and the network broker, checks broker
+readiness, and verifies that deploy plans no SQL database for workflows.
+Both servers share replay and workflow runs. App
 instances and release commands see only the `messages` SQL binding. After the
 Store database round trip through a Turso `.db` file, both nodes publish to
 `demo`. Subscribers resume

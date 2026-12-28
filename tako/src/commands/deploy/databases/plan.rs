@@ -12,8 +12,6 @@ use crate::network::databases::DatabaseRecord;
 pub(in crate::commands::deploy) enum Service {
     /// Durable channel replay and Store invalidations.
     Channels,
-    /// Workflow runs, steps and schedules.
-    Workflows,
 }
 
 impl Service {
@@ -21,35 +19,30 @@ impl Service {
     pub(in crate::commands::deploy) fn table(self) -> &'static str {
         match self {
             Self::Channels => "channels",
-            Self::Workflows => "workflows",
         }
     }
 
     fn noun(self) -> &'static str {
         match self {
             Self::Channels => "channel replay",
-            Self::Workflows => "workflow runs",
         }
     }
 
     fn prefix(self) -> &'static str {
         match self {
             Self::Channels => "channels-",
-            Self::Workflows => "workflows-",
         }
     }
 
     fn owner(self, record: &DatabaseRecord) -> Option<&str> {
         match self {
             Self::Channels => record.channel_owner.as_deref(),
-            Self::Workflows => record.workflows_owner.as_deref(),
         }
     }
 
     fn configured(self, environment: &crate::config::EnvConfig) -> Option<&str> {
         match self {
             Self::Channels => environment.channels.as_ref().map(|c| c.db.as_str()),
-            Self::Workflows => environment.workflows.as_ref().map(|w| w.db.as_str()),
         }
     }
 }
@@ -94,7 +87,6 @@ pub(in crate::commands::deploy) struct Plan {
     /// have no migrations, and deploys never create them.
     pub kv: HashMap<String, PlannedBinding>,
     pub replay: ServicePlan,
-    pub workflows: ServicePlan,
     /// One creation per database, even if several bindings point at it.
     pub create: BTreeMap<String, Home>,
     record_generated: bool,
@@ -104,14 +96,13 @@ impl Plan {
     pub(in crate::commands::deploy) fn service(&self, service: Service) -> &ServicePlan {
         match service {
             Service::Channels => &self.replay,
-            Service::Workflows => &self.workflows,
         }
     }
 
     pub(in crate::commands::deploy) fn generated_bindings_to_record(
         &self,
     ) -> impl Iterator<Item = (&'static str, &str)> {
-        [Service::Channels, Service::Workflows]
+        [Service::Channels]
             .into_iter()
             .filter(move |_| self.record_generated)
             .filter_map(|service| {
@@ -129,12 +120,6 @@ impl Plan {
             .binding
             .iter()
             .map(|binding| (tako_core::CHANNEL_REPLAY_BINDING, binding))
-            .chain(
-                self.workflows
-                    .binding
-                    .iter()
-                    .map(|binding| (tako_core::WORKFLOWS_BINDING, binding)),
-            )
     }
 }
 
@@ -148,7 +133,6 @@ pub(in crate::commands::deploy) fn plan(
     records: &[DatabaseRecord],
     administrator: bool,
     needs_replay: bool,
-    needs_workflows: bool,
 ) -> Result<Plan, String> {
     let environment = &config.envs[env];
     let members = crate::commands::helpers::resolve_network_servers(servers, network, &[], env)?;
@@ -184,14 +168,10 @@ pub(in crate::commands::deploy) fn plan(
                         service.table()
                     ));
                 }
-                None if record.channel_owner.is_some() || record.workflows_owner.is_some() => {
+                None if record.channel_owner.is_some() => {
                     return Err(format!(
                         "Database '{name}' was created for {} and cannot be bound as an app SQL database.",
-                        if record.channel_owner.is_some() {
-                            Service::Channels.noun()
-                        } else {
-                            Service::Workflows.noun()
-                        }
+                        Service::Channels.noun()
                     ));
                 }
                 _ => {}
@@ -243,21 +223,13 @@ pub(in crate::commands::deploy) fn plan(
         ))
     };
 
-    // The services' choices are checked before anything is resolved, so a
-    // conflicting configuration fails without planning creations.
-    let mut services = Vec::new();
-    for (service, needed) in [
-        (Service::Channels, needs_replay),
-        (Service::Workflows, needs_workflows),
-    ] {
-        let configured = service.configured(environment);
-        let generated = implicit_name(service, app);
-        let Some(name) = configured
-            .map(str::to_owned)
-            .or_else(|| needed.then_some(generated.clone()))
-        else {
-            continue;
-        };
+    let service = Service::Channels;
+    let configured = service.configured(environment);
+    let generated = implicit_name(service, app);
+    let replay = configured
+        .map(str::to_owned)
+        .or_else(|| needs_replay.then_some(generated.clone()));
+    if let Some(name) = &replay {
         let implicit = configured.is_none();
         if implicit && sql_names_database(&generated) {
             return Err(format!(
@@ -266,21 +238,19 @@ pub(in crate::commands::deploy) fn plan(
                 service.table()
             ));
         }
-        if environment.kv.values().any(|store| *store == name) {
+        if environment.kv.values().any(|store| store == name) {
             return Err(format!(
                 "'{name}' is bound as a KV store in {env}, so it cannot also hold {}. Select another database with [envs.{env}.{}].db.",
                 service.noun(),
                 service.table()
             ));
         }
-        services.push((service, name, implicit));
     }
 
     for (binding, name) in &environment.databases {
         plan.sql.insert(binding.clone(), resolve(name, None)?);
     }
-    // KV stores must exist: `tako kv create` places them, since a deploy
-    // cannot choose where shared state should live.
+    // The network administrator creates shared namespaces independently of deployments.
     for (binding, name) in &environment.kv {
         let record = records.iter().find(|r| &r.name == name).ok_or_else(|| {
             format!(
@@ -304,8 +274,9 @@ pub(in crate::commands::deploy) fn plan(
             PlannedBinding::new(name, home, tako_core::DatabaseEngine::Kv),
         );
     }
-    for (service, name, implicit) in services {
-        let planned = if implicit && !administrator {
+    if let Some(name) = replay {
+        let implicit = configured.is_none();
+        plan.replay = if implicit && !administrator {
             // A deploy-only client cannot create or grant the generated
             // database; it asserts nothing and the servers keep the binding
             // a full deploy provisioned.
@@ -323,10 +294,6 @@ pub(in crate::commands::deploy) fn plan(
                 unprovisioned: false,
             }
         };
-        match service {
-            Service::Channels => plan.replay = planned,
-            Service::Workflows => plan.workflows = planned,
-        }
     }
     Ok(plan)
 }
@@ -373,21 +340,14 @@ mod tests {
             created_at_unix_secs: 1,
             engine: tako_core::DatabaseEngine::Sql,
             channel_owner: owner.map(str::to_owned),
-            workflows_owner: None,
-        }
-    }
-    fn workflows_record(name: &str, owner: Option<&str>) -> DatabaseRecord {
-        DatabaseRecord {
-            channel_owner: None,
-            workflows_owner: owner.map(str::to_owned),
-            ..record(name, None)
         }
     }
 
     #[test]
     fn implicit_creation_and_reuse_require_the_right_directory_identity_and_home() {
         let name = implicit_name(Service::Channels, APP);
-        for service in [Service::Channels, Service::Workflows] {
+        {
+            let service = Service::Channels;
             assert_ne!(
                 implicit_name(service, "a-b/c"),
                 implicit_name(service, "a/b-c")
@@ -398,10 +358,6 @@ mod tests {
             );
             tako_core::validate_database_name(&implicit_name(service, &"X".repeat(100))).unwrap();
         }
-        assert_ne!(
-            implicit_name(Service::Channels, APP),
-            implicit_name(Service::Workflows, APP)
-        );
         let project = project("db={orders='sales', read='sales'}");
         let placement = |records: &[DatabaseRecord]| {
             plan(
@@ -413,7 +369,6 @@ mod tests {
                 records,
                 true,
                 true,
-                false,
             )
         };
         let first = placement(&[]).unwrap();
@@ -456,7 +411,6 @@ mod tests {
             &[],
             true,
             true,
-            false,
         )
         .err()
         .unwrap();
@@ -479,7 +433,6 @@ mod tests {
             &[admin_created],
             true,
             true,
-            false,
         )
         .unwrap();
         assert!(placement.create.is_empty());
@@ -499,7 +452,6 @@ mod tests {
                 records,
                 false,
                 true,
-                false,
             )
         };
         // A deploy-only client cannot grant the generated database, so it
@@ -542,7 +494,6 @@ mod tests {
                 records,
                 true,
                 false,
-                false,
             )
         };
         // A KV binding names an existing store and is planned apart from SQL.
@@ -582,101 +533,22 @@ mod tests {
     }
 
     #[test]
-    fn workflows_get_a_database_like_channel_replay() {
-        let name = implicit_name(Service::Workflows, APP);
-        let place =
-            |settings: &str, servers_count: usize, records: &[DatabaseRecord], admin: bool| {
-                plan(
-                    &project(settings),
-                    &servers(servers_count),
-                    NETWORK,
-                    "production",
-                    APP,
-                    records,
-                    admin,
-                    false,
-                    true,
-                )
-            };
-        // One server: the deploy creates the generated database.
-        let first = place("", 1, &[], true).unwrap();
-        assert_eq!(
-            first.workflows.binding.as_ref().unwrap().database_name,
-            name
-        );
-        assert!(first.workflows.implicit && first.create.contains_key(&name));
-        assert!(first.replay.binding.is_none());
-        assert_eq!(
-            first.generated_bindings_to_record().collect::<Vec<_>>(),
-            [("workflows", name.as_str())]
-        );
-        // It is reused only while the directory names this app as owner.
-        let owned = [workflows_record(&name, Some(APP))];
-        let retry = place("", 1, &owned, true).unwrap();
-        assert!(retry.create.is_empty());
-        assert_eq!(
-            retry.generated_bindings_to_record().collect::<Vec<_>>(),
-            [("workflows", name.as_str())]
-        );
-        assert!(
-            place("", 2, &owned, true)
-                .unwrap()
-                .generated_bindings_to_record()
-                .next()
-                .is_none()
-        );
-        assert!(
-            place(
-                "",
-                1,
-                &[workflows_record(&name, Some("other/production"))],
-                true
+    fn workflows_use_no_sql_database() {
+        for count in [1, 2] {
+            let p = plan(
+                &project(""),
+                &servers(count),
+                NETWORK,
+                "production",
+                APP,
+                &[],
+                true,
+                false,
             )
-            .err()
-            .unwrap()
-            .contains("automatically created workflow runs database")
-        );
-        // A database created for workflows is never app SQL.
-        assert!(
-            place(
-                "db={main='runs'}",
-                1,
-                &[workflows_record("runs", Some(APP))],
-                true
-            )
-            .err()
-            .unwrap()
-            .contains("created for workflow runs")
-        );
-        // Several servers: the user creates the database and names it.
-        let missing = place("", 2, &[], true).err().unwrap();
-        assert!(missing.contains(&format!("tako db create {name} --server")));
-        assert!(missing.contains("[envs.production.workflows]"));
-        let mut runs = record("runs", None);
-        runs.server = "b".repeat(64);
-        let named = place(
-            "[envs.production.workflows]\ndb='runs'",
-            2,
-            &[runs.clone()],
-            true,
-        )
-        .unwrap();
-        assert!(named.generated_bindings_to_record().next().is_none());
-        assert_eq!(named.workflows.binding.unwrap().home.name, "east");
-        // Channels and workflows may share a named database.
-        let shared = place(
-            "[envs.production.channels]\ndb='runs'\n[envs.production.workflows]\ndb='runs'",
-            2,
-            &[runs],
-            true,
-        )
-        .unwrap();
-        assert_eq!(shared.replay.binding.unwrap().database_name, "runs");
-        assert_eq!(shared.workflows.binding.unwrap().database_name, "runs");
-        // A deploy-only client asserts only a database named in tako.toml.
-        let scoped = place("", 1, &owned, false).unwrap();
-        assert!(scoped.workflows.binding.is_none() && !scoped.workflows.unprovisioned);
-        assert!(scoped.generated_bindings_to_record().next().is_none());
-        assert!(place("", 1, &[], false).unwrap().workflows.unprovisioned);
+            .unwrap();
+            assert!(p.create.is_empty());
+            assert_eq!(p.service_bindings().count(), 0);
+            assert_eq!(p.generated_bindings_to_record().count(), 0);
+        }
     }
 }

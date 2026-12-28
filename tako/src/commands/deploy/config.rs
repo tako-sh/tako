@@ -201,8 +201,10 @@ pub(super) async fn resolve_image_platforms(
 }
 
 mod runtime_state;
+pub(crate) use runtime_state::project_needs_channel_replay;
+#[cfg(test)]
+use runtime_state::project_needs_workflows;
 pub(super) use runtime_state::{needs_channel_replay, needs_workflows};
-pub(crate) use runtime_state::{project_needs_channel_replay, project_needs_workflows};
 
 pub(super) fn resolve_build_adapter(
     project_dir: &Path,

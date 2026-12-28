@@ -132,9 +132,18 @@ impl ServerState {
                 caches.reply(&dir, request)
             }));
         }
+        let databases = Arc::new(crate::databases::Databases::new(&runtime.data_dir));
         {
             let state_store = state_store.clone();
+            let databases = databases.clone();
             workflows.set_store_resolver(Arc::new(move |app| {
+                if databases.kv.uses_broker() {
+                    return Some(tako_workflows::WorkflowStoreConfig::broker(
+                        databases.broker.bus.clone(),
+                        app,
+                        false,
+                    ));
+                }
                 let bindings = state_store.get_app_databases(app).ok()?;
                 crate::databases::workflow_store(app, &bindings)
             }));
@@ -212,7 +221,6 @@ impl ServerState {
 
         // KV calls from apps resolve their binding token here, then run on
         // this server's store or are forwarded to the store's server.
-        let databases = Arc::new(crate::databases::Databases::new(&runtime.data_dir));
         {
             let kv = databases.kv.clone();
             workflows.set_kv(Arc::new(move |app, token, request| {

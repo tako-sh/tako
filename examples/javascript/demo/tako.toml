@@ -26,6 +26,3 @@ source_ip = "direct"
 
 [envs.production.channels]
 db = "demo-channels"
-
-[envs.production.workflows]
-db = "demo-workflows"

@@ -159,7 +159,7 @@ mod tests {
         ] {
             fs::write(&path, format!("# app\nname = 'shop'\n{environment}")).unwrap();
             let config = TakoToml::load_from_file(&path).unwrap();
-            let bindings = [("channels", "shop-replay"), ("workflows", "shop-runs")];
+            let bindings = [("channels", "shop-replay")];
             let record = || {
                 config.record_runtime_databases(&path, "production", &network, bindings.into_iter())
             };
@@ -170,7 +170,6 @@ mod tests {
             let reloaded = TakoToml::parse(&saved).unwrap();
             let env = &reloaded.envs["production"];
             assert_eq!(env.channels.as_ref().unwrap().db, "shop-replay");
-            assert_eq!(env.workflows.as_ref().unwrap().db, "shop-runs");
             assert!(!record().unwrap());
             assert_eq!(fs::read_to_string(&path).unwrap(), saved);
         }
@@ -189,17 +188,17 @@ mod tests {
         );
         let path = write(&dir, &original);
         let config = TakoToml::parse(&original).unwrap();
-        let edited = format!("{original}\n[envs.production.workflows]\ndb = 'other-runs'\n");
+        let edited = format!("{original}\n[envs.production.channels]\ndb = 'other-runs'\n");
         fs::write(&path, &edited).unwrap();
         let error = config
             .record_runtime_databases(
                 &path,
                 "production",
                 &network,
-                [("channels", "shop-replay"), ("workflows", "shop-runs")].into_iter(),
+                [("channels", "shop-replay")].into_iter(),
             )
             .unwrap_err();
-        assert!(error.to_string().contains("[envs.production.workflows].db"));
+        assert!(error.to_string().contains("[envs.production.channels].db"));
         assert_eq!(fs::read_to_string(&path).unwrap(), edited);
     }
 

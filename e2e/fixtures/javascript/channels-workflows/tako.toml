@@ -17,6 +17,3 @@ release = "release.ts"
 
 [envs.production.channels]
 db = "channel-replay"
-
-[envs.production.workflows]
-db = "workflow-runs"

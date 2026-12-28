@@ -1,8 +1,7 @@
 //! Durable workflow/task engine.
 //!
-//! Each app's runs live in its Tako-hosted workflow database (the
-//! `@workflows` binding), shared by every server that runs the app. See
-//! [`enqueue`] for the store.
+//! Each deployment has a durable JetStream journal shared by its servers.
+//! Local development uses the embedded database through the same run API.
 //!
 //! Module layout:
 //! - `enqueue` — the run store and its lifecycle transitions

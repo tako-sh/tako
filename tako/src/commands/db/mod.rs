@@ -281,7 +281,6 @@ fn binding_envs<'a>(config: &'a TakoToml, database: &str, engine: DatabaseEngine
 struct DatabaseUsers<'a> {
     environments: BTreeSet<&'a str>,
     channel_replay: BTreeSet<&'a str>,
-    workflows: BTreeSet<&'a str>,
 }
 
 impl DatabaseUsers<'_> {
@@ -289,18 +288,11 @@ impl DatabaseUsers<'_> {
         join_envs(&self.channel_replay)
     }
 
-    fn workflow_env_names(&self) -> String {
-        join_envs(&self.workflows)
-    }
-
     /// The server-owned uses, for listings: "channel replay for production".
     fn services(&self) -> Vec<String> {
         let mut uses = Vec::new();
         if !self.channel_replay.is_empty() {
             uses.push(format!("channel replay for {}", self.replay_env_names()));
-        }
-        if !self.workflows.is_empty() {
-            uses.push(format!("workflow runs for {}", self.workflow_env_names()));
         }
         uses
     }
@@ -311,14 +303,13 @@ fn join_envs(envs: &BTreeSet<&str>) -> String {
 }
 
 /// Project uses of each database of `engine` in this network: its bindings,
-/// and for SQL databases also channel replay and workflow runs, which have no SQL
+/// and for SQL databases also channel replay, which has no SQL
 /// alias.
 fn database_users<'a>(
     config: &'a TakoToml,
     network: &str,
     records: &[DatabaseRecord],
     needs_replay: bool,
-    needs_workflows: bool,
     engine: DatabaseEngine,
 ) -> BTreeMap<String, DatabaseUsers<'a>> {
     let mut users = BTreeMap::<String, DatabaseUsers>::new();
@@ -343,13 +334,6 @@ fn database_users<'a>(
             database.environments.insert(env);
             database.channel_replay.insert(env);
         }
-        if let Some(name) =
-            super::project_resources::workflows_database(config, env, records, needs_workflows)
-        {
-            let database = users.entry(name.to_owned()).or_default();
-            database.environments.insert(env);
-            database.workflows.insert(env);
-        }
     }
     users
 }
@@ -365,9 +349,6 @@ pub(crate) struct Context {
     /// Whether the project's code still uses channels, so its generated
     /// replay databases are in use.
     needs_replay: bool,
-    /// Whether the project still runs workflows, so its generated workflow
-    /// databases are in use.
-    needs_workflows: bool,
 }
 
 impl Context {
@@ -383,8 +364,6 @@ impl Context {
                 .await?;
         let needs_replay =
             crate::commands::deploy::project_needs_channel_replay(&project.project_dir, &config);
-        let needs_workflows =
-            crate::commands::deploy::project_needs_workflows(&project.project_dir, &config);
         Ok(Self {
             ui: ctx.ui,
             project_dir: project.project_dir,
@@ -393,7 +372,6 @@ impl Context {
             network: network.id,
             servers,
             needs_replay,
-            needs_workflows,
         })
     }
 
@@ -515,7 +493,6 @@ impl Context {
             &self.network,
             std::slice::from_ref(record),
             self.needs_replay,
-            self.needs_workflows,
             record.engine,
         )
         .remove(name)
@@ -944,7 +921,6 @@ pub(crate) async fn create_database(
         created_at_unix_secs: unix_now(),
         engine,
         channel_owner: owned_by(ServiceOwner::Channels),
-        workflows_owner: owned_by(ServiceOwner::Workflows),
     };
     // Backups are configured by the deploys that bind it.
     send::<DatabaseInfo>(
@@ -1025,14 +1001,7 @@ pub(crate) fn list(
     engine: DatabaseEngine,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let all = ctx.records()?;
-    let users = database_users(
-        &ctx.config,
-        &ctx.network,
-        &all,
-        ctx.needs_replay,
-        ctx.needs_workflows,
-        engine,
-    );
+    let users = database_users(&ctx.config, &ctx.network, &all, ctx.needs_replay, engine);
     let records: Vec<DatabaseRecord> = all
         .into_iter()
         .filter(|record| record.engine == engine)
@@ -1059,8 +1028,6 @@ pub(crate) fn list(
                     "in_project": users.contains_key(&record.name),
                     "channel_replay_envs": users.get(&record.name).unwrap_or(&empty).channel_replay,
                     "channel_owner": record.channel_owner,
-                    "workflow_envs": users.get(&record.name).unwrap_or(&empty).workflows,
-                    "workflows_owner": record.workflows_owner,
                 })
             })
             .collect();
@@ -1113,7 +1080,6 @@ pub(crate) async fn status(
         &ctx.network,
         &records,
         ctx.needs_replay,
-        ctx.needs_workflows,
         engine,
     );
     let names: Vec<String> = match name {
@@ -1143,7 +1109,6 @@ pub(crate) async fn status(
                 serde_json::json!({
                     "name": name, "server": server, "status": info,
                     "channel_replay_envs": project.get(name).unwrap_or(&empty).channel_replay,
-                    "workflow_envs": project.get(name).unwrap_or(&empty).workflows,
                 })
             })
             .collect();
@@ -1570,13 +1535,7 @@ pub(crate) async fn delete(
     }
     let (record, home) = ctx.resource(name, engine)?;
     if engine == DatabaseEngine::Sql {
-        check_service_delete(
-            &ctx.config,
-            &ctx.network,
-            &record,
-            ctx.needs_replay,
-            ctx.needs_workflows,
-        )?;
+        check_service_delete(&ctx.config, &ctx.network, &record, ctx.needs_replay)?;
     }
     let status: serde_json::Value = send(&home, Command::DatabaseStatus { name: None }).await?;
     // A delete whose network record could not be removed leaves the record
@@ -1702,36 +1661,30 @@ fn forget_lost_store(
     Ok(())
 }
 
-/// Refuses to delete a database the project's channels or workflows still
+/// Refuses to delete a database the project's channels still
 /// use on the app's behalf.
 fn check_service_delete(
     config: &TakoToml,
     network: &str,
     record: &DatabaseRecord,
     needs_replay: bool,
-    needs_workflows: bool,
 ) -> Result<(), String> {
     let users = database_users(
         config,
         network,
         std::slice::from_ref(record),
         needs_replay,
-        needs_workflows,
         DatabaseEngine::Sql,
     );
     let Some(db) = users.get(&record.name) else {
         return Ok(());
     };
-    for (envs, noun, table) in [
-        (db.replay_env_names(), "channel replay", "channels"),
-        (db.workflow_env_names(), "workflow", "workflows"),
-    ] {
-        if !envs.is_empty() {
-            return Err(format!(
-                "{} is the {noun} database for {envs}. Select a replacement with [envs.<env>.{table}].db and deploy it, or remove the retired environment from this project before deleting the database.",
-                record.name
-            ));
-        }
+    let envs = db.replay_env_names();
+    if !envs.is_empty() {
+        return Err(format!(
+            "{} is the channel replay database for {envs}. Select a replacement with [envs.<env>.channels].db and deploy it, or remove the retired environment from this project before deleting the database.",
+            record.name
+        ));
     }
     Ok(())
 }
@@ -2241,7 +2194,6 @@ async fn reset(
             &ctx.network,
             std::slice::from_ref(&record),
             ctx.needs_replay,
-            ctx.needs_workflows,
             DatabaseEngine::Sql,
         )
         .get(name)
@@ -2628,14 +2580,13 @@ channels.db = "local"
             created_at_unix_secs: 0,
             engine: DatabaseEngine::Sql,
             channel_owner: owner.map(str::to_owned),
-            workflows_owner: None,
         };
         let records = [
             record("events", None),
             record("generated", Some("shop/staging")),
             record("retired", Some("shop/production")),
         ];
-        let users = database_users(&config, network, &records, true, false, DatabaseEngine::Sql);
+        let users = database_users(&config, network, &records, true, DatabaseEngine::Sql);
         assert_eq!(users.len(), 2);
         for (db, env) in [("events", "production"), ("generated", "staging")] {
             assert_eq!(users[db].environments, BTreeSet::from([env]));
@@ -2643,39 +2594,18 @@ channels.db = "local"
         }
         assert!(project_bindings(&config, DatabaseEngine::Sql).is_empty());
         assert!(
-            check_service_delete(&config, network, &records[0], true, false)
+            check_service_delete(&config, network, &records[0], true)
                 .unwrap_err()
                 .contains("production")
         );
         assert!(
-            check_service_delete(&config, network, &records[1], true, false)
+            check_service_delete(&config, network, &records[1], true)
                 .unwrap_err()
                 .contains("staging")
         );
-        assert!(check_service_delete(&config, network, &records[2], true, false).is_ok());
+        assert!(check_service_delete(&config, network, &records[2], true).is_ok());
         // Once the code drops its channels, only the explicit selection is in use.
-        assert!(check_service_delete(&config, network, &records[0], false, false).is_err());
-        assert!(check_service_delete(&config, network, &records[1], false, false).is_ok());
-        // A generated workflow database is protected the same way.
-        let runs = DatabaseRecord {
-            channel_owner: None,
-            workflows_owner: Some("shop/staging".into()),
-            ..record("runs", None)
-        };
-        let users = database_users(
-            &config,
-            network,
-            std::slice::from_ref(&runs),
-            false,
-            true,
-            DatabaseEngine::Sql,
-        );
-        assert_eq!(users["runs"].workflows, BTreeSet::from(["staging"]));
-        assert!(
-            check_service_delete(&config, network, &runs, false, true)
-                .unwrap_err()
-                .contains("workflow database for staging")
-        );
-        assert!(check_service_delete(&config, network, &runs, false, false).is_ok());
+        assert!(check_service_delete(&config, network, &records[0], false).is_err());
+        assert!(check_service_delete(&config, network, &records[1], false).is_ok());
     }
 }

@@ -465,6 +465,11 @@ impl Databases {
             .map_or(config.container_options.sdk, |c| c.has_sdk_services());
         let mut prepared = HashMap::new();
         for (name, binding) in requested {
+            if self.kv.uses_broker() && name == WORKFLOWS_BINDING {
+                return Err(
+                    "Network workflows use the broker and cannot bind a SQL database.".into(),
+                );
+            }
             if tako_core::is_runtime_binding(&name) {
                 let needs = if name == CHANNEL_REPLAY_BINDING {
                     "Channel replay"
@@ -1436,10 +1441,7 @@ impl ServerState {
         ids: Vec<String>,
         keep_existing: bool,
     ) -> Result<serde_json::Value, String> {
-        let base = app
-            .strip_suffix("#channels")
-            .or_else(|| app.strip_suffix("#workflows"))
-            .unwrap_or(app);
+        let base = app.strip_suffix("#channels").unwrap_or(app);
         base.parse::<tako_network::ProjectEnv>()
             .map_err(|_| "Grants name an app environment as `<app>/<env>`.".to_owned())?;
         crate::release::validate_app_name(base)?;

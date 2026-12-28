@@ -204,11 +204,16 @@ impl Stream {
         Ok(())
     }
     pub fn bounds(&self) -> Result<(u64, u64)> {
+        self.bounds_at().map(|(first, last, _)| (first, last))
+    }
+    /// The timestamp belongs to the same leader response as the sequence.
+    pub fn bounds_at(&self) -> Result<(u64, u64, String)> {
         let info = self.bus.inspect(&self.name)?;
         let s = &info["state"];
         Ok((
             s["first_seq"].as_u64().ok_or("no first sequence")?,
             s["last_seq"].as_u64().ok_or("no last sequence")?,
+            info["ts"].as_str().ok_or("missing broker time")?.to_owned(),
         ))
     }
     /// Go through the stream leader. Direct gets may read a lagging replica.

@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::build::BuildAdapter;
 use crate::config::TakoToml;
 
-/// Whether the release runs workflows, so tako-server needs a database for
+/// Whether the release runs workflows, so tako-server needs a broker for
 /// their runs. Mirrors when the server installs a workflow runtime: a JS
 /// `workflows/` directory with source files, a Go `cmd/worker`, a container
 /// `[workflows].run` command, or a Compose group with SDK services (whose
@@ -55,8 +55,7 @@ pub(in crate::commands::deploy) fn needs_workflows<'a>(
     }
 }
 
-/// Whether the project runs workflows, which keep their runs in the
-/// environment's workflow database.
+#[cfg(test)]
 pub(crate) fn project_needs_workflows(project_dir: &Path, tako_config: &TakoToml) -> bool {
     let adapter =
         super::resolve_build_adapter(project_dir, tako_config).unwrap_or(BuildAdapter::Unknown);

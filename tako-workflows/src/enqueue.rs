@@ -1,7 +1,8 @@
 //! Run enqueue + per-step persistence + lifecycle transitions.
 //!
-//! Every app's runs live in its Tako-hosted workflow database (see
-//! [`WorkflowStoreConfig`]), shared by every server that runs the app:
+//! Each deployment has a transactional index over its workflow stream.
+//! Local development uses the same schema in a project database.
+//! The index contains
 //!   - runs: one row per run; tracks status, attempts, lease.
 //!   - steps: append-only memoization of completed step results.
 //!   - event waits, run inboxes and cron schedules.
@@ -11,6 +12,7 @@
 //! from async contexts.
 
 mod hosted;
+mod journal;
 pub(crate) mod operator;
 mod replacement;
 
@@ -36,15 +38,17 @@ pub const DEFAULT_RETENTION_MS: i64 = 184 * 24 * 60 * 60 * 1000;
 
 pub use tako_core::RunResult;
 
-/// An app's workflow store: a Tako-hosted database, reached through this
-/// server's local endpoint (`http://127.0.0.1:<port>`) with the token of the
-/// app's `@workflows` binding. Every table is scoped by `app_id`, so several
-/// apps can share one database.
+/// A network journal or the database endpoint used in local development.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WorkflowStoreConfig {
-    pub url: String,
-    pub token: String,
     pub app_id: String,
+    backend: StoreBackend,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum StoreBackend {
+    Broker { bus: tako_broker::Bus, create: bool },
+    Database { url: String, token: String },
 }
 
 /// Leaves out the endpoint and the token, which is a credential.
@@ -59,14 +63,22 @@ impl std::fmt::Debug for WorkflowStoreConfig {
 }
 
 impl WorkflowStoreConfig {
+    pub fn broker(bus: tako_broker::Bus, app_id: &str, create: bool) -> Self {
+        Self {
+            app_id: app_id.to_owned(),
+            backend: StoreBackend::Broker { bus, create },
+        }
+    }
     pub fn hosted(
         url: impl Into<String>,
         token: impl Into<String>,
         app_id: impl Into<String>,
     ) -> Self {
         Self {
-            url: url.into(),
-            token: token.into(),
+            backend: StoreBackend::Database {
+                url: url.into(),
+                token: token.into(),
+            },
             app_id: app_id.into(),
         }
     }
@@ -179,11 +191,15 @@ struct ScheduleRegistration {
 impl RunsDb {
     /// Opens the store, creating its tables when they are missing.
     pub fn open(config: WorkflowStoreConfig) -> Result<Self, RunsDbError> {
-        Ok(Self::with_store(HostedRunsDb::open(
-            &config.url,
-            &config.token,
-            &config.app_id,
-        )?))
+        let store = match config.backend {
+            StoreBackend::Broker { bus, create } => {
+                HostedRunsDb::broker(&bus, &config.app_id, create)?
+            }
+            StoreBackend::Database { url, token } => {
+                HostedRunsDb::open(&url, &token, &config.app_id)?
+            }
+        };
+        Ok(Self::with_store(store))
     }
 
     /// A handle on a server whose clock (for scheduling and history, not
@@ -193,9 +209,12 @@ impl RunsDb {
         config: WorkflowStoreConfig,
         clock: fn() -> i64,
     ) -> Result<Self, RunsDbError> {
+        let StoreBackend::Database { url, token } = config.backend else {
+            panic!("use a local test database for clock injection")
+        };
         Ok(Self::with_store(HostedRunsDb::open_with_clock(
-            &config.url,
-            &config.token,
+            &url,
+            &token,
             &config.app_id,
             clock,
         )?))

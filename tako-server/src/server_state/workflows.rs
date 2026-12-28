@@ -7,12 +7,9 @@ pub(crate) struct WorkflowBindings<'a> {
     pub(crate) storages: &'a HashMap<String, tako_core::StorageBinding>,
     pub(crate) databases: &'a HashMap<String, tako_core::DatabaseConnection>,
     pub(crate) kv: &'a HashMap<String, tako_core::KvConnection>,
-    /// The hosted store of the app's workflow runs, from its `@workflows`
-    /// binding. A release that defines workflows gets no runtime without it.
+    /// Local store when running without a network.
     pub(crate) store: Option<tako_workflows::WorkflowStoreConfig>,
-    /// Whether such a release fails instead, as a deploy does: only a full
-    /// client can provision the database, so the deploy must not seem to
-    /// succeed without it.
+    /// A new deployment waits for the broker. Recovery retries in the background.
     pub(crate) require_store: bool,
 }
 
@@ -166,6 +163,34 @@ impl ServerState {
         }
     }
 
+    async fn resolve_workflow_store(
+        &self,
+        app: &str,
+        configured: Option<tako_workflows::WorkflowStoreConfig>,
+        deploy: bool,
+    ) -> Result<Option<tako_workflows::WorkflowStoreConfig>, StateStoreError> {
+        if !self.databases.kv.uses_broker() {
+            return Ok(configured);
+        }
+        let broker = &self.databases.broker;
+        if deploy {
+            broker
+                .ensure()
+                .await
+                .map_err(|error| StateStoreError::WorkflowStoreUnavailable(error.to_string()))?;
+        } else if !broker.status().online {
+            broker.request();
+            return Err(StateStoreError::WorkflowStoreUnavailable(
+                "network broker is starting".into(),
+            ));
+        }
+        Ok(Some(tako_workflows::WorkflowStoreConfig::broker(
+            broker.bus.clone(),
+            app,
+            true,
+        )))
+    }
+
     pub(crate) async fn prepare_app_workflows(
         &self,
         app_name: &str,
@@ -213,7 +238,10 @@ impl ServerState {
                 .filter(|build| !build.is_empty())
                 .cloned()
                 .unwrap_or_else(|| manifest.version.clone());
-            let Some(store) = bindings.store else {
+            let Some(store) = self
+                .resolve_workflow_store(app_name, bindings.store, bindings.require_store)
+                .await?
+            else {
                 return without_store(app_name, bindings.require_store);
             };
             return self
@@ -263,7 +291,10 @@ impl ServerState {
         if workers.is_empty() || !self.owns_sdk_sockets() {
             return Ok(None);
         }
-        let Some(store) = store else {
+        let Some(store) = self
+            .resolve_workflow_store(app_name, store, require_store)
+            .await?
+        else {
             return without_store(app_name, require_store);
         };
 

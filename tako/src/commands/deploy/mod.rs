@@ -45,7 +45,7 @@ use project::{acquire_project_deploy_lock, source_bundle_root};
 use remote::deploy_to_server;
 use task_tree::{DeployTaskTreeController, build_image_target_groups};
 
-pub(crate) use config::{project_needs_channel_replay, project_needs_workflows};
+pub(crate) use config::project_needs_channel_replay;
 pub(crate) use manifest::resolve_deploy_main;
 
 // Server placement uses inventory keys, while workflow overrides are keyed by member name.
@@ -80,8 +80,6 @@ struct DeployConfig {
     /// Database bindings, sent with the release command and the deploy.
     databases: HashMap<String, tako_core::DatabaseBinding>,
     channel_database: Option<tako_core::DatabaseBinding>,
-    /// The `@workflows` binding of the app's workflow database.
-    workflows_database: Option<tako_core::DatabaseBinding>,
     main: String,
 
     /// Configured release command, used to schedule the leader hook.
@@ -151,9 +149,6 @@ impl DeployConfig {
         };
         if let Some(replay) = &self.channel_database {
             bindings.insert(tako_core::CHANNEL_REPLAY_BINDING.to_owned(), replay.clone());
-        }
-        if let Some(workflows) = &self.workflows_database {
-            bindings.insert(tako_core::WORKFLOWS_BINDING.to_owned(), workflows.clone());
         }
         (full || !bindings.is_empty()).then_some(bindings)
     }
@@ -380,9 +375,7 @@ async fn run_async(
         || !environment.databases.is_empty()
         || !environment.kv.is_empty()
         || environment.channels.is_some()
-        || environment.workflows.is_some()
-        || needs_replay
-        || needs_workflows;
+        || needs_replay;
     let mut database_records = if reads_directory {
         tokio::task::block_in_place(|| {
             crate::network::databases::list_from(&network, ctx.is_dry_run())
@@ -399,9 +392,9 @@ async fn run_async(
         &database_records,
         configure_bindings,
         needs_replay,
-        needs_workflows,
     )?;
-    for service in [databases::Service::Channels, databases::Service::Workflows] {
+    {
+        let service = databases::Service::Channels;
         if database_plan.service(service).unprovisioned && !ctx.is_dry_run() {
             output::hint(&format!(
                 "No {} database is provisioned for {env}; the servers keep their current one. Deploy once with full access to provision it.",
@@ -416,7 +409,8 @@ async fn run_async(
                 home.name
             ));
         }
-        for service in [databases::Service::Channels, databases::Service::Workflows] {
+        {
+            let service = databases::Service::Channels;
             let planned = database_plan.service(service);
             if let Some(binding) = &planned.binding {
                 output::dry_run_skip(&format!(
@@ -434,6 +428,9 @@ async fn run_async(
                 output::dry_run_skip(&unprovisioned_service(service));
             }
         }
+        if needs_workflows {
+            output::dry_run_skip("Use network broker for workflows");
+        }
         output::dry_run_skip("Server checks");
         output::dry_run_skip("Build");
         for name in &server_names {
@@ -449,8 +446,7 @@ async fn run_async(
                 "create_databases": database_plan.create.iter().map(|(name, home)| serde_json::json!({"name":name,"server":home.name})).collect::<Vec<_>>(),
                 "channel_database": database_plan.replay.binding.as_ref().map(|b| serde_json::json!({"name":b.database_name,"server":b.home.name,"implicit":database_plan.replay.implicit})),
                 "channel_replay_unprovisioned": database_plan.replay.unprovisioned,
-                "workflows_database": database_plan.workflows.binding.as_ref().map(|b| serde_json::json!({"name":b.database_name,"server":b.home.name,"implicit":database_plan.workflows.implicit})),
-                "workflows_unprovisioned": database_plan.workflows.unprovisioned,
+                "workflow_broker":needs_workflows,
             }));
         }
         return Ok(());
@@ -666,12 +662,6 @@ async fn run_async(
                 .get(&replay.home.device_id)
                 .cloned();
         }
-        if let Some(workflows) = &mut database_plan.workflows.binding {
-            workflows.binding.peer_key = prepared
-                .workflows_peer_keys
-                .get(&workflows.home.device_id)
-                .cloned();
-        }
         granted = Some(prepared);
     }
     // Pin the environment's secret snapshot on the leader once it holds what
@@ -706,10 +696,6 @@ async fn run_async(
             ))
             .collect(),
         channel_database: database_plan.replay.binding.map(|replay| replay.binding),
-        workflows_database: database_plan
-            .workflows
-            .binding
-            .map(|workflows| workflows.binding),
         main: manifest_main,
         release_command,
         configure_bindings,

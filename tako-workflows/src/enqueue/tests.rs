@@ -508,3 +508,94 @@ fn reclaim_expired_ignores_terminal_runs() {
 
     assert_eq!(db.reclaim_expired().unwrap(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires nats-server"]
+async fn jetstream_concurrent_claim_recovery_and_signal() {
+    let root = tempfile::tempdir().unwrap();
+    let broker = tako_broker::Broker::default();
+    let ip = "127.73.3.1".parse().unwrap();
+    broker
+        .start(
+            root.path().join("broker"),
+            "workflow".to_string(),
+            1,
+            ip,
+            true,
+            std::sync::Arc::new(move || [(1, ip)].into()),
+        )
+        .unwrap();
+    broker.ensure().await.unwrap();
+    let open = || {
+        RunsDb::open(WorkflowStoreConfig::broker(
+            broker.bus.clone(),
+            "shop/prod",
+            true,
+        ))
+        .unwrap()
+    };
+    let a = open();
+    let b = open();
+    let opts = EnqueueOpts {
+        id: Some("order".into()),
+        ..Default::default()
+    };
+    let name = "charge";
+    a.enqueue(name, &json!({"amount":12}), &opts).unwrap();
+    assert!(
+        b.enqueue(name, &json!({"amount":12}), &opts)
+            .unwrap()
+            .deduplicated
+    );
+    let barrier = std::sync::Barrier::new(2);
+    let first = std::thread::scope(|scope| {
+        let claim = |db: &RunsDb, worker: &str| {
+            barrier.wait();
+            db.claim(worker, &[name.into()], 60_000).unwrap()
+        };
+        let x = &a;
+        let t = scope.spawn(move || claim(x, "one"));
+        let second = claim(&b, "two");
+        let first = t.join().unwrap();
+        assert_ne!(first.is_some(), second.is_some());
+        first.or(second).unwrap()
+    });
+    a.save_step("order", &first.worker_id, "payment", &json!("received"))
+        .unwrap();
+    assert!(
+        !b.wait_for_event("order", &first.worker_id, "confirm", "approved", None)
+            .unwrap()
+    );
+    assert!(!a.has_runnable_work().unwrap());
+    drop(a);
+    drop(b);
+    let c = open();
+    assert_eq!(
+        c.signal_run("order", "approved", &json!(true)).unwrap(),
+        SignalRunStatus::Delivered
+    );
+    let run = c.claim("next", &[name.into()], 60_000).unwrap().unwrap();
+    assert_eq!(run.step_state["payment"], "received");
+    assert_eq!(run.step_state["confirm"], true);
+    assert!(matches!(
+        c.complete("order", &first.worker_id, &Value::Null),
+        Err(RunsDbError::StaleWorker)
+    ));
+    // A stale index and a fresh executor must both recover from a
+    // checkpoint after the original enqueue has left the stream.
+    let stale = open();
+    for _ in 0..1024 {
+        c.heartbeat("order", "next", 60_000).unwrap();
+    }
+    assert!(broker.bus.workflows("shop/prod").bounds().unwrap().0 > 1);
+    c.complete("order", "next", &json!("ok")).unwrap();
+    assert_eq!(
+        stale.result(name, "order").unwrap().unwrap().result,
+        json!("ok")
+    );
+    assert_eq!(
+        open().result(name, "order").unwrap().unwrap().result,
+        json!("ok")
+    );
+    broker.stop();
+}

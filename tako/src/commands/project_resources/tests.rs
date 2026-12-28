@@ -51,7 +51,6 @@ fn record(name: &str, server: &str) -> DatabaseRecord {
         created_at_unix_secs: 0,
         engine: tako_core::DatabaseEngine::Sql,
         channel_owner: None,
-        workflows_owner: None,
     }
 }
 
@@ -62,7 +61,6 @@ fn a_full_client_sees_counts_credential_names_and_bindings() {
         &config(),
         &secrets(),
         true,
-        false,
         Access::Full,
         Ok(vec!["edge-a".into()]),
         Some("main".into()),
@@ -110,7 +108,6 @@ fn a_deploy_client_sees_databases_and_servers_and_a_note_about_secrets() {
         &config(),
         &SecretsStore::default(),
         true,
-        false,
         Access::Deploy,
         Ok(vec!["edge-a".into()]),
         Some("main".into()),
@@ -146,7 +143,6 @@ route = "staging.example.com"
     .unwrap();
     let owned = DatabaseRecord {
         channel_owner: Some("shop/staging".into()),
-        workflows_owner: None,
         ..record("generated", "edge-b")
     };
     let records = [record("events", "edge-a"), owned];
@@ -159,7 +155,6 @@ route = "staging.example.com"
             &config,
             &SecretsStore::default(),
             true,
-            false,
             Access::Deploy,
             Ok(vec![]),
             Some("main".into()),
@@ -187,21 +182,6 @@ route = "staging.example.com"
         replay_database(&config, "production", &records, false),
         Some("events")
     );
-    // Workflow databases are found the same way, by their own owner field.
-    let runs = DatabaseRecord {
-        channel_owner: None,
-        workflows_owner: Some("shop/staging".into()),
-        ..records[0].clone()
-    };
-    assert_eq!(
-        workflows_database(&config, "staging", std::slice::from_ref(&runs), true),
-        Some(runs.name.as_str())
-    );
-    assert_eq!(
-        workflows_database(&config, "staging", &records, true),
-        None,
-        "a channel-owned database is not a workflow database"
-    );
 }
 
 #[test]
@@ -215,7 +195,6 @@ fn databases_on_a_server_name_the_environments_that_bind_them() {
         &config,
         &secrets(),
         true,
-        false,
         Access::Full,
         Ok(vec![]),
         None,

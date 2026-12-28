@@ -27,7 +27,6 @@ fn release_command_payload_pins_the_secret_snapshot() {
             peer_key: None,
             engine: tako_core::DatabaseEngine::Sql,
         }),
-        workflows_database: None,
         ssl: tako_core::SslBinding::default(),
         main: "index.ts".to_string(),
         release_command: Some("migrations/run.ts".to_string()),
@@ -121,7 +120,7 @@ fn acquire_project_deploy_lock_allows_reacquire_after_drop() {
 }
 
 #[test]
-fn releases_need_a_workflow_database_only_when_they_run_workflows() {
+fn releases_need_a_broker_only_when_they_run_workflows() {
     let temp = TempDir::new().unwrap();
     let config = multi_server_js_config();
     let needs = |dir: &std::path::Path, config: &TakoToml, adapter| {

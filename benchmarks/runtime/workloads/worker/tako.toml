@@ -10,6 +10,3 @@ concurrency = 1
 [envs.production]
 route = "bench-worker.example.com"
 servers = ["prod"]
-
-[envs.production.workflows]
-db = "bench-workflows"

@@ -90,7 +90,7 @@ to create a standalone project with that exact SDK and a fresh lockfile.
 ./stage-worker.sh "$out/worker"
 ```
 
-Configure a dedicated workflows database in the staged `tako.toml`. Deploy
+Check `tako broker status` to record the initial placement. Deploy
 from the staged directory and POST a unique string to `/ping`. Check the
 returned value and record completion time. The HTTP app enqueues a workflow
 and waits for the single worker. Compare first and repeated calls, including
