@@ -447,3 +447,70 @@ port = 22223
         combined
     );
 }
+
+#[test]
+fn service_only_secret_bindings_reach_deploy_placement_checks() {
+    let server = super::shared_state::ApiServer::new();
+    let project = server.project("service-secret-validation");
+    fs::write(
+        project.join("tako.toml"),
+        format!(
+            "name='demo'\n[compose]\nfile='compose.yaml'\n[envs.production]\nnetwork='{}'\nservers=['missing']\n",
+            server.network
+        ),
+    ).unwrap();
+    fs::write(
+        project.join("compose.yaml"),
+        r#"services:
+  web:
+    image: nginx:alpine
+    expose: ["80"]
+    x-tako:
+      envs:
+        production:
+          route: demo.example.test
+  worker:
+    image: busybox
+    command: ["sleep", "600"]
+"#,
+    )
+    .unwrap();
+    for (action, service, value) in [
+        ("set", "web", Some("fixture-only")),
+        ("bind", "worker", None),
+    ] {
+        server.ok(
+            &server.owner_home,
+            &project,
+            &[
+                "secret",
+                action,
+                "API_KEY",
+                "--env",
+                "production",
+                "--service",
+                service,
+            ],
+            value,
+        );
+    }
+    server.ok(
+        &server.owner_home,
+        &project,
+        &["secret", "sync", "--env", "production"],
+        None,
+    );
+    let result = server.run(
+        &server.owner_home,
+        &project,
+        &["deploy", "--env", "production"],
+        None,
+    );
+    // Deliberately stop at placement after pulling the published bindings.
+    assert!(!result.status.success());
+    let message = stderr_str(&result);
+    assert!(
+        message.contains("Server 'missing' is not a trusted server"),
+        "{message}"
+    );
+}

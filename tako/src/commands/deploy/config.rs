@@ -250,11 +250,12 @@ pub(super) fn resolve_build_preset_ref(
 pub(super) fn validate_release_secret_snapshot(
     config: &TakoToml,
     secrets: &SecretsStore,
+    project: &str,
     env: &str,
     server_count: usize,
     configure_bindings: bool,
 ) -> crate::validation::ValidationResult {
-    let mut result = crate::validation::validate_secrets_for_deployment(secrets, env);
+    let mut result = crate::validation::validate_secrets_for_deployment(secrets, project, env);
     if configure_bindings {
         result.merge(crate::validation::validate_ssl_for_deployment(
             &config.get_routes(env).unwrap_or_default(),

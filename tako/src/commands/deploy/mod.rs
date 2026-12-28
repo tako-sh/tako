@@ -310,7 +310,7 @@ async fn run_async(
         })?;
     }
     if configure_bindings {
-        let secrets_result = validate_secrets_for_deployment(&secrets, &env);
+        let secrets_result = validate_secrets_for_deployment(&secrets, &app_name, &env);
         if secrets_result.has_errors() {
             return Err(format!("Secret errors: {}", secrets_result.errors.join("; ")).into());
         }
@@ -492,6 +492,7 @@ async fn run_async(
         let final_validation = config::validate_release_secret_snapshot(
             &tako_config,
             &secrets,
+            &app_name,
             &env,
             server_names.len(),
             configure_bindings,

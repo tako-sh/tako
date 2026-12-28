@@ -44,20 +44,18 @@ pub fn validate_secrets_for_env(secrets: &SecretsStore, env_name: &str) -> Valid
 ///
 /// Ensures all secrets are complete for the target environment.
 /// Returns errors if any secrets are missing.
-pub fn validate_secrets_for_deployment(secrets: &SecretsStore, env_name: &str) -> ValidationResult {
+pub fn validate_secrets_for_deployment(
+    secrets: &SecretsStore,
+    project: &str,
+    env_name: &str,
+) -> ValidationResult {
     let mut result = ValidationResult::new();
 
-    // First check if environment has any secrets at all
-    let env_secrets = secrets.get_env(env_name);
-    if env_secrets.is_none() || env_secrets.map(|s| s.is_empty()).unwrap_or(true) {
-        // If no environments have app secrets, this is fine. Provider
-        // credentials and storage credentials are validated by their own
-        // deploy checks.
-        if secrets.total_count() == 0 {
-            return result;
-        }
-
-        // But if other environments have secrets, this environment should too
+    // Compare the same scope on both sides. Unbound workspace values and
+    // service bindings don't imply a project-wide requirement in another env.
+    if secrets.get_env(env_name).is_none_or(|s| s.is_empty())
+        && secrets.environments.values().any(|s| !s.app.is_empty())
+    {
         result.error(format!(
             "Environment '{}' has no secrets configured, but other environments do. \
              Run 'tako secret sync' to sync secrets.",
@@ -70,7 +68,9 @@ pub fn validate_secrets_for_deployment(secrets: &SecretsStore, env_name: &str) -
     result.merge(validate_secrets_for_env(secrets, env_name));
     // Warn (do not fail) when the target environment has additional secret names.
     result.merge(validate_target_only_secret_names(secrets, env_name));
-    result.merge(validate_target_secret_expirations(secrets, env_name));
+    result.merge(validate_target_secret_expirations(
+        secrets, project, env_name,
+    ));
 
     result
 }
@@ -106,13 +106,24 @@ fn validate_target_only_secret_names(secrets: &SecretsStore, env_name: &str) -> 
     result
 }
 
-fn validate_target_secret_expirations(secrets: &SecretsStore, env_name: &str) -> ValidationResult {
+fn validate_target_secret_expirations(
+    secrets: &SecretsStore,
+    project: &str,
+    env_name: &str,
+) -> ValidationResult {
     let mut result = ValidationResult::new();
-    let Some(target_secrets) = secrets.get_env(env_name) else {
+    let Some(target) = secrets.environments.get(env_name) else {
         return result;
     };
-
-    for (secret_name, secret) in target_secrets {
+    // Project-wide values are already projected into app. Keep service-only
+    // values out of interpolation while still checking their expiration.
+    let scoped = target.workspace.iter().filter(|(name, _)| {
+        target
+            .bindings
+            .get(*name)
+            .is_some_and(|b| b.services(project).is_some())
+    });
+    for (secret_name, secret) in target.app.iter().chain(scoped) {
         match secret.is_expired() {
             Ok(true) => {
                 if let Some(expires_on) = &secret.expires_on {
@@ -171,7 +182,7 @@ mod tests {
             .unwrap();
         secrets.set("staging", "API_KEY", "z".to_string()).unwrap();
 
-        let result = validate_secrets_for_deployment(&secrets, "production");
+        let result = validate_secrets_for_deployment(&secrets, "demo", "production");
         // CodeQL[rust/cleartext-logging]: diagnostics contain fixture names and expiry metadata, not real secret values.
         assert!(
             !result.has_errors(),
@@ -182,6 +193,50 @@ mod tests {
         assert!(result.warnings.iter().any(|w| {
             w.contains("ONLY_PROD") && w.contains("missing in: staging") && w.contains("production")
         }));
+    }
+
+    #[test]
+    fn deploy_checks_only_the_projects_service_bindings_without_widening_access() {
+        let mut secrets = SecretsStore::default();
+        secrets.ensure_env_key_id("production").unwrap();
+        for (name, owner) in [
+            ("SERVICE_KEY", Some("demo")),
+            ("PEER_KEY", Some("peer")),
+            ("DRAFT", None),
+        ] {
+            secrets.set("production", name, "encrypted".into()).unwrap();
+            let target = secrets.environments.get_mut("production").unwrap();
+            if let Some(owner) = owner {
+                let bindings = target.bindings.entry(name.into()).or_default();
+                for service in ["web", "worker"] {
+                    bindings.bind(owner, Some(service)).unwrap();
+                }
+            }
+            if owner != Some("demo") {
+                target.app.get_mut(name).unwrap().expires_on = Some("2000-01-01".into());
+            }
+        }
+        secrets
+            .environments
+            .get_mut("production")
+            .unwrap()
+            .project_values("demo");
+        let result = validate_secrets_for_deployment(&secrets, "demo", "production");
+        assert!(!result.has_errors() && !result.has_warnings());
+        assert!(secrets.get_env("production").unwrap().is_empty());
+
+        secrets
+            .environments
+            .get_mut("production")
+            .unwrap()
+            .workspace
+            .get_mut("SERVICE_KEY")
+            .unwrap()
+            .expires_on = Some("2000-01-01".into());
+        let result = validate_secrets_for_deployment(&secrets, "demo", "production");
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.errors[0].contains("SERVICE_KEY") && result.errors[0].contains("expired"));
+        assert!(!validate_secrets_for_deployment(&secrets, "unrelated", "production").has_errors());
     }
 
     #[test]
@@ -196,7 +251,7 @@ mod tests {
             )
             .unwrap();
 
-        let result = validate_secrets_for_deployment(&secrets, "production");
+        let result = validate_secrets_for_deployment(&secrets, "demo", "production");
 
         // CodeQL[rust/cleartext-logging]: diagnostics contain fixture names and expiry metadata, not real secret values.
         assert!(
@@ -220,7 +275,7 @@ mod tests {
         secrets.set("staging", "API_KEY", "z".to_string()).unwrap();
         secrets.set("staging", "DB_URL", "w".to_string()).unwrap();
 
-        let result = validate_secrets_for_deployment(&secrets, "production");
+        let result = validate_secrets_for_deployment(&secrets, "demo", "production");
         // CodeQL[rust/cleartext-logging]: diagnostics contain fixture names and expiry metadata, not real secret values.
         assert!(
             !result.has_errors(),
@@ -242,7 +297,7 @@ mod tests {
             )
             .unwrap();
 
-        let result = validate_secrets_for_deployment(&secrets, "production");
+        let result = validate_secrets_for_deployment(&secrets, "demo", "production");
 
         assert!(result.has_errors());
         // CodeQL[rust/cleartext-logging]: diagnostics contain fixture names and expiry metadata, not real secret values.
@@ -268,7 +323,7 @@ mod tests {
             )
             .unwrap();
 
-        let result = validate_secrets_for_deployment(&secrets, "production");
+        let result = validate_secrets_for_deployment(&secrets, "demo", "production");
 
         // CodeQL[rust/cleartext-logging]: diagnostics contain fixture names and expiry metadata, not real secret values.
         assert!(!result.has_errors(), "{:?}", result.errors);
