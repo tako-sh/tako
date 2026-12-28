@@ -42,7 +42,7 @@ def docker(*args, timeout=90):
 
 
 def compose(*args):
-    return docker("compose", "-f", "compose.yml", "-p", project, *args)
+    return docker("compose", "-f", "example/compose.yml", "-p", project, *args)
 
 
 def container(node):
@@ -223,9 +223,9 @@ def strict_sync(leader):
 def test():
     compose("run", "--rm", "--no-deps", "prepare")
     os.environ["TAKO_PG_CONFIG"] = "bootstrap.yml"
-    compose("up", "-d", "store", "etcd1", "etcd2", "etcd3", "pg1")
+    compose("up", "--wait", "--wait-timeout", "75", "store", "etcd1", "etcd2", "etcd3", "pg1")
     del os.environ["TAKO_PG_CONFIG"]
-    wait(lambda: sql("pg1", "select not pg_is_in_recovery()") == "t")
+    healthy("pg1", ("pg1",))
     backup("pg1", "stanza-create")
     system_id = sql("pg1", "select system_identifier from pg_control_system()")
     # Recreate the seed on its existing disk without bootstrap authority.

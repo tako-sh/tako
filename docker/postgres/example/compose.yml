@@ -7,7 +7,13 @@ x-db: &db
   security_opt: [no-new-privileges:true]
   cap_drop: [ALL]
   healthcheck:
-    test: ["CMD", "pg_isready", "-q"]
+    # PostgreSQL accepts connections before Patroni finishes creating roles
+    # and enabling strict sync. Never restart the seed during that window.
+    test:
+      - CMD-SHELL
+      - >-
+        psql -XAtqw -c "SELECT pg_is_in_recovery() OR current_setting('synchronous_standby_names') <> ''
+        FROM pg_roles WHERE rolname = 'replicator' AND rolcanlogin AND rolreplication" | grep -qx t
     interval: 5s
     timeout: 3s
     retries: 12
@@ -40,7 +46,7 @@ services:
     tmpfs: [/tmp]
     volumes:
       - identities:/etc/patroni
-      - ./example:/example:ro
+      - ./:/example:ro
   store:
     networks: [default, recovery]
     image: rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
@@ -113,6 +119,8 @@ services:
   restore:
     <<: *db
     profiles: [tools]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q"]
     entrypoint: ["/bin/sh", "/example/restore.sh"]
     environment: [BACKUP, TARGET]
     networks: [recovery]
@@ -120,7 +128,7 @@ services:
       - restore:/var/lib/postgresql
       - {type: volume, source: identities, target: /etc/patroni, read_only: true, volume: {subpath: issued/pg1}}
       - {type: volume, source: identities, target: /etc/pgbackrest, read_only: true, volume: {subpath: issued/pg1}}
-      - ./example:/example:ro
+      - ./:/example:ro
 
 networks:
   default: {internal: true}

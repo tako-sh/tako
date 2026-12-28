@@ -38,7 +38,7 @@ jobs:
           persist-credentials: false
       - name: Build on the native runner
         run: |
-          docker compose --profile tools config --quiet
+          docker compose -f example/compose.yml --profile tools config --quiet
           docker build --pull --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE" .
           test "$(docker image inspect -f '{{.Architecture}}' "$IMAGE")" = "${{ matrix.arch }}"

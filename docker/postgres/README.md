@@ -13,13 +13,12 @@ python3 integration.py
 
 The test creates a disposable project with three database members, three etcd voters and a TLS S3 emulator. It tests restart, loss of a standby and then the writer with their respective voters, synchronous commit blocking, former writer rejoin and recovery across promotion. The 60-second deadline ends when a retrying multi-host client confirms a write. See `results/results.json` for timings, image size and cgroup memory including cache, and `results/packages.tsv` for the package inventory.
 
-To keep an isolated lab running, use a fresh Compose project. The example generates seven-day certificates and random credentials once. No ports are published.
+The [Compose example](example/compose.yml) is the test fixture. The image contains only the database stack. To keep a lab running, use a fresh Compose project. It generates seven-day certificates and random credentials once. No ports are published.
 
 ```sh
-export COMPOSE_PROJECT_NAME=tako-pg-lab
+export COMPOSE_PROJECT_NAME=tako-pg-lab COMPOSE_FILE=example/compose.yml
 docker compose run --rm --no-deps prepare
-TAKO_PG_CONFIG=bootstrap.yml docker compose up -d store etcd1 etcd2 etcd3 pg1
-docker compose exec pg1 pg_isready  # wait for accepting connections
+TAKO_PG_CONFIG=bootstrap.yml docker compose up --wait --wait-timeout 75 store etcd1 etcd2 etcd3 pg1
 docker compose exec pg1 pgbackrest --stanza=tako stanza-create
 docker compose up -d pg1 pg2 pg3    # recreate pg1 without bootstrap
 docker compose exec pg2 patronictl -c /etc/patroni/patroni.yml list
