@@ -196,6 +196,9 @@ jobs:
           cargo test -p tako-compose --locked --test runtime --test detached
           cargo test -p tako-db --locked
 
+      - name: Test broker expansion, quorum loss and workflow recovery
+        run: ./mise-tasks/test/broker
+
       - name: Test rootless keyed WireGuard against the kernel
         run: |
           set -euo pipefail
