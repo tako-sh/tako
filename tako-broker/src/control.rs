@@ -1,0 +1,482 @@
+//! Low-volume desired state. Each durable update replaces one redb record
+//! containing the applied snapshot, election state and uncommitted suffix.
+//! A process must stop on a storage error before delivering any messages.
+use crate::Result;
+use protobuf::Message as Proto;
+use raft::eraftpb::{
+    ConfChangeSingle, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, HardState,
+    Message, Snapshot,
+};
+use raft::{Config, RawNode, StateRole, Storage, storage::MemStorage};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const STATE: TableDefinition<u64, &[u8]> = TableDefinition::new("placement_v0");
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    pub source: u64,
+    pub hosts: Vec<u64>,
+    pub generation: u64,
+    pub phase: Phase,
+    // Never return these through the management API.
+    pub(crate) token: String,
+    pub(crate) route_key: String,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    #[default]
+    Absent,
+    Starting,
+    Expanding,
+    Serving,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Durable {
+    network: String,
+    id: u64,
+    hard: Vec<u8>,
+    snapshot: Vec<u8>,
+    suffix: Vec<Vec<u8>>,
+}
+
+pub struct Controller {
+    network: String,
+    db: Database,
+    node: RawNode<MemStorage>,
+    pub(crate) placement: Placement,
+    applied: u64,
+}
+
+impl Controller {
+    /// Only the original network seed may initialize an empty voter set.
+    /// Every joiner starts without a vote and learns from the existing log.
+    pub fn open(path: &Path, network: &str, id: u64, bootstrap: bool) -> Result<Self> {
+        let db = Database::create(path)?;
+        let read = db.begin_read()?;
+        let prior = if read
+            .list_tables()?
+            .any(|t| redb::TableHandle::name(&t) == "placement_v0")
+        {
+            let table = read.open_table(STATE)?;
+            let row = table.get(0)?.ok_or("missing placement state")?;
+            Some(serde_json::from_slice::<Durable>(row.value())?)
+        } else {
+            None
+        };
+        drop(read);
+        let storage = MemStorage::new();
+        let mut applied = 0;
+        let mut placement = Placement::default();
+        if let Some(d) = prior {
+            if d.network != network || d.id != id {
+                return Err("broker state belongs to another server".into());
+            }
+            let snap = Snapshot::parse_from_bytes(&d.snapshot)?;
+            applied = snap.get_metadata().index;
+            placement = serde_json::from_slice(snap.get_data())?;
+            let mut w = storage.wl();
+            if applied > 0 {
+                w.apply_snapshot(snap)?;
+            } else {
+                w.set_conf_state(snap.get_metadata().get_conf_state().clone());
+            }
+            w.set_hardstate(HardState::parse_from_bytes(&d.hard)?);
+            let entries = d
+                .suffix
+                .iter()
+                .map(|e| Entry::parse_from_bytes(e))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            w.append(&entries)?;
+        } else if bootstrap {
+            let mut seed = Snapshot::default();
+            seed.mut_metadata().index = 1;
+            seed.mut_metadata().term = 1;
+            seed.mut_metadata()
+                .set_conf_state(ConfState::from((vec![id], vec![])));
+            storage.wl().apply_snapshot(seed)?;
+            applied = 1;
+        }
+        let config = Config {
+            id,
+            applied,
+            pre_vote: true,
+            check_quorum: true,
+            election_tick: 15,
+            heartbeat_tick: 3,
+            max_size_per_msg: 64 * 1024,
+            max_inflight_msgs: 32,
+            max_uncommitted_size: 256 * 1024,
+            ..Default::default()
+        };
+        let node = RawNode::new(
+            &config,
+            storage,
+            &slog::Logger::root(slog::Discard, slog::o!()),
+        )?;
+        let mut me = Self {
+            network: network.into(),
+            db,
+            node,
+            applied,
+            placement,
+        };
+        me.persist()?;
+        if me.members()?.voters == [id] {
+            me.node.campaign()?;
+        }
+        Ok(me)
+    }
+
+    pub fn members(&self) -> Result<ConfState> {
+        Ok(self.node.store().initial_state()?.conf_state)
+    }
+    pub fn leader(&self) -> u64 {
+        self.node.raft.leader_id
+    }
+    pub fn is_leader(&self) -> bool {
+        self.node.raft.state == StateRole::Leader
+    }
+    pub fn placement(&self) -> &Placement {
+        &self.placement
+    }
+    pub fn tick(&mut self) {
+        self.node.tick();
+    }
+    pub fn receive(&mut self, m: Message) -> Result<()> {
+        if m.to != self.node.raft.id || m.from == m.to || m.from == 0 {
+            return Err("incorrect Raft destination".into());
+        }
+        self.node.step(m)?;
+        Ok(())
+    }
+    pub fn report_snapshot(&mut self, to: u64, ok: bool) {
+        self.node.report_snapshot(
+            to,
+            if ok {
+                raft::SnapshotStatus::Finish
+            } else {
+                raft::SnapshotStatus::Failure
+            },
+        );
+    }
+    pub fn unreachable(&mut self, to: u64) {
+        self.node.report_unreachable(to);
+    }
+    fn idle(&self) -> bool {
+        self.is_leader()
+            && self.applied == self.node.raft.raft_log.last_index()
+            && !self.node.raft.has_pending_conf()
+    }
+    /// A new server catches up as a learner first. Promote a pair together
+    /// through Raft joint consensus. Adding a second voter alone reduces availability.
+    pub fn reconcile(&mut self, servers: &[u64]) -> Result<()> {
+        if !self.idle() {
+            return Ok(());
+        }
+        let conf = self.members()?;
+        if !conf.voters_outgoing.is_empty() {
+            return Ok(());
+        }
+        for &id in servers {
+            if !conf.voters.contains(&id) && !conf.learners.contains(&id) {
+                let mut change = ConfChangeV2::default();
+                change.mut_changes().push(ConfChangeSingle {
+                    node_id: id,
+                    change_type: ConfChangeType::AddLearnerNode,
+                    ..Default::default()
+                });
+                self.node.propose_conf_change(vec![], change)?;
+                return Ok(());
+            }
+        }
+        if conf.voters.len() == 1 {
+            let mut eligible: Vec<_> = conf
+                .learners
+                .iter()
+                .copied()
+                .filter(|id| {
+                    servers.contains(id)
+                        && self
+                            .node
+                            .raft
+                            .prs()
+                            .get(*id)
+                            .is_some_and(|p| p.matched >= self.applied && p.recent_active)
+                })
+                .collect();
+            eligible.sort_unstable();
+            if eligible.len() >= 2 {
+                let mut change = ConfChangeV2::default();
+                for &id in &eligible[..2] {
+                    change.mut_changes().push(ConfChangeSingle {
+                        node_id: id,
+                        change_type: ConfChangeType::AddNode,
+                        ..Default::default()
+                    });
+                }
+                self.node.propose_conf_change(vec![], change)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn create(&mut self) -> Result<()> {
+        if self.placement.phase != Phase::Absent {
+            return Ok(());
+        }
+        let mut hosts = self.members()?.voters;
+        hosts.sort_unstable();
+        if !matches!(hosts.len(), 1 | 3) {
+            return Err("control membership changing".into());
+        }
+        let source = self.node.raft.id;
+        let mut keys = [0u8; 64];
+        getrandom::fill(&mut keys).map_err(|e| e.to_string())?;
+        self.propose(Placement {
+            source,
+            hosts,
+            generation: 1,
+            phase: Phase::Starting,
+            token: hex::encode(&keys[..32]),
+            route_key: hex::encode(&keys[32..]),
+        })
+    }
+
+    pub fn expand(&mut self) -> Result<()> {
+        let mut p = self.placement.clone();
+        if p.phase != Phase::Serving || p.hosts.len() != 1 {
+            return Ok(());
+        }
+        let conf = self.members()?;
+        if conf.voters.len() != 3
+            || !conf.voters_outgoing.is_empty()
+            || !conf.voters.contains(&p.source)
+        {
+            return Ok(());
+        }
+        p.hosts = conf.voters;
+        p.hosts.sort_unstable();
+        p.generation += 1;
+        p.phase = Phase::Expanding;
+        self.propose(p)
+    }
+
+    pub fn activate(&mut self, source: u64, generation: u64) -> Result<()> {
+        let mut p = self.placement.clone();
+        if p.generation != generation
+            || p.source != source
+            || !matches!(p.phase, Phase::Starting | Phase::Expanding)
+        {
+            return Ok(());
+        }
+        p.phase = Phase::Serving;
+        self.propose(p)
+    }
+
+    fn propose(&mut self, p: Placement) -> Result<()> {
+        if !self.idle() {
+            return Err("placement change pending or no leader".into());
+        }
+        self.node.propose(vec![], serde_json::to_vec(&p)?)?;
+        Ok(())
+    }
+
+    fn apply(&mut self, entries: Vec<Entry>) -> Result<()> {
+        for e in entries {
+            if e.index != self.applied + 1 {
+                return Err("control log gap".into());
+            }
+            if !e.data.is_empty() {
+                match e.get_entry_type() {
+                    EntryType::EntryNormal => self.placement = serde_json::from_slice(&e.data)?,
+                    EntryType::EntryConfChangeV2 => {
+                        let conf = self
+                            .node
+                            .apply_conf_change(&ConfChangeV2::parse_from_bytes(&e.data)?)?;
+                        self.node.store().wl().set_conf_state(conf);
+                    }
+                    _ => return Err("unexpected control entry".into()),
+                }
+            } else if e.get_entry_type() == EntryType::EntryConfChangeV2 {
+                let conf = self.node.apply_conf_change(&ConfChangeV2::default())?;
+                self.node.store().wl().set_conf_state(conf);
+            }
+            self.applied = e.index;
+        }
+        Ok(())
+    }
+
+    fn persist(&self) -> Result<()> {
+        let store = self.node.store();
+        let state = store.initial_state()?;
+        let mut snap = Snapshot::default();
+        snap.mut_metadata().index = self.applied;
+        if self.applied != 0 {
+            snap.mut_metadata().term = store.term(self.applied)?;
+        }
+        snap.mut_metadata().set_conf_state(state.conf_state);
+        snap.data = serde_json::to_vec(&self.placement)?.into();
+        let entries = if store.last_index()? > self.applied {
+            store.entries(
+                self.applied + 1,
+                store.last_index()? + 1,
+                None,
+                raft::GetEntriesContext::empty(false),
+            )?
+        } else {
+            vec![]
+        };
+        let d = Durable {
+            network: self.network.clone(),
+            id: self.node.raft.id,
+            hard: state.hard_state.write_to_bytes()?,
+            snapshot: snap.write_to_bytes()?,
+            suffix: entries
+                .iter()
+                .map(Proto::write_to_bytes)
+                .collect::<std::result::Result<_, _>>()?,
+        };
+        let bytes = serde_json::to_vec(&d)?;
+        let tx = self.db.begin_write()?;
+        tx.open_table(STATE)?.insert(0, bytes.as_slice())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// All outbound messages stay buffered until both normal Ready and
+    /// LightReady changes have been durably committed. No heartbeat disk writes.
+    pub fn ready(&mut self) -> Result<Vec<Message>> {
+        let mut out = vec![];
+        while self.node.has_ready() {
+            let mut r = self.node.ready();
+            let mut dirty =
+                r.hs().is_some() || !r.entries().is_empty() || !r.committed_entries().is_empty();
+            if !r.snapshot().is_empty() {
+                dirty = true;
+                self.applied = r.snapshot().get_metadata().index;
+                self.placement = serde_json::from_slice(r.snapshot().get_data())?;
+                self.node
+                    .store()
+                    .wl()
+                    .apply_snapshot(r.snapshot().clone())?;
+            }
+            if !r.entries().is_empty() {
+                self.node.store().wl().append(r.entries())?;
+            }
+            if let Some(hs) = r.hs() {
+                self.node.store().wl().set_hardstate(hs.clone());
+            }
+            out.extend(r.take_messages());
+            out.extend(r.take_persisted_messages());
+            self.apply(r.take_committed_entries())?;
+            let mut light = self.node.advance_append(r);
+            if let Some(commit) = light.commit_index() {
+                self.node.store().wl().mut_hard_state().commit = commit;
+                dirty = true;
+            }
+            out.extend(light.take_messages());
+            let applied = light.take_committed_entries();
+            dirty |= !applied.is_empty();
+            self.apply(applied)?;
+            self.node.advance_apply_to(self.applied);
+            if dirty {
+                self.persist()?;
+                if self.applied > self.node.store().first_index()? + 128 {
+                    self.node.store().wl().compact(self.applied)?;
+                }
+            }
+        }
+        for m in &mut out {
+            if m.has_snapshot() {
+                if m.get_snapshot().get_metadata().index != self.applied {
+                    return Err("inconsistent control snapshot".into());
+                }
+                m.mut_snapshot().data = serde_json::to_vec(&self.placement)?.into();
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    type Nodes = BTreeMap<u64, Controller>;
+    fn tick(nodes: &mut Nodes) {
+        let ids = nodes.keys().copied().collect::<Vec<_>>();
+        let mut msgs = vec![];
+        for n in nodes.values_mut() {
+            n.tick();
+            n.reconcile(&ids).unwrap();
+            msgs.extend(n.ready().unwrap());
+        }
+        for msg in msgs {
+            if let Some(dst) = nodes.get_mut(&msg.to) {
+                dst.receive(msg).unwrap();
+            }
+        }
+    }
+    #[test]
+    fn single_to_three_failover_and_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let open = |id: u64| {
+            Controller::open(&d.path().join(id.to_string()), "sample", id, id == 1).unwrap()
+        };
+        let mut group = Nodes::from([(1, open(1))]);
+        tick(&mut group);
+        group.get_mut(&1).unwrap().create().unwrap();
+        tick(&mut group);
+        group.get_mut(&1).unwrap().activate(1, 1).unwrap();
+        tick(&mut group);
+        group.insert(2, open(2));
+        for _ in 0..24 {
+            tick(&mut group);
+        }
+        assert_eq!(group[&1].members().unwrap().voters, [1]);
+        assert_eq!(group[&1].members().unwrap().learners, [2]);
+        group.insert(3, open(3));
+        for _ in 0..50 {
+            tick(&mut group);
+        }
+        for n in group.values() {
+            let c = n.members().unwrap();
+            assert_eq!(c.voters.len(), 3, "{c:?}");
+            assert!(c.voters_outgoing.is_empty());
+            assert_eq!(n.placement.phase, Phase::Serving);
+        }
+        group.get_mut(&1).unwrap().expand().unwrap();
+        for _ in 0..12 {
+            tick(&mut group);
+        }
+        assert_eq!(group[&2].placement.phase, Phase::Expanding);
+        group.get_mut(&1).unwrap().activate(1, 2).unwrap();
+        for _ in 0..12 {
+            tick(&mut group);
+        }
+        group.remove(&1);
+        for _ in 0..90 {
+            tick(&mut group);
+        }
+        assert_eq!(group.values().filter(|n| n.is_leader()).count(), 1);
+        group.insert(1, open(1));
+        for _ in 0..25 {
+            tick(&mut group);
+        }
+        assert!(
+            group
+                .values()
+                .all(|n| n.placement.phase == Phase::Serving && n.placement.hosts == [1, 2, 3])
+        );
+        group.remove(&2);
+        group.remove(&3);
+        for _ in 0..45 {
+            tick(&mut group);
+        }
+        assert!(!group[&1].is_leader());
+    }
+}

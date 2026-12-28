@@ -1,0 +1,26 @@
+[package]
+name = "tako-broker"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+async-nats = "0.53"
+base64 = "0.22"
+hex.workspace = true
+sha2.workspace = true
+protobuf = "2.28"
+raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
+redb = "5"
+serde.workspace = true
+serde_json.workspace = true
+slog = "2"
+tokio.workspace = true
+tracing.workspace = true
+parking_lot = "0.13"
+getrandom = "0.4"
+thiserror.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

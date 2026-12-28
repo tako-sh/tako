@@ -13,6 +13,7 @@ members = [
   "tako-channels",
   "tako-cache",
   "tako-kv",
+  "tako-broker",
   "tako-ui",
   "tako",
   "tako-server",
