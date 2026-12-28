@@ -454,8 +454,9 @@ describe("bootstrap fixture", () => {
     expect(secrets["API_KEY"]).toBe("key-123");
     expect({ ...getStorageBindings() }).toEqual(envelope.storages);
     const main = loadDb()["main"];
-    expect(main?.url).toBe(envelope.databases["main"]!.url);
-    expect(main?.authToken).toBe(envelope.databases["main"]!.authToken);
+    const url = new URL(main!.url);
+    expect(url.protocol).toBe("postgresql:");
+    expect(url.password).toBe(envelope.databases["main"]!.authToken);
     const sessions = loadKv()["sessions"];
     expect(sessions).toBeDefined();
     expect(JSON.stringify(sessions)).toBe(JSON.stringify({ kv: "sessions" }));

@@ -123,8 +123,7 @@ export const storages = loadStorages<TakoStorages>();
 
 /**
  * Tako-hosted databases, typed by project-specific `tako.d.ts` declarations.
- * Each is `{ url, authToken }` for `createClient` from `@libsql/client` or
- * `connect` from `@tursodatabase/serverless`.
+ * Pass the private PostgreSQL URL to your driver, e.g. `new SQL(tako.db.main.url)` in Bun.
  */
 export const db = loadDb<TakoDb>();
 

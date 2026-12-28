@@ -208,7 +208,7 @@ pub(crate) enum Principal {
 
 pub(crate) struct Database {
     pub(crate) id: DatabaseId,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     engine: EngineConfig,
     pool_size: usize,
     state: Mutex<DatabaseState>,
@@ -230,6 +230,11 @@ struct DatabaseState {
 }
 
 impl Database {
+    pub(crate) fn serving(&self) -> bool {
+        let state = self.state.lock();
+        !state.closed && state.paused.is_none()
+    }
+
     pub(crate) fn acquire(&self) -> Result<engine::Connection, Error> {
         {
             let mut pool = self.pool.lock();
@@ -239,6 +244,13 @@ impl Database {
                 }
                 pool.clear();
             }
+        }
+        // Channel replay and workflow storage use their own private store.
+        if crate::postgres::is_postgres(&self.path) {
+            let path = self.path.join("runtime.limebase");
+            let _lock = open_local_file(&path, true, self.engine.busy_timeout)
+                .map_err(|e| Error::new("INTERNAL", e.to_string()))?;
+            return engine::Connection::open(&path, &self.engine);
         }
         engine::Connection::open(&self.path, &self.engine)
     }
@@ -446,6 +458,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Release commands borrow the app's grant; the channel and workflow
 /// services have their own.
+pub(crate) fn runtime_scope(scope: &str) -> bool {
+    scope.ends_with("#channels") || scope.ends_with("#workflows")
+}
+
 fn grant_scope(scope: &str) -> &str {
     match scope.split_once('#') {
         Some((_, "channels" | "workflows")) | None => scope,
@@ -657,11 +673,11 @@ impl DatabaseHost {
 
     /// Whether a database changed since the last successful snapshot.
     pub fn has_changes(&self, id: &DatabaseId) -> bool {
-        self.inner
-            .databases
-            .read()
-            .get(id)
-            .is_some_and(|database| database.changed.load(Ordering::Relaxed))
+        self.inner.databases.read().get(id).is_some_and(|database| {
+            database.changed.load(Ordering::Relaxed)
+                || (crate::postgres::is_postgres(&database.path)
+                    && database.state.lock().active > 0)
+        })
     }
 
     /// Records that a database matches its last snapshot, as a new, empty
@@ -679,7 +695,7 @@ impl DatabaseHost {
         }
     }
 
-    /// Export one consistent, unencrypted Turso file to `dest` while
+    /// Export a consistent snapshot to `dest` while
     /// concurrent requests continue to run.
     pub async fn export(&self, id: &DatabaseId, dest: &Path) -> Result<(), HostError> {
         let database = self.database(id)?;
@@ -688,6 +704,11 @@ impl DatabaseHost {
         tokio::task::spawn_blocking(move || {
             let _active = active;
             let _permit = permit;
+            if crate::postgres::is_postgres(&database.path) {
+                return crate::postgres::Database::open(&database.path)
+                    .and_then(|db| db.export(&dest))
+                    .map_err(|e| format!("{e:#}"));
+            }
             engine::export(&database.path, &dest, database.engine.busy_timeout)
         })
         .await
@@ -868,6 +889,10 @@ impl DatabaseHost {
         tokio::task::spawn_blocking(move || {
             let _active = active;
             let _permit = permit;
+            if crate::postgres::is_postgres(&database.path){
+                database.mark_changed();
+                return crate::postgres::Database::open(&database.path).and_then(|db| engine::block_on(db.query(&sql,max_rows,limit))).map_err(|e|HostError::Engine(format!("{e:#}")));
+            }
             let mut conn = database
                 .acquire()
                 .map_err(|e| HostError::Engine(e.message))?;
@@ -948,6 +973,13 @@ impl DatabaseHost {
         tokio::task::spawn_blocking(move || {
             let _active = active;
             let _permit = permit;
+            if crate::postgres::is_postgres(&database.path) {
+                if !dry_run {
+                    database.mark_changed();
+                }
+                return crate::postgres::migrate(&database.path, &app, &migrations, dry_run)
+                    .map_err(HostError::Engine);
+            }
             // A connection of its own, with migrations' longer limits; it is
             // not returned to the pool.
             let mut conn =
@@ -967,6 +999,10 @@ impl DatabaseHost {
     /// Size of a database's files (checkpoint and native logs) in bytes.
     pub fn size_bytes(&self, id: &DatabaseId) -> Option<u64> {
         let path = self.path(id)?;
+        if crate::postgres::is_postgres(&path) {
+            let db = crate::postgres::Database::open(&path).ok()?;
+            return engine::block_on(db.size()).ok();
+        }
         Some(
             ["main.db", "main.db-wal", "main.db-log"]
                 .iter()
@@ -1020,13 +1056,31 @@ impl DatabaseHost {
     }
 
     pub(crate) fn resolve_token(&self, token: &str, app: Option<&str>) -> Option<Resolved> {
+        self.resolve_binding(token, app, false)
+    }
+
+    pub(crate) fn resolve_postgres(&self, token: &str, app: Option<&str>) -> Option<Resolved> {
+        self.resolve_binding(token, app, true)
+    }
+
+    fn resolve_binding(&self, token: &str, app: Option<&str>, postgres: bool) -> Option<Resolved> {
         let hash = hash_token(token);
         let ScopedBinding { scope, binding } = self.inner.by_token.read().get(&hash).cloned()?;
+        if postgres && runtime_scope(&scope) {
+            return None;
+        }
         if app.is_some_and(|app| scope != app && scope.strip_suffix("#release") != Some(app)) {
             return None;
         }
         match binding.home {
             Home::Local => Some(match self.database(&binding.database) {
+                Ok(database)
+                    if !postgres
+                        && crate::postgres::is_postgres(&database.path)
+                        && !runtime_scope(&scope) =>
+                {
+                    return None;
+                }
                 Ok(database) => Resolved::Serve {
                     database,
                     principal: Principal::Local(hash),
@@ -1090,7 +1144,7 @@ impl DatabaseHost {
     /// Waits, for at most the admission timeout, for one of the database's
     /// request slots, and only then counts as active, as app requests do: a
     /// command still waiting neither holds up a pause nor waits forever.
-    async fn admit(
+    pub(crate) async fn admit(
         &self,
         database: &Arc<Database>,
     ) -> Result<(ActiveGuard, tokio::sync::OwnedSemaphorePermit), HostError> {
@@ -1252,10 +1306,11 @@ pub(crate) fn open_local_file(
     create: bool,
     timeout: Duration,
 ) -> Result<File, HostError> {
-    if create && !path.try_exists()? {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if create
+        && !path.try_exists()?
+        && let Some(parent) = path.parent()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     let lock = open_lock(path)?;
     if create {
@@ -1266,7 +1321,12 @@ pub(crate) fn open_local_file(
             match lock.try_lock() {
                 Ok(()) => {
                     if !path.try_exists()? {
-                        engine::create(path).map_err(HostError::Engine)?;
+                        if crate::postgres::is_postgres(path) {
+                            crate::postgres::create(path)
+                        } else {
+                            engine::create(path)
+                        }
+                        .map_err(HostError::Engine)?;
                     }
                     lock.unlock()?;
                     break;

@@ -383,6 +383,9 @@ pub fn migrate_file(
     }
     let _lock = crate::host::open_local_file(path, !dry_run, MIGRATION_BUSY_TIMEOUT)
         .map_err(|error| error.to_string())?;
+    if crate::postgres::is_postgres(path) {
+        return crate::postgres::migrate(path, app, migrations, dry_run);
+    }
     let mut conn =
         Connection::open(path, &config(&EngineConfig::default())).map_err(engine_error)?;
     run(&mut conn, app, migrations, dry_run)

@@ -1,63 +1,24 @@
 package tako
 
 import (
-	"encoding/json"
-	"fmt"
 	"net/url"
 	"sort"
 )
 
-// DB is a connection to a Tako-hosted database bound to this app in
-// tako.toml (`[envs.<env>].db`). Tako serves the database over the
-// libSQL HTTP protocol next to the app, in development and in production.
-//
-// Use it with the libSQL driver:
-//
-//	import _ "github.com/tursodatabase/libsql-client-go/libsql"
-//
-//	main, ok := tako.GetDB("main")
-//	if !ok {
-//		log.Fatal("no database bound as main")
-//	}
-//	db, err := sql.Open("libsql", main.DSN())
+// DB is a private PostgreSQL connection bound in tako.toml.
+// Use sql.Open("pgx", main.DSN()) with pgx/stdlib.
 type DB struct {
-	// URL is the database endpoint.
+	// URL includes the binding credential. Treat it as a secret.
 	URL string
-	// AuthToken authorizes this app's binding. Treat it as a secret.
-	AuthToken string
 }
 
-// DSN returns the URL with the token as the `authToken` query parameter,
-// the form libSQL drivers accept.
-func (d DB) DSN() string {
-	u, err := url.Parse(d.URL)
-	if err != nil {
-		return d.URL
-	}
-	query := u.Query()
-	query.Set("authToken", d.AuthToken)
-	u.RawQuery = query.Encode()
-	return u.String()
-}
+// DSN returns a native PostgreSQL URL.
+func (d DB) DSN() string { return d.URL }
 
-// String redacts the token so logging a DB does not leak it.
-func (d DB) String() string {
-	return fmt.Sprintf("tako.DB{URL: %q, AuthToken: [REDACTED]}", d.URL)
-}
-
-// GoString redacts the token for %#v as well.
-func (d DB) GoString() string {
-	return d.String()
-}
-
-// MarshalJSON redacts the token, so encoding a DB as JSON for logs or
-// diagnostics does not leak it. Pass DSN() to drivers instead.
-func (d DB) MarshalJSON() ([]byte, error) {
-	return json.Marshal(struct {
-		URL       string `json:"url"`
-		AuthToken string `json:"authToken"`
-	}{URL: d.URL, AuthToken: "[REDACTED]"})
-}
+// String redacts credentials.
+func (d DB) String() string               { return "tako.DB{URL: [REDACTED]}" }
+func (d DB) GoString() string             { return d.String() }
+func (d DB) MarshalJSON() ([]byte, error) { return []byte(`{"url":"[REDACTED]"}`), nil }
 
 // GetDB returns the database bound to this app as name.
 func GetDB(name string) (DB, bool) {
@@ -75,7 +36,12 @@ func GetDB(name string) (DB, bool) {
 			return DB{}, false
 		}
 	}
-	return DB{URL: connection.URL, AuthToken: connection.AuthToken}, true
+	endpoint, err := url.Parse(connection.URL)
+	if err != nil || endpoint.Hostname() != "127.0.0.1" || endpoint.Port() == "" || connection.AuthToken == "" {
+		return DB{}, false
+	}
+	dsn := url.URL{Scheme: "postgresql", Host: endpoint.Host, User: url.UserPassword("tako", connection.AuthToken), Path: "/tako", RawQuery: "sslmode=disable"}
+	return DB{URL: dsn.String()}, true
 }
 
 // DBNames returns the names of this app's database bindings, sorted.

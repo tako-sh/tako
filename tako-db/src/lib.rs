@@ -1,10 +1,5 @@
-//! Tako-hosted SQL databases.
-//!
-//! tako-server owns each encrypted Limebase primary and serves it to apps over the SQL over
-//! HTTP protocol (Hrana over HTTP with JSON), so existing libSQL and Turso
-//! serverless clients work unchanged. Apps on the database's server send their
-//! binding token; apps on other servers reach it through their own server,
-//! which forwards the request over the private network.
+//! Native PostgreSQL bindings over deployment sockets and private peer connections.
+//! The separate HTTP transport is internal to channel replay and workflow storage.
 
 #[cfg(feature = "client")]
 pub mod client;
@@ -13,6 +8,7 @@ mod exec;
 mod host;
 pub mod http;
 pub mod migrate;
+pub mod postgres;
 pub mod proto;
 mod response_budget;
 #[cfg(feature = "testing")]

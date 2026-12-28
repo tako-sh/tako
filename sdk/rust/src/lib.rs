@@ -60,16 +60,8 @@ pub struct Bootstrap {
     kv: HashMap<String, Kv>,
 }
 
-/// A connection to a Tako-hosted database bound to the app in `tako.toml`
-/// (`[envs.<env>].db`). Tako serves it over the libSQL HTTP protocol
-/// next to the app, so libSQL clients connect with [`Db::url`] and
-/// [`Db::auth_token`]:
-///
-/// ```no_run
-/// let main = tako::db("main").expect("a database bound as main");
-/// // libsql::Builder::new_remote(main.url().into(), main.auth_token().into())
-/// # let _ = main;
-/// ```
+/// PostgreSQL connection bound to the app in `tako.toml`.
+// The raw endpoint and token are private bootstrap inputs.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct Db {
     url: String,
@@ -78,23 +70,15 @@ pub struct Db {
 }
 
 impl Db {
-    /// The database endpoint.
+    /// Native PostgreSQL URL for drivers such as tokio-postgres. Treat as a secret.
     pub fn url(&self) -> &str {
         &self.url
-    }
-
-    /// The token that authorizes this app's binding. Treat it as a secret.
-    pub fn auth_token(&self) -> &str {
-        &self.auth_token
     }
 }
 
 impl fmt::Debug for Db {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Db")
-            .field("url", &self.url)
-            .field("auth_token", &"[REDACTED]")
-            .finish()
+        f.debug_struct("Db").field("url", &"[REDACTED]").finish()
     }
 }
 
@@ -349,13 +333,30 @@ fn parse_with_env(
     let mut bootstrap: Bootstrap =
         serde_json::from_value(value).map_err(|_| BootstrapError::InvalidEnvelope)?;
     bootstrap.secrets = secrets;
-    #[cfg(unix)]
     for db in bootstrap.databases.values_mut() {
+        #[cfg(unix)]
         if db.url == "unix:///run/tako/db.sock" {
             db.url = database_relay::endpoint()
                 .map_err(|err| BootstrapError::DatabaseRelay(err.to_string()))?
                 .to_string();
         }
+        let endpoint = db
+            .url
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or(BootstrapError::InvalidEnvelope)?;
+        if db.auth_token.is_empty()
+            || !db
+                .auth_token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(BootstrapError::InvalidEnvelope);
+        }
+        db.url = format!(
+            "postgresql://tako:{}@127.0.0.1:{endpoint}/tako?sslmode=disable",
+            std::mem::take(&mut db.auth_token)
+        );
     }
     Ok(bootstrap)
 }
@@ -733,9 +734,8 @@ mod tests {
         .unwrap();
         let main = bootstrap.db("main").unwrap();
         let audit = bootstrap.db("audit").unwrap();
-        assert!(main.url().starts_with("http://127.0.0.1:"));
-        assert_eq!(audit.url(), main.url());
-        assert_eq!(audit.auth_token(), "second");
+        assert!(main.url().starts_with("postgresql://tako:first@127.0.0.1:"));
+        assert_eq!(audit.url(), main.url().replace("first", "second"));
     }
 
     #[test]
@@ -745,8 +745,10 @@ mod tests {
         )
         .unwrap();
         let main = bootstrap.db("main").unwrap();
-        assert_eq!(main.url(), "http://127.0.0.1:9845");
-        assert_eq!(main.auth_token(), "secret");
+        assert_eq!(
+            main.url(),
+            "postgresql://tako:secret@127.0.0.1:9845/tako?sslmode=disable"
+        );
         assert!(!format!("{main:?}").contains("secret"));
         assert!(bootstrap.db("other").is_none());
 

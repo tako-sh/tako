@@ -145,7 +145,7 @@ describe("mounted container bootstrap", () => {
           reads++;
           return JSON.stringify({
             token: "token", secretNames: ["KEY"], storages:{files:{provider:"local",path:"/tmp",signing_key:"x".repeat(150000)}},
-            databases: { main: { url: "http://localhost:1234", authToken: "db" } },
+            databases: { main: { url: "http://127.0.0.1:1234", authToken: "db" } },
           });
         };
         async function check() {
@@ -179,7 +179,11 @@ describe("mounted container bootstrap", () => {
       ]);
       expect(err).toBe("");
       expect(code).toBe(0);
-      expect(JSON.parse(out)).toEqual([4, "http://localhost:1234", 1]);
+      expect(JSON.parse(out)).toEqual([
+        4,
+        "postgresql://tako:db@127.0.0.1:1234/tako?sslmode=disable",
+        1,
+      ]);
     });
   }
 });

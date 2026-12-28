@@ -27,10 +27,10 @@ func TestGetDatabaseReadsBootstrapBindings(t *testing.T) {
 	}
 
 	main, ok := GetDB("main")
-	if !ok || main.URL != "http://127.0.0.1:9845" || main.AuthToken != "secret-token" {
+	if !ok || main.URL != main.DSN() {
 		t.Fatalf("GetDB(main) = %v, %v", main, ok)
 	}
-	if got := main.DSN(); got != "http://127.0.0.1:9845?authToken=secret-token" {
+	if got := main.DSN(); got != "postgresql://tako:secret-token@127.0.0.1:9845/tako?sslmode=disable" {
 		t.Fatalf("DSN() = %q", got)
 	}
 	encoded, err := json.Marshal(map[string]DB{"main": main})
@@ -42,8 +42,8 @@ func TestGetDatabaseReadsBootstrapBindings(t *testing.T) {
 			t.Fatalf("formatted database leaks its token: %s", text)
 		}
 	}
-	if !strings.Contains(string(encoded), "http://127.0.0.1:9845") {
-		t.Fatalf("encoded database lost its URL: %s", encoded)
+	if !strings.Contains(string(encoded), "[REDACTED]") {
+		t.Fatalf("expected redacted URL: %s", encoded)
 	}
 	if _, ok := GetDB("missing"); ok {
 		t.Fatal("GetDB(missing) must report false")
@@ -74,11 +74,11 @@ func TestContainerDatabaseBindings(t *testing.T) {
 		"audit": {URL: url, AuthToken: "second"},
 	}}
 	main, ok := GetDB("main")
-	if !ok || !strings.HasPrefix(main.URL, "http://127.0.0.1:") || main.AuthToken != "first" {
+	if !ok || !strings.HasPrefix(main.URL, "postgresql://tako:first@127.0.0.1:") {
 		t.Fatalf("invalid container binding %v", main)
 	}
 	audit, ok := GetDB("audit")
-	if !ok || audit.URL != main.URL || audit.AuthToken != "second" {
+	if !ok || audit.URL != strings.Replace(main.URL, "first", "second", 1) {
 		t.Fatalf("invalid container binding %v", audit)
 	}
 }

@@ -10,6 +10,8 @@ import { initBootstrap, injectBootstrap } from "../src/tako/secrets";
 
 const MAIN = { url: "http://127.0.0.1:9845", authToken: "tok-main" };
 
+const URL_MAIN = "postgresql://tako:tok-main@127.0.0.1:9845/tako?sslmode=disable";
+
 describe("tako.db", () => {
   afterEach(() => {
     injectBootstrap({ token: null, secretNames: [] });
@@ -18,26 +20,26 @@ describe("tako.db", () => {
   test("exposes connections that drivers accept", () => {
     injectBootstrap({ token: "t", secretNames: [], databases: { main: MAIN } });
     const databases = loadDb<{ main: unknown }>();
-    expect(databases.main.url).toBe(MAIN.url);
-    expect(databases.main.authToken).toBe(MAIN.authToken);
-    // Drivers read the fields or spread the config.
-    expect({ ...databases.main }).toEqual(MAIN);
+    expect(databases.main.url).toBe(URL_MAIN);
     expect(Object.isFrozen(databases.main)).toBe(true);
     expect(databases.main).toBe(databases.main);
   });
 
-  test("container bindings share one process-local HTTP listener", () => {
+  test("container bindings share one process-local TCP listener", () => {
     const url = "unix:///run/tako/db.sock";
     const databases = createDbBag(() => ({
       main: { url, authToken: "first" },
       audit: { url, authToken: "second" },
     }));
-    expect(databases["main"]!.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-    expect(databases["audit"]!.url).toBe(databases["main"]!.url);
-    expect(databases["audit"]!.authToken).toBe("second");
+    const main = new URL(databases["main"]!.url);
+    const audit = new URL(databases["audit"]!.url);
+    expect(main.protocol).toBe("postgresql:");
+    expect(main.host).toBe(audit.host);
+    expect(main.password).toBe("first");
+    expect(audit.password).toBe("second");
   });
 
-  test("forwards libSQL requests across the container socket", async () => {
+  test("forwards bytes across the container socket", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tako-db-"));
     const socket = join(dir, "db.sock");
     const server = createServer((request, response) => {
@@ -68,7 +70,7 @@ describe("tako.db", () => {
     const main = loadDb()["main"]!;
     expect(JSON.stringify(main)).not.toContain("tok-main");
     expect(inspect(main)).not.toContain("tok-main");
-    expect(inspect(main)).toContain(MAIN.url);
+    expect(inspect(main)).toContain("[REDACTED]");
   });
 
   test("reads bindings on access, after the bootstrap arrives", () => {
@@ -76,7 +78,7 @@ describe("tako.db", () => {
     expect(databases["main"]).toBeUndefined();
     expect("main" in databases).toBe(false);
     injectBootstrap({ token: "t", secretNames: [], databases: { main: MAIN } });
-    expect(databases["main"]?.url).toBe(MAIN.url);
+    expect(databases["main"]?.url).toBe(URL_MAIN);
     expect("main" in databases).toBe(true);
     expect(Reflect.ownKeys(databases)).toEqual(["main"]);
   });
@@ -86,7 +88,7 @@ describe("tako.db", () => {
     const databases = loadDb();
     expect(Object.keys(databases)).toEqual(["main"]);
     expect(Object.entries(databases).map(([name, db]) => [name, db.url])).toEqual([
-      ["main", MAIN.url],
+      ["main", URL_MAIN],
     ]);
     expect(Object.keys({ ...databases })).toEqual(["main"]);
     expect(JSON.stringify(databases)).not.toContain("tok-main");
@@ -150,6 +152,6 @@ describe("TAKO_BOOTSTRAP_DATA without an entrypoint", () => {
     ]);
     expect(err).toBe("");
     expect(code).toBe(0);
-    expect(JSON.parse(out)).toEqual({ url: MAIN.url, secret: "key", leftover: null });
+    expect(JSON.parse(out)).toEqual({ url: URL_MAIN, secret: "key", leftover: null });
   });
 });

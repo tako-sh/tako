@@ -1,14 +1,10 @@
 /**
- * Tako-hosted databases, exposed as `tako.db`.
- *
- * Each binding is a plain `{ url, authToken }` connection for the libSQL
- * HTTP protocol, so it can be passed straight to an existing driver:
+ * PostgreSQL connections for this deployment. With Bun:
  *
  * ```ts
- * import { createClient } from "@libsql/client";
+ * import { SQL } from "bun";
  * import { tako } from "tako.sh";
- *
- * const db = createClient(tako.db.main);
+ * const sql = new SQL(tako.db.main.url);
  * ```
  */
 
@@ -17,10 +13,8 @@ import { getDatabaseBindings } from "./tako/secrets";
 
 /** Connection to a Tako-hosted database. */
 export interface TakoDbConnection {
-  /** Endpoint of the database, served by Tako next to the app. */
+  /** Native PostgreSQL URL, including a private binding credential. */
   readonly url: string;
-  /** Token that authorizes this app's binding. Treat it as a secret. */
-  readonly authToken: string;
 }
 
 /** Typed database bag exposed as `tako.db`. */
@@ -86,8 +80,14 @@ function createDatabase(name: string, raw: Record<string, unknown>): TakoDbConne
   if (typeof url !== "string" || typeof authToken !== "string") {
     throw new Error(`Tako: database binding "${name}" must have a url and an authToken`);
   }
-  const database = { url: databaseUrl(url), authToken };
-  const redacted = () => ({ url: database.url, authToken: REDACTED });
+  const endpoint = new URL(databaseUrl(url));
+  if (endpoint.hostname !== "127.0.0.1" || !endpoint.port || !authToken) {
+    throw new Error(`Tako: invalid local database endpoint for "${name}"`);
+  }
+  const dsn = new URL(`postgresql://tako@${endpoint.host}/tako?sslmode=disable`);
+  dsn.password = authToken;
+  const database = { url: dsn.href };
+  const redacted = () => ({ url: REDACTED });
   // Logging or serializing a connection must not print its token.
   Object.defineProperties(database, {
     toJSON: { value: redacted, enumerable: false },

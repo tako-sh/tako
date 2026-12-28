@@ -1,4 +1,4 @@
-// libSQL clients need an HTTP URL synchronously, including during module
+// PostgreSQL clients need a TCP endpoint synchronously, including during module
 // initialization. Listen in a worker so waiting for its ephemeral port cannot
 // block the event loop that binds it. Neither tokens nor SQL are interpreted.
 const RELAY = `

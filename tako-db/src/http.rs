@@ -140,6 +140,15 @@ fn spawn_connection(
     let host_closings = host.inner.closings.clone();
     tokio::spawn(async move {
         let _slot = slot;
+        use tokio::io::AsyncBufReadExt;
+        let mut socket = tokio::io::BufReader::new(socket);
+        match tokio::time::timeout(idle_timeout, socket.fill_buf()).await {
+            Ok(Ok([0, ..])) => {
+                return crate::postgres::wire::serve(&host, &access, peer.ip(), socket).await;
+            }
+            Ok(Ok([_, ..])) => {}
+            _ => return,
+        }
         let service = hyper::service::service_fn(move |request| {
             let host = host.clone();
             let access = access.clone();
@@ -321,6 +330,12 @@ where
                 );
             };
             match host.resolve_remote(peer.ip(), &scope, &database, &key) {
+                Some(Resolved::Serve { ref database, .. })
+                    if crate::postgres::is_postgres(&database.path)
+                        && !crate::host::runtime_scope(&scope) =>
+                {
+                    return error(StatusCode::FORBIDDEN, "expected PostgreSQL");
+                }
                 Some(resolved) => resolved,
                 None => {
                     return error(

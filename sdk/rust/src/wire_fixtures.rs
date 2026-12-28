@@ -350,9 +350,12 @@ fn bootstrap_fixture_parses() {
     assert_eq!(storages, fixture("bootstrap.json")["storages"]);
     let main = bootstrap.db("main").unwrap();
     let expected = &fixture("bootstrap.json")["databases"]["main"];
-    assert_eq!(main.url(), expected["url"]);
-    assert_eq!(main.auth_token(), expected["authToken"]);
-    assert!(!format!("{main:?}").contains(main.auth_token()));
+    let token = expected["authToken"].as_str().unwrap();
+    assert_eq!(
+        main.url(),
+        format!("postgresql://tako:{token}@127.0.0.1:9845/tako?sslmode=disable")
+    );
+    assert!(!format!("{main:?}").contains(token));
     let sessions = bootstrap.kv("sessions").unwrap();
     let token = fixture("bootstrap.json")["kv"]["sessions"]["token"].clone();
     assert_eq!(sessions, &crate::Kv::new(token.as_str().unwrap()));
