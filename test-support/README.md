@@ -26,6 +26,22 @@ The workload uses loopback, one client at a time and one physical host.
 Use the results to compare settings on that host. Cross-host latency and
 saturated throughput require separate measurements.
 
+A release build with NATS Server 2.15.4 on one 4-vCPU Linux host with
+16 GiB RAM and a disk-backed container filesystem produced these results.
+Each row aggregates 800 operations. Workflow time excludes application code.
+
+| Replicas | Operation | Default p50 / p95 (ms) | Always p50 / p95 (ms) | Default / always ops per second |
+| --- | --- | --- | --- | --- |
+| 1 | KV write | 0.115 / 0.354 | 0.426 / 0.787 | 5,220 / 2,069 |
+| 1 | Workflow | 1.534 / 2.190 | 3.230 / 6.020 | 610 / 254 |
+| 3 | KV write | 0.428 / 0.817 | 1.122 / 1.987 | 1,997 / 805 |
+| 3 | Workflow | 3.122 / 4.655 | 6.055 / 10.687 | 307 / 147 |
+
+Tako uses `always` because a checkpoint can gate an irreversible action.
+The default two-minute sync interval leaves acknowledged writes vulnerable
+to simultaneous power loss. Actual durability depends on the filesystem
+and storage device honoring sync requests. Process kills cannot verify that.
+
 Channel tests record invocation and completion order for concurrent appends and
 paginated reads. A bounded checker searches for a sequential explanation that
 respects real-time ordering. Negative checker tests reject reads that miss an
