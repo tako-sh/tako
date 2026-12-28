@@ -541,3 +541,47 @@ fn scoped_secret_injection_and_rotation_are_isolated() {
         }
     }
 }
+
+#[test]
+fn rotating_a_workspace_secret_replaces_exactly_its_bound_services() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("compose.yaml"), "services: {}\n").unwrap();
+    for project_wide in [false, true] {
+        let runtime = |secret: &str| {
+            let mut sdk = sdk_runtime(dir.path(), "same-build", secret);
+            let bindings: HashMap<String, String> = if project_wide {
+                [("API_KEY".into(), secret.into())].into()
+            } else {
+                sdk.secrets.clear();
+                sdk.envelope = json!({"token":"group-token","secretNames":[]}).to_string();
+                ["web", "worker"]
+                    .into_iter()
+                    .map(|service| (format!("{service}/API_KEY"), secret.into()))
+                    .collect()
+            };
+            sdk_group(dir.path())
+                .with_bound_secrets(&bindings)
+                .with_sdk(sdk)
+        };
+        let before = Plan::new(sdk_model(), &runtime("first")).unwrap();
+        let rotated = runtime("second");
+        let after = Plan::new(sdk_model(), &rotated).unwrap();
+        for service in &after.services {
+            let bound = project_wide || matches!(service.name.as_str(), "web" | "worker");
+            assert_eq!(
+                service.fingerprint != fingerprint(&before, &service.name),
+                bound,
+                "service={}, project_wide={project_wide}",
+                service.name
+            );
+            let model = after.container_model(service, 0, &rotated).unwrap();
+            let env = &model["services"][service.generation(0)]["environment"];
+            assert_eq!(env["API_KEY"].as_str(), bound.then_some("second"));
+            if let Some(bootstrap) = env["TAKO_BOOTSTRAP_DATA"].as_str() {
+                let envelope: Value = serde_json::from_str(bootstrap).unwrap();
+                assert_eq!(envelope["secretNames"], json!(["API_KEY"]));
+                assert!(!bootstrap.contains("second"));
+            }
+        }
+    }
+}

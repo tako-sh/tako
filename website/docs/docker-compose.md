@@ -171,7 +171,7 @@ A deploy fails when an `sdk: true` service sets `TAKO_APP_NAME`, `TAKO_INTERNAL_
 
 For bootstrap data larger than 60 KiB, Tako mounts a read-only file at `/run/tako-bootstrap.json`. Use a current Tako SDK in the image to read the file.
 
-SDK services are replaced on every deploy and every secret change, which keeps `TAKO_BUILD` the same across the group and re-runs SDK jobs on each deploy. Plain services are replaced only when they change.
+A new build replaces SDK services so `TAKO_BUILD` stays the same across the group. Rotating a secret replaces each service bound to it, including plain services. To keep a database or cache running during rotation, bind the secret only to the services that use it.
 
 ### Channels and workflows
 

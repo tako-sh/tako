@@ -369,11 +369,13 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     .await;
     assert_eq!(claimed["data"]["name"], "send", "{claimed}");
 
-    // A secret rotation replaces only the SDK services and keeps the token.
+    // The test snapshot grants API_KEY project-wide, including plain.
     deploy(&restarted, dir.path(), "second").await;
     assert_ne!(container(&runtime, "web").await, web);
     assert_ne!(container(&runtime, "worker").await, worker);
-    assert_eq!(container(&runtime, "plain").await, plain);
+    let rotated_plain = container(&runtime, "plain").await;
+    assert_ne!(rotated_plain, plain);
+    assert!(exec(&rotated_plain, "test \"$API_KEY\" = second").await.0);
     let env = report(&restarted).await;
     assert_eq!(env["secret"], "second");
     assert_eq!(env["token"], token.as_str());

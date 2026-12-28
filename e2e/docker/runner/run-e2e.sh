@@ -337,24 +337,22 @@ post_route_json() {
   fi
 }
 
-fixture_has_secrets_for_env() {
-  local env_name=$1
-  [[ -f "$PROJECT_DIR/.tako/state.local.json" ]] && \
-    jq -e --arg env_name "$env_name" '
-      ((.values[$env_name].app // {}) | length > 0) or
-      ((.values[$env_name].storages // {}) | length > 0)
-    ' \
-      "$PROJECT_DIR/.tako/state.local.json" >/dev/null 2>&1
-}
-
 seed_fixture_secrets() {
+  # Check the fixtures we actually seed. The local encrypted file is not
+  # an inventory of the secrets available to a deployed service.
+  CHECK_FIXTURE_SECRETS=false
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" ]]; then
+    CHECK_FIXTURE_SECRETS=true
     printf '%s' 'available-at-import' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret set FIXTURE_BINDING --env production
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/compose/sdk" ]]; then
-    printf '%s' 'compose-sdk-secret' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret set SDK_FIXTURE_SECRET --env production
+    CHECK_FIXTURE_SECRETS=true
+    local -a secret=(env HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret)
+    printf '%s' 'compose-sdk-secret' | "${secret[@]}" set SDK_FIXTURE_SECRET --env production --service web
+    "${secret[@]}" bind SDK_FIXTURE_SECRET --env production --service worker
   fi
   if [[ "$FIXTURE_REL" == examples/go/* ]]; then
+    CHECK_FIXTURE_SECRETS=true
     for name in API_KEY DATABASE_URL EXAMPLE_SECRET; do
       printf '%s' 'tako-example-secret' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret set "$name" --env production
     done
@@ -369,7 +367,7 @@ run_secret_checks() {
   local status
   local path
 
-  if ! fixture_has_secrets_for_env production; then
+  if [[ "$CHECK_FIXTURE_SECRETS" != true ]]; then
     return 0
   fi
 
@@ -1092,7 +1090,7 @@ run_compose_lifecycle_checks() {
   compose_assert_response 'Updated Bun release!'
   web_id=$(compose_container_id web)
   # Secret changes apply on the next deploy: publish one and redeploy the same release.
-  printf '%s' 'rotated$VALUE' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret set ROTATION_TOKEN --env production
+  printf '%s' 'rotated$VALUE' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret set ROTATION_TOKEN --env production --service web
   compose_probe_start
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes
   compose_probe_finish
@@ -1168,8 +1166,7 @@ run_compose_lifecycle_checks() {
   sed -i 's#127.0.0.1:3000/missing#127.0.0.1:3000/health#' "$PROJECT_DIR/compose.yaml"
   sed -i 's/Updated Bun release!/Hello from Bun!/' "$PROJECT_DIR/server.ts"
   sed -i '/ROTATION_TOKEN:/d' "$PROJECT_DIR/compose.yaml"
-  # Drop the rotation secret too, so later runs of this fixture don't treat it
-  # as an app with injected secrets. The next deploy publishes the removal.
+  # The next deploy publishes the removal.
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret rm ROTATION_TOKEN --env production --yes
 
   desired_web=2
@@ -1253,7 +1250,7 @@ run_compose_sdk_checks() {
     fi
   }
   sdk_wait_for_ticks() {
-    # Either server can claim a scheduled run from the shared workflow DB.
+    # Either server can claim a scheduled run from the workflow journal.
     # Require a new successful tick even if an earlier deploy already ran it.
     local since
     since=$(date +%s%3N)
@@ -1310,17 +1307,28 @@ run_compose_sdk_checks() {
   run_universal_http_checks "$server_host" "$route_host" /opt/tako
   sdk_assert_data
 
-  # A secret rotation replaces web and worker, but not redis or nginx.
+  # Only web and worker are bound to this secret.
   web_id=$(sdk_container_ids web)
   worker_id=$(sdk_container_ids worker)
   redis_id=$(sdk_container_ids redis)
   nginx_id=$(sdk_container_ids nginx)
-  printf '%s' "rotated-$(date +%s%N)" | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret set SDK_FIXTURE_SECRET --env production
+  printf '%s' "rotated-$(date +%s%N)" | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" secret set SDK_FIXTURE_SECRET --env production --service web
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" deploy --env production --yes
-  [[ $(sdk_container_ids web) != "$web_id" ]]
-  [[ $(sdk_container_ids worker) != "$worker_id" ]]
-  [[ $(sdk_container_ids redis) == "$redis_id" ]]
-  [[ $(sdk_container_ids nginx) == "$nginx_id" ]]
+  local service previous current
+  for service in web worker redis nginx; do
+    previous="${service}_id"
+    current=$(sdk_container_ids "$service")
+    if [[ -z "$current" || -z "${!previous}" ]]; then
+      echo "Missing $service container during secret rotation" >&2
+      return 1
+    fi
+    case "$service" in
+      web|worker) [[ "$current" != "${!previous}" ]] && continue ;;
+      redis|nginx) [[ "$current" == "${!previous}" ]] && continue ;;
+    esac
+    echo "Unexpected $service replacement behavior during secret rotation" >&2
+    return 1
+  done
   run_secret_checks "$server_host" "$route_host"
   run_channels_workflows_checks "$server_host" "$route_host"
 
@@ -1340,7 +1348,7 @@ run_compose_sdk_checks() {
   cp -R "$PROJECT_DIR"/{Dockerfile,compose.yaml,index.ts,isolation.ts,nginx,package.json,src,tako-sdk.tgz,tako.toml} "$peer/"
   sed -i 's/^name = "compose-sdk"$/name = "compose-peer"/' "$peer/tako.toml"
   sed -i "s/compose-sdk.example.com/$peer_route/g" "$peer/compose.yaml"
-  printf '%s' 'peer-only' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$peer/tako.toml" secret set PEER_FIXTURE_SECRET --env production
+  printf '%s' 'peer-only' | HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$peer/tako.toml" secret set PEER_FIXTURE_SECRET --env production --service web
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$peer/tako.toml" deploy --env production --yes
   lifecycle_host "$server_host" isolation
   sdk_get /secret
