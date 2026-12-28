@@ -93,6 +93,7 @@ impl ServerState {
                     version: version.to_string(),
                     release_path: release_path.to_path_buf(),
                     fresh_revision: true,
+                    cold_compose: None,
                 },
             );
         }
@@ -394,13 +395,8 @@ impl ServerState {
     /// database. An app deployed, stopped or removed since then is dropped:
     /// its own operation decided its runtime.
     pub(crate) async fn retry_waiting_workflows(&self) {
-        let waiting: Vec<_> = self
-            .workflows_waiting
-            .lock()
-            .iter()
-            .map(|(app, waiting)| (app.clone(), waiting.clone()))
-            .collect();
-        for (app_name, waiting) in waiting {
+        let names: Vec<_> = self.workflows_waiting.lock().keys().cloned().collect();
+        for app_name in names {
             if self.is_draining() {
                 return;
             }
@@ -410,10 +406,20 @@ impl ServerState {
             if self.is_draining() {
                 return;
             }
+            // A failed deployment could have replaced the queued revision
+            // while we waited. Read it under the same lock as deployment.
+            let Some(waiting) = self.workflows_waiting.lock().get(&app_name).cloned() else {
+                continue;
+            };
             let current = self.project_manager.get_project(&app_name).filter(|app| {
                 let config = app.config.read();
-                config.version == waiting.version && !config.stopped
+                config.version == waiting.version
+                    && !config.stopped
+                    && waiting.cold_compose.as_ref().is_none_or(|weak| {
+                        weak.ptr_eq(&Arc::downgrade(app)) && app.state() == ProjectState::Deploying
+                    })
             });
+            let deferred = current.as_ref().filter(|_| waiting.cold_compose.is_some());
             // A retired runtime may still drain; only a running one, which a
             // deploy installed meanwhile, ends the wait.
             if current.is_some() && !self.workflows.is_running(&app_name) {
@@ -426,10 +432,21 @@ impl ServerState {
                 match started {
                     Err(StateStoreError::WorkflowStoreUnavailable(_)) => continue,
                     Err(error) => {
+                        if let Some(app) = deferred {
+                            app.set_state(ProjectState::Error);
+                            app.set_last_error(format!("Workflow restore failed: {error}"));
+                        }
                         tracing::warn!(app = %app_name, %error, "Failed to start workflows")
                     }
                     Ok(()) => tracing::info!(app = %app_name, "Started workflows"),
                 }
+            }
+            if let Some(app) = deferred
+                && self.workflows.is_running(&app_name)
+                && !self.is_draining()
+            {
+                // The shared startup path records any failure on the project.
+                let _ = self.start_restored_project(app, true).await;
             }
             self.workflows_waiting.lock().remove(&app_name);
         }

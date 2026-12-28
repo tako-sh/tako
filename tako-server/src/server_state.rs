@@ -154,9 +154,8 @@ pub struct ServerState {
     /// deployment ID. Status and the app list report them until a deploy
     /// registers the app or a delete removes it.
     pub(crate) restore_failures: SyncRwLock<HashMap<String, RestoreFailure>>,
-    /// Apps whose workflow database did not answer when their release was
-    /// restored, by deployment ID. They serve without workflows until a
-    /// retry reaches the database.
+    /// Releases waiting for workflow storage, keyed by deployment ID.
+    /// Standalone apps can already serve while a retry is pending.
     pub(crate) workflows_waiting: parking_lot::Mutex<HashMap<String, WaitingWorkflows>>,
 }
 
@@ -168,6 +167,9 @@ pub(crate) struct WaitingWorkflows {
     /// The release replaces a failed deployment's runtime, whose schedules
     /// may have registered, so it takes a newer schedule revision.
     pub(crate) fresh_revision: bool,
+    /// Cold Compose workers register schedules on boot. Start their group
+    /// only after its own runtime is installed, never a replacement project.
+    pub(crate) cold_compose: Option<std::sync::Weak<crate::instances::Project>>,
 }
 
 /// Why a persisted app was left unregistered at restore.

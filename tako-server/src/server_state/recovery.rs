@@ -403,18 +403,26 @@ impl ServerState {
                 && let Err(error) = self.try_sync_app_workflows(&app_name, &release_path).await
             {
                 if let StateStoreError::WorkflowStoreUnavailable(_) = error {
-                    // The database's server can be unreachable for a while,
-                    // as when this one has just restarted. The app serves
-                    // meanwhile; a background task starts its workflows.
-                    tracing::warn!(app = %app_name, %error, "Workflow database unavailable; retrying in the background");
+                    // A cold Compose worker needs its schedule endpoint at
+                    // boot. Defer just this group, without holding up other
+                    // apps or the management socket during broker election.
+                    let defer = mode == Restore::Startup(RecoveryMode::Primary)
+                        && config.compose.is_some()
+                        && self.databases.kv.uses_broker();
+                    tracing::warn!(app = %app_name, %error, defer, "Workflow store unavailable, retrying in the background");
                     self.workflows_waiting.lock().insert(
                         app_name.clone(),
                         crate::server_state::WaitingWorkflows {
                             version: config.version.clone(),
                             release_path: release_path.clone(),
                             fresh_revision: false,
+                            cold_compose: defer.then(|| Arc::downgrade(&app)),
                         },
                     );
+                    if defer {
+                        app.set_state(ProjectState::Deploying);
+                        continue;
+                    }
                 } else {
                     errors.push(format!("{app_name}: {error}"));
                 }
@@ -442,44 +450,8 @@ impl ServerState {
                 } else {
                     mode == Restore::Startup(RecoveryMode::Primary)
                 };
-                match self
-                    .project_manager
-                    .restore_project(&app_name, cold_start)
-                    .await
-                {
-                    Ok(()) => {
-                        app.set_state(if config.stopped {
-                            ProjectState::Stopped
-                        } else if http
-                            && config.min_instances == 0
-                            && app.get_instances().is_empty()
-                        {
-                            self.cold_start.reset(&app_name);
-                            ProjectState::Idle
-                        } else {
-                            ProjectState::Running
-                        });
-                        if let Err(error) = self
-                            .finalize_release_inner(&app_name, &config.version)
-                            .await
-                        {
-                            tracing::warn!(app = %app_name, %error, "Could not finalize restored release");
-                        }
-                        if config.compose.is_some()
-                            && self.owns_sdk_sockets()
-                            && let Err(error) = self.state_store.clear_compose_deployment(&app_name)
-                        {
-                            tracing::error!(app = %app_name, %error, "Could not clear restored Compose deployment marker");
-                            errors.push(format!("{app_name}: {error}"));
-                        }
-                        tracing::info!(app = %app_name, "Restored and started app");
-                    }
-                    Err(e) => {
-                        app.set_state(ProjectState::Error);
-                        app.set_last_error(format!("Restore startup failed: {}", e));
-                        tracing::error!(app = %app_name, "Failed to start restored app: {}", e);
-                        errors.push(format!("{app_name}: {e}"));
-                    }
+                if let Err(error) = self.start_restored_project(&app, cold_start).await {
+                    errors.push(format!("{app_name}: {error}"));
                 }
             } else {
                 app.set_state(ProjectState::Idle);
@@ -504,6 +476,53 @@ impl ServerState {
                 "Some persisted apps failed to restore; other apps remain available"
             );
         }
+        Ok(())
+    }
+
+    pub(super) async fn start_restored_project(
+        &self,
+        app: &crate::instances::Project,
+        cold_start: bool,
+    ) -> Result<(), String> {
+        let app_name = app.name();
+        if let Err(error) = self
+            .project_manager
+            .restore_project(&app_name, cold_start)
+            .await
+        {
+            app.set_state(ProjectState::Error);
+            app.set_last_error(format!("Restore startup failed: {error}"));
+            tracing::error!(app = %app_name, %error, "Failed to start restored app");
+            return Err(error.to_string());
+        }
+        let config = app.config.read().clone();
+        app.set_state(if config.stopped {
+            ProjectState::Stopped
+        } else if matches!(
+            config.launch,
+            crate::instances::ProjectLaunch::Container { .. }
+        ) && config.min_instances == 0
+            && app.get_instances().is_empty()
+        {
+            self.cold_start.reset(&app_name);
+            ProjectState::Idle
+        } else {
+            ProjectState::Running
+        });
+        if let Err(error) = self
+            .finalize_release_inner(&app_name, &config.version)
+            .await
+        {
+            tracing::warn!(app = %app_name, %error, "Could not finalize restored release");
+        }
+        if config.compose.is_some()
+            && self.owns_sdk_sockets()
+            && let Err(error) = self.state_store.clear_compose_deployment(&app_name)
+        {
+            tracing::error!(app = %app_name, %error, "Could not clear restored Compose deployment marker");
+            return Err(error.to_string());
+        }
+        tracing::info!(app = %app_name, "Restored and started app");
         Ok(())
     }
 
