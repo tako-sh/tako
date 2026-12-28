@@ -1,29 +1,21 @@
 ---
 title: Databases
-description: "Create Tako-hosted Limebase databases on a network server, bind them to apps, migrate them, query them with libSQL drivers, and restore the latest confirmed backup."
+description: "Create PostgreSQL 19 databases, bind them to applications, run migrations and recover data from encrypted backups."
 ---
 
-Tako runs [Limebase](https://github.com/lilienblum/limebase) with the Turso SQL engine. Each database has one home server on a [native network](/networks/). Apps anywhere on the network connect with a libSQL driver over HTTP (Hrana, JSON encoding) using a token for each binding. The server stores the database in an encrypted Limebase directory and handles backups, restores, and moves.
+Tako runs PostgreSQL 19. Each database has a home server in its network. Apps use standard PostgreSQL drivers and a private URL for each binding. The server manages logins and forwards authorized connections from other servers over the private network.
 
-Use a hosted database for application data. `TAKO_DATA_DIR` and `TAKO_SHARED_DATA_DIR` remain plain file directories; Tako does not discover or back up databases placed there.
-
-| Need                                                | Use                                                     |
-| --------------------------------------------------- | ------------------------------------------------------- |
-| Relational app data that must survive server loss   | A hosted database with a backup storage                 |
-| Data shared by apps on several servers              | A hosted database                                       |
-| Short-lived keys every server must see, with expiry | A [KV store](/kv/) of JSON values                       |
-| Files, caches, or scratch data on one server        | `tako.dataDir` / `TAKO_DATA_DIR` ([Storage](/storage/)) |
-| External SQL database                               | A [secret](/secrets/) holding its URL                   |
+**Moving an existing project** requires changing drivers and porting any SQLite-specific SQL. Export and convert existing records separately before switching over. Old database directories and SQLite files cannot be opened as PostgreSQL databases.
 
 ## Create and bind a database
 
-A database belongs to the network, not to an environment. Names are unique within a network, across its databases and [KV stores](/kv/), start with a lowercase letter, and contain lowercase letters, digits, `-`, and `_` (at most 63 characters). On a network with **one trusted server**, a full client's `tako deploy` creates any missing databases declared by the environment (KV stores are always created with `tako kv create`). On a network with **several servers**, choose a home for each missing database first:
+Choose a name unique across databases and KV stores in the network. Run creation commands as a network administrator.
 
 ```bash
 tako db create main --server edge-a
 ```
 
-`create` creates the database directory on `edge-a` and records it in the network state. `--server` can be omitted when the network has a single server. Bind the database in each environment that uses it, by name, in `tako.toml`; the key is the binding name the app reads, and the value is the database name:
+On a single-server network you can omit `--server`. A server starts one PostgreSQL container on demand and creates a database and restricted login for each name. Bind the network name on the right to the app alias on the left.
 
 ```toml
 [envs.production]
@@ -42,82 +34,55 @@ Each environment can bind a different database under the same name, such as `mai
 
 ### Use a database for channel replay
 
-`[envs.production.channels]` with `database = "chat-prod-replay"` selects a database for Tako to use on behalf of the app. It does **not** create an app SQL alias, run the project's SQL migrations against a replay-only database, or give the app, its workers or its release command a SQL token for replay. The same setting works for an SDK-enabled Compose group, which cannot use ordinary app SQL bindings.
-
-Without that setting, a channel-capable deploy selects a generated app/environment database. On a one-server network, a full client's deploy records the generated binding in the config once the database is provisioned. The automatically owned database cannot be bound as app SQL. If you intentionally select an ordinary database for replay and also bind it for SQL, the SQL binding can read or change **every table**: channel namespace isolation is not a SQL access restriction. Prefer a dedicated replay database.
-
-`tako db list --json` shows the home, `in_project`, `channel_replay_envs`, and `channel_owner` for an automatically owned database. `tako db status <name> --json` shows actual local bindings and remote grants; `<app>/<env>#channels` identifies runtime use, distinct from `<app>/<env>` for app SQL. For provider selection, multi-server placement, and upgrading existing apps, see [Deploy Replay Storage](/channels/#deploy-replay-storage).
+An explicit `[envs.production.channels].db` selects a home for channel replay. Tako keeps the internal replay store separate from application tables. A channel grant cannot run application SQL. Ordinary SQL exports exclude this runtime state.
 
 ## Use it from application code
 
-Each binding is a connection: a URL on the app's own server plus a token for that binding. Pass it to a libSQL driver.
+Open a pool once per process. Treat the entire URL as a secret. Logging the binding object redacts it, but logging the URL string exposes the password.
 
 <CodeGroup>
 
 ```ts JavaScript
-import { createClient } from "@libsql/client/web";
+import { SQL } from "bun";
 import { tako } from "tako.sh";
 
-const main = tako.db.main;
-if (!main) throw new Error("No database is bound as main");
-
-// `{ url, authToken }` is exactly what createClient expects.
-const db = createClient(main);
-const { rows } = await db.execute({
-  sql: "SELECT id, email FROM users WHERE id = ?",
-  args: [userId],
-});
+const sql = new SQL(tako.db.main.url);
+const id = 42;
+const [order] = await sql`SELECT * FROM orders WHERE id = ${id}`;
 ```
 
 ```go Go
-package main
-
 import (
-	"database/sql"
-	"log"
-
-	_ "github.com/tursodatabase/libsql-client-go/libsql"
-	"tako.sh"
+    "database/sql"
+    "log"
+    _ "github.com/jackc/pgx/v5/stdlib"
+    "tako.sh"
 )
 
-func openMain() *sql.DB {
-	main, ok := tako.GetDB("main")
-	if !ok {
-		log.Fatal("no database is bound as main")
-	}
-	// DSN() is the URL with the token as its authToken parameter.
-	db, err := sql.Open("libsql", main.DSN())
-	if err != nil {
-		log.Fatal(err)
-	}
-	return db
+func open() *sql.DB {
+    main, ok := tako.GetDB("main")
+    if !ok { log.Fatal("missing main database") }
+    db, err := sql.Open("pgx", main.DSN())
+    if err != nil { log.Fatal(err) }
+    return db
 }
 ```
 
 ```rust Rust
-fn main_database() -> tako::Db {
-    let main = tako::db("main").expect("a database bound as main");
-    // Pass main.url() and main.auth_token() to a libSQL HTTP client.
-    main
-}
+let main = tako::db("main").expect("missing main database");
+let (client, connection) =
+    tokio_postgres::connect(main.url(), tokio_postgres::NoTls).await?;
+tokio::spawn(connection);
+let row = client.query_one("SELECT 42", &[]).await?;
 ```
 
 </CodeGroup>
 
-Use `@libsql/client/web` for standalone Bun releases. It connects to the bound database over HTTP and requires no native addon. JavaScript also works with `connect` from `@tursodatabase/serverless`, which uses the v3 cursor endpoint for streaming large results. Tako's test suite exercises both JavaScript drivers: statements, positional and named arguments, blobs, 64-bit integers, batches, interactive transactions, `executeMultiple`, cursors, and error codes.
-
-`tako generate` adds a `TakoDb` interface to `tako.d.ts`, so `tako.db.main` is typed for every bound name. Bindings are read when accessed. Logging or serializing a connection redacts its token; treat the token as a secret and never send it to a browser.
-
-Go uses `tako.GetDB(name)` and `tako.DBNames()`. `DB.DSN()` targets the `libsql` driver from `libsql-client-go`; formatting a `DB` with `%v` or `%#v`, or encoding it with `encoding/json`, redacts the token. Rust uses `tako::db(name)`, returning `Option<tako::Db>` with `url()` and `auth_token()`; its `Debug` output redacts the token. Tako's test suite runs the Go SDK with `libsql-client-go` (statements, blobs, transactions, and errors); no Rust driver is part of it. Use one that speaks Hrana over HTTP with JSON; clients that require the protobuf encoding are not supported.
+Bun includes PostgreSQL support. In Node, pass `tako.db.main.url` as the `connectionString` for a `pg` pool. Use PostgreSQL parameters (`$1`, `$2`) or your driver's tagged template API for user input.
 
 ### ORMs
 
-ORMs that run on `@libsql/client` reach Tako through it:
-
-- Drizzle: `drizzle(createClient(tako.db.main))` from `drizzle-orm/libsql`, with `migrate` from `drizzle-orm/libsql/migrator` for migrations run by app code.
-- Prisma: `@prisma/adapter-libsql` with the same `url` and `authToken`. Prisma Migrate cannot open a Tako database directly; generate SQL (for example with `prisma migrate diff --script`) into a [migration file](#migrations).
-
-Tako's test suite applies Drizzle migrations with `migrate` and queries through Drizzle, including a rolled-back transaction and a cascading delete; Prisma is not part of it. The SDK’s production endpoint listens only on loopback inside the container. Migration tools on your workstation cannot reach it. Use [Tako's migrations](#migrations), or run a tool's migrator as a [release command](/deployment/#release-commands) or through `tako run` in development.
+For Drizzle on Bun use `drizzle(new SQL(tako.db.main.url))` from `drizzle-orm/bun-sql` and define tables with `drizzle-orm/pg-core`. Choose a single migration runner for a given schema.
 
 ## Migrations
 
@@ -134,55 +99,37 @@ migrations/
   20261116143000_add_orders.sql
 ```
 
-Any number works as a prefix, up to 18 digits; files run in numeric order, so dated files sort after `0001`-style ones. When the project binds more than one database name, give each binding its own folder, `migrations/<binding>/…`, and pass `--binding` to `migration new`; loose files in `migrations/` are then an error, as they are next to a binding's own folder. Two files with one number are rejected, and other file types in the folder are ignored. One binding's migrations are sent to the server in one request, so together they may take at most 960 KiB as JSON. Load large datasets with an app script. To reduce migration size, replace files every database has applied with one smaller file that is safe to run again (such as `CREATE TABLE IF NOT EXISTS`), numbered after them.
+Files run in numeric order. For multiple bindings, use `migrations/<binding>/`. Write PostgreSQL SQL, for example `CREATE TABLE orders (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, payload jsonb NOT NULL)`.
 
-Tako applies pending migrations:
+Tako applies pending migrations before starting local apps and before rollout on deploy. Check with `tako db migration list` and run explicitly with `tako db migration apply`. Add `--local` for development.
 
-- on `tako deploy`, on the database's server, before the release command and rollout. A failing migration stops the deploy before any new instance starts. The previous release keeps serving while migrations run, so keep them compatible with it (add a column before code depends on it; drop it in a later deploy).
-- in `tako dev` (before the app starts, on each reload, and whenever a file in `migrations/` is added or saved, without restarting the app) and `tako run`, on the local database.
-- on `tako db migration apply [<database>]`. `migration list [<database>]` shows what is pending without applying it. Both act on every database the project binds by default; `--local` acts on the development databases.
-
-Each file runs in one `BEGIN IMMEDIATE` transaction together with its record in the database's `_tako_migrations` table (`app`, `name`, `sha256`, `applied_at`), so a failing file leaves nothing behind and the files before it stay applied. Tako rejects transaction control in a migration, including `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, and `RELEASE`. Foreign keys are not enforced while a file runs, so it can rebuild a table that others reference, but `PRAGMA foreign_key_check` must pass before it commits. Migrations follow the same SQL restrictions as app queries and have a [five-minute limit per file](#limits-and-security).
-
-An applied migration must not change: a file whose contents differ from what was applied stops the deploy (or `tako dev`); restore it and put the change in a new file. A file that was applied and then deleted produces a warning. To squash old migrations once every database has them, replace them with one file that is safe to run again, numbered after them: databases that have the old files run it without changes, and new ones get their schema from it. A new file numbered below the latest applied one runs, with a warning. To undo a change, write a new migration.
-
-History is kept per app: apps that share a database each track their own migrations, so both can have a `0001_initial.sql`. Prefer letting one app own a shared database's schema. Within one app, a database bound under two binding names takes its migrations from one folder: two folders with different files for the same database are an error.
+Each file and its entry in `public._tako_migrations` commit in the same transaction. The history includes the project, filename and SHA-256 digest. An advisory lock serializes concurrent runs. Keep applied files unchanged and make a new migration for each edit. Avoid explicit transaction control and statements that require running outside a transaction, including `CREATE INDEX CONCURRENTLY`.
 
 ## Develop locally
 
-`tako dev` and `tako run` use the same embedded Limebase engine and HTTP protocol as production. Each development binding uses an encrypted Limebase directory.
-
-```text
-.tako/data/databases/<database-name>.limebase
-```
-
-Tako creates the directory and applies migrations on first use. Development uses `[envs.development].db` when it is set. Otherwise it binds every name used by any environment, taking the database from the first environment in name order, so most projects need no development bindings. To choose them yourself:
+Install Docker or Podman and start the runtime before the first `tako dev` or `tako run` with a database binding. The first use pulls `ghcr.io/tako-sh/postgres:19.0-r1`. PostgreSQL listens on a random loopback port and keeps data in a persistent volume. Protect both the volume and its login metadata.
 
 ```toml
 [envs.development]
 db = { main = "main" }
 ```
 
-Run one-off scripts with the app's bindings:
+The CLI shares one cluster under `$HOME/.tako/postgres` across projects. Each project has distinct database credentials under `.tako/data/databases/<name>.pg`. Custom dev environments use `.tako/data/envs/<env>/databases/`. Keep `.tako` out of version control. Removing these files alone leaves the database on the cluster.
 
-```bash
-tako run bun scripts/seed.ts
-```
+### Choose a PostgreSQL server
 
-`tako run` always runs locally and serves only development bindings. With `--env production` (or any other environment) the script gets no databases and Tako prints a warning: hosted databases are reachable only from deployed apps. Use `tako db query`, `tako db export`, or a release command for production data.
+The default container is a single writer on one host. For HA, run the [three-node Patroni deployment](https://github.com/tako-sh/tako/tree/master/docker/postgres) with separate etcd, and provide a local router that tracks the writable primary. Configure `TAKO_POSTGRES_URL` on the server process with a PostgreSQL administrator URL at a loopback IP. The endpoint must support PostgreSQL 19, SCRAM-SHA-256 authentication, database and role creation, and `pg_stat_statements`. Install matching `pg_dump` and `pg_restore` tools on the host for an external endpoint. Secure the upstream leg at the router. Keep administrator credentials out of app configuration.
 
-The development endpoint listens on a random loopback port for the lifetime of the dev daemon or `tako run`. Its URL and token change between sessions; read them from the binding rather than copying them.
+Provisioning a single container does not set up replication, a standby gateway or continuous WAL archiving. Follow the image deployment guide for Patroni, pgBackRest, incremental backups and point-in-time recovery. Use encrypted host storage for data at rest.
 
 ## Query and inspect
 
 ```bash
 tako db status main --json
-tako db query main "SELECT count(*) FROM users" --json
+tako db query main "SELECT count(*) FROM orders" --json
 ```
 
-`status` reports the size, the app environments using the database on its server (`bindings`), those granted from other servers (`remote_grants`), and the backup destination, last confirmed backup, and any backup error. Without a name it reports the databases this project uses in the selected network, including channel replay.
-
-`query` runs one SQL statement with a full-access connection. With `--json` it prints `columns`, `rows`, `affected_row_count`, and `truncated`. Results stop at 1,000 rows and 8 MiB. Paginate larger queries or use a cursor in an app script. Each statement commits on its own. Run multi-statement changes from a migration or an app script. Queries have the same SQL restrictions as apps.
+`query` runs one statement with the database's restricted login. It returns at most 1,000 rows and enforces an 8 MiB response budget. Each call gets a separate session. Use an application driver for multi-statement transactions.
 
 ## Back up and restore
 
@@ -213,14 +160,12 @@ A full client's deploy sends the destination and credentials to the database's s
 
 ### Check the latest backup
 
-Every 10 seconds the server checks for changes to back up through Limebase. Tako also requests a backup before a deploy runs its release command. Run `backup` to update it now and `backups` to check the latest confirmed backup.
-
 ```bash
 tako db backup main
 tako db backups main --json
 ```
 
-Only the latest confirmed backup is available for recovery. To keep a separate copy before a schema change, import, or reset, [export the database](#import-and-export) and secure the file.
+Tako takes full logical snapshots with `pg_dump`. The scheduler checks for changes at startup and every 15 minutes. A connected pool can trigger a snapshot even without writes. Each snapshot is split into authenticated, encrypted chunks in S3. Only a complete upload can replace the latest confirmed snapshot. An administrator can request a backup immediately.
 
 ### Restore
 
@@ -228,29 +173,16 @@ Only the latest confirmed backup is available for recovery. To keep a separate c
 tako db restore main
 ```
 
-`restore` replaces the database on its current server with the latest confirmed backup. The restored database loses writes made after that backup. You cannot select an earlier revision or time. To recover on another server, pass [`--server <server>`](#recover-on-another-server).
-
-Restoring, importing, or resetting a shared database affects every app using it, including [workflow runs](/workflows/#storage-and-multiple-servers) and [channel replay](/channels/#deploy-replay-storage). Replay cursors reset and connected subscribers resync. Backups exclude live presence and ephemeral messages.
+This replaces the live database using the latest confirmed backup. Tako stages the restore in a fresh database and disconnects current sessions during replacement. Clients must reconnect. This operation restores one database. For timestamp recovery of the entire cluster, use pgBackRest.
 
 ### Import and export
 
-`tako db export` saves a consistent copy as a single Turso database file. Use a `.db` filename. The command refuses to overwrite an existing file.
-
 ```bash
-tako db export main ./main.db
+tako db export main ./main.dump
+tako db import main ./main.dump
 ```
 
-**The exported file is unencrypted.** Anyone with the file can read the data. Restrict access to the file and protect it during transfer.
-
-`tako db import` takes an unencrypted Turso file. The server validates it before replacing the entire destination database. The `.limebase` directories used by `tako dev` are live databases, so you cannot pass them to `import`.
-
-```bash
-tako db import main ./main.db
-```
-
-Imports are limited to 64 GiB. If the server restarts or upgrades during a transfer, run the command again.
-
-Keep application triggers and foreign keys off Tako’s channel and workflow tables. Import and restore reject triggers on the runtime tables Tako updates during replacement. They also reject the staged copy if a foreign key check fails after those updates.
+Exports are **unencrypted PostgreSQL custom-format dumps**. Keep them private. Only import dumps you trust because restoration executes SQL. Use `pg_dump -Fc` for an external source. The restore omits ownership and grants. Plain SQL scripts and SQLite files are invalid inputs. A failed import leaves the current database in place. With backup storage configured, a failed safety backup blocks import and reset.
 
 ### Recover on another server
 
@@ -276,37 +208,21 @@ tako db reset main
 tako db reset main --local
 ```
 
-`reset` replaces the database with an empty one after applying the project's migrations to it. A failing migration leaves the database unchanged. It asks for confirmation (`--yes` skips it) and refuses a database the `production` environment binds unless you pass `--force`. With `--local` it resets the development database and applies the development migrations.
-
-With backup storage configured, the server attempts a backup before an import or reset. If the backup fails, Tako warns you and continues. The next successful backup overwrites the previous one.
+Reset removes application tables and applies the selected project's migrations to an empty database. Take a backup before resetting shared databases. Local reset affects the development database.
 
 ## Delete a database
 
-```bash
-tako db delete main
-```
-
-`delete` (alias `rm`) removes the database directory from its server, its backups from its current backup storage, its records in the network state, and the database's bindings and `[db.<name>]` settings from `tako.toml`. It asks for confirmation; `--yes` skips it. A `holder` marker remains in storage to stop any unreachable copy from resuming uploads. When backup storage cannot be reached the database is still deleted, and a warning names the prefix to remove by hand. Remove the code that uses the binding and deploy first: a deploy that still binds a deleted database fails. Apps on the database's server that still bind it block the delete. Grants to app environments on other servers are revoked, since they can outlive the deployments that used them; `delete` names those environments before asking to confirm. Imports and exports of the database still in progress end with it.
+Remove bindings and redeploy affected apps before running `tako db delete main`. Deletion removes the database, its login and its backups. It leaves other databases in the shared cluster intact.
 
 ## Apps on other servers
 
-An app on another server than its database's connects to its own server as usual. That server forwards the request over the network's private WireGuard transport to the database's server on port 9847, which the network firewall opens only to other servers. A full client's deploy grants the app environment the database on its server, and revokes grants the new release no longer uses only after its rollout succeeds, so the previous release keeps working until then; the grant comes with a key that the deploy hands to the app's servers, and forwarded requests must carry it, so other processes on a granted server cannot act for the environment. Tokens never leave the app's server. A deploy client keeps the bindings and keys a full client provisioned.
-
-Each remote query adds a private-network round trip, so place a database on the server where most of its traffic runs. The database is unavailable to every server while its home server is down; forwarded requests then fail with `502`. There is no automatic failover.
+Tako forwards connections to the database home over the private network. The home verifies both the source server and the environment's grant. Revoking the grant closes existing sessions. The home remains on the connection path even when PostgreSQL uses an external cluster.
 
 ## Limits and security
 
-- Each binding has its own random token. A token works only on the server that issued it and only for the databases its app environment binds. Binding tokens stay stable across deploys while a binding names the same database on the same server.
-- During a rolling deploy, the old and new release's bindings are both active, so old instances keep working until they drain. A release command receives temporary bindings that are revoked when it finishes.
-- Limebase rejects `ATTACH`, `VACUUM` (including `VACUUM INTO`), extension loading, and creation of temporary or virtual tables.
-- Limebase allows selected inspection queries such as `PRAGMA table_info(users)` and `PRAGMA foreign_key_check`. Clients can set `foreign_keys`, `user_version`, and `auto_vacuum`.
-- Each connection starts with `foreign_keys` enabled. A statement may take at most 30 seconds to prepare and run, and the statements of one `sequence` (such as `executeMultiple`) share that limit. A migration file's statements may run for 5 minutes together. Interactive transactions idle for 10 seconds are rolled back.
-- Requests are limited to 32 MiB and 65,536 statements and batch steps, and a request's body must arrive within 30 seconds (otherwise `408`); a request that waits 30 seconds for one of the database's 32 request slots, or for room in the server's 256 MiB of buffered requests and cursor output, gets `503`, as does a pipeline whose results find no room left in that buffer (results stay counted until the response is sent); a connection that sends no request for 30 seconds, or stops reading its response for 30 seconds, is closed, and all the container SQL sockets on a server share a limit of 1,024 connections; responses are limited to 64 MiB, counted as encoded JSON, including column names and error messages; a single string, blob, or row is limited to 64 MiB, also on the cursor endpoint. Use a cursor (`@tursodatabase/serverless` `iterate`) or pagination for larger results.
-- SDK-enabled HTTP containers, workflow workers and release hooks receive SQL bindings. In [Compose](/docker-compose/), only services with `x-tako.sdk: true` receive the group’s bindings.
-- Rebuild with the current JavaScript, Go or Rust SDK for container SQL support. It gives libSQL drivers a loopback URL inside the container and forwards HTTP through `/run/tako/db.sock`. Read the URL and token from the SDK on each process start. Tako checks both the deployment and the binding token on each request.
-- A deploy client cannot change an environment's database bindings; a full client must deploy the change.
-- Managing databases (`create`, `status`, `query`, `backup`, `backups`, `restore`, `import`, `export`, `reset`, `delete`) requires full access. Members with deploy access can resolve database names, request backups before release commands, and apply their own app's migrations. Only full clients can read backup keys.
-- `create` refuses a name the network already has, including a KV store's. When two clients create the same name at the same moment, one record wins; the other create undoes itself when it sees the winner, and otherwise leaves an unused copy on its server that `tako db delete <name> --server <server>` removes.
+The driver uses a loopback endpoint inside the app namespace. The SDK bridges container connections to `/run/tako/db.sock`. The binding token authorizes a single database. It grants read and write access to that database, including schema changes. Use separate databases for independent trust boundaries.
+
+The default gateway admits 32 concurrent sessions per database. Size pools for all replicas together. Connection limits on the PostgreSQL cluster also apply. The gateway does not forward startup options or out-of-band cancel requests. Set statement timeouts in the SQL session when needed.
 
 ## Verify
 

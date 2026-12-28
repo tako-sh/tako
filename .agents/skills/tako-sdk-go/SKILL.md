@@ -121,25 +121,18 @@ Returns the KV store bound as `name` in `[envs.<env>].kv`, or `false` when the e
 
 ## Databases
 
-Tako-hosted Limebase (Turso) databases are created with `tako db create <name>` (administrator permission) and served over the libSQL HTTP protocol next to the app. `Database` has `URL` and `AuthToken`; `DSN()` returns the URL with `authToken` as a query parameter for the `libsql` driver of `libsql-client-go`:
+Create PostgreSQL 19 databases with `tako db create <name>`. Bind an alias in the project file with `db = { main = "orders" }` under `[envs.production]`. The SDK provides a private PostgreSQL connection URL for each binding.
 
+Use the pgx database/sql driver. Import _ "github.com/jackc/pgx/v5/stdlib".
 ```go
-import (
-	"database/sql"
-	"log"
-
-	_ "github.com/tursodatabase/libsql-client-go/libsql"
-	"tako.sh"
-)
-
 main, ok := tako.GetDB("main")
-if !ok {
-	log.Fatal("no database is bound as main")
-}
-db, err := sql.Open("libsql", main.DSN())
+if !ok { log.Fatal("missing main database") }
+db, err := sql.Open("pgx", main.DSN())
+if err != nil { log.Fatal(err) }
+defer db.Close()
 ```
 
-Formatting a `Database` with `%v` or `%#v`, or encoding it as JSON, redacts the token; do not log `DSN()`. `tako dev` and `tako run` serve bindings from `.tako/data/databases/<database>.limebase`. Put SQL migrations in `migrations/` (`migrations/<binding>/` for several bindings); Tako applies pending ones on deploy, in `tako dev`, and in `tako run`. Run a custom migration tool as a release hook with temporary credentials. Tako tests `libsql-client-go` with `DSN()`; other Go drivers must speak Hrana over HTTP with JSON. Use the current SDK for SQL bindings in production. The SDK forwards a process-local libSQL HTTP URL to the deployment’s private socket. In Compose, set `x-tako.sdk: true` on each service that needs the group’s bindings.
+Treat the URL as a secret. Use bind parameters and reuse a pool. Put PostgreSQL migrations in `migrations/` or `migrations/<binding>/`. Each file runs in a transaction. Local development needs Docker, Podman or a configured PostgreSQL writer. Exports are unencrypted `pg_dump` custom archives. Only import trusted dumps.
 
 ## KV stores
 

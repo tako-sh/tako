@@ -22,7 +22,7 @@ On the web, use [llms.txt](/llms.txt) to discover topics and the `.md` version o
 
 - [Local development](/development/): start and inspect apps, use HTTPS routes, and run one-off scripts.
 - [Secrets](/secrets/): set app secrets, read them from the environment or a typed SDK accessor, and rotate deployed values.
-- [Databases](/databases/): create Tako-hosted Limebase databases, bind them to apps, and back them up.
+- [Databases](/databases/): create PostgreSQL databases, bind them to apps, and back them up.
 - [KV stores](/kv/): get, put, and delete JSON values with optional expiry, shared by every server and backed up.
 - [Storage](/storage/): bind local or S3-compatible files and issue upload/download URLs.
 - [Images](/images/): optimize public images and generate responsive image URLs.

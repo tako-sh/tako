@@ -268,13 +268,13 @@ db = { main = "main" }
 backup = "private_backups"
 ```
 
-`[envs.<env>].db` maps app-facing binding names, read as `tako.db.<binding>`, to database names in the environment's network. On a one-server network a full client's deploy creates missing databases there. On a larger network, first run `tako db create <name> --server <server>` with full access; the database can live outside this app's target servers. Development uses encrypted Limebase directories at `.tako/data/databases/<database-name>.limebase`. Without `[envs.development].db`, development binds the app SQL aliases from the other environments.
+`[envs.<env>].db` maps app-facing binding names, read as `tako.db.<binding>`, to database names in the environment's network. On a one-server network a full client's deploy creates missing databases there. On a larger network, first run `tako db create <name> --server <server>` with full access; the database can live outside this app's target servers. Development stores PostgreSQL credentials under `.tako/data/databases/<database-name>.pg`. Without `[envs.development].db`, development binds the app SQL aliases from the other environments.
 
 `[db.<name>]` is optional and has one field:
 
 | Field    | Purpose                                                                                                                                                                                                                                                                                         |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `backup` | Private S3 storage resource that receives the database's encrypted Limebase backups, instead of the deploying environment's `backup.storage`. It must use provider `s3` and no `public_base_url`. Without either, the database is not backed up; removing them and deploying stops its backups. |
+| `backup` | Private S3 storage resource that receives the database's encrypted PostgreSQL backups, instead of the deploying environment's `backup.storage`. It must use provider `s3` and no `public_base_url`. Without either, the database is not backed up; removing them and deploying stops its backups. |
 
 `id`, `server`, and `access` are rejected: run `tako db list` to see where databases live. Binding and database names start with a lowercase letter and contain lowercase letters, digits, `-`, and `_`, at most 63 characters. SQL migrations live in `migrations/` (see [Migrations](/databases/#migrations)). Production SQL bindings require the SDK. In Compose, enable it with `x-tako.sdk: true` on each service that needs access. See [Databases](/databases/).
 
@@ -285,7 +285,7 @@ backup = "private_backups"
 db = "chat-prod-replay"
 ```
 
-The table is optional. When present, `db` is the name of a hosted Limebase database used by the channel runtime, not an app SQL alias. On a network with one trusted server, a full client's channel-capable deploy provisions a generated database for the app and environment and records its name here. On a larger network, create the database on the server you choose and name it here. Multiple environments can explicitly name one database without sharing rooms. `tako dev` keeps replay in the project's `.tako/data/tako/channels.limebase`. See [Deploy Replay Storage](/channels/#deploy-replay-storage) before changing a running environment's database.
+The table is optional. When present, `db` is the name of a hosted database used for private channel replay, not an app SQL alias. On a network with one trusted server, a full client's channel-capable deploy provisions a generated database for the app and environment and records its name here. On a larger network, create the database on the server you choose and name it here. Multiple environments can explicitly name one database without sharing rooms. `tako dev` keeps replay in the project's `.tako/data/tako/channels.limebase`. See [Deploy Replay Storage](/channels/#deploy-replay-storage) before changing a running environment's database.
 
 ## Workflow Storage
 The server creates a [workflow stream](/workflows/#storage-and-multiple-servers) for each deployed project and environment on demand. Configure workers and history retention in `[workflows]`. Local development keeps runs in `.tako/data/tako/workflows.limebase`.

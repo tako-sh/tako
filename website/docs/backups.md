@@ -1,13 +1,13 @@
 ---
 title: "Backups"
-description: "Recover hosted SQL databases and KV stores from their latest confirmed Limebase backups."
+description: "Recover hosted PostgreSQL databases and KV stores from their latest confirmed backups."
 ---
 
 Choose a backup plan for each kind of data.
 
 | Data                                                   | Protection                                         | Configure                                             |
 | ------------------------------------------------------ | -------------------------------------------------- | ----------------------------------------------------- |
-| [Hosted databases](/databases/)                        | Latest confirmed encrypted Limebase backup         | `[envs.<env>].backup.storage` or `[db.<name>].backup` |
+| [Hosted databases](/databases/) | Latest confirmed encrypted PostgreSQL dump | `[envs.<env>].backup.storage` or `[db.<name>].backup` |
 | [KV stores](/kv/)                                      | Latest confirmed encrypted Limebase backup         | `[envs.<env>].backup.storage` or `[kv.<name>].backup` |
 | [Workflow history](/workflows/#storage-and-multiple-servers) | Broker replication only | No off-network backup |
 | Files in `TAKO_DATA_DIR` and `TAKO_SHARED_DATA_DIR`    | Copy them yourself or use S3 [storage](/storage/). | —                                                     |
@@ -31,9 +31,9 @@ tako db backup main
 tako db backups main --json
 ```
 
-`backup` updates the encrypted Limebase backup. `backups` shows the latest confirmed backup. `tako db restore main` recovers only that backup and discards later writes. [KV stores](/kv/#backups) use the same commands under `tako kv`.
+`backup` saves a full encrypted PostgreSQL dump. `backups` reports the latest confirmed snapshot. Configure pgBackRest separately for cluster-level timestamp recovery.
 
-To keep a separate copy, use [`tako db export`](/databases/#import-and-export) for a Turso file (`.db`) or [`tako kv export`](/kv/#import-and-export) for a redb file. Both exports are unencrypted. Restrict access to these files.
+For an independent copy use [`tako db export`](/databases/#import-and-export). Protect the unencrypted PostgreSQL dump.
 
 ## Configure the destination
 
@@ -70,7 +70,7 @@ Apps retain separate Unix users. Tako grants shared-directory access through the
 
 ## Know the limits
 
-Limebase backs up each database and KV store independently. Coordinate app writes if you need consistent backups across several databases or stores.
+Databases and KV stores have independent backup histories. Coordinate writes when a consistent application snapshot spans multiple stores.
 
 ## Verify recovery
 

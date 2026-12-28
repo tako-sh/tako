@@ -223,40 +223,18 @@ object URLs.
 
 ## Databases
 
-Tako-hosted Limebase (Turso) databases are bound by name in `tako.toml` and reached over the libSQL HTTP protocol. Create one with the CLI (administrator permission), bind it in `tako.toml`, then use the binding with `@libsql/client` or `@tursodatabase/serverless`:
+Create PostgreSQL 19 databases with `tako db create <name>`. Bind an alias in the project file with `db = { main = "orders" }` under `[envs.production]`. The SDK provides a private PostgreSQL connection URL for each binding.
 
-```bash
-tako db create main --server <server>
-```
-
-```toml
-[envs.production]
-db = { main = "main" } # binding = database name
-```
-
-```typescript
-import { createClient } from "@libsql/client";
+```ts
+import { SQL } from "bun";
 import { tako } from "tako.sh";
-
-const main = tako.db.main;
-if (!main) throw new Error("No database is bound as main");
-const db = createClient(main); // { url, authToken }
-
-const { rows } = await db.execute({ sql: "SELECT * FROM users WHERE id = ?", args: [id] });
-await db.batch([{ sql: "INSERT INTO events (kind) VALUES (?)", args: ["signup"] }], "write");
+const db = new SQL(tako.db.main.url);
+const [row] = await db`SELECT 42 AS answer`;
 ```
 
-- `tako.db.<binding>` is `undefined` when the environment does not bind that name. Bindings come from `[envs.<env>].db = { <binding> = "<database>" }` in `tako.toml`. A database's name identifies it in the network, which records its server; `tako db list` shows them. Apps on every server of the network can bind it. Its backups go to the environment's `backup.storage`, or to `[db.<database>].backup`.
-- Logging or serializing a connection redacts `authToken`. Never return it to the browser; database access is server-only.
-- `tako dev` and `tako run` serve bindings from `.tako/data/databases/<database>.limebase`, created on first use. `tako run --env <other>` gets no databases: hosted databases are reachable only from deployed apps.
-- Migrations: put numbered SQL files in `migrations/` (`migrations/<binding>/` when the project binds several names), such as `0001_initial.sql`; `tako db migration new <name>` creates one named by the UTC time. Tako applies pending ones on deploy (before the release command and rollout), in `tako dev`, and in `tako run`, each once in its own transaction. Never edit an applied file; add a new one. Keep them compatible with the running release. A tool's own migrator can instead run as the `release` command (it receives temporary bindings); the SDK’s loopback URL works only inside the container.
-- `tako db reset <name> --local` empties the local database and reapplies migrations. Without `--local` it resets the hosted one, even if a backup fails. A database bound in production also needs `--force`. `tako db migration list` shows what is pending.
-- `tako db export` writes an unencrypted Turso database file (`.db`). Protect the file as sensitive data. `tako db import` accepts an unencrypted Turso file and replaces the destination database after server validation.
-- Drizzle: `drizzle(createClient(tako.db.main))` from `drizzle-orm/libsql`. Prisma: `@prisma/adapter-libsql` with the same `url` and `authToken`.
-- Use a write transaction (`db.transaction("write")`) for read-modify-write logic. Idle transactions roll back after 10 seconds; statements stop after 30 seconds.
-- Limebase rejects `ATTACH`, `VACUUM`, extension loading, and creation of temporary or virtual tables. Clients can set `foreign_keys`, `user_version`, and `auto_vacuum`. Tako enables foreign keys by default.
-- Use the current SDK for SQL bindings in production. The SDK forwards a process-local libSQL HTTP URL to the deployment’s private socket. In Compose, set `x-tako.sdk: true` on each service that needs the group’s bindings.
-- In Docker Compose, a service gets secrets, channels, workflows and `tako.dataDir` only with `x-tako: { sdk: true }`; without it those calls throw an error that names the setting. Run a Compose workflow worker as its own service with `bun node_modules/tako.sh/dist/entrypoints/bun-worker.mjs` (or the Node worker).
+Use Bun's built-in SQL driver or pass `tako.db.main.url` to a PostgreSQL client such as `pg` in Node. Drizzle supports `drizzle-orm/bun-sql` and `drizzle-orm/pg-core`.
+
+Treat the URL as a secret. Use bind parameters and reuse a pool. Put PostgreSQL migrations in `migrations/` or `migrations/<binding>/`. Each file runs in a transaction. Local development needs Docker, Podman or a configured PostgreSQL writer. Exports are unencrypted `pg_dump` custom archives. Only import trusted dumps.
 
 ## KV stores
 

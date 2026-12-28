@@ -143,25 +143,16 @@ app variables, SDK metadata and a readiness pipe. Pass `tako dev -- cargo run --
 
 ## Databases
 
-Tako-hosted Limebase (Turso) databases are created with `tako db create <name>`
-(administrator permission), bound in `[envs.<env>].db`, and served over
-the libSQL HTTP protocol next to the app. `tako::db("main")` returns
-`Option<tako::Db>` with `url()` and `auth_token()`; `Debug` redacts the
-token. `tako::bootstrap()?.databases()` lists every binding.
+Create PostgreSQL 19 databases with `tako db create <name>`. Bind an alias in the project file with `db = { main = "orders" }` under `[envs.production]`. The SDK provides a private PostgreSQL connection URL for each binding.
 
 ```rust
-let main = tako::db("main").expect("a database bound as main");
-// Pass main.url() and main.auth_token() to a libSQL HTTP client.
+let main = tako::db("main").expect("missing main database");
+let (client, connection) = tokio_postgres::connect(main.url(), tokio_postgres::NoTls).await?;
+tokio::spawn(connection);
+let row = client.query_one("SELECT 42", &[]).await?;
 ```
 
-Tako tests the JavaScript drivers; use a Rust client that speaks Hrana over
-HTTP with JSON. `tako dev` and `tako run` serve bindings from
-`.tako/data/databases/<database>.limebase`. Put SQL migrations in `migrations/`
-(`migrations/<binding>/` for several bindings); Tako applies pending ones on
-deploy, in `tako dev`, and in `tako run`. Run a custom migration tool
-as a release hook with temporary credentials. Use the current SDK in production.
-It forwards a process-local libSQL HTTP URL to the deployment’s private socket.
-In Compose, set `x-tako.sdk: true` on each service that needs the group’s bindings.
+Treat the URL as a secret. Use bind parameters and reuse a pool. Put PostgreSQL migrations in `migrations/` or `migrations/<binding>/`. Each file runs in a transaction. Local development needs Docker, Podman or a configured PostgreSQL writer. Exports are unencrypted `pg_dump` custom archives. Only import trusted dumps.
 
 ## KV stores
 

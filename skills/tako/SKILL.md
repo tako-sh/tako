@@ -282,11 +282,10 @@ validation.
   Only export keys when the user explicitly requests sharing or migration.
 - Storage bindings describe providers; credentials remain encrypted. Verify the
   target and authorization before deleting or restoring data.
-- Use a hosted Limebase (Turso) database for application SQL. Create it with
-  `tako db create` and access it through `tako.db.<binding>`. Limebase stores data
-  in encrypted directories. `tako db export` writes an unencrypted Turso
-  file (`.db`). Protect the file as sensitive data. `tako db import` replaces
-  the destination database with data from a Turso file after validation.
+- Use PostgreSQL 19 for application SQL. Create a database with
+  `tako db create`. In Bun, use `new SQL(tako.db.main.url)`. Keep connection
+  URLs private. Write PostgreSQL migrations. Export produces an unencrypted
+  PostgreSQL custom-format `.dump` file. Only import trusted dumps.
   Tako does not back up files in the app data directory.
   Database commands need administrator permission.
   `tako db restore`, `import`, and `reset` replace data, and `delete`
