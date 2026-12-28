@@ -13,6 +13,8 @@ pub struct ProjectConfig {
     pub environment: String,
     /// Current version
     pub version: String,
+    /// Opaque network record version digest, never derived from secret values.
+    pub secrets_digest: Option<String>,
     /// Random identity committed with each standalone deployment, including
     /// same-version redeploys with different credentials.
     pub http_generation: String,
@@ -114,6 +116,7 @@ impl Default for ProjectConfig {
             name: String::new(),
             environment: String::new(),
             version: String::new(),
+            secrets_digest: None,
             http_generation: String::new(),
             install_key: None,
             observe_http: false,

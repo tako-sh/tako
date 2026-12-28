@@ -16,6 +16,7 @@ pub(crate) struct DeployRequest<'a> {
     pub(crate) path: &'a str,
     pub(crate) routes: Vec<String>,
     pub(crate) source_ip: tako_core::SourceIpMode,
+    pub(crate) secrets_digest: Option<String>,
     pub(crate) secrets: Option<HashMap<String, String>>,
     pub(crate) storages: Option<HashMap<String, tako_core::StorageBinding>>,
     pub(crate) databases: Option<HashMap<String, tako_core::DatabaseBinding>>,
@@ -48,6 +49,7 @@ impl crate::ServerState {
             path,
             routes,
             source_ip,
+            secrets_digest,
             secrets,
             storages,
             databases,
@@ -140,6 +142,10 @@ impl crate::ServerState {
             |app| app.config.read().clone(),
         );
         config.version = version.to_string();
+        // A scoped deploy or rollback keeps the currently applied credentials.
+        if secrets_digest.is_some() {
+            config.secrets_digest = secrets_digest;
+        }
         config.source_ip = source_ip;
         if let Err(error) = apply_release_runtime_to_config(&mut config, release_path.clone()) {
             return Response::error(format!("Invalid app release: {error}"));

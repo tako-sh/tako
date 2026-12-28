@@ -13,7 +13,7 @@ use crate::release::{
 use crate::socket::Response;
 
 const OLD_RELEASE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-const MAX_RELEASE_RETENTION_COUNT: usize = 10;
+pub(super) const MAX_RELEASE_RETENTION_COUNT: usize = 10;
 const MIN_RELEASES_UNDER_PRESSURE: usize = 3;
 
 pub(crate) fn release_disk_pressure(disk: Option<tako_core::DiskStats>, previous: bool) -> bool {
@@ -340,12 +340,14 @@ impl crate::ServerState {
             };
             let protected = self.release_references(app).await?;
             let gc = self.image_gc_pending.clone();
+            let changes = self.state_store.release_changes.clone();
             tokio::task::spawn_blocking(move || {
                 let _lease = lease;
                 if prune_old_releases(&paths.releases_root, Some(&paths.release_path), &protected)
                     .changed
                 {
                     gc.store(true, Ordering::Release);
+                    changes.send_replace(());
                 }
                 compact_releases(&paths.releases_root, Some(&paths.release_path), &protected)
             })
@@ -535,11 +537,13 @@ impl crate::ServerState {
                     "Release reference inspection timed out; deferring compaction".to_string()
                 })??;
         let gc = self.image_gc_pending.clone();
+        let changes = self.state_store.release_changes.clone();
         tokio::task::spawn_blocking(move || {
             let _guards = (lease, management, guard);
             let pruning = prune_old_releases(&releases_root, active.as_deref(), &protected);
             if pruning.changed {
                 gc.store(true, Ordering::Release);
+                changes.send_replace(());
             }
             if let Some(target) = pressure_target {
                 // The app lock was dropped during global selection. Recheck
@@ -547,6 +551,7 @@ impl crate::ServerState {
                 if !pruning.changed && pruning.oldest.as_ref() == Some(&target) {
                     remove_retained_release(&target.path)?;
                     gc.store(true, Ordering::Release);
+                    changes.send_replace(());
                     tracing::info!(release = %target.path.display(), "Pruned release under disk pressure");
                 }
                 return Ok(None);

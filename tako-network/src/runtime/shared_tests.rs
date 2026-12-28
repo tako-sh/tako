@@ -985,9 +985,16 @@ fn workspace_bindings_isolate_projects_and_pin_only_relevant_records() {
             )
             .unwrap();
     };
-    publish(&mut runtime, Some("a"), 10);
+    let secret = "only-visible-with-a-device-grant";
+    publish(&mut runtime, Some(secret), 10);
     let old = runtime.scope_secrets(&shop, &[]).unwrap();
     assert_eq!(old.values.len(), 1);
+    assert_eq!(old.values[0].content.value.as_str(), secret);
+    let shared = serde_json::to_string(&fixture.store.0.borrow().shared).unwrap();
+    assert!(!shared.contains(secret));
+    drop(runtime);
+    let mut runtime = fixture.open();
+    assert_eq!(runtime.scope_secrets(&shop, &[]).unwrap().digest, old.digest);
     assert!(
         runtime
             .scope_secrets(&other, &[])
@@ -995,7 +1002,9 @@ fn workspace_bindings_isolate_projects_and_pin_only_relevant_records() {
             .values
             .is_empty()
     );
-    publish(&mut runtime, Some("b"), 11);
+    // Even publishing the same bytes creates a different record version.
+    // The deployment pin identifies revisions, never the secret plaintext.
+    publish(&mut runtime, Some(secret), 11);
     assert_ne!(
         runtime.scope_secrets(&shop, &[]).unwrap().digest,
         old.digest

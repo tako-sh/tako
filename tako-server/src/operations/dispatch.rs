@@ -384,6 +384,7 @@ impl crate::ServerState {
                     path: &path,
                     routes,
                     source_ip,
+                    secrets_digest,
                     secrets,
                     storages,
                     databases,

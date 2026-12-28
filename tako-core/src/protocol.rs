@@ -1670,7 +1670,10 @@ pub struct ReleaseReplica {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListReleasesResponse {
     pub app: String,
+    /// Local archives only. Other servers' reports cannot authorize rollback.
     pub releases: Vec<ReleaseInfo>,
+    /// Committed observations, including withdrawals, for this deployment only.
+    pub replicas: Vec<ReleaseReplica>,
 }
 
 /// Compute a stable SHA-256 hash of a secrets map.

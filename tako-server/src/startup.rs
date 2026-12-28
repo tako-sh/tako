@@ -289,6 +289,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 Arc::new(move || proxy.broker_peers()),
             )
             .map_err(|e| e.to_string())?;
+        state.start_release_publication();
     }
     if let Err(e) = rt.block_on(async {
         let _guard = state.management_lock.lock().await;

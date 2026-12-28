@@ -83,6 +83,7 @@ pub struct StateStore {
     path: PathBuf,
     encryption_key: [u8; 32],
     db: Database,
+    pub(crate) release_changes: tokio::sync::watch::Sender<()>,
     #[cfg(test)]
     fail_app_commit: std::sync::atomic::AtomicBool,
 }
@@ -152,6 +153,7 @@ impl StateStore {
             path,
             encryption_key,
             db,
+            release_changes: tokio::sync::watch::channel(()).0,
             #[cfg(test)]
             fail_app_commit: Default::default(),
         })
@@ -183,7 +185,9 @@ impl StateStore {
                 ));
             }
             Ok(())
-        })
+        })?;
+        self.release_changes.send_replace(());
+        Ok(())
     }
 
     fn get_encrypted_row(

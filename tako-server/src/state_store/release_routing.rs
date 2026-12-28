@@ -11,6 +11,7 @@ use super::{StateStore, StateStoreError};
 /// grant route ownership or change the source-IP trust policy of an old release.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ReleaseRouting {
+    pub secrets_digest: Option<String>,
     pub routes: Vec<String>,
     pub source_ip: SourceIpMode,
     pub source_ips: BTreeMap<String, SourceIpMode>,
@@ -35,6 +36,7 @@ impl ReleaseRouting {
             }
         }
         Self {
+            secrets_digest: None,
             routes,
             source_ip,
             source_ips,

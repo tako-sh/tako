@@ -329,10 +329,19 @@ impl crate::ServerState {
     }
 
     pub(crate) async fn list_releases(&self, app_name: &str) -> Response {
-        let _app = match self.project_manager.get_project(app_name) {
-            Some(app) => app,
-            None => return Response::error(format!("App not found: {}", app_name)),
-        };
+        let replicas = self.databases.brokers.release_replicas(app_name);
+        if self.project_manager.get_project(app_name).is_none() {
+            // A peer can serve a committed report even if it has never
+            // hosted this deployment. Never advertise a remote archive as local.
+            if replicas.is_empty() {
+                return Response::error(format!("App not found: {}", app_name));
+            }
+            return Response::ok(ListReleasesResponse {
+                app: app_name.to_owned(),
+                releases: Vec::new(),
+                replicas,
+            });
+        }
 
         let app_root = self.runtime.data_dir.join("apps").join(app_name);
         let releases_root = app_root.join("releases");
@@ -345,6 +354,7 @@ impl crate::ServerState {
                 return Response::ok(ListReleasesResponse {
                     app: app_name.to_string(),
                     releases,
+                    replicas,
                 });
             }
             Err(error) => {
@@ -381,6 +391,7 @@ impl crate::ServerState {
         Response::ok(ListReleasesResponse {
             app: app_name.to_string(),
             releases,
+            replicas,
         })
     }
 
@@ -589,6 +600,7 @@ impl crate::ServerState {
                 path: &path,
                 routes,
                 source_ip,
+                secrets_digest: None,
                 secrets: None,
                 storages: None,
                 databases: None,

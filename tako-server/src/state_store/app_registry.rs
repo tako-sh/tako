@@ -15,6 +15,7 @@ use crate::instances::ProjectConfig;
 #[derive(Serialize, Deserialize)]
 struct AppRecord {
     version: String,
+    secrets_digest: Option<String>,
     #[serde(default)]
     http_generation: String,
     #[serde(default)]
@@ -94,6 +95,7 @@ impl StateStore {
                     name: name.into(),
                     environment: environment.into(),
                     version: row.version,
+                    secrets_digest: row.secrets_digest,
                     http_generation: row.http_generation,
                     install_key: row.install_key,
                     min_instances: row.min_instances,
@@ -122,12 +124,23 @@ pub(super) fn upsert_app_on(
     let key = (config.name.as_str(), config.environment.as_str());
     let mut apps = tx.open_table(APPS)?;
     let mut routing = tx.open_table(ROUTING)?;
-    let current = ReleaseRouting::new(
+    // A stopped or recovering project may have no in-memory config. Keep
+    // its applied pin alongside the credentials reused by a scoped deploy.
+    let secrets_digest = match &config.secrets_digest {
+        Some(digest) => Some(digest.clone()),
+        None => apps
+            .get(key)?
+            .map(|v| serde_json::from_slice::<AppRecord>(v.value()))
+            .transpose()?
+            .and_then(|previous| previous.secrets_digest),
+    };
+    let mut current = ReleaseRouting::new(
         routes.to_vec(),
         config.source_ip,
         config.compose.as_ref(),
         &config.environment,
     );
+    current.secrets_digest = secrets_digest.clone();
     routing.insert(
         (app.as_str(), config.version.as_str()),
         serde_json::to_string(&current)?.as_str(),
@@ -143,6 +156,7 @@ pub(super) fn upsert_app_on(
         ));
     }
     let row = AppRecord {
+        secrets_digest,
         version: config.version.clone(),
         http_generation: config.http_generation.clone(),
         install_key: config.install_key.clone(),
@@ -156,4 +170,49 @@ pub(super) fn upsert_app_on(
     };
     apps.insert(key, serde_json::to_vec(&row)?.as_slice())?;
     Ok(())
+}
+
+impl StateStore {
+    /// Match retained archives against a single committed view. Staging an
+    /// upload (including a failed deployment) never creates a routing row.
+    pub(crate) fn committed_archives(
+        &self,
+        archives: impl Fn(&str) -> std::io::Result<BTreeMap<String, std::path::PathBuf>>,
+    ) -> Result<Vec<CommittedArchive>, StateStoreError> {
+        let tx = self.db.begin_read()?;
+        let routing = tx.open_table(ROUTING)?;
+        let mut entries = Vec::new();
+        for entry in tx.open_table(APPS)?.iter()? {
+            let (key, value) = entry?;
+            let (name, environment) = key.value();
+            if environment.is_empty() {
+                continue;
+            }
+            let app = tako_core::project_deployment_id(name, environment);
+            crate::release::validate_app_name(&app).map_err(StateStoreError::InvalidData)?;
+            let active: AppRecord = serde_json::from_slice(value.value())?;
+            for (version, path) in archives(&app)? {
+                let Some(value) = routing.get((app.as_str(), version.as_str()))? else {
+                    continue;
+                };
+                let historical: ReleaseRouting = serde_json::from_str(value.value())?;
+                entries.push(CommittedArchive {
+                    app: app.clone(),
+                    current: active.version == version,
+                    version,
+                    path,
+                    secrets_digest: historical.secrets_digest,
+                });
+            }
+        }
+        Ok(entries)
+    }
+}
+
+pub(crate) struct CommittedArchive {
+    pub app: String,
+    pub version: String,
+    pub path: std::path::PathBuf,
+    pub current: bool,
+    pub secrets_digest: Option<String>,
 }
