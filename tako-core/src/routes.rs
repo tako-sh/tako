@@ -144,6 +144,20 @@ fn validate_host_pattern(host: &str) -> Result<(), RouteError> {
         }
         host
     };
+    // Reserve the private broker alias and the local development hostname.
+    // Public domains with a "broker" subdomain are unrelated.
+    if hostname.eq_ignore_ascii_case("broker")
+        || hostname.eq_ignore_ascii_case("broker.test")
+        || hostname.split_once('.').is_some_and(|(label, rest)| {
+            label.eq_ignore_ascii_case("broker")
+                && rest
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|tld| tld.eq_ignore_ascii_case("tako"))
+        })
+    {
+        return Err(RouteError::InvalidHost("broker is reserved by Tako".into()));
+    }
     if hostname.is_empty() || hostname.len() > 253 {
         return Err(RouteError::InvalidHost(host.to_string()));
     }
@@ -329,6 +343,9 @@ mod tests {
             "example.com/api*",
             "*.example.com/admin/*",
             "localhost",
+            "broker.example.com",
+            "broker.example.test",
+            "broker-api.test",
             "example.com/",
             "example.com/*",
         ] {
@@ -337,6 +354,10 @@ mod tests {
         for invalid in [
             "",
             "/api/*",
+            "broker",
+            "broker.test",
+            "BROKER.TAKO/api",
+            "broker.production.tako",
             "api*.example.com",
             "*.foo*.example.com",
             "*.*.example.com",

@@ -109,6 +109,12 @@ fn validate_and_sanitize_app_name(name: &str) -> Result<String> {
     // First sanitize
     let sanitized = sanitize_app_name(name);
 
+    // Check the final label too, including names derived from directories.
+    if tako_network::services::reserved_network_name(&sanitized) {
+        return Err(AppNameError::Validation(
+            "Project name 'broker' is reserved by Tako.".into(),
+        ));
+    }
     // Then validate
     if sanitized.is_empty() {
         return Err(AppNameError::Validation(
@@ -343,6 +349,8 @@ name = "tako-name"
 
     #[test]
     fn test_validate_valid_names() {
+        assert!(validate_and_sanitize_app_name("BROKER").is_err());
+        assert!(validate_and_sanitize_app_name("broker-tool").is_ok());
         assert!(validate_and_sanitize_app_name("my-app").is_ok());
         assert!(validate_and_sanitize_app_name("api").is_ok());
         assert!(validate_and_sanitize_app_name("my-app-123").is_ok());

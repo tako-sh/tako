@@ -37,6 +37,8 @@ Unknown top-level fields are rejected. Paths such as `app_root`, `container`, an
 
 `name` is optional but recommended. If omitted, Tako derives the project name from the project file's parent directory. Tako identifies each deployment by `{name}/{env}`. Changing the project name or the directory it comes from creates a separate deployment.
 
+Tako reserves `broker` for its network broker. Choose a different project or server name.
+
 Project names are DNS-compatible. They use lowercase letters, numbers, and hyphens, start with a lowercase letter, end with a lowercase letter or number, and contain at most 63 characters.
 
 ## Top-Level Fields

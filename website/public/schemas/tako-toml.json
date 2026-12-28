@@ -669,7 +669,10 @@
       "type": "string"
     },
     "name": {
-      "description": "Stable project identity. Lowercase letters, numbers, and hyphens; starts with a lowercase letter, ends with a letter or number, at most 63 characters. If omitted, Tako derives the name from the project file's directory. Renaming creates a separate deployment.",
+      "description": "Stable project identity. The name broker is reserved by Tako. Lowercase letters, numbers, and hyphens; starts with a lowercase letter, ends with a letter or number, at most 63 characters. If omitted, Tako derives the name from the project file's directory. Renaming creates a separate deployment.",
+      "not": {
+        "const": "broker"
+      },
       "pattern": "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$",
       "type": "string"
     },

@@ -137,8 +137,22 @@ pub fn service_hostname(project: &ProjectEnv) -> String {
     format!("{project}.{env}.{PRIVATE_DOMAIN}")
 }
 
+/// Project and server names both occupy the private DNS namespace.
+/// Compose service labels, environments and resource names do not.
+pub fn reserved_network_name(name: &str) -> bool {
+    let name = name.trim_end_matches('.');
+    name.eq_ignore_ascii_case("broker") || name.eq_ignore_ascii_case("broker.tako")
+}
+
 /// Lowercased DNS label for a server name, when the name is usable as one.
 pub fn server_label(name: &str) -> Option<String> {
+    if reserved_network_name(name) {
+        return None;
+    }
+    dns_label(name)
+}
+
+pub(crate) fn dns_label(name: &str) -> Option<String> {
     let label = name.to_ascii_lowercase();
     let bytes = label.as_bytes();
     (!bytes.is_empty()

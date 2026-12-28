@@ -95,6 +95,9 @@ fn native_placement_rejects_an_explicit_empty_list_or_invalid_selector() {
             .contains("is empty")
     );
     assert!(TakoToml::parse(&format!("{base}\nservers = ['other/edge']")).is_err());
+    for name in ["broker", "BROKER.TAKO."] {
+        assert!(TakoToml::parse(&format!("{base}\nservers = ['{name}']")).is_err());
+    }
     assert!(TakoToml::parse(&format!("{base}\nservers = ['01.Web_a']")).is_ok());
 }
 

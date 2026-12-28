@@ -107,8 +107,9 @@ pub(super) fn generate() -> Value {
     let properties = json!({
         "name": {
             "type": "string",
+            "not": { "const": "broker" },
             "pattern": NAME_PATTERN,
-            "description": "Stable project identity. Lowercase letters, numbers, and hyphens; starts with a lowercase letter, ends with a letter or number, at most 63 characters. If omitted, Tako derives the name from the project file's directory. Renaming creates a separate deployment.",
+            "description": "Stable project identity. The name broker is reserved by Tako. Lowercase letters, numbers, and hyphens; starts with a lowercase letter, ends with a letter or number, at most 63 characters. If omitted, Tako derives the name from the project file's directory. Renaming creates a separate deployment.",
         },
         "schemas": merge(string_array("External `tako-schema.json` files or HTTP(S) URLs. File paths are relative to `tako.toml`. `tako gen` compiles them into native types."), json!({ "default": [] })),
         "runtime": {

@@ -356,8 +356,9 @@ impl TakoToml {
                 )));
             }
             for server_name in &env_config.servers {
-                if server_name.parse::<tako_network::DeviceName>().is_err()
-                    && server_name.parse::<tako_network::DeviceId>().is_err()
+                if tako_network::services::reserved_network_name(server_name)
+                    || (server_name.parse::<tako_network::DeviceName>().is_err()
+                        && server_name.parse::<tako_network::DeviceId>().is_err())
                 {
                     return Err(ConfigError::Validation(format!(
                         "Invalid server selector '{server_name}' in [envs.{env_name}].servers. Use an enrolled server name or device ID."
@@ -809,6 +810,11 @@ fn validate_build_stage_cwd(cwd: &str, index: usize) -> Result<()> {
 
 /// Validate app name format
 pub(super) fn validate_app_name(name: &str) -> Result<()> {
+    if tako_network::services::reserved_network_name(name) {
+        return Err(ConfigError::Validation(
+            "Project name 'broker' is reserved by Tako.".into(),
+        ));
+    }
     if name.is_empty() {
         return Err(ConfigError::Validation(
             "App name cannot be empty".to_string(),
@@ -855,6 +861,15 @@ pub(super) fn validate_app_name(name: &str) -> Result<()> {
 
 /// Validate server name format (same rules as app name)
 pub(super) fn validate_server_name(name: &str) -> Result<()> {
+    if tako_network::services::reserved_network_name(name) {
+        return Err(ConfigError::Validation(
+            "Server name 'broker' is reserved by Tako.".into(),
+        ));
+    }
+    validate_server_label(name)
+}
+
+fn validate_server_label(name: &str) -> Result<()> {
     if name.is_empty() {
         return Err(ConfigError::Validation(
             "Server name cannot be empty".to_string(),
@@ -900,7 +915,7 @@ pub(super) fn validate_server_name(name: &str) -> Result<()> {
 }
 
 fn validate_workflow_worker_name(name: &str) -> Result<()> {
-    validate_server_name(name).map_err(|_| {
+    validate_server_label(name).map_err(|_| {
         ConfigError::Validation(format!(
             "Workflow worker group '{}' must start with a lowercase letter and contain only lowercase letters, numbers, and hyphens",
             name

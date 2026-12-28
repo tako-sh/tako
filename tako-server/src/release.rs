@@ -437,6 +437,10 @@ fn validate_app_name_segment(app_name: &str) -> Result<(), String> {
 }
 
 pub(crate) fn validate_app_name(app_name: &str) -> Result<(), String> {
+    let project = app_name.split('/').next().unwrap_or_default();
+    if tako_network::services::reserved_network_name(project) {
+        return Err("Invalid project name: broker is reserved by Tako".into());
+    }
     if let Some((app, env)) = tako_core::split_project_deployment_id(app_name) {
         validate_app_name_segment(app)?;
         validate_app_name_segment(env)?;

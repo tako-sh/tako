@@ -282,6 +282,11 @@ impl ServerInventory {
 
 /// Validate server name format
 pub(super) fn validate_server_name(name: &str) -> Result<()> {
+    if tako_network::services::reserved_network_name(name) {
+        return Err(ConfigError::Validation(
+            "Server name 'broker' is reserved by Tako.".into(),
+        ));
+    }
     if name.is_empty() {
         return Err(ConfigError::Validation(
             "Server name cannot be empty".to_string(),

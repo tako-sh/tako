@@ -5,6 +5,8 @@ use super::super::*;
 
 #[test]
 fn test_validate_app_name_valid() {
+    assert!(validate_app_name("broker").is_err());
+    assert!(validate_app_name("broker-api").is_ok());
     assert!(validate_app_name("my-app").is_ok());
     assert!(validate_app_name("api").is_ok());
     assert!(validate_app_name("my-app-123").is_ok());

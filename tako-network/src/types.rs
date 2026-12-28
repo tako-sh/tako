@@ -399,7 +399,7 @@ impl ServiceTarget {
     }
 
     pub fn named(project: &ProjectEnv, name: &str, tcp_port: Option<u16>) -> Result<Self> {
-        if crate::services::server_label(name).as_deref() != Some(name) {
+        if crate::services::dns_label(name).as_deref() != Some(name) {
             return Err(invalid("private service", "invalid name"));
         }
         if let Some(port) = tcp_port {
@@ -495,9 +495,11 @@ impl From<ServiceTarget> for String {
     }
 }
 
-text_type!(ProjectEnv, |s: &str| s
-    .split_once('/')
-    .is_some_and(|(project, env)| segment(project) && segment(env)));
+text_type!(ProjectEnv, |s: &str| s.split_once('/').is_some_and(
+    |(project, env)| segment(project)
+        && !crate::services::reserved_network_name(project)
+        && segment(env)
+));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
