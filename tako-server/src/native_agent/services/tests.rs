@@ -79,6 +79,7 @@ fn missing_stale_malformed_or_unprotected_export_withdraws_apps() {
         .write(
             LOCAL_FILE,
             &serde_json::to_vec(&LocalServices {
+                brokers: Default::default(),
                 observed_at: 10,
                 apps: apps(),
             })
@@ -99,6 +100,41 @@ fn missing_stale_malformed_or_unprotected_export_withdraws_apps() {
         .write(LOCAL_FILE, &vec![b' '; MAX_LEASE_BYTES + 1])
         .unwrap();
     assert!(publisher.local_apps(10).is_empty());
+}
+
+#[test]
+fn broker_dns_follows_the_protected_export_without_changing_app_leases() {
+    let f = Fixture::new();
+    let temp = prepared(&f);
+    let shared = Shared::open(&f.config, temp.path()).unwrap();
+    let (mut control, _, _) = Control::new();
+    control.attach_services(shared.clone());
+    let value = snapshot(&f, 10);
+    let id = tako_broker::node_id(&f.config.server_id.to_string()).unwrap();
+    let mut export = LocalServices {
+        observed_at: 10,
+        apps: BTreeSet::new(),
+        brokers: [("broker.tako".to_owned(), vec![id])].into(),
+    };
+    let publish = |data: &LocalServices| {
+        shared
+            .files
+            .write(LOCAL_FILE, &serde_json::to_vec(data).unwrap())
+            .unwrap();
+    };
+    let lookup = || shared.directory.read().broker_placements("broker.tako", 10);
+    publish(&export);
+    assert!(control.publish_services(&value, 10).is_err());
+    assert!(lookup().is_empty());
+    control.publish_enforced(&value.registry);
+    control.publish_services(&value, 10).unwrap();
+    assert_eq!(lookup()[0].server_id, f.config.server_id);
+    let publisher = Publisher::open(&f.config, temp.path()).unwrap();
+    assert!(publisher.local_apps(10).is_empty());
+    export.brokers.clear();
+    publish(&export);
+    control.publish_services(&value, 10).unwrap();
+    assert!(lookup().is_empty());
 }
 
 #[test]

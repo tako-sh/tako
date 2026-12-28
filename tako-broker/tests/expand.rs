@@ -46,6 +46,7 @@ async fn grow_while_preserving_data() {
     };
     start(1);
     nodes[0].primary().ensure().await.unwrap();
+    assert_eq!(nodes[0].dns_placements()["broker.tako"], [1]);
     let kv = nodes[0].primary().bus.namespace("sessions");
     kv.ensure().unwrap();
     kv.append("hello", b"world".to_vec(), None, None).unwrap();
@@ -57,6 +58,7 @@ async fn grow_while_preserving_data() {
     start(2);
     nodes[1].primary().ensure().await.unwrap();
     assert_eq!(nodes[1].primary().status().hosts, [1]);
+    assert_eq!(nodes[1].dns_placements()["broker.tako"], [1]);
     start(3);
     for i in 0..80 {
         if nodes
@@ -83,6 +85,7 @@ async fn grow_while_preserving_data() {
             serde_json::to_string(&n.primary().status()).unwrap()
         );
         assert_eq!(n.primary().status().hosts.len(), 3);
+        assert_eq!(n.dns_placements()["broker.tako"], [1, 2, 3]);
         assert_eq!(
             n.primary()
                 .bus

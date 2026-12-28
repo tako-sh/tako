@@ -678,8 +678,8 @@ create_fixture_databases() {
     "${tako[@]}" db create "$database" --server "$server_host"
   done <<< "$databases"
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
-    "${tako[@]}" --json broker create | jq -e '.online and (.hosts | length == 1)' >/dev/null
-    "${tako[@]}" --json broker status | jq -e '.phase == "serving"' >/dev/null
+    "${tako[@]}" --json broker create | jq -e '.hostname == "broker.tako" and .online and (.hosts | length == 1)' >/dev/null
+    "${tako[@]}" --json broker status | jq -e '.hostname == "broker.tako" and .phase == "serving"' >/dev/null
     "${tako[@]}" --json db list | jq -e --arg home "$server_host" '
       (.databases | any(.name == "messages" and .in_project)) and
       (.databases | any(.name == "channel-replay" and .server == $home and .channel_replay_envs == ["production"])) and

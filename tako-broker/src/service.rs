@@ -41,6 +41,7 @@ pub fn node_id(device: &str) -> Result<u64> {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Status {
+    pub hostname: String,
     pub phase: Phase,
     pub generation: u64,
     pub hosts: Vec<u64>,
@@ -62,9 +63,14 @@ pub struct Broker {
     ports: Ports,
 }
 impl Broker {
-    fn new(ports: Ports) -> Self {
+    fn new(name: Option<&str>, ports: Ports) -> Self {
+        let hostname = match name {
+            None => "broker.tako".to_owned(),
+            Some(name) => format!("broker-{name}.tako"),
+        };
         Self {
             status: Arc::new(RwLock::new(Status {
+                hostname,
                 phase: Phase::Absent,
                 generation: 0,
                 hosts: vec![],
@@ -95,15 +101,17 @@ impl Default for Brokers {
     fn default() -> Self {
         // Workspace policy: one logical broker, independent of replica count.
         // Only these listeners are reserved by the native network helper.
-        Self::with_slots([(PRIMARY, PRIMARY_PORTS)])
+        Self::with_slots([(PRIMARY, None, PRIMARY_PORTS)])
     }
 }
 
 impl Brokers {
-    fn with_slots(slots: impl IntoIterator<Item = (BrokerId, Ports)>) -> Self {
+    fn with_slots(
+        slots: impl IntoIterator<Item = (BrokerId, Option<&'static str>, Ports)>,
+    ) -> Self {
         let admitted = slots
             .into_iter()
-            .map(|(id, ports)| (id, Broker::new(ports)))
+            .map(|(id, name, ports)| (id, Broker::new(name, ports)))
             .collect();
         Self {
             admitted: Arc::new(admitted),
@@ -113,6 +121,17 @@ impl Brokers {
 
     pub fn primary(&self) -> &Broker {
         &self.admitted[&PRIMARY]
+    }
+
+    /// The network agent resolves these Raft IDs against the current verified
+    /// membership. Never publish an absent or partially migrated generation.
+    pub fn dns_placements(&self) -> BTreeMap<String, Vec<u64>> {
+        self.admitted
+            .values()
+            .map(Broker::status)
+            .filter(|s| s.online)
+            .map(|s| (s.hostname, s.hosts))
+            .collect()
     }
 
     // Requests from peers must pass exactly the same policy as local requests.
@@ -517,17 +536,16 @@ impl Agent {
                 if plan.phase == Phase::Serving {
                     broker.requested.store(false, Ordering::Release);
                 }
-                *broker.status.write() = Status {
-                    phase: plan.phase,
-                    generation: plan.generation,
-                    hosts: plan.hosts.clone(),
-                    voters: members.voters.clone(),
-                    learners: members.learners.clone(),
-                    leader: (c.leader() != 0).then(|| c.leader()),
-                    online: false,
-                    probe_replicas: None,
-                    error: broker.observed.read().error.clone(),
-                };
+                {
+                    let mut status = broker.status.write();
+                    status.phase = plan.phase;
+                    status.generation = plan.generation;
+                    status.hosts.clone_from(&plan.hosts);
+                    status.voters.clone_from(&members.voters);
+                    status.learners.clone_from(&members.learners);
+                    status.leader = (c.leader() != 0).then(|| c.leader());
+                    status.error.clone_from(&broker.observed.read().error);
+                }
                 let next = Some(Work {
                     plan,
                     peers: peers.clone(),
@@ -607,6 +625,8 @@ mod tests {
     #[test]
     fn workspace_admits_only_the_primary_broker() {
         let brokers = Brokers::default();
+        assert_eq!(brokers.primary().status().hostname, "broker.tako");
+        assert!(brokers.dns_placements().is_empty());
         assert!(brokers.request(BrokerId(1)).is_err());
         assert!(!brokers.primary().requested.load(Ordering::Acquire));
         brokers.request(PRIMARY).unwrap();
@@ -625,9 +645,10 @@ mod tests {
         let start = || {
             // A second listener pair exists only in this loopback fixture.
             let brokers = Brokers::with_slots([
-                (PRIMARY, PRIMARY_PORTS),
+                (PRIMARY, None, PRIMARY_PORTS),
                 (
                     extra,
+                    Some("foo"),
                     Ports {
                         client: 19852,
                         route: 19853,
@@ -657,6 +678,13 @@ mod tests {
             assert_eq!(status.hosts, [1]);
             assert_eq!(status.generation, 1);
         }
+        assert_eq!(
+            brokers.dns_placements(),
+            BTreeMap::from([
+                ("broker.tako".into(), vec![1]),
+                ("broker-foo.tako".into(), vec![1])
+            ])
+        );
         for (&id, broker) in brokers.admitted.iter() {
             let kv = broker.bus.namespace("sessions");
             let workflow = broker.bus.workflows("orders/prod");

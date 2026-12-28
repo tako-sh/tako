@@ -88,7 +88,12 @@ pub fn run(ctx: &Ctx, command: BrokerCommand) -> Result<(), Box<dyn std::error::
             } else {
                 "offline"
             };
-            output::info(&format!("NATS JetStream · {phase} · {readiness}"));
+            let hostname = value["hostname"]
+                .as_str()
+                .ok_or("missing broker hostname")?;
+            output::info(&format!(
+                "{hostname} · NATS JetStream · {phase} · {readiness}"
+            ));
             output::info(&format!(
                 "Replicas {replicas} · Control voters {voters} · Observed by {}",
                 home.name

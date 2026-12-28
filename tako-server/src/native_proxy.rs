@@ -215,7 +215,10 @@ impl NativeProxy {
         let now = now();
         let directory = Directory::open(&self.path, true).map_err(|error| error.to_string())?;
         if let Some(owner) = &self.export_owner {
-            let export = local_services(state.project_manager().as_ref(), draining, now);
+            let mut export = local_services(state.project_manager().as_ref(), draining, now);
+            if !draining {
+                export.brokers = state.databases.brokers.dns_placements();
+            }
             export.validate(now).map_err(str::to_string)?;
             let bytes = serde_json::to_vec(&export).map_err(|error| error.to_string())?;
             let published =
@@ -424,6 +427,7 @@ fn local_services(
     LocalServices {
         observed_at: now,
         apps,
+        brokers: Default::default(),
     }
 }
 

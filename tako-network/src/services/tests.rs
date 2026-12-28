@@ -198,6 +198,7 @@ fn private_hosts_never_fall_through_to_public_wildcards() {
         "tako".to_string(),
         "TAKO.".to_string(),
         "broker.tako".to_string(),
+        "BROKER-foo.tako.:9852".to_string(),
         "BROKER.TAKO.:443".to_string(),
         "broker.production.tako".to_string(),
         "a.b.c.tako".to_string(),
@@ -230,6 +231,11 @@ fn private_hosts_never_fall_through_to_public_wildcards() {
 fn server_names_map_to_single_dns_labels() {
     assert_eq!(server_hostname("Edge-A").as_deref(), Some("edge-a.tako"));
     assert_eq!(server_hostname("edge_1").as_deref(), Some("edge_1.tako"));
+    assert!(broker_hostname("broker.tako"));
+    assert!(broker_hostname("broker-foo.tako"));
+    assert!(!broker_hostname("broker-foo.production.tako"));
+    assert!(!broker_hostname("broker-foo.example.com"));
+    assert!(server_hostname("BrOkEr-foo").is_none());
     assert!("broker/prod".parse::<ProjectEnv>().is_err());
     assert!("broker-api/prod".parse::<ProjectEnv>().is_ok());
     assert!("shop/broker".parse::<ProjectEnv>().is_ok());

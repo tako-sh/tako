@@ -144,9 +144,26 @@ pub fn reserved_network_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("broker") || name.eq_ignore_ascii_case("broker.tako")
 }
 
+/// A server owns one label under .tako. Projects use two, so a project
+/// such as broker-api can coexist with a future broker named api.
+pub fn reserved_server_name(name: &str) -> bool {
+    let lower = name.trim_end_matches('.').to_ascii_lowercase();
+    let label = lower.strip_suffix(".tako").unwrap_or(&lower);
+    !label.contains('.') && (label == "broker" || label.starts_with("broker-"))
+}
+
+pub fn broker_hostname(host: &str) -> bool {
+    host.strip_suffix(".tako").is_some_and(|label| {
+        reserved_server_name(label)
+            && dns_label(label).as_deref() == Some(label)
+            && !label.ends_with('-')
+            && !label.contains('_')
+    })
+}
+
 /// Lowercased DNS label for a server name, when the name is usable as one.
 pub fn server_label(name: &str) -> Option<String> {
-    if reserved_network_name(name) {
+    if reserved_server_name(name) {
         return None;
     }
     dns_label(name)

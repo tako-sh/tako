@@ -356,7 +356,7 @@ impl TakoToml {
                 )));
             }
             for server_name in &env_config.servers {
-                if tako_network::services::reserved_network_name(server_name)
+                if tako_network::services::reserved_server_name(server_name)
                     || (server_name.parse::<tako_network::DeviceName>().is_err()
                         && server_name.parse::<tako_network::DeviceId>().is_err())
                 {
@@ -861,9 +861,9 @@ pub(super) fn validate_app_name(name: &str) -> Result<()> {
 
 /// Validate server name format (same rules as app name)
 pub(super) fn validate_server_name(name: &str) -> Result<()> {
-    if tako_network::services::reserved_network_name(name) {
+    if tako_network::services::reserved_server_name(name) {
         return Err(ConfigError::Validation(
-            "Server name 'broker' is reserved by Tako.".into(),
+            "Server names 'broker' and 'broker-*' are reserved by Tako.".into(),
         ));
     }
     validate_server_label(name)

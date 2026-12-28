@@ -436,6 +436,7 @@ fn compose_may_relay_but_wireguard_requests_cannot_loop() {
 #[test]
 fn local_export_excludes_stale_or_future_heartbeats() {
     let export = LocalServices {
+        brokers: Default::default(),
         observed_at: 10,
         apps: BTreeSet::new(),
     };
@@ -443,7 +444,10 @@ fn local_export_excludes_stale_or_future_heartbeats() {
     assert!(export.validate(9).is_err());
     assert!(export.validate(25).is_err());
     let serialized = serde_json::to_value(export).unwrap();
-    assert_eq!(serialized, serde_json::json!({"observed_at":10,"apps":[]}));
+    assert_eq!(
+        serialized,
+        serde_json::json!({"observed_at":10,"apps":[], "brokers":{}})
+    );
 }
 
 #[test]

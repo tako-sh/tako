@@ -64,6 +64,8 @@ struct View {
     servers: BTreeMap<DeviceId, (IpAddr, tako_network::EnrollmentRequest)>,
     #[cfg(any(target_os = "linux", test))]
     server_names: BTreeMap<String, Ipv6Addr>,
+    #[cfg(any(target_os = "linux", test))]
+    broker_dns: BTreeMap<String, Vec<Placement>>,
     placements: BTreeMap<ServiceTarget, Vec<Placement>>,
     names: BTreeMap<(String, String), ServiceTarget>,
     slots: BTreeMap<u8, String>,
@@ -276,6 +278,8 @@ impl ServiceDirectory {
             servers,
             #[cfg(any(target_os = "linux", test))]
             server_names,
+            #[cfg(any(target_os = "linux", test))]
+            broker_dns: BTreeMap::new(),
             placements,
             observed_at: now,
             valid_until,
@@ -491,13 +495,66 @@ impl ServiceDirectory {
         self.service_placements(&app.clone().into(), now)
     }
 
+    /// The network agent receives placement IDs from this server's
+    /// protected local export. Match only admitted server identities and
+    /// expire every answer with the export or membership, whichever is first.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn install_broker_dns(&mut self, export: &LocalServices, now: u64) {
+        let Some(view) = self.view.as_mut() else {
+            return;
+        };
+        view.broker_dns.clear();
+        if export.brokers.is_empty() || export.validate(now).is_err() {
+            return;
+        }
+        let expires_at = export.observed_at.saturating_add(15).min(view.valid_until);
+        let deadline = view
+            .deadline
+            .min(Instant::now() + Duration::from_secs(expires_at.saturating_sub(now)));
+        let mut members = BTreeMap::new();
+        for (server_id, (ip, _)) in &view.servers {
+            let (Ok(id), IpAddr::V6(address)) = (tako_broker::node_id(&server_id.to_string()), ip)
+            else {
+                return;
+            };
+            if members.insert(id, (server_id, address)).is_some() {
+                return;
+            }
+        }
+        for (host, ids) in &export.brokers {
+            let placements = ids
+                .iter()
+                .filter_map(|id| {
+                    let &(server_id, address) = members.get(id)?;
+                    Some(Placement {
+                        server_id: server_id.clone(),
+                        address: *address,
+                        expires_at,
+                        deadline,
+                    })
+                })
+                .collect();
+            view.broker_dns.insert(host.clone(), placements);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn broker_placements(&self, host: &str, now: u64) -> Vec<Placement> {
+        let Some(view) = self.current(now) else {
+            return vec![];
+        };
+        Self::live_placements(view, view.broker_dns.get(host), now)
+    }
+
     pub(crate) fn service_placements(&self, app: &ServiceTarget, now: u64) -> Vec<Placement> {
         let Some(view) = self.current(now) else {
             return Vec::new();
         };
-        view.placements
-            .get(app)
-            .into_iter()
+        Self::live_placements(view, view.placements.get(app), now)
+    }
+
+    fn live_placements(view: &View, rows: Option<&Vec<Placement>>, now: u64) -> Vec<Placement> {
+        rows.into_iter()
             .flatten()
             .filter(|p| p.expires_at > now && Instant::now() < p.deadline)
             .cloned()

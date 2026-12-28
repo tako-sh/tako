@@ -541,3 +541,60 @@ fn ambiguous_short_names_require_the_compose_app_name() {
         "postgres.data.internal"
     );
 }
+
+#[test]
+fn broker_dns_uses_only_live_native_placements_and_never_falls_through() {
+    let (registry, keys, mut directory) = fixture();
+    directory.replace(&registry, &[], 10).unwrap();
+    let addr = registry.network.id.address(&keys.wg_public_key().unwrap());
+    let id = tako_broker::node_id(&directory.local_server.to_string()).unwrap();
+    let mut export = crate::native_services::LocalServices {
+        observed_at: 10,
+        apps: Default::default(),
+        brokers: [
+            ("broker.tako".into(), vec![id]),
+            ("broker-foo.tako".into(), vec![id]),
+        ]
+        .into(),
+    };
+    let answer = |dir: &ServiceDirectory, host, time, view: &DnsView| {
+        authoritative(&query(host, RecordType::AAAA), dir, view, time).unwrap()
+    };
+    let native = DnsView::Native;
+    let compose = DnsView::Compose {
+        gateway: "10.70.80.1".parse().unwrap(),
+        upstreams: vec![],
+    };
+    assert_eq!(
+        answer(&directory, "broker.tako", 10, &native)
+            .metadata
+            .response_code,
+        ResponseCode::NXDomain
+    );
+    directory.install_broker_dns(&export, 10);
+    for name in ["BROKER.TAKO.", "broker-foo.tako"] {
+        let reply = answer(&directory, name, 10, &native);
+        assert_eq!(reply.answers.len(), 1);
+        assert_eq!(reply.answers[0].data, RData::AAAA(AAAA(addr)));
+        assert!(reply.answers[0].ttl <= 5);
+        assert_eq!(
+            answer(&directory, name, 10, &compose)
+                .metadata
+                .response_code,
+            ResponseCode::NXDomain
+        );
+        assert_eq!(
+            answer(&directory, name, 25, &native).metadata.response_code,
+            ResponseCode::NXDomain
+        );
+    }
+    export.brokers = [("broker.tako".into(), vec![id.wrapping_add(1)])].into();
+    directory.install_broker_dns(&export, 10);
+    assert!(
+        answer(&directory, "broker.tako", 10, &native)
+            .answers
+            .is_empty()
+    );
+    export.brokers = [("api.prod.tako".into(), vec![id])].into();
+    assert!(export.validate(10).is_err());
+}

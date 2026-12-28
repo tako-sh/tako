@@ -315,7 +315,9 @@ Standalone apps use the app name. [Compose services](/docker-compose/#connect-bu
 
 The rootless runtime gives each environment a separate bridge and resolver. Production always gets subnet 1. Other environments start at 2. Each subnet reserves 126 task addresses and 127 stable service addresses. Withdrawn addresses stay reserved so cached IPs cannot select a different database. The resolver handles the whole `.internal` suffix inside deployments, including names that would otherwise belong to cloud DNS. Keep database authentication enabled. Public routes remain public.
 
-Tako reserves `broker.tako` and the project and server name `broker` for the [network broker](/cli/#broker). The hostname does not expose a client endpoint.
+Each workspace can create one [network broker](/cli/#broker). Once it is serving, native DNS resolves `broker.tako` to the private IPv6 addresses of the assigned servers. This is placement information. A server can be unreachable during failover. Use `tako broker status --json` to check replica health. Only server peers can connect to NATS.
+
+Tako reserves `broker` as a project and server name. Server names starting with `broker-` are also reserved for future broker addresses such as `broker-foo.tako`. A project named `broker-api` can still use `broker-api.production.tako`.
 
 A connected workstation has no deployment environment. It uses the following `.tako` names.
 

@@ -15,6 +15,13 @@ pub(super) const SNAPSHOT_FILE: &str = "services.json";
 const JOURNAL_FILE: &str = "service-publication.json";
 pub(super) const MAX_SNAPSHOT_BYTES: usize = MAX_REGISTRY_BYTES + 256 * MAX_LEASE_BYTES + 1024;
 
+fn read_local(files: &Directory, now: u64) -> Option<LocalServices> {
+    let bytes = files.read(LOCAL_FILE, MAX_LEASE_BYTES).ok()?;
+    let export: LocalServices = serde_json::from_slice(&bytes).ok()?;
+    export.validate(now).ok()?;
+    Some(export)
+}
+
 pub(super) struct Shared {
     pub directory: Arc<RwLock<ServiceDirectory>>,
     dns_socket: std::path::PathBuf,
@@ -52,10 +59,14 @@ impl Shared {
             self.files.write(SNAPSHOT_FILE, b"null\n")?;
             return Err(AgentError::Invalid("service snapshot exceeds bound"));
         }
+        let local = read_local(&self.files, now);
         let mut view = self.directory.write();
         if view.replace_snapshot(snapshot, now).is_err() {
             self.files.write(SNAPSHOT_FILE, b"null\n")?;
             return Err(AgentError::Invalid("invalid service snapshot"));
+        }
+        if let Some(local) = local {
+            view.install_broker_dns(&local, now);
         }
         if let Err(error) = view.allocate_services(&self.files) {
             view.clear();
@@ -100,15 +111,9 @@ impl Publisher {
         Ok(Self { files, previous })
     }
     fn local_apps(&self, now: u64) -> BTreeSet<ServiceTarget> {
-        let value = self
-            .files
-            .read(LOCAL_FILE, MAX_LEASE_BYTES)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<LocalServices>(&bytes).ok());
-        match value {
-            Some(value) if value.validate(now).is_ok() => value.apps,
-            _ => BTreeSet::new(),
-        }
+        read_local(&self.files, now)
+            .map(|value| value.apps)
+            .unwrap_or_default()
     }
     /// Persist the signed envelope before offering it to other servers.
     fn renew(

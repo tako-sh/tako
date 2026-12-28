@@ -149,11 +149,12 @@ fn validate_host_pattern(host: &str) -> Result<(), RouteError> {
     if hostname.eq_ignore_ascii_case("broker")
         || hostname.eq_ignore_ascii_case("broker.test")
         || hostname.split_once('.').is_some_and(|(label, rest)| {
-            label.eq_ignore_ascii_case("broker")
-                && rest
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|tld| tld.eq_ignore_ascii_case("tako"))
+            (rest.eq_ignore_ascii_case("tako") && label.to_ascii_lowercase().starts_with("broker-"))
+                || label.eq_ignore_ascii_case("broker")
+                    && rest
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|tld| tld.eq_ignore_ascii_case("tako"))
         })
     {
         return Err(RouteError::InvalidHost("broker is reserved by Tako".into()));
@@ -344,6 +345,7 @@ mod tests {
             "*.example.com/admin/*",
             "localhost",
             "broker.example.com",
+            "broker-api.production.tako",
             "broker.example.test",
             "broker-api.test",
             "example.com/",
@@ -358,6 +360,7 @@ mod tests {
             "broker.test",
             "BROKER.TAKO/api",
             "broker.production.tako",
+            "BrOkEr-foo.tako",
             "api*.example.com",
             "*.foo*.example.com",
             "*.*.example.com",

@@ -30,9 +30,12 @@ impl EnrollmentRequest {
             return Err(invalid("enrollment version", "unsupported version"));
         }
         if self.kind == DeviceKind::Server
-            && crate::services::reserved_network_name(self.name.as_str())
+            && crate::services::reserved_server_name(self.name.as_str())
         {
-            return Err(invalid("server name", "broker is reserved by Tako"));
+            return Err(invalid(
+                "server name",
+                "broker and broker-* are reserved by Tako",
+            ));
         }
         match (&self.network_id, &self.device_id) {
             (Some(network), Some(id)) if *id == self.device_id_for(network)? => {}

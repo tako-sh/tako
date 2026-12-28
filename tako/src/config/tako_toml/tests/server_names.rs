@@ -5,6 +5,7 @@ use super::super::validation::validate_server_name;
 #[test]
 fn test_validate_server_name_valid() {
     assert!(validate_server_name("broker").is_err());
+    assert!(validate_server_name("broker-foo").is_err());
     assert!(validate_server_name("la").is_ok());
     assert!(validate_server_name("prod-server").is_ok());
     assert!(validate_server_name("server1").is_ok());

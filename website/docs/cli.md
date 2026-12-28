@@ -463,7 +463,7 @@ tako broker create
 tako broker status --json
 ```
 
-Running `create` again returns the existing broker. Create separate KV namespaces for independent data. `status` reports the placement phase, generation, host IDs, control voters and learners, and whether the responding server is connected. Both commands accept the global `--network` option and require full access. On a cluster, `probe_replicas` counts current replicas of a dedicated health stream. A value below two signals a possible outage. Each stream has its own write quorum.
+Running `create` again returns the existing broker. Create separate KV namespaces for independent data. `status` reports the private hostname (`broker.tako`), placement phase, generation, host IDs, control voters and learners, and whether the responding server is connected. Both commands accept the global `--network` option and require full access. On a cluster, `probe_replicas` counts current replicas of a dedicated health stream. A value below two signals a possible outage. Each stream has its own write quorum.
 
 | Servers | Broker placement | Failure tolerance |
 | --- | --- | --- |
