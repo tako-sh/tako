@@ -1,8 +1,4 @@
-/**
- * Hosted databases through `tako run`: the CLI serves `.tako/data/databases/`
- * directories over the same protocol as tako-server, and both supported JS drivers
- * work against it.
- */
+// PostgreSQL through tako run, the native Bun driver, Drizzle and pgx.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, statSync } from "node:fs";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
@@ -74,41 +70,27 @@ async function runClients(command: string[] = ["bun", CLIENTS]): Promise<Record<
 }
 
 describe("tako run with a database binding", () => {
-  test("serves both JS drivers and persists committed rows across runs", async () => {
+  test("serves native PostgreSQL and persists committed rows across runs", async () => {
     const report = await runClients();
 
-    expect(report["url"]).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-    const database = join(project, ".tako", "data", "databases", "app-db.limebase");
+    expect(report["protocol"]).toBe("postgresql:");
+    const database = join(project, ".tako", "data", "databases", "app-db.pg");
     expect(statSync(database).isDirectory()).toBe(true);
     expect(report["previousRows"]).toBe(0);
 
-    expect(report["insert"]).toEqual({ rowsAffected: 1, hasRowid: true });
-    expect(report["blob"]).toEqual([1, 2, 3]);
-    expect(report["score"]).toBe(1.5);
-    expect(report["kind"]).toBe("blob");
-    expect(report["bigint"]).toBe("9007199254740993");
-
-    expect(report["batchRollback"]).toBe("SQLITE_CONSTRAINT");
-    expect(report["batchRolledBack"]).toBe(0);
-    expect(report["transactions"]).toBe(0);
-    expect(report["constraint"]).toBe("SQLITE_CONSTRAINT");
-    expect(report["syntax"]).toBe("SQL_PARSE_ERROR");
-    expect(report["libsqlErrorClass"]).toBe("LibsqlError");
-    expect(report["foreignKeys"]).toBe(1);
-
-    // The database cannot reach other files or load code.
-    expect(report["attach"]).not.toBe("ok");
-    expect(report["vacuumInto"]).not.toBe("ok");
-    expect(report["loadExtension"]).not.toBe("ok");
-
-    expect(report["tursoGet"]).toEqual({ answer: 42 });
-    expect(report["tursoAll"]).toBe(2);
-    expect(report["tursoRun"]).toBe(1);
-    expect(report["tursoIterate"]).toBe(5000);
-    expect(report["events"]).toBe(6);
-    expect(report["tursoError"]).not.toBe("ok");
-
-    expect(report["badToken"]).not.toBe("ok");
+    expect(report).toMatchObject({
+      insert: true,
+      blob: [1, 2, 3],
+      score: 1.5,
+      bigint: "9007199254740993",
+      rollback: true,
+      rolledBack: 0,
+      syntax: true,
+      privilege: true,
+      file: true,
+      many: 5000,
+      badToken: true,
+    });
 
     // A second CLI process must see the insert and the committed transaction.
     const reopened = await runClients();
@@ -147,10 +129,10 @@ describe("tako run with a database binding", () => {
     expect(code).toBe(0);
     expect(JSON.parse(out.trim())).toEqual({});
     expect(err).toContain("reachable only from deployed apps");
-    expect(existsSync(join(project, ".tako", "data", "databases", "prod-db.limebase"))).toBe(false);
+    expect(existsSync(join(project, ".tako", "data", "databases", "prod-db.pg"))).toBe(false);
   });
 
-  test("Drizzle migrations and queries run over @libsql/client", async () => {
+  test("Drizzle migrations and queries run over Bun SQL", async () => {
     const report = await runClients(["bun", join(HELPERS, "drizzle", "run.ts")]);
     expect(report).toEqual({
       published: ["Engines"],
@@ -161,7 +143,7 @@ describe("tako run with a database binding", () => {
   });
 
   test.skipIf(!HAS_GO)(
-    "the Go SDK and libsql-client-go use the binding",
+    "the Go SDK and pgx use the binding",
     async () => {
       const report = await runClients(["go", "-C", join(HELPERS, "go-database"), "run", "."]);
       expect(report).toEqual({
@@ -187,20 +169,21 @@ test("hosted SQL requires a statement", () => {
   expect(cli("shell", "app-db").stderr.toString()).toContain("unrecognized subcommand");
 });
 
-test("hosted SQL transfers use unencrypted Turso database files", () => {
+test("hosted SQL transfers use PostgreSQL custom dumps", () => {
   for (const command of ["import", "export"]) {
     const help = Bun.spawnSync([TAKO_BIN, "db", command, "--help"], { cwd: project });
     expect(help.exitCode).toBe(0);
     const text = help.stdout.toString();
-    expect(text).toContain("unencrypted Turso");
-    expect(text).toContain(".db");
+    expect(text).toContain("unencrypted PostgreSQL");
+    expect(text).toContain(".dump");
     if (command === "export") expect(text).toContain("private");
   }
 });
 
 for (const command of ["db", "kv"]) {
   test(`tako ${command} restore uses only the latest backup`, () => {
-    const cli = (...args: string[]) => Bun.spawnSync([TAKO_BIN, command, ...args], { cwd: project });
+    const cli = (...args: string[]) =>
+      Bun.spawnSync([TAKO_BIN, command, ...args], { cwd: project });
     const backups = cli("backups", "--help");
     expect(backups.exitCode).toBe(0);
     expect(backups.stdout.toString()).toContain("Show the latest uploaded backup");
@@ -247,12 +230,13 @@ describe("migrations", () => {
     if (!migrate) await rename(migrations, hidden);
     try {
       const script = `
-        import { createClient } from ${JSON.stringify(import.meta.resolve("@libsql/client/http"))};
-        const db = createClient(JSON.parse(process.env.TAKO_BOOTSTRAP_DATA).databases.main);
-        if (${insertScratch}) await db.execute("INSERT INTO items VALUES ('scratch')");
-        const result = await db.execute("SELECT name FROM items ORDER BY name");
-        db.close();
-        console.log(JSON.stringify(result.rows.map(row => row.name)));
+        import { SQL } from "bun";
+        import { loadDb } from ${JSON.stringify(join(HELPERS, "../../../sdk/javascript/src/db.ts"))};
+        const db = new SQL(loadDb().main.url);
+        if (${insertScratch}) await db.unsafe("INSERT INTO items VALUES ('scratch')");
+        const result = await db.unsafe("SELECT name FROM items ORDER BY name");
+        await db.close();
+        console.log(JSON.stringify(result.map(row => row.name)));
       `;
       const { code, out, err } = await tako("run", "--", "bun", "-e", script);
       if (code !== 0) throw new Error(`tako run exited ${code}\n${out}\n${err}`);

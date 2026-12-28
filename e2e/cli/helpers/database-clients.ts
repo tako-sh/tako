@@ -1,138 +1,54 @@
-/**
- * Runs under `tako run` and drives a bound database through the two JS
- * drivers Tako supports: `@libsql/client` (Hrana v2) and
- * `@tursodatabase/serverless` (Hrana v3, cursors). Prints one JSON report.
- */
-import { createClient, LibsqlError } from "@libsql/client";
-import { connect } from "@tursodatabase/serverless";
+// Run under tako run. Only emit query results, never binding credentials.
+import { SQL } from "bun";
+import { loadDb } from "../../../sdk/javascript/src/db";
 
-type Connection = { url: string; authToken: string };
-
-const envelope = JSON.parse(process.env["TAKO_BOOTSTRAP_DATA"] ?? "{}") as {
-  databases?: Record<string, Connection>;
-};
-const main = envelope.databases?.["main"];
+const main = loadDb()["main"];
 if (!main) throw new Error("no database is bound as main");
-
-const report: Record<string, unknown> = { url: main.url };
-
-async function code(run: () => Promise<unknown>): Promise<string> {
+const db = new SQL(main.url);
+async function fails(run: () => Promise<unknown>) {
   try {
     await run();
-    return "ok";
-  } catch (error) {
-    const e = error as { code?: string; message?: string };
-    return e.code ?? e.message ?? String(error);
+    return false;
+  } catch {
+    return true;
   }
 }
-
-// @libsql/client
-const libsql = createClient(main);
-report["previousRows"] =
-  Number(
-    (
-      await libsql.execute(
-        "SELECT count(*) AS c FROM sqlite_schema WHERE type = 'table' AND name = 'users'",
-      )
-    ).rows[0]?.["c"],
-  ) > 0
-    ? Number((await libsql.execute("SELECT count(*) AS c FROM users")).rows[0]?.["c"])
-    : 0;
-await libsql.execute(
-  "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT UNIQUE, data BLOB, score REAL)",
-);
-const inserted = await libsql.execute({
-  sql: "INSERT INTO users (name, data, score) VALUES (?, ?, ?)",
-  args: [`ada-${Date.now()}`, new Uint8Array([1, 2, 3]), 1.5],
-});
-report["insert"] = {
-  rowsAffected: inserted.rowsAffected,
-  hasRowid: inserted.lastInsertRowid !== undefined,
-};
-const named = await libsql.execute({
-  sql: "SELECT data, score, typeof(data) AS kind FROM users WHERE id = :id",
-  args: { id: inserted.lastInsertRowid! },
-});
-const blob = named.rows[0]?.["data"] as ArrayBuffer;
-report["blob"] = Array.from(new Uint8Array(blob));
-report["score"] = named.rows[0]?.["score"];
-report["kind"] = named.rows[0]?.["kind"];
-report["bigint"] = String(
-  (await createClient({ ...main, intMode: "bigint" }).execute("SELECT 9007199254740993 AS n"))
-    .rows[0]?.["n"],
-);
-report["batchRollback"] = await code(() =>
-  libsql.batch(
-    ["INSERT INTO users (name) VALUES ('batch-1')", "INSERT INTO users (name) VALUES ('batch-1')"],
-    "write",
-  ),
-);
-report["batchRolledBack"] = Number(
-  (await libsql.execute("SELECT count(*) AS c FROM users WHERE name = 'batch-1'")).rows[0]?.["c"],
-);
-const rollback = await libsql.transaction("write");
-await rollback.execute("INSERT INTO users (name) VALUES ('tx-rolled-back')");
-await rollback.rollback();
-const commit = await libsql.transaction("write");
-await commit.execute({ sql: "INSERT INTO users (name) VALUES (?)", args: [`tx-${Date.now()}`] });
-await commit.commit();
-report["transactions"] = Number(
-  (await libsql.execute("SELECT count(*) AS c FROM users WHERE name = 'tx-rolled-back'")).rows[0]?.[
-    "c"
-  ],
-);
-await libsql.executeMultiple(
-  "CREATE TABLE IF NOT EXISTS events (n INTEGER); INSERT INTO events VALUES (1); INSERT INTO events VALUES (2);",
-);
-report["constraint"] = await code(() =>
-  libsql.execute({
-    sql: "INSERT INTO users (id, name) VALUES (?, 'dup')",
-    args: [inserted.lastInsertRowid!],
-  }),
-);
-report["syntax"] = await code(() => libsql.execute("SELEC 1"));
-report["attach"] = await code(() => libsql.execute("ATTACH DATABASE '/tmp/escape.db' AS escape"));
-report["vacuumInto"] = await code(() => libsql.execute("VACUUM INTO '/tmp/escape.db'"));
-report["loadExtension"] = await code(() => libsql.execute("SELECT load_extension('x')"));
-report["foreignKeys"] = Number((await libsql.execute("PRAGMA foreign_keys")).rows[0]?.[0]);
-report["libsqlErrorClass"] = await (async () => {
+const report: Record<string, unknown> = { protocol: new URL(main.url).protocol };
+try {
+  await db`CREATE TABLE IF NOT EXISTS users (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text UNIQUE NOT NULL, data bytea, score double precision)`;
+  report["previousRows"] = (await db`SELECT count(*)::int AS n FROM users`)[0].n;
+  const name = crypto.randomUUID();
+  const [inserted] =
+    await db`INSERT INTO users (name,data,score) VALUES (${name}, ${Buffer.from([1, 2, 3])}, ${1.5}) RETURNING id, data, score`;
+  report["insert"] = Number(inserted.id) > 0;
+  report["blob"] = Array.from(inserted.data);
+  report["score"] = inserted.score;
+  report["bigint"] = (await db`SELECT 9007199254740993::bigint AS n`)[0].n.toString();
+  report["rollback"] = await fails(() =>
+    db.begin(async (tx) => {
+      await tx`INSERT INTO users(name) VALUES ('rolled-back')`;
+      await tx`INSERT INTO users(name) VALUES (${name})`;
+    }),
+  );
+  report["rolledBack"] = (
+    await db`SELECT count(*)::int AS n FROM users WHERE name='rolled-back'`
+  )[0].n;
+  await db.begin(async (tx) => {
+    await tx`INSERT INTO users(name) VALUES (${crypto.randomUUID()})`;
+  });
+  report["syntax"] = await fails(() => db.unsafe("SELEC 1"));
+  report["privilege"] = await fails(() => db`CREATE ROLE forbidden`);
+  report["file"] = await fails(() => db`SELECT pg_read_file('/etc/passwd')`);
+  report["many"] = (await db`SELECT generate_series(1,5000)`).length;
+  const invalid = new URL(main.url);
+  invalid.password = "wrong";
+  const other = new SQL(invalid.href);
   try {
-    await libsql.execute("SELECT * FROM missing_table");
-    return "none";
-  } catch (error) {
-    return error instanceof LibsqlError ? "LibsqlError" : String(error);
+    report["badToken"] = await fails(() => other`SELECT 1`);
+  } finally {
+    await other.close();
   }
-})();
-libsql.close();
-
-// @tursodatabase/serverless
-const turso = connect(main);
-report["tursoGet"] = await (await turso.prepare("SELECT 41 + 1 AS answer")).get();
-report["tursoAll"] = (await turso.all("SELECT n FROM events WHERE n > ? ORDER BY n", 0)).length;
-report["tursoRun"] = (await turso.run("INSERT INTO events VALUES (?)", 3)).changes;
-let streamed = 0;
-for await (const _row of turso.iterate(
-  "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s LIMIT 5000) SELECT i FROM s",
-)) {
-  streamed++;
+  console.log(JSON.stringify(report));
+} finally {
+  await db.close();
 }
-report["tursoIterate"] = streamed;
-await turso.batch(["INSERT INTO events VALUES (4)", "INSERT INTO events VALUES (5)"]);
-const tursoTx = turso.transaction(async () => {
-  await turso.run("INSERT INTO events VALUES (6)");
-});
-await tursoTx();
-report["events"] = Number(
-  ((await turso.get("SELECT count(*) AS c FROM events")) as { c: number }).c,
-);
-report["tursoError"] = await code(() =>
-  turso.run("INSERT INTO users (id) VALUES (NULL), (NULL) RETURNING nope"),
-);
-await turso.close();
-
-// A wrong token is rejected.
-report["badToken"] = await code(() =>
-  createClient({ url: main.url, authToken: "wrong" }).execute("SELECT 1"),
-);
-
-console.log(JSON.stringify(report));

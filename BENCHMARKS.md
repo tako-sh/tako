@@ -154,8 +154,7 @@ even though exporting and compressing the full local images took seconds.
 
 ## Hosted database protocol
 
-Measure loopback HTTP latency against the Limebase host using
-`@libsql/client` and `@tursodatabase/serverless`. Each operation runs
+Measure latency over the PostgreSQL gateway using Bun SQL. Each operation runs
 200 warm-up requests followed by 2,000 timed requests. The client
 reports p50 and p99 in microseconds.
 

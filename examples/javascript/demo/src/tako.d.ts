@@ -61,8 +61,7 @@ declare module "tako.sh" {
   /**
    * Project-specific database bindings from `tako.toml`.
    *
-   * Each binding is `{ url, authToken }`, ready for `createClient` from
-   * `@libsql/client` or `connect` from `@tursodatabase/serverless`.
+   * Each binding provides a private PostgreSQL URL, e.g. `new SQL(tako.db.main.url)` in Bun.
    */
   export interface TakoDb {
     /** Database binding `mission`. Read it with `tako.db.mission`. */

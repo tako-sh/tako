@@ -1,4 +1,5 @@
-import { createClient, type Client, type Row } from "@libsql/client/web";
+import { SQL } from "bun";
+type Row = Record<string, unknown>;
 import { tako } from "tako.sh";
 
 import type {
@@ -14,18 +15,15 @@ import { EMPTY_RETRIES, EMPTY_STEPS } from "./types";
 const l = tako.logger.child("db");
 export const RECORD_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
 
-const REQUEST_COLUMNS =
-  "request_id, base_slug, item, is_complete, steps_json, retries_json, created_at, updated_at";
-
-let connection: Promise<Client> | undefined;
+let connection: Promise<SQL> | undefined;
 
 /**
  * The `mission` database bound in tako.toml. Tako serves it next to the app,
- * from a local file under `tako dev` and from its server once deployed, and
+ * through a private PostgreSQL endpoint in development and production, and
  * applies `migrations/` to it before the app starts.
  */
-function db(): Promise<Client> {
-  connection ??= Promise.resolve(createClient(missionDatabase()));
+function db(): Promise<SQL> {
+  connection ??= Promise.resolve(new SQL(missionDatabase().url));
   return connection;
 }
 
@@ -40,24 +38,15 @@ function missionDatabase() {
 }
 
 /** Uses `client` instead of the bound database. For tests. */
-export function useClient(client: Client): Promise<Client> {
+export function useClient(client: SQL): Promise<SQL> {
   connection = Promise.resolve(client);
   return connection;
 }
 
 export async function ensureBase(slug: string): Promise<DbBase> {
   const client = await db();
-  const [, result] = await client.batch(
-    [
-      {
-        sql: "INSERT OR IGNORE INTO bases (slug, created_at) VALUES (?, ?)",
-        args: [slug, Date.now()],
-      },
-      { sql: "SELECT slug, created_at FROM bases WHERE slug = ?", args: [slug] },
-    ],
-    "write",
-  );
-  const row = result?.rows[0];
+  const [row] = await client`INSERT INTO bases (slug,created_at) VALUES (${slug},${Date.now()})
+    ON CONFLICT (slug) DO UPDATE SET slug=excluded.slug RETURNING slug,created_at`;
   if (!row) {
     throw new Error(`Failed to upsert base '${slug}'`);
   }
@@ -73,19 +62,8 @@ export async function createRequest(input: {
   const steps = { ...EMPTY_STEPS };
   const retries = { ...EMPTY_RETRIES };
   const client = await db();
-  await client.execute({
-    sql: `INSERT INTO supply_requests (${REQUEST_COLUMNS})
-          VALUES (?, ?, ?, 0, ?, ?, ?, ?)`,
-    args: [
-      input.requestId,
-      input.baseSlug,
-      input.item,
-      JSON.stringify(steps),
-      JSON.stringify(retries),
-      now,
-      now,
-    ],
-  });
+  await client`INSERT INTO supply_requests (request_id,base_slug,item,is_complete,steps_json,retries_json,created_at,updated_at)
+    VALUES (${input.requestId},${input.baseSlug},${input.item},false,${JSON.stringify(steps)},${JSON.stringify(retries)},${now},${now})`;
   return {
     requestId: input.requestId,
     baseSlug: input.baseSlug,
@@ -104,15 +82,10 @@ export async function applyMissionEventToRequest(
   const client = await db();
   // Read, apply, and write in one transaction so concurrent events for a
   // request cannot overwrite each other's steps.
-  const tx = await client.transaction("write");
-  try {
-    const current = await tx.execute({
-      sql: "SELECT is_complete, steps_json, retries_json FROM supply_requests WHERE request_id = ?",
-      args: [event.requestId],
-    });
-    const req = current.rows[0];
+  return client.begin(async (tx) => {
+    const [req] =
+      await tx`SELECT is_complete,steps_json,retries_json FROM supply_requests WHERE request_id=${event.requestId} FOR UPDATE`;
     if (!req) {
-      await tx.rollback();
       l.warn("dropping orphan event for unknown request", {
         requestId: event.requestId,
         step: event.step ?? null,
@@ -128,30 +101,11 @@ export async function applyMissionEventToRequest(
       event,
     );
 
-    const [, updated] = await tx.batch([
-      {
-        sql: `UPDATE supply_requests
-                SET is_complete = ?, steps_json = ?, retries_json = ?, updated_at = ?
-              WHERE request_id = ?`,
-        args: [
-          next.isComplete ? 1 : 0,
-          JSON.stringify(next.steps),
-          JSON.stringify(next.retries),
-          event.timestamp,
-          event.requestId,
-        ],
-      },
-      {
-        sql: `SELECT ${REQUEST_COLUMNS} FROM supply_requests WHERE request_id = ?`,
-        args: [event.requestId],
-      },
-    ]);
-    await tx.commit();
-    const row = updated?.rows[0];
+    const [row] = await tx`UPDATE supply_requests SET is_complete=${next.isComplete},
+        steps_json=${JSON.stringify(next.steps)}, retries_json=${JSON.stringify(next.retries)}, updated_at=${event.timestamp}
+        WHERE request_id=${event.requestId} RETURNING *`;
     return row ? mapRequestRow(row) : null;
-  } finally {
-    tx.close();
-  }
+  });
 }
 
 function applyEvent(
@@ -188,18 +142,9 @@ function applyEvent(
 export async function getBaseSnapshot(slug: string): Promise<BaseSnapshot> {
   const base = await ensureBase(slug);
   const client = await db();
-  const requests = await client.execute({
-    sql: `SELECT ${REQUEST_COLUMNS}
-            FROM supply_requests
-            WHERE base_slug = ?
-            ORDER BY created_at DESC
-            LIMIT 50`,
-    args: [slug],
-  });
-  return {
-    base,
-    requests: requests.rows.map(mapRequestRow),
-  };
+  const requests =
+    await client`SELECT * FROM supply_requests WHERE base_slug=${slug} ORDER BY created_at DESC LIMIT 50`;
+  return { base, requests: requests.map(mapRequestRow) };
 }
 
 export async function cleanupOldRecords(now = Date.now()): Promise<{
@@ -209,26 +154,12 @@ export async function cleanupOldRecords(now = Date.now()): Promise<{
 }> {
   const cutoff = now - RECORD_RETENTION_MS;
   const client = await db();
-  const [requests, bases] = await client.batch(
-    [
-      { sql: "DELETE FROM supply_requests WHERE created_at < ?", args: [cutoff] },
-      {
-        sql: `DELETE FROM bases
-                WHERE created_at < ?
-                  AND NOT EXISTS (
-                    SELECT 1 FROM supply_requests WHERE supply_requests.base_slug = bases.slug
-                  )`,
-        args: [cutoff],
-      },
-    ],
-    "write",
-  );
-
-  return {
-    cutoff,
-    requestsDeleted: requests?.rowsAffected ?? 0,
-    basesDeleted: bases?.rowsAffected ?? 0,
-  };
+  return client.begin(async (tx) => {
+    const requests = await tx`DELETE FROM supply_requests WHERE created_at < ${cutoff}`;
+    const bases = await tx`DELETE FROM bases WHERE created_at < ${cutoff}
+        AND NOT EXISTS(SELECT 1 FROM supply_requests WHERE supply_requests.base_slug=bases.slug)`;
+    return { cutoff, requestsDeleted: requests.count, basesDeleted: bases.count };
+  });
 }
 
 function mapRequestRow(row: Row): DbSupplyRequest {

@@ -696,7 +696,7 @@ run_database_checks() {
   local route_host=$2
   local status_json="$TMP_ROOT/sql-status-${server_host}.json"
   local query_json="$TMP_ROOT/sql-query-${server_host}.json"
-  local export_file="$TMP_ROOT/messages-${server_host}.db"
+  local export_file="$TMP_ROOT/messages-${server_host}.dump"
   local log="$TMP_ROOT/sql-${server_host}.log"
   local -a tako=(env HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml")
 
@@ -719,12 +719,12 @@ run_database_checks() {
   jq -e '.truncated == false and (.rows | length > 0)' "$query_json" >/dev/null
 
   "${tako[@]}" db export messages "$export_file" >"$log" 2>&1
-  # The exported Turso database is unencrypted.
+  # The exported PostgreSQL dump is unencrypted.
   [[ -s "$export_file" && "$(stat -c %a "$export_file")" == 600 ]]
 
   # A SQL script is not a database file. The server must reject it and
   # leave the original rows intact.
-  local invalid="$TMP_ROOT/invalid-${server_host}.db"
+  local invalid="$TMP_ROOT/invalid-${server_host}.dump"
   printf '%s\n' "INSERT INTO messages (chat_id, message) VALUES ('transfer', 'script');" >"$invalid"
   if "${tako[@]}" db import messages "$invalid" --yes >"$log" 2>&1; then
     echo "Database import accepted a SQL script" >&2

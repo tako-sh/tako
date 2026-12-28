@@ -1,1 +1,1 @@
-ALTER TABLE `posts` ADD `published` integer DEFAULT 0 NOT NULL;
+ALTER TABLE "posts" ADD "published" boolean DEFAULT false NOT NULL;

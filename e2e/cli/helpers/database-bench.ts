@@ -4,8 +4,8 @@
  *   cargo build --release -p tako-db --example serve
  *   bun e2e/cli/helpers/database-bench.ts target/release/examples/serve
  */
-import { createClient } from "@libsql/client";
-import { connect } from "@tursodatabase/serverless";
+import { SQL } from "bun";
+import { createDbBag } from "../../../sdk/javascript/src/db";
 
 const serve = process.argv[2];
 if (!serve) throw new Error("usage: bun database-bench.ts <path to the serve example>");
@@ -43,30 +43,25 @@ const seed = `INSERT INTO items VALUES ${Array.from(
   (_, i) => `(${i + 1}, 'item ${i + 1}', ${i * 1.5})`,
 ).join(",")}`;
 
-const libsql = createClient({ url: config.url, authToken: config.authToken });
-await libsql.executeMultiple(`${schema}; ${seed};`);
-const turso = connect({ url: config.url, authToken: config.authToken });
-
-await measure("@libsql/client: point select", (i) =>
-  libsql.execute({
-    sql: "SELECT id, name, price FROM items WHERE id = ?",
-    args: [(i % 1000) + 1],
-  }),
-);
-await measure("@tursodatabase/serverless: point", (i) =>
-  turso.get("SELECT id, name, price FROM items WHERE id = ?", (i % 1000) + 1),
-);
-await measure("@libsql/client: 100 rows", (i) =>
-  libsql.execute({
-    sql: "SELECT id, name, price FROM items WHERE id > ? LIMIT 100",
-    args: [i % 900],
-  }),
-);
-await measure("@libsql/client: insert", (i) =>
-  libsql.execute({ sql: "INSERT INTO items (name, price) VALUES (?, ?)", args: [`n${i}`, i] }),
-);
-
-libsql.close();
-await turso.close();
-server.stdin.end();
-await server.exited;
+const db = new SQL(createDbBag(() => ({ main: config }))["main"]!.url);
+try {
+  await db.unsafe(schema);
+  await db.unsafe(seed);
+  await measure(
+    "Bun SQL point select",
+    (i) => db`SELECT id,name,price FROM items WHERE id=${(i % 1000) + 1}`,
+  );
+  await measure(
+    "Bun SQL 100 rows",
+    (i) => db`SELECT id,name,price FROM items WHERE id>${i % 900} LIMIT 100`,
+  );
+  await measure(
+    "Bun SQL insert",
+    (i) =>
+      db`INSERT INTO items (id,name,price) VALUES (${1001 + i},${"n" + i},${i}) ON CONFLICT DO NOTHING`,
+  );
+} finally {
+  await db.close();
+  await server.stdin.end();
+  await server.exited;
+}

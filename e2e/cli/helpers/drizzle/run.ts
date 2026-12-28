@@ -1,33 +1,24 @@
-/**
- * Runs under `tako run`: applies Drizzle migrations to the bound database
- * through `@libsql/client`, then reads and writes through the ORM.
- */
-import { createClient } from "@libsql/client";
+import { SQL } from "bun";
+import { loadDb } from "../../../../sdk/javascript/src/db";
 import { eq, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/libsql";
-import { migrate } from "drizzle-orm/libsql/migrator";
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { drizzle } from "drizzle-orm/bun-sql";
+import { migrate } from "drizzle-orm/bun-sql/migrator";
+import { integer, pgTable, text, serial, boolean } from "drizzle-orm/pg-core";
 
-const authors = sqliteTable("authors", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
+const authors = pgTable("authors", {
+  id: serial("id").primaryKey(),
   name: text("name").notNull(),
 });
-const posts = sqliteTable("posts", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
+const posts = pgTable("posts", {
+  id: serial("id").primaryKey(),
   authorId: integer("author_id")
     .notNull()
     .references(() => authors.id, { onDelete: "cascade" }),
   title: text("title").notNull(),
-  published: integer("published", { mode: "boolean" }).notNull().default(false),
+  published: boolean("published").notNull().default(false),
 });
 
-const envelope = JSON.parse(process.env["TAKO_BOOTSTRAP_DATA"] ?? "{}") as {
-  databases?: Record<string, { url: string; authToken: string }>;
-};
-const main = envelope.databases?.["drizzle"];
-if (!main) throw new Error("no database is bound as drizzle");
-
-const client = createClient(main);
+const client = new SQL(loadDb()["drizzle"]!.url);
 const db = drizzle(client);
 await migrate(db, { migrationsFolder: new URL("./migrations", import.meta.url).pathname });
 
@@ -37,24 +28,24 @@ await db.insert(posts).values([
   { authorId: author!.id, title: "Notes" },
 ]);
 const published = await db.select().from(posts).where(eq(posts.published, true));
-const applied = await client.execute("SELECT count(*) AS n FROM __drizzle_migrations");
+const applied = await client.unsafe("SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations");
 await db
   .transaction(async (tx) => {
     await tx.insert(posts).values({ authorId: author!.id, title: "Draft" });
     tx.rollback();
   })
   .catch(() => {});
-const total = await db.select({ n: sql<number>`count(*)` }).from(posts);
+const total = await db.select({ n: sql<number>`count(*)::int` }).from(posts);
 // Foreign keys are enforced, so deleting the author cascades.
 await db.delete(authors).where(eq(authors.id, author!.id));
-const orphans = await db.select({ n: sql<number>`count(*)` }).from(posts);
+const orphans = await db.select({ n: sql<number>`count(*)::int` }).from(posts);
 
 console.log(
   JSON.stringify({
     published: published.map((post) => post.title),
-    migrations: Number(applied.rows[0]?.["n"]),
+    migrations: Number(applied[0]?.["n"]),
     total: total[0]?.n,
     afterCascade: orphans[0]?.n,
   }),
 );
-client.close();
+await client.close();

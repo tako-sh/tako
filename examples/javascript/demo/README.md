@@ -19,8 +19,7 @@ The `dev` script runs `tako dev bunx --bun vite dev`, so it wraps Vite in the re
 ## Database
 
 Supply requests live in the `mission` database, which the app reaches as
-`tako.db.mission` through `@libsql/client`. `tako dev` serves it from a
-local file, after applying `migrations/`. To deploy, create the database on one
+`new SQL(tako.db.mission.url)` with Bun. Development runs PostgreSQL 19 locally and applies `migrations/` on startup. To deploy, create the database on one
 of the network's servers:
 
 ```bash

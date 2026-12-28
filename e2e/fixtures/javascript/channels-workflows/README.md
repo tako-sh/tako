@@ -39,7 +39,7 @@ The `/enqueue` JSON body accepts an optional `id`. Repeated requests with the sa
 
 `src/stores/messages.ts` defines an authenticated Store with nested chat params,
 backed by the `messages` database binding. `tako dev` serves it from a local
-Limebase directory. The deployment harness creates it with `tako db create` on the first
+PostgreSQL database. The deployment harness creates it with `tako db create` on the first
 server with network access, so the second server reaches it over the private
 network. `GET /_tako/stores/messages?params={"chat":{"id":"chat-a"}}`
 requires `Authorization: Bearer e2e` and returns the trusted subject and current
@@ -54,7 +54,7 @@ creates the channel replay database and the network broker, checks broker
 readiness, and verifies that deploy plans no SQL database for workflows.
 Both servers share replay and workflow runs. App
 instances and release commands see only the `messages` SQL binding. After the
-Store database round trip through a Turso `.db` file, both nodes publish to
+Store database round trip through a PostgreSQL `.dump` file, both nodes publish to
 `demo`. Subscribers resume
 through the other node without a reset. `tako db status` checks the
 replay-only binding and peer grant; `tako db query` matches each returned

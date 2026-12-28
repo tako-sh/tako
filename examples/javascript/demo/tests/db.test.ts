@@ -1,4 +1,4 @@
-import { createClient, type Client } from "@libsql/client";
+import { SQL } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import path from "node:path";
 
@@ -8,21 +8,29 @@ type DbModule = typeof import("../src/server/db");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-let sql: Client;
+let sql: SQL;
+const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
 let db: DbModule;
 
 beforeAll(async () => {
-  sql = createClient({ url: "file::memory:" });
+  const url = process.env["TEST_DATABASE_URL"];
+  if (!url) throw new Error("Set TEST_DATABASE_URL to a PostgreSQL test database");
+  sql = new SQL({ url, max: 1 });
+  await sql.unsafe(`CREATE SCHEMA ${schema}`);
+  await sql.unsafe(`SET search_path TO ${schema}`);
   // Tako applies these before the app starts; tests apply them themselves.
-  await sql.executeMultiple(
+  await sql.unsafe(
     await Bun.file(path.join(import.meta.dirname, "..", "migrations", "0001_initial.sql")).text(),
   );
   db = await import("../src/server/db");
   await db.useClient(sql);
 });
 
-afterAll(() => {
-  sql.close();
+afterAll(async () => {
+  if (sql) {
+    await sql.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+    await sql.close();
+  }
 });
 
 describe("supply requests", () => {
@@ -133,31 +141,19 @@ describe("cleanupOldRecords", () => {
 });
 
 async function setRequestCreatedAt(requestId: string, createdAt: number) {
-  await sql.execute({
-    sql: "UPDATE supply_requests SET created_at = ?, updated_at = ? WHERE request_id = ?",
-    args: [createdAt, createdAt, requestId],
-  });
+  await sql`UPDATE supply_requests SET created_at=${createdAt},updated_at=${createdAt} WHERE request_id=${requestId}`;
 }
 
 async function setBaseCreatedAt(slug: string, createdAt: number) {
-  await sql.execute({
-    sql: "UPDATE bases SET created_at = ? WHERE slug = ?",
-    args: [createdAt, slug],
-  });
+  await sql`UPDATE bases SET created_at=${createdAt} WHERE slug=${slug}`;
 }
 
 async function findRequest(requestId: string): Promise<string | null> {
-  const result = await sql.execute({
-    sql: "SELECT request_id FROM supply_requests WHERE request_id = ?",
-    args: [requestId],
-  });
-  return (result.rows[0]?.["request_id"] as string | undefined) ?? null;
+  const [row] = await sql`SELECT request_id FROM supply_requests WHERE request_id=${requestId}`;
+  return row?.request_id ?? null;
 }
 
 async function findBase(slug: string): Promise<string | null> {
-  const result = await sql.execute({
-    sql: "SELECT slug FROM bases WHERE slug = ?",
-    args: [slug],
-  });
-  return (result.rows[0]?.["slug"] as string | undefined) ?? null;
+  const [row] = await sql`SELECT slug FROM bases WHERE slug=${slug}`;
+  return row?.slug ?? null;
 }

@@ -1,16 +1,16 @@
-import { createClient, type Client } from "@libsql/client/web";
+import { SQL } from "bun";
 import { defineStore, tako } from "tako.sh";
 
-let database: Promise<Client> | undefined;
+let database: Promise<SQL> | undefined;
 
 /** The `messages` database binding, created on first use. */
-function db(): Promise<Client> {
+function db(): Promise<SQL> {
   database ??= (async () => {
     const binding = tako.db.messages;
     if (!binding) throw new Error("No database is bound as `messages`");
-    const client = createClient(binding);
-    await client.execute(
-      "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, message TEXT NOT NULL)",
+    const client = new SQL(binding.url);
+    await client.unsafe(
+      "CREATE TABLE IF NOT EXISTS messages (id SERIAL PRIMARY KEY, chat_id TEXT NOT NULL, message TEXT NOT NULL)",
     );
     return client;
   })().catch((error: unknown) => {
@@ -21,12 +21,8 @@ function db(): Promise<Client> {
 }
 
 export async function appendMessage(chatId: string, message: string): Promise<void> {
-  await (
-    await db()
-  ).execute({
-    sql: "INSERT INTO messages (chat_id, message) VALUES (?, ?)",
-    args: [chatId, message],
-  });
+  const sql = await db();
+  await sql`INSERT INTO messages (chat_id,message) VALUES (${chatId},${message})`;
 }
 
 export default defineStore("messages", {
@@ -36,16 +32,13 @@ export default defineStore("messages", {
   },
   offline: { maxAgeMs: 60_000 },
   load: async ({ params, subject }) => {
-    const result = await (
-      await db()
-    ).execute({
-      sql: "SELECT id, message FROM messages WHERE chat_id = ? ORDER BY id",
-      args: [params.chat.id],
-    });
+    const sql = await db();
+    const result =
+      await sql`SELECT id,message FROM messages WHERE chat_id=${params.chat.id} ORDER BY id`;
     return {
       chatId: params.chat.id,
       subject,
-      messages: result.rows.map((row) => ({
+      messages: result.map((row: { id: number; message: string }) => ({
         id: Number(row["id"]),
         message: String(row["message"]),
       })),

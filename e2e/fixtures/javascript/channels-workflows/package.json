@@ -3,7 +3,6 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@libsql/client": "^0.18.0",
     "tako.sh": "*"
   }
 }

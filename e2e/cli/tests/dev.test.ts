@@ -33,7 +33,6 @@ const RUST_FIXTURE_DIR = resolve(
 );
 const SDK_DIR = resolve(import.meta.dirname, "..", "..", "..", "sdk", "javascript");
 const RUST_SDK_DIR = resolve(import.meta.dirname, "..", "..", "..", "sdk", "rust");
-const CLI_MODULES = resolve(import.meta.dirname, "..", "node_modules");
 
 function safeRead(path: string): string {
   try {
@@ -54,12 +53,6 @@ function prepareFixture(name: string) {
   const sdkLink = join(pd, "node_modules", "tako.sh");
   rmSync(sdkLink, { recursive: true, force: true });
   symlinkSync(SDK_DIR, sdkLink);
-  // Fixtures reach their database bindings through @libsql/client.
-  mkdirSync(join(pd, "node_modules", "@libsql"), { recursive: true });
-  symlinkSync(
-    join(CLI_MODULES, "@libsql", "client"),
-    join(pd, "node_modules", "@libsql", "client"),
-  );
   if (name === "bun") {
     const seeded = Bun.spawnSync(
       [TAKO_BIN, "--ci", "secret", "set", "FIXTURE_BINDING", "--env", "development"],
@@ -359,17 +352,17 @@ db = { main = "same-name" }
       join(pd, "index.ts"),
       `
 import { tako } from "tako.sh";
-import { createClient } from "@libsql/client";
+import { SQL } from "bun";
 export default async function fetch(request: Request) {
-  const db = createClient(tako.db.main);
+  const db = new SQL(tako.db.main.url);
   try {
-    if (request.method === "POST") await db.execute("INSERT INTO items VALUES ('item')");
-    const result = await db.execute("SELECT count(*) AS count FROM items");
+    if (request.method === "POST") await db.unsafe("INSERT INTO items VALUES ('item')");
+    const result = await db.unsafe("SELECT count(*) AS count FROM items");
     return Response.json({ env: tako.env, greeting: process.env.GREETING,
       secret: tako.secrets.TEST_VALUE,
       dataDir: process.env.TAKO_DATA_DIR,
-      count: Number(result.rows[0].count), pid: process.pid });
-  } finally { db.close(); }
+      count: Number(result[0].count), pid: process.pid });
+  } finally { await db.close(); }
 }
 `,
     );
@@ -638,7 +631,7 @@ export default async function fetch(request: Request) {
       expect(read.status).toBe(200);
       const body = (await read.json()) as { data: { messages: { message: string }[] } };
       expect(body.data.messages.map((row) => row.message)).toContain(message);
-      const database = join(pd, ".tako", "data", "databases", "messages.limebase");
+      const database = join(pd, ".tako", "data", "databases", "messages.pg");
       expect(statSync(database).isDirectory()).toBe(true);
     } finally {
       try {

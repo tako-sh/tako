@@ -1,5 +1,5 @@
 // Command go-database runs under `tako run` and drives the bound database
-// through the Tako Go SDK and the libSQL database/sql driver.
+// through the Tako Go SDK and the pgx database/sql driver.
 package main
 
 import (
@@ -9,7 +9,7 @@ import (
 	"log"
 	"strings"
 
-	_ "github.com/tursodatabase/libsql-client-go/libsql"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"tako.sh"
 )
 
@@ -18,7 +18,7 @@ func main() {
 	if !ok {
 		log.Fatal("no database is bound as main")
 	}
-	db, err := sql.Open("libsql", main.DSN())
+	db, err := sql.Open("pgx", main.DSN())
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -29,16 +29,15 @@ func main() {
 		}
 	}
 
-	_, err = db.Exec("CREATE TABLE IF NOT EXISTS go_items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, data BLOB)")
+	_, err = db.Exec("CREATE TABLE IF NOT EXISTS go_items (id SERIAL PRIMARY KEY, name TEXT NOT NULL, data BYTEA)")
 	must(err)
-	result, err := db.Exec("INSERT INTO go_items (name, data) VALUES (?, ?)", "gopher", []byte{1, 2, 3})
-	must(err)
-	id, err := result.LastInsertId()
+	var id int
+	err = db.QueryRow("INSERT INTO go_items (name, data) VALUES ($1, $2) RETURNING id", "gopher", []byte{1, 2, 3}).Scan(&id)
 	must(err)
 
 	var name string
 	var data []byte
-	must(db.QueryRow("SELECT name, data FROM go_items WHERE id = ?", id).Scan(&name, &data))
+	must(db.QueryRow("SELECT name, data FROM go_items WHERE id = $1", id).Scan(&name, &data))
 
 	tx, err := db.Begin()
 	must(err)
@@ -48,14 +47,14 @@ func main() {
 	var rolledBack int
 	must(db.QueryRow("SELECT count(*) FROM go_items WHERE name = 'rolled back'").Scan(&rolledBack))
 
-	_, duplicate := db.Exec("INSERT INTO go_items (id, name) VALUES (?, 'duplicate')", id)
+	_, duplicate := db.Exec("INSERT INTO go_items (id, name) VALUES ($1, 'duplicate')", id)
 
 	out, err := json.Marshal(map[string]any{
 		"name":       name,
 		"data":       data,
 		"rolledBack": rolledBack,
 		"duplicate":  duplicate != nil,
-		"redacted":   !strings.Contains(fmt.Sprintf("%v %#v", main, main), main.AuthToken),
+		"redacted":   !strings.Contains(fmt.Sprintf("%v %#v", main, main), main.URL),
 	})
 	must(err)
 	fmt.Println(string(out))
