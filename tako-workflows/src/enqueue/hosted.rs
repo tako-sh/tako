@@ -43,10 +43,20 @@ const RECLAIMING: i64 = i64::MIN;
 
 const TERMINAL: &str = "('succeeded', 'cancelled', 'dead')";
 
-/// In statements about a worker's own run: the run (?2) is still claimed by
-/// the caller (?3).
-const OWNED: &str = "EXISTS (SELECT 1 FROM tako_workflow_runs
-    WHERE app = ?1 AND id = ?2 AND worker_id = ?3 AND status = 'running')";
+/// A late worker cannot revive an expired lease between sweeps. The
+/// journal binds the stream leader's time again on every CAS retry.
+fn live_claim() -> String {
+    format!(
+        "app = ?1 AND id = ?2 AND worker_id = ?3 AND status = 'running'
+         AND lease_until >= {DB_NOW_MS}"
+    )
+}
+
+/// A wait is one transaction with several statements. Check the deadline
+/// once and mark the claim for release in this transaction only. Crossing
+/// the deadline midway must never consume a signal without releasing the run.
+const WAIT_CLAIM: &str = "EXISTS (SELECT 1 FROM tako_workflow_runs
+    WHERE app = ?1 AND id = ?2 AND worker_id = ?3 AND status = 'running' AND lease_until = -1)";
 
 /// In wait statements: the step (?4) of the run (?2) has a saved result.
 const SAVED: &str = "EXISTS (SELECT 1 FROM tako_workflow_steps
@@ -411,16 +421,19 @@ impl HostedRunsDb {
         // The stored result is returned either way, so a retry that produces
         // a different value adopts the stored one instead of diverging from
         // what replay will read.
+        let claim = live_claim();
         let [_, owned, stored] = split(self.client.batch(&[
             stmt(
                 format!(
                     "INSERT INTO tako_workflow_steps (app, run_id, name, result, completed_at)
-                     SELECT ?1, ?2, ?4, ?5, ?6 WHERE {OWNED}
+                     SELECT ?1, ?2, ?4, ?5, ?6 WHERE EXISTS (SELECT 1 FROM tako_workflow_runs WHERE {claim})
                      ON CONFLICT DO NOTHING"
                 ),
                 &args,
             ),
-            stmt(format!("SELECT {OWNED}"), &args),
+            // A successful insert may have crossed the deadline. For an
+            // existing checkpoint, only its live owner may read the result.
+            stmt(format!("SELECT changes() = 1 OR EXISTS (SELECT 1 FROM tako_workflow_runs WHERE {claim})"), &args),
             stmt(
                 "SELECT result FROM tako_workflow_steps
                  WHERE app = ?1 AND run_id = ?2 AND name = ?4",
@@ -644,7 +657,7 @@ impl HostedRunsDb {
                              ?5
                          FROM tako_workflow_run_inbox
                          WHERE app = ?1 AND run_id = ?2 AND event_name = ?8
-                           AND {OWNED} AND NOT {SAVED}
+                           AND {WAIT_CLAIM} AND NOT {SAVED}
                          ON CONFLICT DO NOTHING"
                     ),
                     &args,
@@ -712,7 +725,7 @@ impl HostedRunsDb {
                          FROM (SELECT 1) LEFT JOIN tako_workflow_runs t
                              ON t.app = ?1 AND t.id = ?10
                      )
-                     WHERE outcome IS NOT NULL AND {OWNED} AND NOT {SAVED}
+                     WHERE outcome IS NOT NULL AND {WAIT_CLAIM} AND NOT {SAVED}
                      ON CONFLICT DO NOTHING"
                 ),
                 &args,
@@ -751,13 +764,20 @@ impl HostedRunsDb {
     /// it hands back the attempt its claim counted. Returns whether it is due
     /// now.
     fn wait(&self, satisfy: Vec<Statement>, args: &[Value]) -> Result<bool, RunsDbError> {
-        let mut statements = satisfy;
+        let mut statements = vec![stmt(
+            format!(
+                "UPDATE tako_workflow_runs SET lease_until = -1 WHERE {}",
+                live_claim()
+            ),
+            args,
+        )];
+        statements.extend(satisfy);
         let satisfying = statements.len();
         statements.extend([
             stmt(
                 format!(
                     "DELETE FROM tako_workflow_event_waiters
-                     WHERE app = ?1 AND run_id = ?2 AND step_name = ?4 AND {OWNED} AND {SAVED}"
+                     WHERE app = ?1 AND run_id = ?2 AND step_name = ?4 AND {WAIT_CLAIM} AND {SAVED}"
                 ),
                 args,
             ),
@@ -765,7 +785,7 @@ impl HostedRunsDb {
                 format!(
                     "INSERT INTO tako_workflow_event_waiters
                      (app, run_id, step_name, event_name, expires_at)
-                     SELECT ?1, ?2, ?4, ?8, ?6 WHERE {OWNED} AND NOT {SAVED}
+                     SELECT ?1, ?2, ?4, ?8, ?6 WHERE {WAIT_CLAIM} AND NOT {SAVED}
                      ON CONFLICT (app, run_id, step_name) DO UPDATE
                      SET event_name = excluded.event_name, expires_at = excluded.expires_at"
                 ),
@@ -778,7 +798,7 @@ impl HostedRunsDb {
                      SET status = 'pending', worker_id = NULL, lease_until = NULL,
                          attempts = attempts - 1, run_at = CASE WHEN {SAVED} THEN ?5 ELSE ?7 END
                      WHERE app = ?1 AND id = ?2 AND worker_id = ?3 AND status = 'running'
-                     RETURNING 1"
+                       AND lease_until = -1 RETURNING 1"
                 ),
                 args,
             ),
@@ -1303,9 +1323,8 @@ impl HostedRunsDb {
     fn finish_running(&self, set: &str, args: Vec<Value>) -> Result<(), RunsDbError> {
         let mut statements = vec![stmt(
             format!(
-                "UPDATE tako_workflow_runs SET {set}
-                 WHERE app = ?1 AND id = ?2 AND worker_id = ?3 AND status = 'running'
-                 RETURNING 1"
+                "UPDATE tako_workflow_runs SET {set} WHERE {} RETURNING 1",
+                live_claim()
             ),
             &args,
         )];
@@ -1329,9 +1348,8 @@ impl HostedRunsDb {
     fn update_running(&self, set: &str, args: &[Value]) -> Result<(), RunsDbError> {
         let [updated] = split(self.client.batch(&[stmt(
             format!(
-                "UPDATE tako_workflow_runs SET {set}
-                 WHERE app = ?1 AND id = ?2 AND worker_id = ?3 AND status = 'running'
-                 RETURNING 1"
+                "UPDATE tako_workflow_runs SET {set} WHERE {} RETURNING 1",
+                live_claim()
             ),
             args,
         )])?)?;

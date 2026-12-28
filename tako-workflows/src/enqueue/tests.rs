@@ -441,6 +441,49 @@ fn defer_with_none_parks_indefinitely() {
 }
 
 #[test]
+fn expired_claim_is_fenced_before_the_reclaimer_runs() {
+    let store = Store::new();
+    let id = store.enqueue("work", &Value::Null, &opts()).unwrap().id;
+    store
+        .claim("late", &["work".into()], 60_000)
+        .unwrap()
+        .unwrap();
+    store.expire_lease(&id);
+    assert_eq!(
+        store.signal_run(&id, "approved", &json!(true)).unwrap(),
+        SignalRunStatus::Buffered
+    );
+    for outcome in [
+        store
+            .save_step(&id, "late", "payment", &Value::Null)
+            .map(|_| ()),
+        store
+            .wait_for_event(&id, "late", "decision", "approved", None)
+            .map(|_| ()),
+        store.heartbeat(&id, "late", 60_000),
+        store.complete(&id, "late", &Value::Null),
+    ] {
+        assert!(matches!(outcome, Err(RunsDbError::StaleWorker)));
+    }
+    assert_eq!(store.reclaim_expired().unwrap(), 1);
+    let run = store
+        .claim("next", &["work".into()], 60_000)
+        .unwrap()
+        .unwrap();
+    assert!(run.step_state.get("payment").is_none());
+    assert!(
+        store
+            .wait_for_event(&id, "next", "decision", "approved", None)
+            .unwrap()
+    );
+    let run = store
+        .claim("finish", &["work".into()], 60_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.step_state["decision"], true);
+}
+
+#[test]
 fn reclaim_expired_moves_past_due_leases_back_to_pending() {
     let db = Store::new();
     let r = db.enqueue("w", &json!({}), &opts()).unwrap();
