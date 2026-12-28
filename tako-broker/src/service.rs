@@ -29,7 +29,10 @@ use tokio::{
 pub type PeerMap = BTreeMap<u64, IpAddr>;
 pub type Members = Arc<dyn Fn() -> PeerMap + Send + Sync>;
 const CONTROL: u16 = 9851;
-const MAX_FRAME: usize = 512 * 1024;
+// A compacted catalog can be larger than an individual entry. Reserve
+// enough room for base64, the control membership and placement credentials.
+const MAX_FRAME: usize = 6 * 1024 * 1024;
+const MAX_ORDINARY: usize = 512 * 1024;
 
 pub fn node_id(device: &str) -> Result<u64> {
     let id = u64::from_str_radix(device.get(..16).ok_or("short server id")?, 16)?;
@@ -93,6 +96,7 @@ impl Broker {
 /// handles before startup so KV and workflow bindings survive reconnects.
 #[derive(Clone)]
 pub struct Brokers {
+    reports: crate::catalog::Reports,
     admitted: Arc<BTreeMap<BrokerId, Broker>>,
     stop: watch::Sender<bool>,
 }
@@ -114,9 +118,20 @@ impl Brokers {
             .map(|(id, name, ports)| (id, Broker::new(name, ports)))
             .collect();
         Self {
+            reports: Default::default(),
             admitted: Arc::new(admitted),
             stop: watch::channel(false).0,
         }
+    }
+
+    /// A complete local snapshot. Publication runs on the control channel
+    /// independently of whether anyone has created a JetStream broker.
+    pub fn publish_releases(&self, local: crate::Inventory) -> Result<()> {
+        self.reports.set(local)
+    }
+
+    pub fn release_replicas(&self, app: &str) -> Vec<tako_core::ReleaseReplica> {
+        self.reports.deployment(app)
     }
 
     pub fn primary(&self) -> &Broker {
@@ -153,12 +168,13 @@ impl Brokers {
 
 #[derive(Serialize, Deserialize)]
 enum Frame {
-    Raft(Vec<u8>),
+    Raft(#[serde(with = "crate::binary")] Vec<u8>),
+    Report(crate::catalog::Update),
     Create(BrokerId),
     Activate(BrokerId, u64),
 }
 enum Event {
-    Incoming(u64, Frame),
+    Incoming(u64, Frame, tokio::sync::OwnedSemaphorePermit),
     Delivered(u64, bool, bool),
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -244,6 +260,7 @@ impl Broker {
 impl Brokers {
     pub fn stop(&self) {
         self.stop.send_replace(true);
+        self.reports.clear();
         for broker in self.admitted.values() {
             broker.bus.pause();
         }
@@ -440,6 +457,7 @@ impl Agent {
         let mut rounds = 0;
         loop {
             let mut reconcile = false;
+            let mut incoming_report = None;
             let c = &mut self.controller;
             tokio::select! {
                 _=tick.tick()=>{
@@ -448,20 +466,23 @@ impl Agent {
                     reconcile=rounds%5==1;
                 }
                 event=self.rx.recv()=>match event{
-                    Some(Event::Incoming(from,Frame::Raft(bytes)))=>{
+                    Some(Event::Incoming(from,Frame::Raft(bytes), _budget))=>{
                         let Ok(msg)=Message::parse_from_bytes(&bytes) else{continue};
                         if msg.from!=from||msg.to!=self.id||msg.term==0{continue}
                         if let Err(error)=c.receive(msg){tracing::debug!(%error,"Ignoring stale control message");}
                     }
-                    Some(Event::Incoming(_, Frame::Create(broker))) => {
+                    Some(Event::Incoming(_, Frame::Create(broker), _budget)) => {
                         if let Err(error) = service.request(broker) {
                             tracing::warn!(%error, "Rejected broker request");
                         }
                     }
-                    Some(Event::Incoming(id, Frame::Activate(broker, generation))) => {
+                    Some(Event::Incoming(id, Frame::Activate(broker, generation), _budget)) => {
                         if c.is_leader() && service.admitted.contains_key(&broker) {
                             let _ = c.activate(broker, id, generation);
                         }
+                    }
+                    Some(Event::Incoming(id, Frame::Report(update), _budget)) => {
+                        incoming_report = Some((id, update));
                     }
                     Some(Event::Delivered(id,snap,ok))=>{
                         if snap{c.report_snapshot(id,ok);}
@@ -503,6 +524,26 @@ impl Agent {
                     }
                 }
             }
+            if c.is_leader()
+                && let Some((from, update)) = incoming_report
+                && peers.contains_key(&from)
+                && let Err(error) = c.report(from, update)
+            {
+                tracing::warn!(%error, "Rejected deployment report");
+            }
+            if reconcile
+                && admitted
+                && c.leader() != 0
+                && let Some(update) = service.reports.pending(c.releases().get(&self.id))
+            {
+                if c.is_leader() {
+                    if let Err(error) = c.report(self.id, update) {
+                        tracing::warn!(%error, "Rejected local deployment report");
+                    }
+                } else {
+                    outbound.push((c.leader(), Frame::Report(update), false));
+                }
+            }
             for msg in c.ready()? {
                 outbound.push((
                     msg.to,
@@ -510,6 +551,9 @@ impl Agent {
                     msg.has_snapshot(),
                 ));
             }
+            // ready() has durably persisted the committed state before
+            // anything becomes visible to management clients.
+            service.reports.refresh(c.releases(), &peers);
             for (to, frame, snap) in outbound {
                 let Some(&destination) = peers.get(&to) else {
                     c.unreachable(to);
@@ -587,6 +631,7 @@ async fn send(src: IpAddr, dst: IpAddr, frame: &Frame) -> Result<()> {
 async fn listen(ip: IpAddr, members: Members, tx: mpsc::Sender<Event>) -> Result<()> {
     let listener = TcpListener::bind(SocketAddr::new(ip, CONTROL)).await?;
     let permits = Arc::new(tokio::sync::Semaphore::new(64));
+    let budget = Arc::new(tokio::sync::Semaphore::new(4 * MAX_FRAME));
     loop {
         let (mut stream, peer) = listener.accept().await?;
         let Some((&from, _)) = (members)()
@@ -599,6 +644,7 @@ async fn listen(ip: IpAddr, members: Members, tx: mpsc::Sender<Event>) -> Result
             continue;
         };
         let tx = tx.clone();
+        let budget = budget.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _ = timeout(Duration::from_secs(2), async {
@@ -606,10 +652,14 @@ async fn listen(ip: IpAddr, members: Members, tx: mpsc::Sender<Event>) -> Result
                 if len > MAX_FRAME {
                     return Err("control message too large".into());
                 }
+                let reservation = budget.try_acquire_many_owned(len.max(1024) as u32)?;
                 let mut data = vec![0; len];
                 stream.read_exact(&mut data).await?;
-                tx.send(Event::Incoming(from, serde_json::from_slice(&data)?))
-                    .await?;
+                let frame = serde_json::from_slice(&data)?;
+                if len > MAX_ORDINARY && !matches!(frame, Frame::Raft(_)) {
+                    return Err("control request too large".into());
+                }
+                tx.send(Event::Incoming(from, frame, reservation)).await?;
                 stream.write_u8(1).await?;
                 Ok::<_, crate::Error>(())
             })

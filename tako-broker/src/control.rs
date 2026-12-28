@@ -1,7 +1,10 @@
 //! Low-volume desired state. Each durable update replaces one redb record
 //! containing the applied snapshot, election state and uncommitted suffix.
 //! A process must stop on a storage error before delivering any messages.
-use crate::Result;
+use crate::{
+    Result,
+    catalog::{Catalog, Update},
+};
 use protobuf::Message as Proto;
 use raft::eraftpb::{
     ConfChangeSingle, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, HardState,
@@ -24,9 +27,21 @@ pub(crate) const PRIMARY: BrokerId = BrokerId(0);
 type Placements = BTreeMap<BrokerId, Placement>;
 
 #[derive(Serialize, Deserialize)]
-struct SetPlacement {
-    broker: BrokerId,
-    placement: Placement,
+enum Change {
+    Placement {
+        broker: BrokerId,
+        placement: Placement,
+    },
+    Report {
+        server: u64,
+        update: Update,
+    },
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    placements: Placements,
+    releases: Catalog,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +69,7 @@ struct Durable {
     network: String,
     id: u64,
     hard: Vec<u8>,
+    #[serde(with = "crate::binary")]
     snapshot: Vec<u8>,
     suffix: Vec<Vec<u8>>,
 }
@@ -62,7 +78,7 @@ pub struct Controller {
     network: String,
     db: Database,
     node: RawNode<MemStorage>,
-    placements: Placements,
+    state: State,
     applied: u64,
 }
 
@@ -85,14 +101,14 @@ impl Controller {
         drop(read);
         let storage = MemStorage::new();
         let mut applied = 0;
-        let mut placements = Placements::new();
+        let mut state = State::default();
         if let Some(d) = prior {
             if d.network != network || d.id != id {
                 return Err("broker state belongs to another server".into());
             }
             let snap = Snapshot::parse_from_bytes(&d.snapshot)?;
             applied = snap.get_metadata().index;
-            placements = serde_json::from_slice(snap.get_data())?;
+            state = serde_json::from_slice(snap.get_data())?;
             let mut w = storage.wl();
             if applied > 0 {
                 w.apply_snapshot(snap)?;
@@ -137,7 +153,7 @@ impl Controller {
             db,
             node,
             applied,
-            placements,
+            state,
         };
         me.persist()?;
         if me.members()?.voters == [id] {
@@ -156,8 +172,33 @@ impl Controller {
         self.node.raft.state == StateRole::Leader
     }
     pub(crate) fn placement(&self, broker: BrokerId) -> Placement {
-        self.placements.get(&broker).cloned().unwrap_or_default()
+        self.state
+            .placements
+            .get(&broker)
+            .cloned()
+            .unwrap_or_default()
     }
+    pub(crate) fn releases(&self) -> &Catalog {
+        &self.state.releases
+    }
+
+    pub(crate) fn report(&mut self, server: u64, update: Update) -> Result<()> {
+        if !self.idle() {
+            return Ok(());
+        }
+        let members = self.members()?;
+        if !members.voters.contains(&server) && !members.learners.contains(&server) {
+            return Ok(());
+        }
+        if update.check(self.releases(), server)? {
+            self.node.propose(
+                vec![],
+                serde_json::to_vec(&Change::Report { server, update })?,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn tick(&mut self) {
         self.node.tick();
     }
@@ -240,7 +281,7 @@ impl Controller {
     }
 
     pub(crate) fn create(&mut self, broker: BrokerId) -> Result<()> {
-        if self.placements.contains_key(&broker) {
+        if self.state.placements.contains_key(&broker) {
             return Ok(());
         }
         let mut hosts = self.members()?.voters;
@@ -311,7 +352,7 @@ impl Controller {
         }
         self.node.propose(
             vec![],
-            serde_json::to_vec(&SetPlacement { broker, placement })?,
+            serde_json::to_vec(&Change::Placement { broker, placement })?,
         )?;
         Ok(())
     }
@@ -323,10 +364,14 @@ impl Controller {
             }
             if !e.data.is_empty() {
                 match e.get_entry_type() {
-                    EntryType::EntryNormal => {
-                        let change: SetPlacement = serde_json::from_slice(&e.data)?;
-                        self.placements.insert(change.broker, change.placement);
-                    }
+                    EntryType::EntryNormal => match serde_json::from_slice(&e.data)? {
+                        Change::Placement { broker, placement } => {
+                            self.state.placements.insert(broker, placement);
+                        }
+                        Change::Report { server, update } => {
+                            update.apply(&mut self.state.releases, server, e.index);
+                        }
+                    },
                     EntryType::EntryConfChangeV2 => {
                         let conf = self
                             .node
@@ -353,7 +398,7 @@ impl Controller {
             snap.mut_metadata().term = store.term(self.applied)?;
         }
         snap.mut_metadata().set_conf_state(state.conf_state);
-        snap.data = serde_json::to_vec(&self.placements)?.into();
+        snap.data = serde_json::to_vec(&self.state)?.into();
         let entries = if store.last_index()? > self.applied {
             store.entries(
                 self.applied + 1,
@@ -392,7 +437,7 @@ impl Controller {
             if !r.snapshot().is_empty() {
                 dirty = true;
                 self.applied = r.snapshot().get_metadata().index;
-                self.placements = serde_json::from_slice(r.snapshot().get_data())?;
+                self.state = serde_json::from_slice(r.snapshot().get_data())?;
                 self.node
                     .store()
                     .wl()
@@ -424,12 +469,19 @@ impl Controller {
                 }
             }
         }
+        // MemStorage generates the snapshot header. If another entry was
+        // applied in this Ready batch, retry with a fresh header instead
+        // of sending state from a different index or stopping the group.
+        out.retain(|m| {
+            if m.has_snapshot() && m.get_snapshot().get_metadata().index != self.applied {
+                self.report_snapshot(m.to, false);
+                return false;
+            }
+            true
+        });
         for m in &mut out {
             if m.has_snapshot() {
-                if m.get_snapshot().get_metadata().index != self.applied {
-                    return Err("inconsistent control snapshot".into());
-                }
-                m.mut_snapshot().data = serde_json::to_vec(&self.placements)?.into();
+                m.mut_snapshot().data = serde_json::to_vec(&self.state)?.into();
             }
         }
         Ok(out)

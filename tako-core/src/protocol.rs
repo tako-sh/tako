@@ -1646,6 +1646,26 @@ pub struct ReleaseInfo {
     pub sdk: Option<ReleaseSdk>,
 }
 
+/// A retained release on one server. Only opaque snapshot identifiers and
+/// manifest metadata belong here. Neither image layers nor credentials do.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SharedRelease {
+    pub release: ReleaseInfo,
+    pub manifest_sha256: String,
+    pub secrets_digest: Option<String>,
+}
+
+/// Last committed observations from one authenticated network server.
+/// Server is the exact 16-digit device ID prefix used for Raft membership.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseReplica {
+    pub server: String,
+    pub revision: u64,
+    pub releases: Vec<SharedRelease>,
+}
+
 /// Response payload for `list_releases`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListReleasesResponse {
