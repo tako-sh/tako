@@ -13,7 +13,7 @@ export const pageOgImages = [
     path: "/performance/",
     slug: "performance",
     label: "tako.sh/performance",
-    title: "Tako Performance Benchmarks for Self-Hosted Apps",
+    title: "Tako Performance Benchmarks — HTTPS, Channels, and Workflows",
     description:
       "Benchmark results with raw proxy throughput, p99 latency, CPU, memory, channels, workflows, and methodology.",
   },

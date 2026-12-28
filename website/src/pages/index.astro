@@ -16,7 +16,7 @@ import HomeTakosophy from "../components/home/HomeTakosophy.astro";
 import ExternalLinkIcon from "@hugeicons/core-free-icons/LinkSquare01Icon";
 import HomeSpot from "../components/home/HomeSpot.astro";
 import peek from "../assets/brand/peek.png";
-import { siteEntityIds } from "../config/site-identity.ts";
+import { siteDescription, siteEntityIds } from "../config/site-identity.ts";
 
 const homeStructuredData = {
   "@context": "https://schema.org",
@@ -27,7 +27,7 @@ const homeStructuredData = {
   operatingSystem: "macOS, Linux",
   url: "https://tako.sh/",
   image: "https://tako.sh/assets/og.png",
-  description: "A complete application platform for solo builders, on your own VPS. Local development, deploys, workflows, channels, and full runtime control.",
+  description: siteDescription,
   softwareHelp: "https://tako.sh/docs/",
   downloadUrl: "https://tako.sh/install.sh",
   codeRepository: "https://github.com/tako-sh/tako",
@@ -50,8 +50,6 @@ const homeStructuredData = {
 ---
 
 <BaseLayout
-  title="The application platform for solo builders - Tako"
-  description="A complete, opinionated application platform on your own VPS. Local development, deploys, workflows, channels, and full runtime control for solo builders."
   structuredData={homeStructuredData}
   fullBleed
 >
@@ -62,9 +60,9 @@ const homeStructuredData = {
           <h1 class="hero-title" id="hero-title">your app belongs on your servers</h1>
           <div class="hero-side">
           <p class="hero-sub">
-            A complete, opinionated application platform for solo builders, on your own VPS.
-            Development, deploys, workflows, and channels, designed to work together.
-            Deploy native Bun and Go executables, Dockerfile apps, and Compose stacks.
+            Tako is an open-source application platform. Build locally, deploy across
+            servers, and roll back a release from the CLI. Bring your Bun, Node.js,
+            Go, or Rust app, a container image, or a Compose project.
           </p>
 
           <div class="hero-actions">
@@ -93,16 +91,16 @@ const homeStructuredData = {
     <section class="band band-raised" data-accent="mint" aria-labelledby="why-title">
       <div class="band-inner">
         <div class="why">
-          <h2 class="why-title" id="why-title">The whole platform. Manageable by one person.</h2>
+          <h2 class="why-title" id="why-title">One workflow from local to production</h2>
           <div class="why-answer">
             <p class="why-lead">
-              Your own server gives you control. Tako brings the pieces together,
-              from local development to production and the work of keeping your app running.
+              Define each environment in <code>tako.toml</code>. Your team can use
+              the same project file on a laptop, in CI, and across production servers.
             </p>
             <ul class="why-points">
-              <li>One clear workflow, with thoughtful defaults.</li>
-              <li>Workflows, channels, and other app primitives built in.</li>
-              <li>Your infrastructure, your data, your runtime.</li>
+              <li>Test locally with HTTPS and wildcard domains.</li>
+              <li>Choose which servers run each environment.</li>
+              <li>Check release status and logs from the CLI.</li>
             </ul>
           </div>
         </div>

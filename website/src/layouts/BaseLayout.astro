@@ -8,7 +8,7 @@ import SiteHeader from "../components/layout/SiteHeader.astro";
 import { createCanonicalUrl } from "../utils/canonical";
 import { getPageOgImageForPath } from "../data/page-og";
 import { context7AskNote, context7VerificationTag } from "../config/context7-ask.ts";
-import { organizationIdentity, siteEntityIds } from "../config/site-identity.ts";
+import { organizationIdentity, siteDescription, siteEntityIds, siteTitle } from "../config/site-identity.ts";
 
 const DEFAULT_OG_IMAGE = "https://tako.sh/assets/og.png?v=20261021";
 
@@ -25,8 +25,8 @@ export interface Props {
 }
 
 const {
-	title = "Tako - The application platform for solo builders",
-	description = "A complete, opinionated application platform on your own VPS. Local development, deploys, workflows, channels, and full runtime control for solo builders.",
+	title = siteTitle,
+	description = siteDescription,
 	image: imageOverride,
 	imageAlt,
 	type = "website",

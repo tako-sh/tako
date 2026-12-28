@@ -3,7 +3,7 @@ title: Documentation
 description: "Find the Tako task, primitive, or reference you need: agent setup, local development, deployments, secrets, storage, live data, and operations."
 ---
 
-Tako runs applications on local HTTPS and deploys them to your own servers. Use this index to select the relevant topic instead of loading the entire documentation set.
+Tako is an open-source application platform. Develop locally over HTTPS and deploy to infrastructure you control. Use this index to select the relevant topic instead of loading the entire documentation set.
 
 ## Read with an agent
 

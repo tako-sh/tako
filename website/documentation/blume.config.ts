@@ -89,7 +89,7 @@ export default defineConfig({
           "How do I add live data, presence, or durable workflows?",
         ],
         "skill:tako": [
-          "Set up Tako development and deploy to a VPS",
+          "Develop locally and deploy to your infrastructure",
           "Debug a failed Tako deployment or local dev server",
         ],
       },

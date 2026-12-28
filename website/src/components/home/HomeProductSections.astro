@@ -49,12 +49,12 @@ import CopyButton from "../CopyButton.astro";
 <section class="band band-raised" data-accent="coral" aria-labelledby="deploy-title">
   <div class="band-inner">
     <div class="deploy-head">
-      <h2 class="section-title section-title-lg" id="deploy-title">Fast rolling deploys to your VPS</h2>
+      <h2 class="section-title section-title-lg" id="deploy-title">Rolling deploys across servers</h2>
       <div class="doc-text">
-        <p>PaaS-style release safety on servers you own.</p>
+        <p>Run <code>tako deploy</code> from your laptop or CI.</p>
         <p>
-          <code>tako deploy</code> gives you health-gated traffic switches,
-          zero-downtime rollouts, and rollback without moving off your VPS.
+          Each server checks the new instances before routing requests to them.
+          Old instances finish serving requests already in flight.
         </p>
         <a class="action doc-link" href="/docs/deployment/">Deployment docs</a>
       </div>
@@ -68,17 +68,15 @@ import CopyButton from "../CopyButton.astro";
   <div class="band-inner">
     <div class="split">
       <div class="doc-text">
-        <h2 class="section-title" id="platform-title">Your VPS becomes the platform</h2>
+        <h2 class="section-title" id="platform-title">What runs on each server</h2>
         <p>
-          Your VPS stays yours. <code>tako-server</code> adds the platform layer:
-          TLS, routing, processes, logs, secrets, rollbacks, and scale-to-zero
-          workers without hiding SSH or the machine.
+          <code>tako-server</code> terminates TLS, routes requests, and manages
+          application processes. You keep SSH access to every machine.
         </p>
         <p>
-          The same server runs your app primitives: secrets, env vars, workflows,
-          channels, image optimization, storage, cache, and backups. They work
-          together and stay available from code, so you or your coding agent can
-          build features without assembling extra services.
+          Use the SDKs to schedule a workflow, publish a realtime event, or sign
+          a file upload. Your application code and data stay on infrastructure
+          you control.
         </p>
         <a class="action doc-link" href="/docs/how-tako-works/">How Tako works</a>
       </div>

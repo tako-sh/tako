@@ -12,29 +12,29 @@ brand
 
 ## Users
 
-Tako is built primarily for solo builders who want to run applications on their own VPS. A few people working together should fit naturally, but large-team requirements do not drive the product.
+Tako serves developers and teams who want to choose where their applications run, where their data lives, and who can deploy.
 
-- **Solo builders** who choose their own VPS for predictable costs, control, privacy, independence from hosting platforms, and access to a full runtime. They may be moving from Vercel or Cloudflare, or replacing a setup they assembled themselves. They want a coherent platform that one person can understand and operate.
-- **The coding agents those builders delegate to** (Codex, Claude, and others) are an important access path. An agent may read the site, docs, `llms.txt`, and `SKILLS.md`, then migrate a project ("Move this project to tako.sh") or wire a feature in. Pages must work when an agent is the reader.
+- **Developers and operators** need a consistent workflow from local development through production. They may run services in a cloud account, on dedicated machines, or across multiple providers. The same project should work from a laptop and from CI.
+- **The coding agents these teams delegate to** (Codex, Claude, and others) are an important access path. An agent may read the site, docs, `llms.txt`, and `SKILLS.md`, then migrate a project ("Move this project to tako.sh") or wire a feature in. Pages must work when an agent is the reader.
 
 ## Product Purpose
 
-Tako is a complete, opinionated application platform for solo builders, running on their own VPS. It brings local development, deployment, operations, and app primitives such as workflows and channels into one system designed to stay manageable by one person.
+Tako is an open-source application platform for deploying and running applications on infrastructure you control.
 
-The website exists to make that promise concrete. Success means a builder understands the whole platform, can follow one clear path from local development to production, and can find the details needed to keep an application running.
+A developer visiting the site should be able to identify a supported workload, run it locally, deploy it to a network, and understand how to operate it with teammates.
 
 ## Positioning
 
-A complete application platform for solo builders, on your own VPS. Full runtime power and one simple way to build and run. Four claims make that promise concrete:
+Lead with infrastructure control and the release workflow. Keep provider names, instance prices, and machine sizes out of the pitch. Give resource measurements in the context of a reproducible benchmark.
 
-- **The whole platform runs on one VPS.** `tako-server` handles deploys, TLS, routing, processes, logs, secrets, rollbacks, and scale-to-zero. It also runs the app primitives (workflows, channels, image optimization, storage, cache, and backups), so apps need no extra services and no Docker.
-- **The same platform runs locally.** `tako dev` brings that platform to the laptop, with real HTTPS on `*.test`.
-- **It is agent-ready.** The primitives live in code, so an agent can migrate a project and wire features in the repo instead of provisioning services.
-- **It is fast and cheap to run.** The proxy is built in Rust on Cloudflare's Pingora. Idle apps scale to zero, so many apps fit on a small VPS with predictable bills.
+- **Control over infrastructure.** Teams choose their servers and keep their data, runtime access, and network keys.
+- **A consistent release workflow.** Develop with local HTTPS, build from a laptop or CI, and roll out across servers with health checks and rollback.
+- **Built-in application services.** Show real uses for durable workflows, realtime channels, and storage in application code.
+- **Scoped collaboration.** Teams can delegate deployment access by environment. Tako Platform adds shared workspace administration and monitoring in Tako Console.
 
 ## Product Boundaries
 
-- **Design for one operator.** Setup, development, deployment, debugging, and ongoing maintenance should remain understandable to one person. Judge simplicity across the whole lifecycle, not only the first deploy.
+- **Keep operations understandable.** A developer should be able to follow a release from build to rollback. A teammate joining the project should be able to do the same from the shared project file and their own credentials.
 - **Offer one coherent workflow.** Choose thoughtful defaults and integrate the primitives. Add configuration only when it solves a concrete problem for the target user; avoid interchangeable infrastructure backends and a growing matrix of operating modes.
 - **Keep full runtime power.** Users control their server and can run the processes and dependencies their applications need. Infrastructure ownership does not require Tako to expose every internal implementation choice as a setting.
 - **Keep multi-server support bounded.** Running the same application on multiple servers is supported. It is not a mandate to pursue enterprise orchestration, large worker fleets, or highly customizable infrastructure management.
@@ -72,7 +72,7 @@ The brand voice is practical and opinionated, with enough playfulness to feel hu
 
 ## Evidence on Hand
 
-- **Public benchmark:** `/performance/` and `website/src/data/performance.ts`. One small VM served 12.5k clean HTTPS 200 RPS at 5k concurrency, with zero client errors up to 20k concurrency. The same run compares Tako with Caddy and Envoy.
+- **Public benchmark:** `/performance/` and `website/src/data/performance.ts` report HTTPS throughput, latency, error rates, and resource use. Cite the measured workload and concurrency alongside each result.
 - **Live demo:** https://demo.tako.sh.
 - **Recording:** an asciinema recording of `tako dev` (`RXUo8Wh5i1FQIo2x`).
 - **For agents:** `llms.txt`, `SKILLS.md`, and the agent skills.

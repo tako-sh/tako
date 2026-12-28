@@ -12,7 +12,7 @@ export type LlmsSection = {
 };
 
 export const llmsSummary =
-  "Tako is a self-hosted application platform for local HTTPS development, VPS deployment, routing, TLS, logs, secrets, hosted Limebase databases, KV stores, storage, images, durable channels and workflows, Presence, and live Stores. Coding agents use bundled documentation, workflow skills, and a local MCP server.";
+  "Tako is an open-source application platform for deploying and running applications on infrastructure you control. It provides local HTTPS development, rolling releases, routing, TLS, logs, encrypted secrets, SQL, KV, storage, image optimization, durable channels and workflows, Presence, and live Stores. Coding agents can use the bundled documentation, skills, and local MCP server.";
 
 export const llmsNotes = [
   "Start at /docs/index.md for task routing. Fetch only the relevant topic as Markdown; /docs/llms-full.txt is available when the entire corpus is needed.",

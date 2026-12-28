@@ -1,5 +1,5 @@
 ---
-// What one VPS serves once tako-server runs on it, as a trace of real request types.
+// How tako-server handles incoming requests, as a trace of real request types.
 // Paths and behavior follow website/docs/how-tako-works.md (Routing, Scaling And Health, Data And Backups).
 const routes = [
   { id: "static", path: "public/", what: "static files" },
@@ -27,7 +27,7 @@ const background = [
   </div>
 
   <div class="vps-box">
-    <p class="vps-name">your VPS</p>
+    <p class="vps-name">your server</p>
     <div class="vps-server" data-vps-stage="landed">
       <div class="vps-server-head">
         <span class="vps-server-name">tako-server</span>

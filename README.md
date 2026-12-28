@@ -9,13 +9,13 @@
 
 ## What is Tako?
 
-Tako is a complete, opinionated application platform for solo builders, running on your own VPS.
+Tako is an open-source application platform for deploying and running applications on infrastructure you control.
 
-Local development, rolling deploys, HTTPS, logs, secrets, workflows, channels, storage, and more work together in one platform designed to stay manageable by one person.
+Develop locally over HTTPS with `tako dev`. Run `tako deploy` to roll out a release across your servers. Each server checks the new instances before switching traffic. Use `tako release list` to compare versions across servers and `tako release rollback` to roll back a build.
 
 Build Linux images locally or in CI. On your servers, Tako’s rootless OCI service launches containers with [tako-run](tako-run/README.md). Tako generates images for [Bun and Node.js](https://tako.sh/docs/fetch-handler/), Go, and Rust. Use `compile = true` to ship compiled Bun programs or the [Next.js preset](https://tako.sh/docs/nextjs/) for a standalone Node.js server. You can also deploy Dockerfiles, registry images, or Compose projects.
 
-Tako chooses a simple workflow and thoughtful defaults so you can build and run your application without assembling a platform yourself. Start on one VPS; run the same app on multiple servers when needed.
+Tako handles routing, TLS, logs, and encrypted secrets. Its SDKs give your application access to durable workflows, realtime channels, and storage.
 
 ## Open Source and Platform
 

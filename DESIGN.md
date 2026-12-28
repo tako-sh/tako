@@ -244,7 +244,7 @@ Four binding brand colors (coral, mint, gold and the brand ink) on a deeper ink 
 - **Muted Lavender** (#b8b2c2): secondary prose, labels, captions, footer links, the panel shade tile, every competitor bar on the home chart, Caddy in the performance charts and cards, the upload and prepare bars in the deploy run, diagram sublabels, the Latin chart names in Takosophy (85%).
 - **Dim Lavender** (#8e879c): the second competitor grey: Envoy on the performance social card, and nginx as the dashed line in the performance charts.
 - **Comment Lavender** (#a39db0): code comments (italic) and editor line numbers only.
-- **Hairline** (14% off-white): every border, row rule and divider. **Strong Hairline** (32% off-white): the dashed VPS outline and the tako-server box in the request trace, the outer edges of the four shaded panels, the pending and waiting bars in the deploy run.
+- **Hairline** (14% off-white): every border, row rule and divider. **Strong Hairline** (32% off-white): the dashed server outline and the tako-server box in the request trace, the outer edges of the four shaded panels, the pending and waiting bars in the deploy run.
 - **Zebra** (3.5% off-white): the even rows of data tables on the performance page.
 
 ### Named Rules
@@ -321,7 +321,7 @@ The system is flat with one drawn exception. The four main panels (the tako dev 
 
 ## Shapes
 
-One small radius (3px) on buttons, command rows, menus, the request line, the VPS outline, the tako-server box and its stage chips, the deploy run, and the performance tables and charts; deploy bars use 2px, benchmark bars and menu-button strokes 1px. Marks are square-ended strokes. The recording frame, the editor, the routes panel and rule-separated rows are square-cornered. The only round shapes are the 8px status dot in the routes panel, the 6px health probe in the deploy run and the ● before the request trace's instance status. Diagrams are outlined rectangles with 1px strokes; dashed strokes mark the outer VPS, the wires in the deploy close-up, and what has not happened yet (pending bars, the waiting release boxes). The request trace draws its routes as a text tree (├─ and └─ in muted lavender).
+One small radius (3px) on buttons, command rows, menus, the request line, the server outline, the tako-server box and its stage chips, the deploy run, and the performance tables and charts; deploy bars use 2px, benchmark bars and menu-button strokes 1px. Marks are square-ended strokes. The recording frame, the editor, the routes panel and rule-separated rows are square-cornered. The only round shapes are the 8px status dot in the routes panel, the 6px health probe in the deploy run and the ● before the request trace's instance status. Diagrams are outlined rectangles with 1px strokes; dashed strokes mark the outer server boundary, the wires in the deploy close-up, and what has not happened yet (pending bars, the waiting release boxes). The request trace draws its routes as a text tree (├─ and └─ in muted lavender).
 
 ## Components
 
@@ -386,17 +386,17 @@ What `tako dev` prints, as a two-part panel on the ground with strong-hairline b
 One `tako deploy`, played back sped up, in a panel with a 3px radius and a strong-hairline frame over the shade, on brand ink against the ground and the deep ground on a raised band.
 
 - **Head:** the command at 15px semibold with a coral `$`, and "3 servers in parallel" at 13px muted. There is no control.
-- **Timeline:** one row per machine (your machine, then Tokyo with AWS as leader, Amsterdam on Vultr, Ashburn on Hetzner): the host at 14px semibold with a 12px muted detail, and a live 12px muted status line under it. Bars sit on a hairline axis on a shared clock and are colored by step: build paper text, upload and prepare muted lavender, release gold, start coral, finalize mint, each a 70% outline over a 30% fill; wait is a dashed strong hairline with a hatch. A pending bar is a dashed strong-hairline outline that fills left to right as a 1px coral playhead crosses it.
+- **Timeline:** one row per machine (your machine, then Tokyo (api-01, leader), Amsterdam (api-02), Ashburn (api-03)): the host at 14px semibold with a 12px muted detail, and a live 12px muted status line under it. Bars sit on a hairline axis on a shared clock and are colored by step: build paper text, upload and prepare muted lavender, release gold, start coral, finalize mint, each a 70% outline over a 30% fill; wait is a dashed strong hairline with a hatch. A pending bar is a dashed strong-hairline outline that fills left to right as a 1px coral playhead crosses it.
 - **Steps:** six numbered sentences (01 to 06) at 14px; the current step's number turns coral, steps not yet reached drop to muted. A 13px muted note on failure sits under them.
 - **Close-up:** "Inside start, on Tokyo": tako-server as a label with a 2px strong-hairline bus bar, dashed wires to the old and new release boxes, and a state label with a note beside each. States run not started, starting (solid outline), healthy and stability window (mint box and label, a mint meter during the window), serving (coral box, label and wire), draining (55% coral with a coral meter), stopped (hairline). A `current → releases/<hash>` line flips at finalize.
 - **Playback:** about 10 seconds, looping while the timeline is on screen (40% in view): it plays through, holds the finished deploy for 3s, then starts again; it stops off screen and restarts from the beginning when it returns. While it plays, requests flow along the serving wire and a mint probe runs down the new one. Without JS or under reduced motion it shows the finished deploy, still.
 
 ### Request Trace (signature)
 
-What one VPS serves once tako-server runs on it, as a loop of real request types beside the platform copy.
+How tako-server handles incoming requests, as a loop of real request types beside the platform copy.
 
 - **Request line:** a 44px log line on the deep ground with a hairline border and 3px radius: the method in the band accent at 700, the URL typed in paper text, the reply in the band accent at the right.
-- **Server:** "your VPS" as a 13px muted label inside a dashed strong-hairline outline, around a tako-server box (strong hairline, deep ground) whose head carries two stage chips, `:443 TLS → route`, that light in the band accent as a request passes them.
+- **Server:** "your server" as a 13px muted label inside a dashed strong-hairline outline, around a tako-server box (strong hairline, deep ground) whose head carries two stage chips, `:443 TLS → route`, that light in the band accent as a request passes them.
 - **Routes:** a text tree of `public/`, your app, `/_tako/image`, `/_tako/channels` and `/_tako/storages`, each with a 13px muted description. The matched row tints 12% band accent, its branch and path turn the band accent, and its status code lands in the band accent at 700. The app row carries a mint instance status ("1 running", "idle, scaled to 0", "starting").
 - **Background:** secrets, workflows, backups, and logs and metrics as a two-column definition list (13px paper names, 12px muted notes) under a hairline.
 - **Loop:** GET /, logo.svg 304, an `/_tako/image` resize, a channels 101 upgrade, a storages PUT, five idle minutes and a scale to 0, then a cold start. It loops only while the figure is on screen. There is no Replay, and without JS or under reduced motion it holds still on the first request, already answered.
@@ -433,7 +433,7 @@ The one coral field: the closing heading at display-closing size in deep ink, th
 
 ### Terminal Recording
 
-The self-hosted tako dev recording under a single "tako dev" file tab carrying the band-accent mark, on the page ground with its palette mapped to the brand colors, square-cornered, strong-hairline framed over the shade. Before playback a 35% deep-ink scrim covers the poster frame and a centred coral "Play" button sits on it: clamp(52px, 4.4vw, 64px) tall, 3px radius, deep-ink 700 text at clamp(15px, 1.25vw, 18px) after a small CSS triangle; hover mixes 18% paper text into the coral, like the site button. Under 640px, where the terminal scrolls sideways at 900px, the button centers on the visible part of the frame. A poster frame and a link stand in until the player loads.
+The bundled tako dev recording under a single "tako dev" file tab carrying the band-accent mark, on the page ground with its palette mapped to the brand colors, square-cornered, strong-hairline framed over the shade. Before playback a 35% deep-ink scrim covers the poster frame and a centred coral "Play" button sits on it: clamp(52px, 4.4vw, 64px) tall, 3px radius, deep-ink 700 text at clamp(15px, 1.25vw, 18px) after a small CSS triangle; hover mixes 18% paper text into the coral, like the site button. Under 640px, where the terminal scrolls sideways at 900px, the button centers on the visible part of the frame. A poster frame and a link stand in until the player loads.
 
 ### Navigation
 
