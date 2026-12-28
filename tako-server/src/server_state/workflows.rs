@@ -173,7 +173,7 @@ impl ServerState {
         if !self.databases.kv.uses_broker() {
             return Ok(configured);
         }
-        let broker = &self.databases.broker;
+        let broker = self.databases.brokers.primary();
         if deploy {
             broker
                 .ensure()

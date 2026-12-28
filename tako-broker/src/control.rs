@@ -10,9 +10,24 @@ use raft::eraftpb::{
 use raft::{Config, RawNode, StateRole, Storage, storage::MemStorage};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 const STATE: TableDefinition<u64, &[u8]> = TableDefinition::new("placement_v0");
+
+/// Stable within a network. The ID is independent of the leader, physical
+/// hosts and generations. Neither a port nor a secret is a broker identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct BrokerId(pub u16);
+
+pub(crate) const PRIMARY: BrokerId = BrokerId(0);
+type Placements = BTreeMap<BrokerId, Placement>;
+
+#[derive(Serialize, Deserialize)]
+struct SetPlacement {
+    broker: BrokerId,
+    placement: Placement,
+}
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Placement {
@@ -47,7 +62,7 @@ pub struct Controller {
     network: String,
     db: Database,
     node: RawNode<MemStorage>,
-    pub(crate) placement: Placement,
+    placements: Placements,
     applied: u64,
 }
 
@@ -70,14 +85,14 @@ impl Controller {
         drop(read);
         let storage = MemStorage::new();
         let mut applied = 0;
-        let mut placement = Placement::default();
+        let mut placements = Placements::new();
         if let Some(d) = prior {
             if d.network != network || d.id != id {
                 return Err("broker state belongs to another server".into());
             }
             let snap = Snapshot::parse_from_bytes(&d.snapshot)?;
             applied = snap.get_metadata().index;
-            placement = serde_json::from_slice(snap.get_data())?;
+            placements = serde_json::from_slice(snap.get_data())?;
             let mut w = storage.wl();
             if applied > 0 {
                 w.apply_snapshot(snap)?;
@@ -122,7 +137,7 @@ impl Controller {
             db,
             node,
             applied,
-            placement,
+            placements,
         };
         me.persist()?;
         if me.members()?.voters == [id] {
@@ -140,8 +155,8 @@ impl Controller {
     pub fn is_leader(&self) -> bool {
         self.node.raft.state == StateRole::Leader
     }
-    pub fn placement(&self) -> &Placement {
-        &self.placement
+    pub(crate) fn placement(&self, broker: BrokerId) -> Placement {
+        self.placements.get(&broker).cloned().unwrap_or_default()
     }
     pub fn tick(&mut self) {
         self.node.tick();
@@ -224,8 +239,8 @@ impl Controller {
         Ok(())
     }
 
-    pub fn create(&mut self) -> Result<()> {
-        if self.placement.phase != Phase::Absent {
+    pub(crate) fn create(&mut self, broker: BrokerId) -> Result<()> {
+        if self.placements.contains_key(&broker) {
             return Ok(());
         }
         let mut hosts = self.members()?.voters;
@@ -236,18 +251,21 @@ impl Controller {
         let source = self.node.raft.id;
         let mut keys = [0u8; 64];
         getrandom::fill(&mut keys).map_err(|e| e.to_string())?;
-        self.propose(Placement {
-            source,
-            hosts,
-            generation: 1,
-            phase: Phase::Starting,
-            token: hex::encode(&keys[..32]),
-            route_key: hex::encode(&keys[32..]),
-        })
+        self.propose(
+            broker,
+            Placement {
+                source,
+                hosts,
+                generation: 1,
+                phase: Phase::Starting,
+                token: hex::encode(&keys[..32]),
+                route_key: hex::encode(&keys[32..]),
+            },
+        )
     }
 
-    pub fn expand(&mut self) -> Result<()> {
-        let mut p = self.placement.clone();
+    pub(crate) fn expand(&mut self, broker: BrokerId) -> Result<()> {
+        let mut p = self.placement(broker);
         if p.phase != Phase::Serving || p.hosts.len() != 1 {
             return Ok(());
         }
@@ -267,11 +285,16 @@ impl Controller {
         getrandom::fill(&mut token).map_err(|e| e.to_string())?;
         p.token = hex::encode(token);
         p.phase = Phase::Expanding;
-        self.propose(p)
+        self.propose(broker, p)
     }
 
-    pub fn activate(&mut self, source: u64, generation: u64) -> Result<()> {
-        let mut p = self.placement.clone();
+    pub(crate) fn activate(
+        &mut self,
+        broker: BrokerId,
+        source: u64,
+        generation: u64,
+    ) -> Result<()> {
+        let mut p = self.placement(broker);
         if p.generation != generation
             || p.source != source
             || !matches!(p.phase, Phase::Starting | Phase::Expanding)
@@ -279,14 +302,17 @@ impl Controller {
             return Ok(());
         }
         p.phase = Phase::Serving;
-        self.propose(p)
+        self.propose(broker, p)
     }
 
-    fn propose(&mut self, p: Placement) -> Result<()> {
+    fn propose(&mut self, broker: BrokerId, placement: Placement) -> Result<()> {
         if !self.idle() {
             return Err("placement change pending or no leader".into());
         }
-        self.node.propose(vec![], serde_json::to_vec(&p)?)?;
+        self.node.propose(
+            vec![],
+            serde_json::to_vec(&SetPlacement { broker, placement })?,
+        )?;
         Ok(())
     }
 
@@ -297,7 +323,10 @@ impl Controller {
             }
             if !e.data.is_empty() {
                 match e.get_entry_type() {
-                    EntryType::EntryNormal => self.placement = serde_json::from_slice(&e.data)?,
+                    EntryType::EntryNormal => {
+                        let change: SetPlacement = serde_json::from_slice(&e.data)?;
+                        self.placements.insert(change.broker, change.placement);
+                    }
                     EntryType::EntryConfChangeV2 => {
                         let conf = self
                             .node
@@ -324,7 +353,7 @@ impl Controller {
             snap.mut_metadata().term = store.term(self.applied)?;
         }
         snap.mut_metadata().set_conf_state(state.conf_state);
-        snap.data = serde_json::to_vec(&self.placement)?.into();
+        snap.data = serde_json::to_vec(&self.placements)?.into();
         let entries = if store.last_index()? > self.applied {
             store.entries(
                 self.applied + 1,
@@ -363,7 +392,7 @@ impl Controller {
             if !r.snapshot().is_empty() {
                 dirty = true;
                 self.applied = r.snapshot().get_metadata().index;
-                self.placement = serde_json::from_slice(r.snapshot().get_data())?;
+                self.placements = serde_json::from_slice(r.snapshot().get_data())?;
                 self.node
                     .store()
                     .wl()
@@ -400,7 +429,7 @@ impl Controller {
                 if m.get_snapshot().get_metadata().index != self.applied {
                     return Err("inconsistent control snapshot".into());
                 }
-                m.mut_snapshot().data = serde_json::to_vec(&self.placement)?.into();
+                m.mut_snapshot().data = serde_json::to_vec(&self.placements)?.into();
             }
         }
         Ok(out)
@@ -434,9 +463,9 @@ mod tests {
         };
         let mut group = Nodes::from([(1, open(1))]);
         tick(&mut group);
-        group.get_mut(&1).unwrap().create().unwrap();
+        group.get_mut(&1).unwrap().create(PRIMARY).unwrap();
         tick(&mut group);
-        group.get_mut(&1).unwrap().activate(1, 1).unwrap();
+        group.get_mut(&1).unwrap().activate(PRIMARY, 1, 1).unwrap();
         tick(&mut group);
         group.insert(2, open(2));
         for _ in 0..24 {
@@ -452,14 +481,14 @@ mod tests {
             let c = n.members().unwrap();
             assert_eq!(c.voters.len(), 3, "{c:?}");
             assert!(c.voters_outgoing.is_empty());
-            assert_eq!(n.placement.phase, Phase::Serving);
+            assert_eq!(n.placement(PRIMARY).phase, Phase::Serving);
         }
-        group.get_mut(&1).unwrap().expand().unwrap();
+        group.get_mut(&1).unwrap().expand(PRIMARY).unwrap();
         for _ in 0..12 {
             tick(&mut group);
         }
-        assert_eq!(group[&2].placement.phase, Phase::Expanding);
-        group.get_mut(&1).unwrap().activate(1, 2).unwrap();
+        assert_eq!(group[&2].placement(PRIMARY).phase, Phase::Expanding);
+        group.get_mut(&1).unwrap().activate(PRIMARY, 1, 2).unwrap();
         for _ in 0..12 {
             tick(&mut group);
         }
@@ -475,7 +504,8 @@ mod tests {
         assert!(
             group
                 .values()
-                .all(|n| n.placement.phase == Phase::Serving && n.placement.hosts == [1, 2, 3])
+                .all(|n| n.placement(PRIMARY).phase == Phase::Serving
+                    && n.placement(PRIMARY).hosts == [1, 2, 3])
         );
         group.remove(&2);
         group.remove(&3);

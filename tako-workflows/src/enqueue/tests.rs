@@ -556,7 +556,7 @@ fn reclaim_expired_ignores_terminal_runs() {
 #[ignore = "requires nats-server"]
 async fn jetstream_concurrent_claim_recovery_and_signal() {
     let root = tempfile::tempdir().unwrap();
-    let broker = tako_broker::Broker::default();
+    let broker = tako_broker::Brokers::default();
     let ip = "127.73.3.1".parse().unwrap();
     broker
         .start(
@@ -568,10 +568,10 @@ async fn jetstream_concurrent_claim_recovery_and_signal() {
             std::sync::Arc::new(move || [(1, ip)].into()),
         )
         .unwrap();
-    broker.ensure().await.unwrap();
+    broker.primary().ensure().await.unwrap();
     let open = || {
         RunsDb::open(WorkflowStoreConfig::broker(
-            broker.bus.clone(),
+            broker.primary().bus.clone(),
             "shop/prod",
             true,
         ))
@@ -630,7 +630,16 @@ async fn jetstream_concurrent_claim_recovery_and_signal() {
     for _ in 0..1024 {
         c.heartbeat("order", "next", 60_000).unwrap();
     }
-    assert!(broker.bus.workflows("shop/prod").bounds().unwrap().0 > 1);
+    assert!(
+        broker
+            .primary()
+            .bus
+            .workflows("shop/prod")
+            .bounds()
+            .unwrap()
+            .0
+            > 1
+    );
     c.complete("order", "next", &json!("ok")).unwrap();
     assert_eq!(
         stale.result(name, "order").unwrap().unwrap().result,

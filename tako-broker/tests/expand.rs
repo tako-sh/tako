@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 use parking_lot::RwLock;
 use std::{sync::Arc, time::Duration};
-use tako_broker::{Broker, PeerMap, stream::Stream};
+use tako_broker::{Brokers, PeerMap, stream::Stream};
 
 /// Stream elections are independent. A successful KV write does not
 /// establish that the workflow leader has been elected yet.
@@ -27,7 +27,7 @@ async fn wait_for_record(stream: &Stream, sequence: u64) -> Vec<u8> {
 #[ignore = "requires nats-server and nats in PATH"]
 async fn grow_while_preserving_data() {
     let root = tempfile::tempdir().unwrap();
-    let nodes = [Broker::default(), Broker::default(), Broker::default()];
+    let nodes = [Brokers::default(), Brokers::default(), Brokers::default()];
     let peers = Arc::new(RwLock::new(PeerMap::new()));
     let start = |index: usize| {
         let ip = format!("127.73.0.{index}").parse().unwrap();
@@ -45,23 +45,23 @@ async fn grow_while_preserving_data() {
             .unwrap();
     };
     start(1);
-    nodes[0].ensure().await.unwrap();
-    let kv = nodes[0].bus.namespace("sessions");
+    nodes[0].primary().ensure().await.unwrap();
+    let kv = nodes[0].primary().bus.namespace("sessions");
     kv.ensure().unwrap();
     kv.append("hello", b"world".to_vec(), None, None).unwrap();
-    let wf = nodes[0].bus.workflows("deploy");
+    let wf = nodes[0].primary().bus.workflows("deploy");
     wf.ensure().unwrap();
     assert_eq!(wf.append("tx", vec![1], Some(0), None).unwrap(), 1);
     let err = wf.append("tx", vec![2], Some(0), None).unwrap_err();
     assert!(tako_broker::stream::conflict(&err));
     start(2);
-    nodes[1].ensure().await.unwrap();
-    assert_eq!(nodes[1].status().hosts, [1]);
+    nodes[1].primary().ensure().await.unwrap();
+    assert_eq!(nodes[1].primary().status().hosts, [1]);
     start(3);
     for i in 0..80 {
         if nodes
             .iter()
-            .all(|n| n.status().hosts.len() == 3 && n.status().online)
+            .all(|n| n.primary().status().hosts.len() == 3 && n.primary().status().online)
         {
             break;
         }
@@ -70,7 +70,7 @@ async fn grow_while_preserving_data() {
                 "{:?}",
                 nodes
                     .iter()
-                    .map(|n| serde_json::to_string(&n.status()).unwrap())
+                    .map(|n| serde_json::to_string(&n.primary().status()).unwrap())
                     .collect::<Vec<_>>()
             );
         }
@@ -78,13 +78,14 @@ async fn grow_while_preserving_data() {
     }
     for n in &nodes {
         assert!(
-            n.status().online,
+            n.primary().status().online,
             "{}",
-            serde_json::to_string(&n.status()).unwrap()
+            serde_json::to_string(&n.primary().status()).unwrap()
         );
-        assert_eq!(n.status().hosts.len(), 3);
+        assert_eq!(n.primary().status().hosts.len(), 3);
         assert_eq!(
-            n.bus
+            n.primary()
+                .bus
                 .namespace("sessions")
                 .last("hello")
                 .unwrap()
@@ -93,15 +94,22 @@ async fn grow_while_preserving_data() {
             b"world"
         );
         assert_eq!(
-            n.bus.workflows("deploy").next(1).unwrap().unwrap().bytes,
+            n.primary()
+                .bus
+                .workflows("deploy")
+                .next(1)
+                .unwrap()
+                .unwrap()
+                .bytes,
             [1]
         );
     }
-    assert_eq!(nodes[1].report().await.probe_replicas, Some(3));
+    assert_eq!(nodes[1].primary().report().await.probe_replicas, Some(3));
     nodes[0].stop();
     for _ in 0..45 {
         tokio::time::sleep(Duration::from_millis(300)).await;
         if nodes[1]
+            .primary()
             .bus
             .namespace("sessions")
             .append("after", vec![1], None, None)
@@ -112,6 +120,7 @@ async fn grow_while_preserving_data() {
     }
     assert_eq!(
         nodes[2]
+            .primary()
             .bus
             .namespace("sessions")
             .last("after")
@@ -120,7 +129,7 @@ async fn grow_while_preserving_data() {
             .bytes,
         [1]
     );
-    let log = nodes[2].bus.workflows("deploy");
+    let log = nodes[2].primary().bus.workflows("deploy");
     assert_eq!(wait_for_record(&log, 1).await, [1]);
     assert_eq!(log.append("tx", vec![2], Some(1), None).unwrap(), 2);
     nodes[1].stop();
@@ -131,14 +140,21 @@ async fn grow_while_preserving_data() {
     // The independent health stream can take an election timeout to notice
     // both failures. The write above must already have failed regardless.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while nodes[2].report().await.probe_replicas.unwrap_or(0) >= 2 {
+    while nodes[2]
+        .primary()
+        .report()
+        .await
+        .probe_replicas
+        .unwrap_or(0)
+        >= 2
+    {
         assert!(
             tokio::time::Instant::now() < deadline,
             "health still reports quorum"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let recovered = Broker::default();
+    let recovered = Brokers::default();
     let peers = peers.clone();
     recovered
         .start(
@@ -150,9 +166,9 @@ async fn grow_while_preserving_data() {
             Arc::new(move || peers.read().clone()),
         )
         .unwrap();
-    recovered.ensure().await.unwrap();
+    recovered.primary().ensure().await.unwrap();
     assert_eq!(
-        wait_for_record(&recovered.bus.workflows("deploy"), 2).await,
+        wait_for_record(&recovered.primary().bus.workflows("deploy"), 2).await,
         [2]
     );
     recovered.stop();
@@ -164,7 +180,7 @@ async fn grow_while_preserving_data() {
 async fn many_small_apps_and_restart() {
     let root = tempfile::tempdir().unwrap();
     let start = || {
-        let b = Broker::default();
+        let b = Brokers::default();
         let ip = "::1".parse().unwrap();
         b.start(
             root.path().join("broker"),
@@ -178,13 +194,13 @@ async fn many_small_apps_and_restart() {
         b
     };
     let broker = start();
-    broker.ensure().await.unwrap();
+    broker.primary().ensure().await.unwrap();
     for n in 0..64 {
         let app = format!("project{n}/prod");
-        broker.bus.workflows(&app).ensure().unwrap();
-        broker.bus.namespace(&app).ensure().unwrap();
+        broker.primary().bus.workflows(&app).ensure().unwrap();
+        broker.primary().bus.namespace(&app).ensure().unwrap();
     }
-    let wf = broker.bus.workflows("project0/prod");
+    let wf = broker.primary().bus.workflows("project0/prod");
     for n in 0..10 {
         assert_eq!(
             wf.append("commit", vec![n; 1024 * 1024], Some(n as u64), None)
@@ -192,7 +208,7 @@ async fn many_small_apps_and_restart() {
             u64::from(n) + 1
         );
     }
-    let config = root.path().join("broker/generation-1/server.conf");
+    let config = root.path().join("broker/broker-0/generation-1/server.conf");
     let stamp = std::fs::metadata(&config).unwrap().modified().unwrap();
     tokio::time::sleep(Duration::from_secs(12)).await;
     assert_eq!(
@@ -201,14 +217,14 @@ async fn many_small_apps_and_restart() {
     );
     let successor = start();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!successor.status().online);
-    assert!(broker.status().online);
+    assert!(!successor.primary().status().online);
+    assert!(broker.primary().status().online);
     broker.stop();
     drop(broker);
     let broker = successor;
-    broker.ensure().await.unwrap();
-    assert_eq!(broker.bus.stream_names().unwrap().len(), 128);
-    let wf = broker.bus.workflows("project0/prod");
+    broker.primary().ensure().await.unwrap();
+    assert_eq!(broker.primary().bus.stream_names().unwrap().len(), 128);
+    let wf = broker.primary().bus.workflows("project0/prod");
     assert_eq!(wf.next(10).unwrap().unwrap().bytes, vec![9; 1024 * 1024]);
     broker.stop();
 }

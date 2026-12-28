@@ -139,7 +139,7 @@ impl ServerState {
             workflows.set_store_resolver(Arc::new(move |app| {
                 if databases.kv.uses_broker() {
                     return Some(tako_workflows::WorkflowStoreConfig::broker(
-                        databases.broker.bus.clone(),
+                        databases.brokers.primary().bus.clone(),
                         app,
                         false,
                     ));

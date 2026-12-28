@@ -2,8 +2,8 @@
 //! broker. No cloud connection or JetStream operation is in the Raft loop.
 use crate::{
     Bus, Result,
-    control::{Controller, Phase, Placement},
-    process::Executor,
+    control::{BrokerId, Controller, PRIMARY, Phase, Placement},
+    process::{Executor, PRIMARY_PORTS, Ports},
 };
 use parking_lot::RwLock;
 use protobuf::Message as _;
@@ -58,10 +58,11 @@ pub struct Broker {
     status: Arc<RwLock<Status>>,
     pub bus: Bus,
     requested: Arc<AtomicBool>,
-    stop: watch::Sender<bool>,
+    observed: Arc<RwLock<Observed>>,
+    ports: Ports,
 }
-impl Default for Broker {
-    fn default() -> Self {
+impl Broker {
+    fn new(ports: Ports) -> Self {
         Self {
             status: Arc::new(RwLock::new(Status {
                 phase: Phase::Absent,
@@ -76,7 +77,57 @@ impl Default for Broker {
             })),
             bus: Bus::default(),
             requested: Default::default(),
+            observed: Default::default(),
+            ports,
+        }
+    }
+}
+
+/// One network membership log supervises all admitted brokers. Allocate
+/// handles before startup so KV and workflow bindings survive reconnects.
+#[derive(Clone)]
+pub struct Brokers {
+    admitted: Arc<BTreeMap<BrokerId, Broker>>,
+    stop: watch::Sender<bool>,
+}
+
+impl Default for Brokers {
+    fn default() -> Self {
+        // Workspace policy: one logical broker, independent of replica count.
+        // Only these listeners are reserved by the native network helper.
+        Self::with_slots([(PRIMARY, PRIMARY_PORTS)])
+    }
+}
+
+impl Brokers {
+    fn with_slots(slots: impl IntoIterator<Item = (BrokerId, Ports)>) -> Self {
+        let admitted = slots
+            .into_iter()
+            .map(|(id, ports)| (id, Broker::new(ports)))
+            .collect();
+        Self {
+            admitted: Arc::new(admitted),
             stop: watch::channel(false).0,
+        }
+    }
+
+    pub fn primary(&self) -> &Broker {
+        &self.admitted[&PRIMARY]
+    }
+
+    // Requests from peers must pass exactly the same policy as local requests.
+    fn request(&self, id: BrokerId) -> Result<()> {
+        let broker = self
+            .admitted
+            .get(&id)
+            .ok_or("broker not admitted in this workspace")?;
+        broker.request();
+        Ok(())
+    }
+
+    fn set_error(&self, message: String) {
+        for broker in self.admitted.values() {
+            broker.status.write().error = Some(message.clone());
         }
     }
 }
@@ -84,8 +135,8 @@ impl Default for Broker {
 #[derive(Serialize, Deserialize)]
 enum Frame {
     Raft(Vec<u8>),
-    Create,
-    Activate(u64),
+    Create(BrokerId),
+    Activate(BrokerId, u64),
 }
 enum Event {
     Incoming(u64, Frame),
@@ -169,9 +220,14 @@ impl Broker {
             .unwrap_or_else(|| "broker not ready; check tako broker status".into())
             .into())
     }
+}
+
+impl Brokers {
     pub fn stop(&self) {
         self.stop.send_replace(true);
-        self.bus.pause();
+        for broker in self.admitted.values() {
+            broker.bus.pause();
+        }
     }
 
     pub fn start(
@@ -214,7 +270,7 @@ impl Broker {
             Ok(()) => self.start_owned(startup, lease),
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
             Err(std::fs::TryLockError::WouldBlock) => {
-                self.status.write().error = Some("waiting for previous broker owner".into());
+                self.set_error("waiting for previous broker owner".into());
                 let broker = self.clone();
                 let mut stop = self.stop.subscribe();
                 tokio::spawn(async move {
@@ -230,7 +286,7 @@ impl Broker {
                         };
                         if let Err(error) = result {
                             tracing::error!(%error,"Failed to take over broker");
-                            broker.status.write().error = Some(error.to_string());
+                            broker.set_error(error.to_string());
                         }
                         break;
                     }
@@ -254,8 +310,6 @@ impl Broker {
         }
         let controller = Controller::open(&root.join("state.redb"), &network, id, seed)?;
         let (tx, rx) = mpsc::channel(512);
-        let (work, latest) = watch::channel(None);
-        let observed = Arc::new(RwLock::new(Observed::default()));
         let service = self.clone();
         let mut stop = self.stop.subscribe();
         let listener_members = members.clone();
@@ -274,52 +328,67 @@ impl Broker {
                 }
             }
         });
+        let mut workers = BTreeMap::new();
+        for (&broker_id, broker) in self.admitted.iter() {
+            let (work, latest) = watch::channel(None);
+            workers.insert(broker_id, work);
+            let observed = broker.observed.clone();
+            *observed.write() = Observed::default();
+            let lease = lease.clone();
+            let mut executor = Executor::new(
+                &root,
+                &network,
+                id,
+                ip,
+                broker_id,
+                broker.ports,
+                broker.bus.clone(),
+            );
+            let mut done = self.stop.subscribe();
+            let mut latest = latest;
+            // Linux's parent-death signal tracks the spawning *thread*. An idle
+            // Tokio blocking worker can retire while its broker is still healthy.
+            let runtime = tokio::runtime::Handle::current();
+            std::thread::Builder::new()
+                .name(format!("tako-broker-{}", broker_id.0))
+                .spawn(move || {
+                    let _lease = lease;
+
+                    runtime.block_on(async move {
+                        loop {
+                            tokio::select! {
+                                _=done.changed()=>break,
+                                changed=latest.changed()=>if changed.is_err(){break},
+                                _=tokio::time::sleep(Duration::from_secs(1))=>{}
+                            }
+                            let Some(work) = latest.borrow_and_update().clone() else {
+                                continue;
+                            };
+                            let state = executor.reconcile(&work);
+                            *observed.write() = match state {
+                                Ok(generation) => Observed {
+                                    generation,
+                                    error: None,
+                                },
+                                Err(error) => Observed {
+                                    generation: None,
+                                    error: Some(error.to_string()),
+                                },
+                            };
+                        }
+                    })
+                })?;
+        }
         let agent = Agent {
             controller,
-            _lease: lease.clone(),
+            _lease: lease,
             members,
             tx,
             rx,
-            work,
-            observed: observed.clone(),
+            workers,
             id,
             ip,
         };
-        let bus = self.bus.clone();
-        let mut done = self.stop.subscribe();
-        let mut latest = latest;
-        // Linux's parent-death signal tracks the spawning *thread*. An idle
-        // Tokio blocking worker can retire while its broker is still healthy.
-        let runtime = tokio::runtime::Handle::current();
-        std::thread::Builder::new()
-            .name("tako-broker".to_owned())
-            .spawn(move || {
-                let _lease = lease;
-                let mut executor = Executor::new(root, network, id, ip, bus);
-                runtime.block_on(async move {
-                    loop {
-                        tokio::select! {
-                            _=done.changed()=>break,
-                            changed=latest.changed()=>if changed.is_err(){break},
-                            _=tokio::time::sleep(Duration::from_secs(1))=>{}
-                        }
-                        let Some(work) = latest.borrow_and_update().clone() else {
-                            continue;
-                        };
-                        let state = executor.reconcile(&work);
-                        *observed.write() = match state {
-                            Ok(generation) => Observed {
-                                generation,
-                                error: None,
-                            },
-                            Err(error) => Observed {
-                                generation: None,
-                                error: Some(error.to_string()),
-                            },
-                        };
-                    }
-                })
-            })?;
         let mut stop = self.stop.subscribe();
         tokio::spawn(async move {
             tokio::select! {
@@ -327,7 +396,7 @@ impl Broker {
                 result=agent.run(&service)=>if let Err(error)=result{
                     tracing::error!(%error,"Broker control stopped");
                     service.stop();
-                    service.status.write().error=Some(error.to_string());
+                    service.set_error(error.to_string());
                 }
             }
         });
@@ -341,13 +410,12 @@ struct Agent {
     members: Members,
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
-    work: watch::Sender<Option<Work>>,
-    observed: Arc<RwLock<Observed>>,
+    workers: BTreeMap<BrokerId, watch::Sender<Option<Work>>>,
     id: u64,
     ip: IpAddr,
 }
 impl Agent {
-    async fn run(mut self, service: &Broker) -> Result<()> {
+    async fn run(mut self, service: &Brokers) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut rounds = 0;
@@ -366,9 +434,15 @@ impl Agent {
                         if msg.from!=from||msg.to!=self.id||msg.term==0{continue}
                         if let Err(error)=c.receive(msg){tracing::debug!(%error,"Ignoring stale control message");}
                     }
-                    Some(Event::Incoming(_,Frame::Create))=>service.request(),
-                    Some(Event::Incoming(id,Frame::Activate(g)))=>{
-                        if c.is_leader(){let _=c.activate(id,g);}
+                    Some(Event::Incoming(_, Frame::Create(broker))) => {
+                        if let Err(error) = service.request(broker) {
+                            tracing::warn!(%error, "Rejected broker request");
+                        }
+                    }
+                    Some(Event::Incoming(id, Frame::Activate(broker, generation))) => {
+                        if c.is_leader() && service.admitted.contains_key(&broker) {
+                            let _ = c.activate(broker, id, generation);
+                        }
                     }
                     Some(Event::Delivered(id,snap,ok))=>{
                         if snap{c.report_snapshot(id,ok);}
@@ -384,22 +458,29 @@ impl Agent {
             }
             let mut outbound = vec![];
             if reconcile && admitted {
-                let confirmed = self.observed.read().generation;
                 if c.is_leader() {
                     c.reconcile(&peers.keys().copied().collect::<Vec<_>>())?;
-                    if service.requested.load(Ordering::Acquire) {
-                        let _ = c.create();
-                    }
-                    if let Some(g) = confirmed {
-                        let _ = c.activate(self.id, g);
-                    }
-                    let _ = c.expand();
-                } else if c.leader() != 0 {
-                    if service.requested.load(Ordering::Acquire) {
-                        outbound.push((c.leader(), Frame::Create, false));
-                    }
-                    if let Some(g) = confirmed {
-                        outbound.push((c.leader(), Frame::Activate(g), false));
+                }
+                for (&id, broker) in service.admitted.iter() {
+                    let confirmed = broker.observed.read().generation;
+                    let requested = broker.requested.load(Ordering::Acquire);
+                    // Only one change can be pending. Any other broker gets
+                    // another turn once the outstanding entry commits.
+                    if c.is_leader() {
+                        if requested {
+                            let _ = c.create(id);
+                        }
+                        if let Some(g) = confirmed {
+                            let _ = c.activate(id, self.id, g);
+                        }
+                        let _ = c.expand(id);
+                    } else if c.leader() != 0 {
+                        if requested {
+                            outbound.push((c.leader(), Frame::Create(id), false));
+                        }
+                        if let Some(g) = confirmed {
+                            outbound.push((c.leader(), Frame::Activate(id, g), false));
+                        }
                     }
                 }
             }
@@ -430,31 +511,36 @@ impl Agent {
                     }
                 });
             }
-            let plan = c.placement().clone();
-            if plan.phase == Phase::Serving {
-                service.requested.store(false, Ordering::Release);
-            }
             let members = c.members()?;
-            *service.status.write() = Status {
-                phase: plan.phase,
-                generation: plan.generation,
-                hosts: plan.hosts.clone(),
-                voters: members.voters,
-                learners: members.learners,
-                leader: (c.leader() != 0).then(|| c.leader()),
-                online: false,
-                probe_replicas: None,
-                error: self.observed.read().error.clone(),
-            };
-            let next = Some(Work { plan, peers });
-            self.work.send_if_modified(|w| {
-                if *w == next {
-                    false
-                } else {
-                    *w = next;
-                    true
+            for (&id, broker) in service.admitted.iter() {
+                let plan = c.placement(id);
+                if plan.phase == Phase::Serving {
+                    broker.requested.store(false, Ordering::Release);
                 }
-            });
+                *broker.status.write() = Status {
+                    phase: plan.phase,
+                    generation: plan.generation,
+                    hosts: plan.hosts.clone(),
+                    voters: members.voters.clone(),
+                    learners: members.learners.clone(),
+                    leader: (c.leader() != 0).then(|| c.leader()),
+                    online: false,
+                    probe_replicas: None,
+                    error: broker.observed.read().error.clone(),
+                };
+                let next = Some(Work {
+                    plan,
+                    peers: peers.clone(),
+                });
+                self.workers[&id].send_if_modified(|w| {
+                    if *w == next {
+                        false
+                    } else {
+                        *w = next;
+                        true
+                    }
+                });
+            }
         }
         Ok(())
     }
@@ -511,5 +597,97 @@ async fn listen(ip: IpAddr, members: Members, tx: mpsc::Sender<Event>) -> Result
             })
             .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_admits_only_the_primary_broker() {
+        let brokers = Brokers::default();
+        assert!(brokers.request(BrokerId(1)).is_err());
+        assert!(!brokers.primary().requested.load(Ordering::Acquire));
+        brokers.request(PRIMARY).unwrap();
+        brokers.request(PRIMARY).unwrap();
+        assert!(brokers.primary().requested.load(Ordering::Acquire));
+        assert_eq!(brokers.admitted.len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires nats-server in PATH"]
+    async fn two_brokers_share_membership_but_isolate_data_across_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let ip = "127.73.12.1".parse().unwrap();
+        let extra = BrokerId(1);
+        let start = || {
+            // A second listener pair exists only in this loopback fixture.
+            let brokers = Brokers::with_slots([
+                (PRIMARY, PRIMARY_PORTS),
+                (
+                    extra,
+                    Ports {
+                        client: 19852,
+                        route: 19853,
+                    },
+                ),
+            ]);
+            brokers
+                .start(
+                    root.path().to_owned(),
+                    "multi".into(),
+                    1,
+                    ip,
+                    true,
+                    Arc::new(move || [(1, ip)].into()),
+                )
+                .unwrap();
+            brokers
+        };
+        let brokers = start();
+        let (first, duplicate, second) = tokio::join!(
+            brokers.primary().ensure(),
+            brokers.primary().ensure(),
+            brokers.admitted[&extra].ensure()
+        );
+        for status in [first, duplicate, second] {
+            let status = status.unwrap();
+            assert_eq!(status.hosts, [1]);
+            assert_eq!(status.generation, 1);
+        }
+        for (&id, broker) in brokers.admitted.iter() {
+            let kv = broker.bus.namespace("sessions");
+            let workflow = broker.bus.workflows("orders/prod");
+            for stream in [kv, workflow] {
+                stream.ensure().unwrap();
+                assert_eq!(
+                    stream
+                        .append("record", vec![id.0 as u8], Some(0), None)
+                        .unwrap(),
+                    1
+                );
+            }
+        }
+        brokers.stop();
+        let recovered = start();
+        for (&id, broker) in recovered.admitted.iter() {
+            // No second create. Both placements must come from the same log.
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !broker.status().online {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap();
+            for stream in [
+                broker.bus.namespace("sessions"),
+                broker.bus.workflows("orders/prod"),
+            ] {
+                assert_eq!(stream.last("record").unwrap().unwrap().bytes, [id.0 as u8]);
+            }
+        }
+        recovered.stop();
     }
 }

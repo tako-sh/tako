@@ -37,7 +37,7 @@ pub(crate) mod work;
 const RELEASE_SCOPE_SUFFIX: &str = "#release";
 
 pub(crate) struct Databases {
-    pub(crate) broker: tako_broker::Broker,
+    pub(crate) brokers: tako_broker::Brokers,
     pub(crate) host: DatabaseHost,
     /// KV stores, which share the databases' names, bindings and grants.
     pub(crate) kv: tako_kv::KvHost,
@@ -122,7 +122,7 @@ pub(crate) type ReleaseConnections = (
 impl Databases {
     pub(crate) fn new(data_dir: &Path) -> Self {
         Self {
-            broker: Default::default(),
+            brokers: Default::default(),
             host: DatabaseHost::new(HostConfig::default()),
             kv: tako_kv::KvHost::new(tako_kv::HostConfig::default()),
             root: data_dir.join("databases"),
@@ -689,7 +689,7 @@ impl ServerState {
             if self.runtime.data_dir.join("native-network.json").is_file() {
                 databases
                     .kv
-                    .attach_broker(databases.broker.bus.clone(), server_id.clone());
+                    .attach_broker(databases.brokers.primary().bus.clone(), server_id.clone());
             }
             *databases.server_id.write() = Some(server_id);
         }
@@ -826,7 +826,7 @@ impl ServerState {
             task.abort();
         }
         backups::stop_all(self).await;
-        self.databases.broker.stop();
+        self.databases.brokers.stop();
         self.databases.host.close_all().await;
         let kv = self.databases.kv.clone();
         let _ = tokio::task::spawn_blocking(move || kv.close_all()).await;
@@ -1064,7 +1064,8 @@ impl ServerState {
         }
         if engine == DatabaseEngine::Kv && self.databases.kv.uses_broker() {
             self.databases
-                .broker
+                .brokers
+                .primary()
                 .ensure()
                 .await
                 .map_err(|e| e.to_string())?;

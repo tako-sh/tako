@@ -304,7 +304,7 @@ async fn native_backup_and_restore_preserve_ownership_and_revision_tracking() {
 #[ignore = "requires nats-server"]
 async fn network_namespace_grants_ttl_and_recovery() {
     let (dir, host) = host();
-    let network = tako_broker::Broker::default();
+    let network = tako_broker::Brokers::default();
     let ip = "127.73.2.1".parse().unwrap();
     network
         .start(
@@ -316,10 +316,10 @@ async fn network_namespace_grants_ttl_and_recovery() {
             Arc::new(move || [(1, ip)].into()),
         )
         .unwrap();
-    network.ensure().await.unwrap();
-    host.attach_broker(network.bus.clone(), "host".into());
+    network.primary().ensure().await.unwrap();
+    host.attach_broker(network.primary().bus.clone(), "host".into());
     let other = KvHost::new(HostConfig::default());
-    other.attach_broker(network.bus.clone(), "second".into());
+    other.attach_broker(network.primary().bus.clone(), "second".into());
     let id = StoreId::parse("sessions").unwrap();
     host.create_namespace(&id, "A").unwrap();
     let root = dir.path().join("archive");

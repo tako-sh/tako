@@ -21,13 +21,18 @@ impl Cluster {
         let hosts = ips
             .iter()
             .map(|&ip| {
-                let mut conf = config(&format!("test-{}", ip), SocketAddr::new(ip, CLIENT), &token);
+                let mut conf = config(
+                    &format!("test-{}", ip),
+                    SocketAddr::new(ip, PRIMARY_PORTS.client),
+                    &token,
+                );
                 assert!(conf.contains("    sync_interval: always\n"));
                 if replicas > 1 {
                     conf.push_str(
                         &cluster_config(
                             "test",
                             ip,
+                            PRIMARY_PORTS.route,
                             &token,
                             ips.iter().copied().filter(|&other| other != ip),
                         )
@@ -69,7 +74,7 @@ impl Cluster {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match bus.connect(
-                vec![url(self.hosts[id].0)],
+                vec![url(self.hosts[id].0, PRIMARY_PORTS.client)],
                 self.token.clone(),
                 self.hosts.len(),
             ) {

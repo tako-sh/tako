@@ -409,11 +409,11 @@ impl crate::ServerState {
                 }
                 self.stop_project(&app, service.as_deref()).await
             }
-            Command::CreateBroker => match self.databases.broker.ensure().await {
+            Command::CreateBroker => match self.databases.brokers.primary().ensure().await {
                 Ok(status) => Response::ok(status),
                 Err(error) => Response::error(error.to_string()),
             },
-            Command::BrokerStatus => Response::ok(self.databases.broker.report().await),
+            Command::BrokerStatus => Response::ok(self.databases.brokers.primary().report().await),
             command @ (Command::CreateDatabase { .. }
             | Command::DeleteDatabase { .. }
             | Command::DatabaseStatus { .. }

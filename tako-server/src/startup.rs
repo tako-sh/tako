@@ -279,7 +279,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let _entered = rt.enter();
         state
             .databases
-            .broker
+            .brokers
             .start(
                 config.network_dir(&data_dir).join("broker"),
                 config.network.id.to_string(),

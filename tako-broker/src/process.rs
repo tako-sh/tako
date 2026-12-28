@@ -2,7 +2,11 @@
 //! stop the old writer, reopen its data only on an isolated port and restore
 //! verified snapshots into a separate directory. Never mutate the old store
 //! into a new cluster or publish a partially restored generation.
-use crate::{Bus, Result, control::Phase, service::Work};
+use crate::{
+    Bus, Result,
+    control::{BrokerId, Phase},
+    service::Work,
+};
 use serde_json::Value;
 use std::{
     fs,
@@ -14,8 +18,17 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-const CLIENT: u16 = 9852;
-const ROUTE: u16 = 9853;
+/// Private listeners assigned by the workspace admission policy. The
+/// network helper only exposes the production assignments to server peers.
+#[derive(Clone, Copy)]
+pub(crate) struct Ports {
+    pub client: u16,
+    pub route: u16,
+}
+pub(crate) const PRIMARY_PORTS: Ports = Ports {
+    client: 9852,
+    route: 9853,
+};
 
 struct Server(Child);
 impl Drop for Server {
@@ -30,6 +43,7 @@ impl Drop for Server {
 pub(crate) struct Executor {
     root: PathBuf,
     network: String,
+    ports: Ports,
     id: u64,
     ip: IpAddr,
     bus: Bus,
@@ -41,8 +55,8 @@ pub(crate) struct Executor {
 fn server_name(id: u64) -> String {
     format!("t{id:016x}")
 }
-fn url(ip: IpAddr) -> String {
-    format!("nats://{}", SocketAddr::new(ip, CLIENT))
+fn url(ip: IpAddr, port: u16) -> String {
+    format!("nats://{}", SocketAddr::new(ip, port))
 }
 fn program(name: &str) -> PathBuf {
     let installed = Path::new("/usr/local/libexec/tako").join(name);
@@ -143,6 +157,7 @@ jetstream {{
 fn cluster_config(
     name: &str,
     ip: IpAddr,
+    route: u16,
     password: &str,
     others: impl Iterator<Item = IpAddr>,
 ) -> Result<String> {
@@ -150,7 +165,7 @@ fn cluster_config(
         .map(|peer| {
             format!(
                 r#""nats://broker:{password}@{}""#,
-                SocketAddr::new(peer, ROUTE)
+                SocketAddr::new(peer, route)
             )
         })
         .collect::<Vec<_>>();
@@ -165,7 +180,7 @@ fn cluster_config(
  routes: [{}]
 }}
 "#,
-        SocketAddr::new(ip, ROUTE),
+        SocketAddr::new(ip, route),
         routes.join(",")
     ))
 }
@@ -174,10 +189,19 @@ fn cluster_config(
 pub mod testing;
 
 impl Executor {
-    pub fn new(root: PathBuf, network: String, id: u64, ip: IpAddr, bus: Bus) -> Self {
+    pub fn new(
+        root: &Path,
+        network: &str,
+        id: u64,
+        ip: IpAddr,
+        broker: BrokerId,
+        ports: Ports,
+        bus: Bus,
+    ) -> Self {
         Self {
-            root,
-            network,
+            root: root.join(format!("broker-{}", broker.0)),
+            network: format!("{network}B{}", broker.0),
+            ports,
             id,
             ip,
             bus,
@@ -197,7 +221,12 @@ impl Executor {
         let endpoints = p
             .hosts
             .iter()
-            .filter_map(|id| work.peers.get(id).copied().map(url))
+            .filter_map(|id| {
+                work.peers
+                    .get(id)
+                    .copied()
+                    .map(|ip| url(ip, self.ports.client))
+            })
             .collect::<Vec<_>>();
         if self.generation != p.generation {
             self.bus.pause();
@@ -216,13 +245,14 @@ impl Executor {
                 let root = self.root.join(format!("generation-{}", p.generation));
                 let mut conf = config(
                     &server_name(self.id),
-                    SocketAddr::new(self.ip, CLIENT),
+                    SocketAddr::new(self.ip, self.ports.client),
                     &p.token,
                 );
                 if p.hosts.len() > 1 {
                     conf.push_str(&cluster_config(
                         &format!("T{}G{}", self.network, p.generation),
                         self.ip,
+                        self.ports.route,
                         &p.route_key,
                         p.hosts
                             .iter()
@@ -239,7 +269,11 @@ impl Executor {
                 return Ok(None);
             }
             let target = Bus::default();
-            target.connect(vec![url(self.ip)], p.token.clone(), p.hosts.len())?;
+            target.connect(
+                vec![url(self.ip, self.ports.client)],
+                p.token.clone(),
+                p.hosts.len(),
+            )?;
             if p.hosts.len() == 3 {
                 let probe = target.workflows("@broker/health");
                 probe.ensure()?;
@@ -333,7 +367,7 @@ impl Executor {
         for (name, seq) in &streams {
             if !existing.contains(name) {
                 cli(
-                    SocketAddr::new(self.ip, CLIENT),
+                    SocketAddr::new(self.ip, self.ports.client),
                     &p.token,
                     &[
                         "restore",
