@@ -115,11 +115,14 @@ impl Cluster {
 fn kv_exhaustion_retains_acknowledged_keys() {
     let root = tempfile::tempdir().unwrap();
     let mut cluster = Cluster::new(root.path(), 5, 1);
-    // The initial reservation fits. Growing it to 16 MiB must fail.
+    // Two 8 MiB reservations fit. Even an empty workflow stream must
+    // keep its budget when the KV stream tries to grow to 16 MiB.
     let conf = &mut cluster.hosts[0].1;
-    *conf = conf.replace("jetstream {", "jetstream {\n    max_file_store: 10MB");
+    *conf = conf.replace("jetstream {", "jetstream {\n    max_file_store: 18MB");
     cluster.start();
     let bus = cluster.connect(0);
+    let workflow = bus.workflows("orders/production");
+    workflow.ensure().unwrap();
     let kv = bus.namespace("full");
     kv.ensure().unwrap();
     let mut written = 0;
@@ -133,13 +136,36 @@ fn kv_exhaustion_retains_acknowledged_keys() {
         }
     }
     assert!((120..=128).contains(&written), "wrote {written} records");
+    // Replacing an existing key must fail without evicting its old value.
+    let error = kv
+        .append("key0", vec![255; 256 * 1024], None, None)
+        .unwrap_err();
+    assert!(
+        error.is::<crate::stream::Rejected>(),
+        "unexpected error {error}"
+    );
+    assert_eq!(kv.last("key0").unwrap().unwrap().bytes, vec![0; 64 * 1024]);
     assert_eq!(
         bus.inspect(kv.name()).unwrap()["state"]["messages"],
         written
     );
+    let checkpoint = vec![42; 64 * 1024];
+    workflow
+        .append("commit", checkpoint.clone(), Some(0), None)
+        .unwrap();
     cluster.kill(0);
     cluster.start();
-    let kv = cluster.connect(0).namespace("full");
+    let recovered = cluster.connect(0);
+    assert_eq!(
+        recovered
+            .workflows("orders/production")
+            .last("commit")
+            .unwrap()
+            .unwrap()
+            .bytes,
+        checkpoint
+    );
+    let kv = recovered.namespace("full");
     for n in 0..written {
         assert_eq!(
             kv.last(&format!("key{n}")).unwrap().unwrap().bytes,
