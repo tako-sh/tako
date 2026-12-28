@@ -13,7 +13,13 @@ if ! command -v nats-server >/dev/null || ! command -v nats >/dev/null; then
     install_broker_tools "$(uname -m)" "$tools" "$tools/bin"
     export PATH="$tools/bin:$PATH"
 fi
+if [[ "${1:-}" == --bench ]]; then
+    cargo test --locked --release -p tako-workflows --test jetstream -- --ignored --exact sync_interval --nocapture
+    exit
+fi
 cargo test --locked -p tako-broker --lib
+cargo test --locked -p tako-broker --lib kv_exhaustion -- --ignored
 cargo test --locked -p tako-broker --test expand -- --ignored
 cargo test --locked -p tako-kv --lib network_namespace -- --ignored
 cargo test --locked -p tako-workflows --lib jetstream_concurrent -- --ignored
+cargo test --locked -p tako-workflows --test jetstream -- --ignored --skip sync_interval

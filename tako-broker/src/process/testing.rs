@@ -1,0 +1,150 @@
+//! Real JetStream processes with production configuration and private test
+//! directories. Only tests can remove the synchronous write policy.
+use super::*;
+use crate::stream::Stream;
+
+pub struct Cluster {
+    root: PathBuf,
+    hosts: Vec<(IpAddr, String, Option<Server>)>,
+    token: String,
+}
+
+impl Cluster {
+    pub fn new(root: &Path, subnet: u8, replicas: u8) -> Self {
+        assert!(matches!(replicas, 1 | 3));
+        let ips: Vec<_> = (1..=replicas)
+            .map(|i| IpAddr::from([127, 73, subnet, i]))
+            .collect();
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).unwrap();
+        let token = hex::encode(bytes);
+        let hosts = ips
+            .iter()
+            .map(|&ip| {
+                let mut conf = config(&format!("test-{}", ip), SocketAddr::new(ip, CLIENT), &token);
+                assert!(conf.contains("    sync_interval: always\n"));
+                if replicas > 1 {
+                    conf.push_str(
+                        &cluster_config(
+                            "test",
+                            ip,
+                            &token,
+                            ips.iter().copied().filter(|&other| other != ip),
+                        )
+                        .unwrap(),
+                    );
+                }
+                (ip, conf, None)
+            })
+            .collect();
+        Self {
+            root: root.to_owned(),
+            hosts,
+            token,
+        }
+    }
+
+    pub fn with_default_sync(mut self) -> Self {
+        for (_, conf, _) in &mut self.hosts {
+            *conf = conf.replace("    sync_interval: always\n", "");
+        }
+        self
+    }
+
+    pub fn start(&mut self) {
+        for (id, (_, conf, server)) in self.hosts.iter_mut().enumerate() {
+            if server.is_none() {
+                *server = Some(start(&self.root.join(id.to_string()), conf).unwrap());
+            }
+        }
+    }
+
+    /// Dropping a server sends SIGKILL and waits for process exit.
+    pub fn kill(&mut self, id: usize) {
+        drop(self.hosts[id].2.take().expect("running broker"));
+    }
+
+    pub fn connect(&self, id: usize) -> Bus {
+        let bus = Bus::default();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match bus.connect(
+                vec![url(self.hosts[id].0)],
+                self.token.clone(),
+                self.hosts.len(),
+            ) {
+                Ok(_) => return bus,
+                Err(e) if Instant::now() >= deadline => panic!("broker failed to start: {e}"),
+                _ => thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
+    /// Wait for an election, never retry a user transition after an uncertain ack.
+    pub fn leader(&self, bus: &Bus, stream: &Stream, count: usize) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if let Ok(info) = bus.inspect(stream.name()) {
+                if self.hosts.len() == 1 {
+                    return 0;
+                }
+                let current = info["cluster"]["replicas"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| v["current"] == true && v["offline"] != true)
+                    .count();
+                if current + 1 >= count
+                    && let Some(name) = info["cluster"]["leader"].as_str()
+                {
+                    return self
+                        .hosts
+                        .iter()
+                        .position(|(ip, _, _)| name == format!("test-{ip}"))
+                        .unwrap();
+                }
+            }
+            assert!(Instant::now() < deadline, "no quorum for {}", stream.name());
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires nats-server in PATH"]
+fn kv_exhaustion_retains_acknowledged_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::new(root.path(), 5, 1);
+    // The initial reservation fits. Growing it to 16 MiB must fail.
+    let conf = &mut cluster.hosts[0].1;
+    *conf = conf.replace("jetstream {", "jetstream {\n    max_file_store: 10MB");
+    cluster.start();
+    let bus = cluster.connect(0);
+    let kv = bus.namespace("full");
+    kv.ensure().unwrap();
+    let mut written = 0;
+    for n in 0..160u8 {
+        match kv.append(&format!("key{n}"), vec![n; 64 * 1024], None, None) {
+            Ok(_) => written += 1,
+            Err(e) => {
+                assert!(e.is::<crate::stream::Rejected>(), "unexpected error {e}");
+                break;
+            }
+        }
+    }
+    assert!((120..=128).contains(&written), "wrote {written} records");
+    assert_eq!(
+        bus.inspect(kv.name()).unwrap()["state"]["messages"],
+        written
+    );
+    cluster.kill(0);
+    cluster.start();
+    let kv = cluster.connect(0).namespace("full");
+    for n in 0..written {
+        assert_eq!(
+            kv.last(&format!("key{n}")).unwrap().unwrap().bytes,
+            vec![n; 64 * 1024]
+        );
+    }
+    assert!(kv.last(&format!("key{written}")).unwrap().is_none());
+}

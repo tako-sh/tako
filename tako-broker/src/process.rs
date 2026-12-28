@@ -140,6 +140,39 @@ jetstream {{
     )
 }
 
+fn cluster_config(
+    name: &str,
+    ip: IpAddr,
+    password: &str,
+    others: impl Iterator<Item = IpAddr>,
+) -> Result<String> {
+    let routes = others
+        .map(|peer| {
+            format!(
+                r#""nats://broker:{password}@{}""#,
+                SocketAddr::new(peer, ROUTE)
+            )
+        })
+        .collect::<Vec<_>>();
+    if routes.is_empty() {
+        return Err("waiting for broker peer addresses".into());
+    }
+    Ok(format!(
+        r#"cluster {{
+ name: "{name}"
+ listen: "{}"
+ authorization {{user: broker, password: "{password}"}}
+ routes: [{}]
+}}
+"#,
+        SocketAddr::new(ip, ROUTE),
+        routes.join(",")
+    ))
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+
 impl Executor {
     pub fn new(root: PathBuf, network: String, id: u64, ip: IpAddr, bus: Bus) -> Self {
         Self {
@@ -187,32 +220,15 @@ impl Executor {
                     &p.token,
                 );
                 if p.hosts.len() > 1 {
-                    let mut routes = Vec::new();
-                    for id in p.hosts.iter().filter(|&&id| id != self.id) {
-                        if let Some(ip) = work.peers.get(id) {
-                            routes.push(format!(
-                                "\"nats://broker:{}@{}\"",
-                                p.route_key,
-                                SocketAddr::new(*ip, ROUTE)
-                            ));
-                        }
-                    }
-                    if routes.is_empty() {
-                        return Err("waiting for broker peer addresses".into());
-                    }
-                    let name = format!("T{}G{}", self.network, p.generation);
-                    conf.push_str(&format!(
-                        r#"cluster {{
- name: "{name}"
- listen: "{}"
- authorization {{user: broker, password: "{}"}}
- routes: [{}]
-}}
-"#,
-                        SocketAddr::new(self.ip, ROUTE),
-                        p.route_key,
-                        routes.join(",")
-                    ));
+                    conf.push_str(&cluster_config(
+                        &format!("T{}G{}", self.network, p.generation),
+                        self.ip,
+                        &p.route_key,
+                        p.hosts
+                            .iter()
+                            .filter(|&&id| id != self.id)
+                            .filter_map(|id| work.peers.get(id).copied()),
+                    )?);
                 }
                 self.host = Some(start(&root, &conf)?);
             }

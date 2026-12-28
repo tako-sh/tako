@@ -34,4 +34,5 @@ limebase.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+tako-broker = { path = "../tako-broker", features = ["testing"] }
 tako-db = { path = "../tako-db", features = ["testing"] }
