@@ -14,7 +14,9 @@ and tests promotion, quorum loss, restart, KV backups and workflow recovery.
 It checks immediate reads through a follower, exhausts the KV reservation,
 kills the workflow leader just after a checkpoint and stops all brokers
 after a buffered signal. These are process crashes. The kernel and storage
-device keep running.
+device keep running. The suite also replays the same seeded workflow
+histories and schedule revisions against JetStream. A sender on a follower
+races a waiter on the leader through 40 synchronized rounds.
 
 Run `mise run test:broker --bench` separately on an idle Linux host with
 the Rust target directory on disk. The release benchmark compares the

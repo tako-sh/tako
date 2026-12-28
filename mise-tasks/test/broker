@@ -21,5 +21,5 @@ cargo test --locked -p tako-broker --lib
 cargo test --locked -p tako-broker --lib kv_exhaustion -- --ignored
 cargo test --locked -p tako-broker --test expand -- --ignored
 cargo test --locked -p tako-kv --lib network_namespace -- --ignored
-cargo test --locked -p tako-workflows --lib jetstream_concurrent -- --ignored
+cargo test --locked -p tako-workflows --lib jetstream_ -- --ignored
 cargo test --locked -p tako-workflows --test jetstream -- --ignored --skip sync_interval

@@ -38,27 +38,40 @@ fn scheduled_runs_use_the_registered_retry_budget() {
 
 #[test]
 fn retired_workers_and_recovered_servers_cannot_replace_the_active_schedule_set() {
+    let store = HostedFixture::start();
+    verify_schedule_recovery(|| store.open("app"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires nats-server in PATH"]
+fn jetstream_schedule_recovery_fences_retired_workers() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cluster = tako_broker::testing::Cluster::new(root.path(), 10, 1);
+    cluster.start();
+    let bus = cluster.connect(0);
+    let config = WorkflowStoreConfig::broker(bus, "scheduler/prod", true);
+    verify_schedule_recovery(|| RunsDb::open(config.clone()).unwrap());
+}
+
+fn verify_schedule_recovery(open: impl Fn() -> RunsDb) {
     use crate::manager::ScheduleActivation::{Deploy, Recover};
-    let mut store = Store::new();
-    store
-        .db
-        .prepare_schedule_registration(Some("v1".into()), Deploy)
+    let mut db = open();
+    db.prepare_schedule_registration(Some("v1".into()), Deploy)
         .unwrap();
     let register = |db: &RunsDb, build: &str, name: &str| {
         db.register_worker_schedules(Some(build), &[schedule(name, None)])
             .unwrap();
     };
     let names = || {
-        store
-            .db
-            .list_schedules()
+        db.list_schedules()
             .unwrap()
             .into_iter()
             .map(|row| row.name)
             .collect::<Vec<_>>()
     };
-    register(&store.db, "retired", "retired");
-    assert!(store.db.needs_schedule_registration());
+    register(&db, "retired", "retired");
+    assert!(db.needs_schedule_registration());
     assert!(names().is_empty());
     let invalid = ScheduleSpec {
         name: "bad".into(),
@@ -66,18 +79,16 @@ fn retired_workers_and_recovered_servers_cannot_replace_the_active_schedule_set(
         max_attempts: None,
     };
     assert!(
-        store
-            .db
-            .register_worker_schedules(Some("v1"), &[invalid])
+        db.register_worker_schedules(Some("v1"), &[invalid])
             .is_err()
     );
-    assert!(store.db.needs_schedule_registration());
-    register(&store.db, "v1", "original");
+    assert!(db.needs_schedule_registration());
+    register(&db, "v1", "original");
     assert_eq!(names(), ["original"]);
-    assert!(!store.db.needs_schedule_registration());
+    assert!(!db.needs_schedule_registration());
 
-    let mut next = store.other_app("app");
-    let original = store.db.schedule_revision();
+    let mut next = open();
+    let original = db.schedule_revision();
     next.prepare_schedule_registration(Some("v2".into()), Deploy)
         .unwrap();
     let next_revision = next.schedule_revision();
@@ -85,7 +96,7 @@ fn retired_workers_and_recovered_servers_cannot_replace_the_active_schedule_set(
 
     // Crash after the local release committed, before the worker registered.
     drop(next);
-    let mut recovered = store.other_app("app");
+    let mut recovered = open();
     recovered
         .prepare_schedule_registration(Some("v2".into()), Recover(next_revision))
         .unwrap();
@@ -93,18 +104,18 @@ fn retired_workers_and_recovered_servers_cannot_replace_the_active_schedule_set(
     assert_eq!(names(), ["replacement"]);
 
     for old_revision in [original, None] {
-        let mut stale = store.other_app("app");
+        let mut stale = open();
         stale
             .prepare_schedule_registration(Some("v1".into()), Recover(old_revision))
             .unwrap();
         register(&stale, "v1", "obsolete");
         assert_eq!(names(), ["replacement"]);
     }
-    register(&store.db, "v1", "obsolete");
+    register(&db, "v1", "obsolete");
     assert_eq!(names(), ["replacement"]);
 
     // A deliberate rollback gets a fresh revision and can remove every cron.
-    let mut rollback = store.other_app("app");
+    let mut rollback = open();
     rollback
         .prepare_schedule_registration(Some("v1".into()), Deploy)
         .unwrap();

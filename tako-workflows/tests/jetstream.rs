@@ -61,6 +61,15 @@ fn acknowledged_steps_and_signals_survive_leader_and_cluster_crashes() {
         stale.save_step(&id, "old", "refund", &Value::Null),
         Err(RunsDbError::StaleWorker)
     ));
+    // An expired attempt cannot consume from the inbox between sweeps.
+    assert_eq!(
+        db.signal_run(&id, "confirmed", &json!("first")).unwrap(),
+        SignalRunStatus::Buffered
+    );
+    assert!(matches!(
+        stale.wait_for_event(&id, "old", "stolen", "confirmed", None),
+        Err(RunsDbError::StaleWorker)
+    ));
     let deadline = Instant::now() + Duration::from_secs(10);
     while db.reclaim_expired().unwrap() == 0 {
         assert!(Instant::now() < deadline);
@@ -111,7 +120,14 @@ fn acknowledged_steps_and_signals_survive_leader_and_cluster_crashes() {
     assert_eq!(run.step_state["payment"], receipt);
     assert_eq!(run.step_state["decision"], "yes");
     assert!(run.step_state.get("refund").is_none());
-    db.complete(&id, "finish", &json!("ok")).unwrap();
+    assert!(run.step_state.get("stolen").is_none());
+    assert!(
+        db.wait_for_event(&id, "finish", "confirmation", "confirmed", None)
+            .unwrap()
+    );
+    let final_run = db.claim("final", &name, 60_000).unwrap().unwrap();
+    assert_eq!(final_run.step_state["confirmation"], "first");
+    db.complete(&id, "final", &json!("ok")).unwrap();
     let db = open(&recovered);
     assert!(db.claim("extra", &name, 60_000).unwrap().is_none());
     assert_eq!(db.result(&name[0], &id).unwrap().unwrap().result, "ok");

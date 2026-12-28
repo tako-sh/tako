@@ -448,26 +448,58 @@ fn a_wait_whose_result_is_already_saved_never_parks() {
 #[test]
 fn a_signal_racing_a_wait_always_reaches_the_run() {
     let store = HostedFixture::start();
-    let open = || store.open("app");
-    let waiter = open();
-    let sender = open();
+    verify_signal_race(store.open("app"), store.open("app"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires nats-server in PATH"]
+fn jetstream_signal_racing_a_wait_across_replicas() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cluster = tako_broker::testing::Cluster::new(root.path(), 11, 3);
+    cluster.start();
+    let app = "inbox/prod";
+    let bus = cluster.connect(0);
+    let stream = bus.workflows(app);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Err(error) = stream.ensure() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "create stream: {error}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    let leader = cluster.leader(&bus, &stream, 3);
+    let open =
+        |id| RunsDb::open(WorkflowStoreConfig::broker(cluster.connect(id), app, false)).unwrap();
+    verify_signal_race(open(leader), open((leader + 1) % 3));
+}
+
+fn verify_signal_race(waiter: RunsDb, sender: RunsDb) {
     for round in 0..40 {
         let id = enqueue(&waiter, &format!("race-{round}"));
         let run = claim(&waiter);
         let owner = run.worker_id.clone();
+        let start = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             let wait = scope.spawn(|| {
+                start.wait();
                 waiter
                     .wait_for_event(&id, &owner, "approval", "approval", None)
                     .unwrap()
             });
             let send = scope.spawn(|| {
+                start.wait();
                 sender
                     .signal_run(&id, "approval", &payload(&format!("round {round}")))
                     .unwrap()
             });
             let delivered_at_wait = wait.join().unwrap();
             let status = send.join().unwrap();
+            assert!(matches!(
+                status,
+                SignalRunStatus::Buffered | SignalRunStatus::Delivered
+            ));
             assert_eq!(
                 delivered_at_wait,
                 status == SignalRunStatus::Buffered,

@@ -3,11 +3,9 @@ use super::*;
 #[path = "../../../../test-support/history.rs"]
 mod history;
 
-/// A history reopens the store after every transition, as a restarted
-/// server would.
-fn lifecycle_history(seed: u64) -> Vec<String> {
-    let store = HostedFixture::start();
-    let mut db = store.open("app");
+/// Rebuild the executor between attempts as on a restarted server.
+fn lifecycle_history(seed: u64, open: impl Fn() -> RunsDb) -> Vec<String> {
+    let mut db = open();
     let mut random = history::Seed(seed);
     let mut trace = Vec::new();
     for turn in 0..12 {
@@ -54,7 +52,7 @@ fn lifecycle_history(seed: u64) -> Vec<String> {
             _ => db.defer(&id, "old", Some(0)).unwrap(),
         }
         drop(db);
-        db = store.open("app");
+        db = open();
         let run = db.claim("new", &["work".into()], 60_000).unwrap().unwrap();
         assert_eq!(run.id, id);
         assert_eq!(run.step_state["saved"], payload);
@@ -118,16 +116,37 @@ fn lifecycle_history(seed: u64) -> Vec<String> {
     trace
 }
 
+fn check_histories(run: impl Fn(u64, u8) -> Vec<String>) {
+    for seed in history::seeds() {
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(seed, 0)))
+            .unwrap_or_else(|error| {
+                panic!("workflow history failed: seed={seed}, error={error:?}")
+            });
+        assert_eq!(first, run(seed, 1), "seed={seed}: logical trace changed");
+    }
+}
+
 #[test]
 fn workflow_lifecycle_histories_are_reproducible() {
-    for seed in history::seeds() {
-        let first = std::panic::catch_unwind(|| lifecycle_history(seed)).unwrap_or_else(|error| {
-            panic!("workflow history failed: seed={seed}, error={error:?}")
-        });
-        assert_eq!(
-            first,
-            lifecycle_history(seed),
-            "seed={seed}: logical trace changed"
-        );
-    }
+    check_histories(|seed, _| {
+        let store = HostedFixture::start();
+        lifecycle_history(seed, || store.open("app"))
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires nats-server in PATH"]
+fn jetstream_lifecycle_histories_are_reproducible() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cluster = tako_broker::testing::Cluster::new(root.path(), 9, 1);
+    cluster.start();
+    let bus = cluster.connect(0);
+    // Each pass needs a clean stream, but every restart within it must
+    // replay exactly the same journal.
+    check_histories(|seed, pass| {
+        let config =
+            WorkflowStoreConfig::broker(bus.clone(), &format!("history/{seed}-{pass}"), true);
+        lifecycle_history(seed, || RunsDb::open(config.clone()).unwrap())
+    });
 }
