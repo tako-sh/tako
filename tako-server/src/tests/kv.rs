@@ -676,7 +676,7 @@ async fn kv_snapshot_scheduler_stays_responsive_during_an_ownership_handoff() {
         responsive
     });
     let mut jobs = BackupJobs::new(1);
-    schedule(&state, &mut jobs);
+    schedule(&state, &mut jobs, true);
     tokio::task::yield_now().await;
     let _ = release.send(());
     assert!(

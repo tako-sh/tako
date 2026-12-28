@@ -447,3 +447,38 @@ pub(crate) fn migrate(
     let db = Database::open(path).map_err(message)?;
     block_on(db.migrate(owner, files, dry)).map_err(message)
 }
+
+/// Snapshot while the caller holds the management lock, including during
+/// a safety backup with new application connections paused.
+pub fn dump(path: &Path, dest: &Path) -> Result<(), String> {
+    Database::open(path)
+        .and_then(|db| db.export(dest))
+        .map_err(message)
+}
+
+/// Install both the restored login and optional runtime state with a single
+/// directory exchange. The server holds the exclusive database pause.
+pub fn restore(path: &Path, source: &Path, stage: &Path) -> Result<(), String> {
+    (|| -> Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let current = Database::open(path)?;
+        let staged = block_on(Database::provision(current.cluster.clone()))?;
+        let install = (|| -> Result<()> {
+            staged.import(source)?;
+            write_private(&stage.join(INFO), &staged.identity)?;
+            renameat_with(CWD, stage, CWD, path, RenameFlags::EXCHANGE)?;
+            Ok(())
+        })();
+        if let Err(error) = install {
+            let _ = block_on(staged.remove());
+            return Err(error);
+        }
+        fs::File::open(path.parent().context("database parent")?)?.sync_all()?;
+        fs::File::open(stage.parent().context("restore parent")?)?.sync_all()?;
+        if let Err(error) = block_on(current.remove()) {
+            tracing::warn!(%error,"could not retire displaced database");
+        }
+        Ok(())
+    })()
+    .map_err(message)
+}

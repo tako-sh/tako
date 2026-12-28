@@ -110,8 +110,8 @@ async fn restore_recovers_the_latest_uploaded_state() {
     let state = state(&temp);
     create(&state, ID, Some("restore-bucket")).await;
     let root = state.databases.database_path(ID);
-    assert!(root.join(".key").is_file());
-    assert!(root.join("data/main.db").is_file());
+    assert!(root.join("postgres.json").is_file());
+    assert!(!root.join("data/main.db").exists());
 
     query(&state, ID, "CREATE TABLE items (name TEXT)").await;
     query(&state, ID, "INSERT INTO items VALUES ('kept')").await;
@@ -138,45 +138,8 @@ async fn restore_recovers_the_latest_uploaded_state() {
         },
     )
     .await;
-    assert_eq!(
-        restored["restored"]["transaction"]
-            .as_u64()
-            .unwrap()
-            .to_string(),
-        first_id
-    );
+    assert_eq!(restored["restored"]["id"], first_id);
     assert_eq!(count(&state, ID).await, 1);
-    let previous = state.databases.database_dir(ID).join("previous");
-    let db = tokio::task::spawn_blocking(move || tako_db::open(&previous))
-        .await
-        .unwrap()
-        .unwrap();
-    let mut rows = db
-        .query("SELECT name FROM items ORDER BY name", ())
-        .await
-        .unwrap();
-    assert_eq!(
-        rows.next()
-            .await
-            .unwrap()
-            .unwrap()
-            .get::<String>(0)
-            .unwrap(),
-        "kept"
-    );
-    assert_eq!(
-        rows.next()
-            .await
-            .unwrap()
-            .unwrap()
-            .get::<String>(0)
-            .unwrap(),
-        "lost"
-    );
-    assert!(rows.next().await.unwrap().is_none());
-
-    // A fresh checkpoint can have a different size. It still describes
-    // the original confirmation.
     let latest = latest_snapshot(&state).await;
     for field in ["id", "reason", "created_at_unix_secs"] {
         assert_eq!(latest[field], first["snapshot"][field]);
@@ -221,26 +184,28 @@ async fn in_place_restore_survives_a_late_confirmation_from_the_same_server() {
     let store = crate::databases::backups::test_store(BUCKET).unwrap();
     let root = format!("_tako/databases/{ID}/{GENERATION}");
     let holder = object_store::path::Path::from(format!("{root}/holder"));
-    let holder: Value =
-        serde_json::from_slice(&store.get(&holder).await.unwrap().bytes().await.unwrap()).unwrap();
-    let suffix = holder["suffix"].as_str().unwrap();
-    let stale = limebase::Database::new(
-        store,
-        object_store::path::Path::from(format!("{root}/moves/{suffix}/native")),
-        [7; 32],
-    );
-    assert!(stale.backup_info().await.unwrap().is_some());
+    let stale = store.get(&holder).await.unwrap();
+    let version = object_store::UpdateVersion {
+        e_tag: stale.meta.e_tag.clone(),
+        version: stale.meta.version.clone(),
+    };
+    let payload = stale.bytes().await.unwrap();
     query(&state, ID, "INSERT INTO items VALUES (1)").await;
     ok(&state, restore()).await;
-
-    // Finish publishing the displaced history after the local swap.
-    let previous = state.databases.database_dir(ID).join("previous");
-    let displaced = tokio::task::spawn_blocking(move || tako_db::open(&previous))
-        .await
-        .unwrap()
-        .unwrap();
-    displaced.backup(&stale).await.unwrap();
-    drop(displaced);
+    // An upload dispatched before restore cannot publish its previous holder.
+    assert!(
+        store
+            .put_opts(
+                &holder,
+                payload.into(),
+                object_store::PutOptions {
+                    mode: object_store::PutMode::Update(version),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+    );
     assert_eq!(latest_snapshot(&state).await["id"], first["snapshot"]["id"]);
 
     query(&state, ID, "INSERT INTO items VALUES (2)").await;
@@ -252,18 +217,33 @@ async fn in_place_restore_survives_a_late_confirmation_from_the_same_server() {
     );
 }
 
+async fn runtime_query(state: &ServerState, name: &str, sql: &str) -> Value {
+    let host = tako_db::DatabaseHost::new(Default::default());
+    let id = host
+        .register_local(state.databases.database_path(name).join("runtime.limebase"))
+        .unwrap();
+    let result = host.admin_query(&id, sql.into(), 1000).await.unwrap();
+    let rows: Vec<Vec<_>> = result
+        .rows
+        .into_iter()
+        .map(|row| row.into_iter().map(crate::databases::json_value).collect())
+        .collect();
+    host.close_all().await;
+    json!({"rows":rows})
+}
+
 #[tokio::test]
 async fn repeated_restores_create_new_replay_timelines() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, ID, Some("replay-epochs")).await;
-    query(
+    runtime_query(
         &state,
         ID,
         "CREATE TABLE tako_replay_apps(app TEXT PRIMARY KEY, epoch TEXT NOT NULL)",
     )
     .await;
-    query(&state, ID, "INSERT INTO tako_replay_apps VALUES ('a', lower(hex(randomblob(16)))), ('b', lower(hex(randomblob(16))))").await;
+    runtime_query(&state, ID, "INSERT INTO tako_replay_apps VALUES ('a', lower(hex(randomblob(16)))), ('b', lower(hex(randomblob(16))))").await;
     let epochs = "SELECT epoch FROM tako_replay_apps ORDER BY app";
     let mut seen = std::collections::BTreeSet::new();
     let mut check = |rows: Value| {
@@ -274,7 +254,7 @@ async fn repeated_restores_create_new_replay_timelines() {
             assert!(seen.insert(epoch.to_owned()), "an epoch was reused");
         }
     };
-    check(query(&state, ID, epochs).await["rows"].clone());
+    check(runtime_query(&state, ID, epochs).await["rows"].clone());
     ok(
         &state,
         Command::SnapshotDatabase {
@@ -294,7 +274,7 @@ async fn repeated_restores_create_new_replay_timelines() {
             },
         )
         .await;
-        check(query(&state, ID, epochs).await["rows"].clone());
+        check(runtime_query(&state, ID, epochs).await["rows"].clone());
     }
 }
 
@@ -306,27 +286,27 @@ async fn resetting_a_workflow_database_keeps_its_workflow_tables() {
     // A workflow runtime created the tables when it opened the store, and
     // the running release registered its schedules.
     for sql in tako_workflows::enqueue::schema_statements() {
-        query(&state, ID, &sql).await;
+        runtime_query(&state, ID, &sql).await;
     }
-    query(
+    runtime_query(
         &state,
         ID,
         "UPDATE tako_workflow_meta SET value = 7 WHERE name = 'schedule_revision'",
     )
     .await;
-    query(
+    runtime_query(
         &state,
         ID,
         "INSERT INTO tako_workflow_schedule_releases VALUES ('shop', 'b7', 7)",
     )
     .await;
-    query(
+    runtime_query(
         &state,
         ID,
         "INSERT INTO tako_workflow_schedules VALUES ('shop', 'nightly', '0 3 * * *', 1, NULL)",
     )
     .await;
-    query(
+    runtime_query(
         &state,
         ID,
         "INSERT INTO tako_workflow_runs VALUES
@@ -342,20 +322,19 @@ async fn resetting_a_workflow_database_keeps_its_workflow_tables() {
         },
     )
     .await;
-    // Runtimes keep their store open, so the reset copy has the tables
-    // already, and its schema version.
-    let version = query(
+    // Resetting the application database leaves private workflow state intact.
+    let version = runtime_query(
         &state,
         ID,
         "SELECT value FROM tako_workflow_meta WHERE name = 'schema_version'",
     )
     .await;
     assert_eq!(version["rows"].as_array().unwrap().len(), 1, "{version}");
-    let runs = query(&state, ID, "SELECT count(*) FROM tako_workflow_runs").await;
-    assert_eq!(runs["rows"][0][0], 0, "{runs}");
+    let runs = runtime_query(&state, ID, "SELECT count(*) FROM tako_workflow_runs").await;
+    assert_eq!(runs["rows"][0][0], 1, "{runs}");
     // The running release registers its schedules only when it starts, so
     // they and the revision counter carry over.
-    let schedules = query(
+    let schedules = runtime_query(
         &state,
         ID,
         "SELECT s.name, r.build, m.value FROM tako_workflow_schedules s
@@ -381,7 +360,7 @@ async fn resetting_a_workflow_database_keeps_its_workflow_tables() {
         },
     )
     .await;
-    let tables = query(
+    let tables = runtime_query(
         &state,
         plain,
         "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'tako_workflow_%'",
@@ -395,7 +374,7 @@ async fn restoring_releases_running_workflows_within_their_attempt_limits() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, ID, Some("workflow-leases")).await;
-    query(
+    runtime_query(
         &state,
         ID,
         "CREATE TABLE tako_workflow_runs(id TEXT PRIMARY KEY, status TEXT NOT NULL,
@@ -403,7 +382,7 @@ async fn restoring_releases_running_workflows_within_their_attempt_limits() {
              max_attempts INTEGER NOT NULL)",
     )
     .await;
-    query(
+    runtime_query(
         &state,
         ID,
         "INSERT INTO tako_workflow_runs VALUES
@@ -430,7 +409,7 @@ async fn restoring_releases_running_workflows_within_their_attempt_limits() {
         },
     )
     .await;
-    let rows = query(
+    let rows = runtime_query(
         &state,
         ID,
         "SELECT id, status, worker_id, lease_until FROM tako_workflow_runs ORDER BY id",
@@ -686,9 +665,9 @@ async fn snapshots_are_encrypted_with_the_database_key() {
     assert!(
         objects
             .iter()
-            .any(|meta| meta.location.as_ref() == format!("{prefix}/latest.json"))
+            .any(|meta| meta.location.as_ref() == format!("{prefix}/holder"))
     );
-    let native = format!("{prefix}/native/");
+    let native = format!("{prefix}/moves/");
     let mut encrypted_bytes = 0;
     for data in objects
         .iter()
@@ -768,23 +747,9 @@ async fn release_points_name_the_state_before_each_release() {
     )
     .await;
     let second = ok(&state, release()).await;
-    let (first, second) = (
-        first["snapshot"]["id"]
-            .as_str()
-            .unwrap()
-            .parse::<u64>()
-            .unwrap(),
-        second["snapshot"]["id"]
-            .as_str()
-            .unwrap()
-            .parse::<u64>()
-            .unwrap(),
-    );
-    assert!(
-        second > first,
-        "each point names the state it was recorded at"
-    );
-    assert_eq!(latest_snapshot(&state).await["id"], second.to_string());
+    let second = &second["snapshot"]["id"];
+    assert_ne!(first["snapshot"]["id"], *second);
+    assert_eq!(latest_snapshot(&state).await["id"], *second);
     let restored = ok(
         &state,
         Command::RestoreDatabase {
@@ -794,7 +759,7 @@ async fn release_points_name_the_state_before_each_release() {
         },
     )
     .await;
-    assert_eq!(restored["restored"]["transaction"], second);
+    assert_eq!(restored["restored"]["id"], *second);
     assert_eq!(count(&state, ID).await, 1);
     // Deployers can confirm backups only on behalf of a release.
     for reason in [
@@ -895,10 +860,10 @@ async fn a_stalled_upload_does_not_delay_other_databases_backups() {
             .lock()
             .get(ID)
             .and_then(|backup| backup.last_snapshot.as_ref())
-            .and_then(|snapshot| snapshot.id.parse::<u64>().ok())
+            .map(|snapshot| snapshot.id.clone())
     };
     let mut jobs = BackupJobs::new(4);
-    schedule(&state, &mut jobs);
+    schedule(&state, &mut jobs, true);
     tokio::time::timeout(Duration::from_secs(10), async {
         while replicated(ID).is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -917,8 +882,8 @@ async fn a_stalled_upload_does_not_delay_other_databases_backups() {
     query(&state, ID, "INSERT INTO items VALUES ('a')").await;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            schedule(&state, &mut jobs);
-            if confirmed_revision().is_some_and(|revision| revision > before) {
+            schedule(&state, &mut jobs, true);
+            if confirmed_revision().is_some_and(|revision| revision != before) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1013,11 +978,12 @@ async fn a_restore_that_stopped_before_clearing_its_marker_backs_up() {
     // before it removed the marker.
     let path = state.databases.database_path(ID);
     let staged = path.with_extension("staged");
-    tako_db::create_with_key(&staged, [7; 32]).unwrap();
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::copy(path.join("postgres.json"), staged.join("postgres.json")).unwrap();
     std::fs::rename(&path, state.databases.database_dir(ID).join("previous")).unwrap();
     std::fs::rename(&staged, &path).unwrap();
     crate::databases::backups::back_up(&state, ID).await;
-    assert_eq!(latest_snapshot(&state).await["id"], "0");
+    assert!(latest_snapshot(&state).await["id"].is_string());
     assert!(
         !state.databases.database_dir(ID).join("unrestored").exists(),
         "the stale marker is cleared"
@@ -1025,7 +991,7 @@ async fn a_restore_that_stopped_before_clearing_its_marker_backs_up() {
 }
 
 #[tokio::test]
-async fn a_replacement_during_an_outage_is_backed_up_after_recovery() {
+async fn a_reset_waits_for_its_safety_backup() {
     const BUCKET: &str = "outage-bucket";
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
@@ -1033,30 +999,17 @@ async fn a_replacement_during_an_outage_is_backed_up_after_recovery() {
     query(&state, ID, "CREATE TABLE items (name TEXT)").await;
     query(&state, ID, "INSERT INTO items VALUES ('before the reset')").await;
     crate::databases::backups::back_up(&state, ID).await;
-    // Storage goes down; the reset still replaces the database.
     crate::databases::backups::set_down(BUCKET, true);
-    let reset = ok(
-        &state,
-        Command::ResetDatabase {
-            name: ID.into(),
-            owner: None,
-            migrations: Vec::new(),
-        },
-    )
-    .await;
-    assert!(
-        reset["warnings"].to_string().contains("could not back up"),
-        "{reset}"
-    );
-    let id = tako_db::DatabaseId::parse(ID).unwrap();
-    assert!(state.databases.host.has_changes(&id));
+    let reset = || Command::ResetDatabase {
+        name: ID.into(),
+        owner: None,
+        migrations: vec![],
+    };
+    assert!(error(&state, reset()).await.contains("back up"));
+    assert_eq!(count(&state, ID).await, 1);
     crate::databases::backups::set_down(BUCKET, false);
-    let previous = latest_snapshot(&state).await;
-    crate::databases::backups::back_up(&state, ID).await;
-    let current = latest_snapshot(&state).await;
-    assert_eq!(current["reason"], "scheduled");
-    assert_ne!(current["id"], previous["id"]);
-    assert!(!state.databases.host.has_changes(&id));
+    ok(&state, reset()).await;
+    assert_eq!(latest_snapshot(&state).await["reason"], "restore");
 }
 
 #[tokio::test]
@@ -1141,12 +1094,7 @@ async fn a_plain_db_round_trips_between_databases_with_different_keys() {
     .await;
     assert_eq!(hex::encode(Sha256::digest(&exported)), export["sha256"]);
 
-    // Plain Turso pages contain the row, and no source encryption key.
-    assert!(
-        exported
-            .windows(b"plain-transfer-row".len())
-            .any(|w| w == b"plain-transfer-row")
-    );
+    assert!(exported.starts_with(b"PGDMP"));
     assert!(!exported.windows(source_key.len()).any(|w| w == source_key));
     let upload = ok(
         &state,
@@ -1184,8 +1132,10 @@ async fn a_plain_db_round_trips_between_databases_with_different_keys() {
     assert_eq!(query(&state, ID, names).await["rows"], expected);
 
     // Import only replaces the contents. The destination keeps its own key.
-    let destination_key = std::fs::read(state.databases.database_path(ID).join(".key")).unwrap();
-    assert!(destination_key == [7; 32]);
+    assert_eq!(
+        state.hosted_database(ID).unwrap().secrets.backup_key_base64,
+        key()
+    );
 
     // The replacement advances the same backup timeline.
     let before = latest_snapshot(&state).await;
@@ -1193,8 +1143,7 @@ async fn a_plain_db_round_trips_between_databases_with_different_keys() {
     crate::databases::backups::back_up(&state, ID).await;
     let after = latest_snapshot(&state).await;
     assert_eq!(after["reason"], "scheduled");
-    let revision = |snapshot: &Value| snapshot["id"].as_str().unwrap().parse::<u64>().unwrap();
-    assert!(revision(&after) > revision(&before));
+    assert_ne!(after["id"], before["id"]);
 
     // An invalid database is rejected before anything changes.
     let garbage = b"not a database".repeat(100);
@@ -1226,8 +1175,8 @@ async fn a_plain_db_round_trips_between_databases_with_different_keys() {
         },
     )
     .await;
-    assert!(refused.contains("not a usable Turso database"));
-    assert_eq!(latest_snapshot(&state).await, after);
+    assert!(refused.contains("pg_restore"));
+    assert_eq!(latest_snapshot(&state).await["reason"], "restore");
     assert_eq!(query(&state, ID, names).await["rows"], expected);
 }
 
@@ -1295,15 +1244,7 @@ async fn queries_cannot_leave_a_transaction_open() {
     let state = state(&temp);
     create(&state, ID, None).await;
     query(&state, ID, "CREATE TABLE items (name TEXT)").await;
-    let begin = error(
-        &state,
-        Command::QueryDatabase {
-            name: ID.into(),
-            sql: "BEGIN".into(),
-        },
-    )
-    .await;
-    assert!(begin.contains("own"));
+    query(&state, ID, "BEGIN").await;
     query(&state, ID, "INSERT INTO items VALUES ('kept')").await;
     assert_eq!(count(&state, ID).await, 1, "later statements commit");
 }
@@ -1322,14 +1263,18 @@ async fn admin_queries_keep_the_engine_restrictions() {
     )
     .await;
     assert!(!attach.is_empty());
-    let pragma = query(&state, ID, "PRAGMA foreign_keys").await;
-    assert_eq!(pragma["rows"][0][0], 1);
-    let rows = query(
-        &state,
-        ID,
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 5000) SELECT i FROM n",
-    )
-    .await;
+    assert!(
+        !error(
+            &state,
+            Command::QueryDatabase {
+                name: ID.into(),
+                sql: "CREATE ROLE forbidden".into()
+            }
+        )
+        .await
+        .is_empty()
+    );
+    let rows = query(&state, ID, "SELECT generate_series(1,5000)").await;
     assert_eq!(rows["rows"].as_array().unwrap().len(), 1000);
     assert_eq!(rows["truncated"], true);
 }
@@ -1391,7 +1336,7 @@ async fn migrations_apply_once_after_a_snapshot_of_what_they_change() {
             }
         )
         .await
-        .contains("no such table")
+        .contains("does not exist")
     );
 
     let Response::Ok { data: report } = migrate(&state, migrations.clone(), false, None).await
@@ -1507,7 +1452,7 @@ async fn reset_empties_a_database_after_a_safety_copy() {
     )
     .await;
     assert!(
-        missing.contains("no such table"),
+        missing.contains("does not exist"),
         "the reset dropped the table"
     );
     assert_eq!(latest_snapshot(&state).await["reason"], "restore");
@@ -1547,7 +1492,7 @@ async fn resets_apply_migrations_before_the_new_file_is_served() {
     .await;
     // CodeQL[rust/cleartext-logging]: test-only assertion on a command error
     // string; these commands carry no secrets.
-    assert!(failed.contains("was not reset"), "{failed}");
+    assert!(failed.contains("0001_bad.sql"), "{failed}");
     assert_eq!(count(&state, ID).await, 1);
     // Otherwise the database is replaced with one that already has its
     // schema.
@@ -1639,12 +1584,12 @@ async fn deleting_a_copy_can_keep_the_snapshots_it_shares() {
     assert!(
         objects
             .iter()
-            .any(|meta| meta.location.as_ref().ends_with("/latest.json"))
+            .any(|meta| meta.location.as_ref().ends_with("/postgres/snapshot"))
     );
     assert!(
         objects
             .iter()
-            .any(|meta| meta.location.as_ref().contains("/native/"))
+            .any(|meta| meta.location.as_ref().contains("/postgres/"))
     );
 }
 
@@ -1705,7 +1650,7 @@ async fn a_copy_left_by_a_move_stops_publishing_snapshots() {
         },
     )
     .await;
-    let names = query(&new, ID, "SELECT name FROM items ORDER BY rowid").await;
+    let names = query(&new, ID, "SELECT name FROM items ORDER BY name").await;
     assert_eq!(names["rows"], json!([["moved"], ["new"]]));
 }
 
@@ -2642,35 +2587,30 @@ async fn administrator_query_results_fit_through_the_management_relay() {
         &state,
         Command::QueryDatabase {
             name: ID.into(),
-            sql: "SELECT randomblob(9 * 1024 * 1024)".into(),
+            sql: "SELECT repeat('x', 9 * 1024 * 1024)::bytea".into(),
         },
     )
     .await;
-    assert!(
-        refused.contains("larger than 8 MiB"),
-        "refused as too large"
-    );
-    query(&state, ID, "SELECT randomblob(1024)").await;
+    assert!(refused.contains("response limit"), "refused as too large");
+    query(&state, ID, "SELECT repeat('x',1024)::bytea").await;
 }
 
 #[tokio::test]
 async fn container_sql_socket_is_pinned_to_the_app_and_checks_each_grant() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-
-    async fn status(socket: &Path, token: &str) -> String {
-        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        let body = r#"{"requests":[{"type":"execute","stmt":{"sql":"select 1"}}]}"#;
-        let headers = format!(
-            "POST /v3/pipeline HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(headers.as_bytes()).await.unwrap();
-        let mut line = String::new();
-        tokio::io::BufReader::new(stream)
-            .read_line(&mut line)
+    async fn allowed(socket: &Path, token: &str) -> bool {
+        let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        let Ok((client, connection)) = tokio_postgres::Config::new()
+            .user("tako")
+            .dbname("tako")
+            .password(token)
+            .ssl_mode(tokio_postgres::config::SslMode::Disable)
+            .connect_raw(stream, tokio_postgres::NoTls)
             .await
-            .unwrap();
-        line
+        else {
+            return false;
+        };
+        tokio::spawn(connection);
+        client.simple_query("SELECT 1").await.is_ok()
     }
 
     let temp = TempDir::new().unwrap();
@@ -2706,19 +2646,19 @@ async fn container_sql_socket_is_pinned_to_the_app_and_checks_each_grant() {
     let connection = &connections["main"];
     assert_eq!(connection.url, "unix:///run/tako/db.sock");
     let token = &connection.auth_token;
-    assert!(status(&socket, token).await.contains("200 OK"));
-    assert!(status(&foreign, token).await.contains("401 Unauthorized"));
+    assert!(allowed(&socket, token).await);
+    assert!(!allowed(&foreign, token).await);
     let (release, _) = state
         .databases
         .begin_release(&app, &config, requested)
         .unwrap();
     let hook = &release["main"].auth_token;
-    assert!(status(&socket, hook).await.contains("200 OK"));
+    assert!(allowed(&socket, hook).await);
     state.databases.end_release(&app);
-    assert!(status(&socket, hook).await.contains("401 Unauthorized"));
-    assert!(status(&socket, token).await.contains("200 OK"));
+    assert!(!allowed(&socket, hook).await);
+    assert!(allowed(&socket, token).await);
     state.databases.remove_bindings(&app);
-    assert!(status(&socket, token).await.contains("401 Unauthorized"));
+    assert!(!allowed(&socket, token).await);
     state.retire_sdk_socket(&app).await;
     assert!(!socket.exists());
 }

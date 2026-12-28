@@ -94,22 +94,22 @@ pub enum DbCommands {
         yes: bool,
     },
 
-    /// Replace a database from an unencrypted Turso database file
+    /// Replace a database from an unencrypted PostgreSQL custom-format dump
     Import {
         /// Database name
         name: String,
-        /// Turso database file, such as a .db file from `tako db export`
+        /// PostgreSQL custom-format dump, such as a .dump file from `tako db export`
         file: PathBuf,
         /// Skip confirmation prompt
         #[arg(short = 'y', long = "yes")]
         yes: bool,
     },
 
-    /// Export an unencrypted Turso database file
+    /// Export an unencrypted PostgreSQL custom-format dump
     Export {
         /// Database name
         name: String,
-        /// Output path, such as shop.db. Keep this file private.
+        /// Output path, such as shop.dump. Keep this file private.
         file: PathBuf,
     },
 
@@ -1498,7 +1498,12 @@ fn finish_restore(
     }
     if let (Some(name), Some(revision)) = (
         value["name"].as_str(),
-        value["restored"]["transaction"].as_u64(),
+        match engine {
+            DatabaseEngine::Sql => value["restored"]["id"].as_str().map(str::to_owned),
+            DatabaseEngine::Kv => value["restored"]["transaction"]
+                .as_u64()
+                .map(|n| n.to_string()),
+        },
     ) {
         let captured = value["restored"]["captured_at_unix_ms"]
             .as_u64()
@@ -1506,7 +1511,7 @@ fn finish_restore(
             .map(|at| format!(" from {}", format_time(at / 1000)))
             .unwrap_or_default();
         output::hint(&format!(
-            "Restored {name} to revision {revision}{captured}."
+            "Restored {name} from backup {revision}{captured}."
         ));
     }
     Ok(())
@@ -2155,16 +2160,24 @@ fn reset_local(ctx: &Ctx, name: &str, yes: bool) -> Result<(), Box<dyn std::erro
             serde_json::json!({"database": name}),
         );
     }
-    if path.exists() {
-        tako_db::reset(&path)?;
-    }
-    // Only this database: the others keep their state.
-    let migrated = crate::local_databases::development_migrations(
-        &project.project_dir,
+    let bindings = crate::local_databases::development_bindings(&config);
+    let selected = crate::database_migrations::by_database(
+        &project_dir,
         &config,
-        false,
-        Some(name),
+        bindings
+            .iter()
+            .filter(|(_, value)| value.as_str() == name)
+            .map(|(binding, value)| (binding.as_str(), value.as_str())),
     )?;
+    let owner = config.name.as_deref().unwrap_or("app");
+    let migrations = selected
+        .get(name)
+        .map_or(&[][..], |entry| entry.migrations.as_slice());
+    let migrated = if path.exists() {
+        tako_db::postgres::replace(&path, None, Some(owner), migrations)?
+    } else {
+        tako_db::migrate::migrate_file(&path, owner, migrations, false)?
+    };
     for warning in &migrated.warnings {
         output::warning(warning);
     }

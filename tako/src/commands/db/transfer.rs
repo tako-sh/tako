@@ -1,4 +1,4 @@
-//! Transfer unencrypted Turso database files for SQL and Tako exports for KV.
+//! Transfer unencrypted PostgreSQL dumps for SQL and Tako exports for KV.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -216,7 +216,7 @@ pub(crate) async fn export(
     )
     .await?;
     if engine.is_sql() {
-        let message = "Keep this file private. The exported Turso database is unencrypted.";
+        let message = "Keep this file private. The exported PostgreSQL dump is unencrypted.";
         if ui.mode.is_pretty() {
             output::warning(message);
         } else {

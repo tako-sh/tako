@@ -1,10 +1,8 @@
 //! Tako-hosted databases: the wire types shared by the CLI, the server, and
 //! app SDKs.
 //!
-//! The home server owns a Limebase database for SQL or for JSON key-value
-//! storage with optional expiry. Names are unique across both engines in
-//! a network. Each bound app process receives a URL and token for SQL over
-//! HTTP, or a token the SDK sends through the internal socket for KV.
+//! Names are unique across PostgreSQL databases and KV stores in a network.
+//! Apps use scoped PostgreSQL URLs or the SDK's internal KV socket.
 
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +46,7 @@ pub const DATABASE_APP_PORT: u16 = 9845;
 pub const DATABASE_PEER_PORT: u16 = 9847;
 /// Fixed private-network port for KV forwarding, reserved by the network helper.
 pub const KV_PEER_PORT: u16 = 9848;
-/// Bytes of a Turso database file or KV export moved per transfer request.
+/// Bytes of a PostgreSQL custom dump or KV export moved per transfer request.
 pub const DATABASE_TRANSFER_CHUNK_BYTES: u64 = 512 * 1024;
 /// Rows returned by `QueryDatabase` before the result is truncated.
 pub const DATABASE_QUERY_MAX_ROWS: usize = 1000;
@@ -88,7 +86,7 @@ pub fn validate_database_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// Restore the latest backup confirmed by Limebase.
+/// Restore the latest backup confirmed by the backup store.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DatabaseRestoreTarget {
@@ -99,7 +97,7 @@ pub enum DatabaseRestoreTarget {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DatabaseEngine {
-    /// Limebase SQL over the libSQL HTTP protocol.
+    /// PostgreSQL via the private database gateway.
     #[default]
     Sql,
     /// A key-value store, served through the internal socket.
@@ -184,7 +182,7 @@ impl std::fmt::Debug for KvConnection {
 
 /// What an app process receives for each binding in its bootstrap envelope.
 /// The SDK translates the container's private Unix socket URL to a loopback
-/// HTTP endpoint. The resulting fields match libSQL client configuration.
+/// PostgreSQL URL with the binding token as password.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatabaseConnection {
     pub url: String,
@@ -239,10 +237,10 @@ pub struct DatabaseMigrationReport {
     pub warnings: Vec<String>,
 }
 
-/// A confirmed Limebase revision.
+/// A confirmed database backup.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatabaseSnapshot {
-    /// The Limebase revision number.
+    /// Opaque backup identifier.
     pub id: String,
     pub created_at_unix_secs: u64,
     pub reason: SnapshotReason,
@@ -310,7 +308,7 @@ pub struct DatabaseQueryResult {
 /// and maps as arrays of `[key, value]` pairs.
 pub type KvQueryResult = serde_json::Value;
 
-/// The transfer ID, size, and checksum of a Turso database file or KV export.
+/// The transfer ID, size, and checksum of a PostgreSQL custom dump or KV export.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DatabaseExport {
     pub export_id: String,

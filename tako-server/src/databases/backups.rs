@@ -1,7 +1,7 @@
-//! SQL and KV backups use the database's encrypted Limebase archive.
-//! The latest confirmed native checkpoint and log are authoritative. A single
-//! JSON object records the reason and time for display. The holder marker
-//! prevents an old server from continuing to back up a moved database.
+//! PostgreSQL logical backups and KV checkpoints share a conditional holder.
+//! A former home cannot publish backups after a move.
+
+mod postgres;
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -626,8 +626,14 @@ pub(crate) fn spawn_scheduler(state: Arc<ServerState>) -> tokio::task::JoinHandl
             if ticks.is_multiple_of(HOUSEKEEPING_TICKS) {
                 housekeeping(&state).await;
             }
+            // PostgreSQL uses full logical snapshots. Coalesce changes from
+            // pooled connections into a 15-minute interval. Check on startup.
+            schedule(
+                &state,
+                &mut jobs,
+                ticks.is_multiple_of(900 / SCHEDULER_TICK.as_secs()),
+            );
             ticks = ticks.wrapping_add(1);
-            schedule(&state, &mut jobs);
         }
     })
 }
@@ -665,7 +671,7 @@ pub(crate) async fn housekeeping(state: &Arc<ServerState>) {
 }
 
 /// Start independent jobs for all databases with backup storage.
-pub(crate) fn schedule(state: &Arc<ServerState>, jobs: &mut BackupJobs) {
+pub(crate) fn schedule(state: &Arc<ServerState>, jobs: &mut BackupJobs, include_postgres: bool) {
     jobs.reap();
     if state.is_draining() {
         return;
@@ -678,7 +684,9 @@ pub(crate) fn schedule(state: &Arc<ServerState>, jobs: &mut BackupJobs) {
         }
     };
     for stored in databases {
-        if stored.secrets.backup.is_some() {
+        if stored.secrets.backup.is_some()
+            && (include_postgres || stored.engine != DatabaseEngine::Sql)
+        {
             jobs.start(state, stored.name);
         }
     }
@@ -944,6 +952,9 @@ pub(super) async fn backup_locked(
         claim
             .holder
             .check_writer(stored, state.databases.server_id().as_deref())?;
+        if stored.engine == DatabaseEngine::Sql {
+            return postgres::save(state, stored, remote, claim, reason).await;
+        }
         let cached = cached_archive(state, stored, remote.clone(), &claim.holder)?;
         let archive = &cached.db;
         if let Some(primary) = initial_primary(state, stored)? {
@@ -956,12 +967,7 @@ pub(super) async fn backup_locked(
             clear_unrestored(state, &stored.name)?;
         }
         let receipt = match &retry.source {
-            Source::Sql(_) => {
-                let live = open_database(state.databases.database_path(&stored.name)).await?;
-                live.backup(archive)
-                    .await
-                    .map_err(|e| format!("back up {}: {e:#}", stored.name))?
-            }
+            Source::Sql(_) => unreachable!("PostgreSQL uses logical backups"),
             Source::Kv(id) => state
                 .databases
                 .kv
@@ -1017,6 +1023,14 @@ pub(crate) async fn list_command(
     let stored = state.hosted_database(id)?;
     let remote = store(&require_backup(&stored)?)?;
     let claim = Claim::read(remote.as_ref(), &stored).await?;
+    if stored.engine == DatabaseEngine::Sql {
+        let snapshots: Vec<_> = postgres::latest(remote.as_ref(), &stored, &claim.holder.owner)
+            .await?
+            .into_iter()
+            .collect();
+        claim.verify(remote.as_ref(), &stored).await?;
+        return Ok(serde_json::json!({"database":stored.name,"snapshots":snapshots}));
+    }
     let cached = cached_archive(state, &stored, remote.clone(), &claim.holder)?;
     let snapshots = match scan_archive(&cached.db).await? {
         Some((revision, bytes)) if claim.holder.owner.server != DELETED_HOLDER => {
@@ -1184,6 +1198,9 @@ async fn restore_from(
     {
         return Err("The restore key differs from the database's encryption key.".into());
     }
+    if stored.engine == DatabaseEngine::Sql {
+        return postgres::restore(state, stored, remote, claim).await;
+    }
     let cached = cached_archive(state, stored, remote.clone(), &claim.holder)?;
     let source = &cached.db;
     let (revision, bytes) = scan_archive(source)
@@ -1234,33 +1251,10 @@ async fn restore_from(
     .await?;
     // NamedTempFile creates a private file (0600) and write_durably
     // syncs the file and directory before installation.
-    let key_name = match stored.engine {
-        DatabaseEngine::Sql => ".key",
-        DatabaseEngine::Kv => "key",
-    };
-    write_durably(&replacement.join(key_name), &key)
-        .map_err(|e| format!("write the restored database key: {e}"))?;
-    enum Install {
-        Sql(tako_db::PauseGuard),
-        Kv(tako_kv::KvHost, StoreId),
-    }
-    let install = match stored.engine {
-        DatabaseEngine::Sql => {
-            let id = DatabaseId::parse(&stored.name)?;
-            let guard = state
-                .databases
-                .host
-                .pause(&id, "database is being restored")
-                .await
-                .map_err(|e| e.to_string())?;
-            let live = open_database(guard.path().to_owned()).await?;
-            prepare_runtime_state(&live, &recovered).await?;
-            Install::Sql(guard)
-        }
-        DatabaseEngine::Kv => {
-            Install::Kv(state.databases.kv.clone(), StoreId::parse(&stored.name)?)
-        }
-    };
+    write_durably(&replacement.join("key"), &key)
+        .map_err(|e| format!("write the restored KV key: {e}"))?;
+    let kv = state.databases.kv.clone();
+    let id = StoreId::parse(&stored.name)?;
     drop(recovered);
     if confirmed(source).await? != Some((revision, bytes)) {
         return Err(format!(
@@ -1274,20 +1268,9 @@ async fn restore_from(
     let previous = state.databases.database_dir(&stored.name).join("previous");
     tokio::task::spawn_blocking(move || {
         let _work = work;
-        match install {
-            Install::Sql(guard) => {
-                tako_db::restore(guard.path(), &replacement, &previous)?;
-                guard.mark_changed();
-            }
-            Install::Kv(kv, id) => {
-                // The owner exchanges data/ with the staged directory. Put
-                // that directory in its final location before the exchange
-                // so cleanup can never discard the displaced store.
-                stage_previous(&replacement, &previous)
-                    .map_err(|e| format!("stage restored KV store: {e}"))?;
-                kv.restore(&id, &previous).map_err(|e| e.to_string())?;
-            }
-        }
+        stage_previous(&replacement, &previous)
+            .map_err(|e| format!("stage restored KV store: {e}"))?;
+        kv.restore(&id, &previous).map_err(|e| e.to_string())?;
         Ok::<_, String>(())
     })
     .await
@@ -1327,18 +1310,7 @@ fn stage_previous(replacement: &Path, previous: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) async fn replace(
-    state: &ServerState,
-    stored: &StoredDatabase,
-    replacement: PathBuf,
-    pause_reason: &str,
-) -> Result<Vec<String>, String> {
-    let lock = state.databases.lock(&stored.name);
-    let _operation = lock.lock().await;
-    replace_locked(state, stored, replacement, pause_reason).await
-}
-
-/// [`replace`], for a caller that already holds the database's lock.
+/// Install an import under the existing database lock.
 pub(crate) async fn replace_locked(
     state: &ServerState,
     stored: &StoredDatabase,
@@ -1349,52 +1321,41 @@ pub(crate) async fn replace_locked(
         return super::snapshots::replace_locked(state, stored, replacement).await;
     }
 
+    let (_, warnings) =
+        replace_postgres(state, stored, Some(replacement), None, vec![], pause_reason).await?;
+    Ok(warnings)
+}
+
+pub(super) async fn replace_postgres(
+    state: &ServerState,
+    stored: &StoredDatabase,
+    import: Option<PathBuf>,
+    owner: Option<String>,
+    files: Vec<tako_db::Migration>,
+    reason: &str,
+) -> Result<(tako_db::MigrationReport, Vec<String>), String> {
     let stored = current(state, stored)?;
     let id = DatabaseId::parse(&stored.name)?;
-    // A reset already has an encrypted primary with the requested migrations.
-    // Validate an uploaded .db in isolation before pausing the live database.
-    let (staged, directory, key) = if replacement.is_dir() {
-        let directory = replacement.join("data");
-        let key = tokio::fs::read(replacement.join(".key"))
-            .await
-            .map_err(|e| format!("read reset database key: {e}"))?
-            .try_into()
-            .map_err(|_| "invalid reset database key")?;
-        (open_database(replacement).await?, directory, key)
-    } else {
-        let parent = replacement.parent().ok_or("missing import directory")?;
-        let directory = parent.join("imported");
-        let key = super::decode_backup_key(&stored.secrets.backup_key_base64)?;
-        let db = Database::open(&directory, key)
-            .await
-            .map_err(|e| format!("prepare import: {e}"))?;
-        db.import(&replacement, None)
-            .await
-            .map_err(|e| format!("The uploaded file is not a usable Turso database: {e}"))?;
-        (Arc::new(db), directory, key)
-    };
     let guard = state
         .databases
         .host
-        .pause(&id, pause_reason)
+        .pause(&id, reason)
         .await
         .map_err(|e| e.to_string())?;
-    let live = open_database(guard.path().to_owned()).await?;
-    prepare_runtime_state(&live, &staged).await?;
-    // Limebase opens the staged primary directly, so release its writer first.
-    drop(staged);
-    let mut warnings = Vec::new();
-    if stored.secrets.backup.is_some()
-        && let Err(error) = backup_locked(state, &stored, SnapshotReason::Restore).await
-    {
-        warnings.push(format!("could not back up the replaced contents: {error}"));
+    if stored.secrets.backup.is_some() {
+        backup_locked(state, &stored, SnapshotReason::Restore)
+            .await
+            .map_err(|e| format!("Could not back up the live database before replacement: {e}"))?;
     }
-    // Keep the primary's durable archive identity and commit sequence.
-    live.import(&directory, Some(key))
-        .await
-        .map_err(|e| format!("replace database: {e}"))?;
-    guard.mark_changed();
-    Ok(warnings)
+    let report = tokio::task::spawn_blocking(move || {
+        let report =
+            tako_db::postgres::replace(guard.path(), import.as_deref(), owner.as_deref(), &files)?;
+        guard.mark_changed();
+        Ok::<_, String>(report)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok((report, vec![]))
 }
 
 mod runtime_state;

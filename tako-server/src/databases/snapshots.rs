@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use tako_core::{DatabaseEngine, SnapshotReason};
 use tako_db::DatabaseId;
 
-/// File extension for a plain Turso database or a redb KV export.
+/// File extension for a PostgreSQL custom dump or a redb KV export.
 pub(crate) fn extension(stored: &StoredDatabase) -> &'static str {
     match stored.engine {
-        DatabaseEngine::Sql => "db",
+        DatabaseEngine::Sql => "dump",
         DatabaseEngine::Kv => "redb",
     }
 }

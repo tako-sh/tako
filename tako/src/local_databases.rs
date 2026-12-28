@@ -1,7 +1,7 @@
 //! Local databases and KV stores for `tako dev` and `tako run`.
 //!
 //! SQL databases and KV stores use encrypted Limebase directories at
-//! `.tako/data/databases/<name>.limebase` and `.tako/data/kv/<name>`.
+//! `.tako/data/databases/<name>.pg` and `.tako/data/kv/<name>`.
 //! The local server uses the same protocols as production, with SQL over
 //! HTTP and KV over the internal socket.
 
@@ -237,7 +237,7 @@ pub(crate) fn database_path(project_dir: &Path, database: &str) -> PathBuf {
 }
 
 fn environment_database_path(project_dir: &Path, database: &str, environment: &str) -> PathBuf {
-    tako_db::local_path(
+    tako_db::postgres::local_path(
         &data_root(project_dir, environment).join("databases"),
         database,
     )
@@ -554,6 +554,9 @@ route = "empty.test"
             vec![vec![tako_db::Value::Text("keep".into())]]
         );
         assert!(dev_database_paths(&project, &cfg, "empty").is_empty());
+        host.close_all().await;
+        tako_db::postgres::delete(Path::new(dev_path)).unwrap();
+        tako_db::postgres::delete(Path::new(&test_paths["main"])).unwrap();
     }
 
     #[test]
@@ -580,41 +583,40 @@ route = "empty.test"
     }
 
     #[test]
-    fn local_databases_serve_limebase_directories() {
+    fn local_databases_serve_postgres() {
         let dir = tempfile::tempdir().unwrap();
         let bindings = BTreeMap::from([("main".to_string(), "shop".to_string())]);
         let local = LocalDatabases::start(dir.path(), &bindings, &BTreeMap::new()).unwrap();
         let connection = &local.connections()["main"];
         assert!(connection.url.starts_with("http://127.0.0.1:"));
         let database = database_path(dir.path(), "shop");
-        assert_eq!(
-            database,
-            dir.path().join(".tako/data/databases/shop.limebase")
-        );
+        assert_eq!(database, dir.path().join(".tako/data/databases/shop.pg"));
         assert!(database.is_dir());
-        let body = serde_json::json!({"baton": null, "requests": [
-            {"type": "execute", "stmt": {"sql": "SELECT 41 + 1"}},
-            {"type": "close"}
-        ]});
-        let value: serde_json::Value = tokio::runtime::Builder::new_current_thread()
+        let url = format!(
+            "postgresql://tako:{}@{}/tako?sslmode=disable",
+            connection.auth_token,
+            connection.url.trim_start_matches("http://")
+        );
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
-                let response = reqwest::Client::new()
-                    .post(format!("{}/v2/pipeline", connection.url))
-                    .bearer_auth(&connection.auth_token)
-                    .json(&body)
-                    .send()
+                let (client, server) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
                     .await
                     .unwrap();
-                assert!(response.status().is_success());
-                response.json().await.unwrap()
+                tokio::spawn(server);
+                assert_eq!(
+                    client
+                        .query_one("SELECT 41 + 1", &[])
+                        .await
+                        .unwrap()
+                        .get::<_, i32>(0),
+                    42
+                );
             });
-        assert_eq!(
-            value["results"][0]["response"]["result"]["rows"][0][0]["value"],
-            "42"
-        );
+        drop(local);
+        tako_db::postgres::delete(&database).unwrap();
     }
 
     #[test]

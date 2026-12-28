@@ -107,6 +107,7 @@ pub fn run(
         // A nested `tako run` must not fall back to the parent's socket.
         .env_remove(TAKO_INTERNAL_SOCKET_ENV)
         .envs(child_env)
+        .env_remove("TAKO_POSTGRES_URL")
         .status()?;
 
     drop(databases);

@@ -572,7 +572,7 @@ async fn spawn_app(
         cmd.env("PATH", format!("{}:{current_path}", bin_dir.display()));
     }
 
-    let mut child = cmd.envs(env).spawn()?;
+    let mut child = cmd.envs(env).env_remove("TAKO_POSTGRES_URL").spawn()?;
 
     // Keep the read end; dropping the write end (OwnedFd) closes it in the parent
     // so the parent gets EOF when the child closes its copy.

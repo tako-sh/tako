@@ -149,6 +149,7 @@ daemonize = "0.5"
 
 
 [dev-dependencies]
+tokio-postgres = "0.7"
 tokio = { version = "=1.53.3", features = ["test-util"] }
 # Dev channel tests serve each test's replay database from its own host.
 tako-db = { path = "../tako-db", features = ["testing"] }

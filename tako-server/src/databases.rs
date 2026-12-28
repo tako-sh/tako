@@ -1,11 +1,8 @@
 //! Databases hosted by this server, and the database bindings of its apps.
 //!
-//! Each database has an encrypted Limebase directory under `<data_dir>/databases/<id>/`, owned by the
-//! server process: a SQL database served over the libSQL HTTP protocol on
-//! a private socket, or a Limebase KV store served through the internal socket,
-//! both with the app's binding token. Apps on other servers of the network
-//! reach it through their own server, which forwards requests to this
-//! server's private address.
+//! Per-database identities live under `<data_dir>/databases/<id>/`. PostgreSQL
+//! accepts app connections through a private socket and a scoped peer relay.
+//! KV uses the internal socket.
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -189,7 +186,7 @@ impl Databases {
     }
 
     pub(crate) fn database_path(&self, id: &str) -> PathBuf {
-        self.database_dir(id).join("database")
+        self.database_dir(id).join("database.pg")
     }
 
     pub(crate) fn kv_path(&self, id: &str) -> PathBuf {
@@ -614,8 +611,8 @@ pub(crate) fn connections(
         .collect()
 }
 
-/// Container SDKs adapt this private HTTP transport to an ephemeral
-/// loopback URL for libSQL drivers. No host ports are exposed.
+/// Container SDKs adapt this private Unix socket to an ephemeral
+/// loopback URL for PostgreSQL drivers. No host ports are exposed.
 pub(crate) fn for_container(
     mut bindings: HashMap<String, DatabaseConnection>,
 ) -> HashMap<String, DatabaseConnection> {
@@ -1088,6 +1085,14 @@ impl ServerState {
         // A create that fails part way leaves nothing behind, so it can be
         // retried under the same name.
         let undo = |recorded: bool| {
+            let path = self.databases.database_path(&id);
+            if engine == DatabaseEngine::Sql
+                && path.join("postgres.json").is_file()
+                && let Err(error) = tako_db::postgres::delete(&path)
+            {
+                tracing::error!(database=%id,%error,"failed to retire PostgreSQL database after create failure");
+                return;
+            }
             if recorded && let Err(error) = self.state_store.delete_database(&id) {
                 tracing::warn!(database = %id, %error, "Could not remove the record of a failed create");
             }
@@ -1098,9 +1103,7 @@ impl ServerState {
             DatabaseEngine::Kv => self.databases.kv_path(&id),
         };
         let created = tokio::task::spawn_blocking(move || match engine {
-            DatabaseEngine::Sql => {
-                tako_db::create_with_key(&create_path, key).map_err(|e| e.to_string())
-            }
+            DatabaseEngine::Sql => tako_db::postgres::create(&create_path),
             DatabaseEngine::Kv => {
                 tako_kv::KvHost::create_with_key(&create_path, key).map_err(|e| e.to_string())
             }
@@ -1270,9 +1273,15 @@ impl ServerState {
         // run again: it still finds the database, and its snapshots.
         let dir = self.databases.database_dir(id);
         let kv_path = self.databases.kv_path(id);
+        let pg_path = self.databases.database_path(id);
         tokio::task::spawn_blocking(move || match stored.engine {
             DatabaseEngine::Kv => tako_kv::remove_hosted_directory(&dir, &kv_path),
-            DatabaseEngine::Sql => std::fs::remove_dir_all(dir),
+            DatabaseEngine::Sql => {
+                if pg_path.join("postgres.json").try_exists()? {
+                    tako_db::postgres::delete(&pg_path).map_err(std::io::Error::other)?;
+                }
+                std::fs::remove_dir_all(dir)
+            },
         })
             .await
             .map_err(|e| e.to_string())?
@@ -1639,25 +1648,9 @@ impl ServerState {
         if !migrations.is_empty() && owner.as_deref().is_none_or(str::is_empty) {
             return Err("A reset with migrations must name the app they belong to.".into());
         }
-        // The new file, with whatever the migrations write into it, is held
-        // in the ledger snapshots, restores and transfers share. What they
-        // write is not known ahead; twice their text is the estimate.
-        let estimate = migrations
-            .iter()
-            .map(|migration| migration.sql.len() as u64)
-            .sum::<u64>()
-            .saturating_mul(2)
-            .saturating_add(1024 * 1024);
-        let available = crate::operations::available_bytes(&self.databases.database_dir(id))?;
-        // Declared before the work directory, so it is released after it.
-        let _space = self
-            .databases
-            .snapshot_space
-            .reserve(estimate, available, "the reset")
-            .map_err(|error| format!("Cannot reset {id}: {error}."))?;
-        let work = work::fresh_work_dir(self, id, "reset")?;
-        let empty = work.path.join("empty");
-        let create = empty.clone();
+        if stored.engine != DatabaseEngine::Sql {
+            return Err("Only PostgreSQL databases can be reset.".into());
+        }
         let migrations: Vec<tako_db::Migration> = migrations
             .into_iter()
             .map(|m| tako_db::Migration {
@@ -1665,31 +1658,19 @@ impl ServerState {
                 sql: m.sql,
             })
             .collect();
-        // The schema goes into the new file before it replaces the old one.
-        let name = id.to_owned();
-        let report = tokio::task::spawn_blocking(move || {
-            DatabaseHost::create(&create).map_err(|e| format!("create an empty database: {e}"))?;
-            match owner {
-                Some(owner) if !migrations.is_empty() => {
-                    tako_db::migrate::migrate_file(&create, &owner, &migrations, false)
-                        .map(Some)
-                        .map_err(|e| format!("The migrations failed; {name} was not reset: {e}"))
-                }
-                _ => Ok(None),
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        let mut warnings =
-            backups::replace(self, &stored, empty, "database is being reset").await?;
-        drop(work);
-        let applied = match report {
-            Some(report) => {
-                warnings.extend(report.warnings);
-                report.applied
-            }
-            None => Vec::new(),
-        };
+        let lock = self.databases.lock(id);
+        let _operation = lock.lock().await;
+        let (result, mut warnings) = backups::replace_postgres(
+            self,
+            &stored,
+            None,
+            owner,
+            migrations,
+            "database is being reset",
+        )
+        .await?;
+        warnings.extend(result.warnings);
+        let applied = result.applied;
         tracing::info!(database = %id, ?applied, "Reset database");
         Ok(serde_json::json!({"database": id, "warnings": warnings, "applied": applied}))
     }
@@ -1738,7 +1719,7 @@ impl ServerState {
     }
 }
 
-fn json_value(value: tako_db::Value) -> serde_json::Value {
+pub(crate) fn json_value(value: tako_db::Value) -> serde_json::Value {
     match value {
         tako_db::Value::Null => serde_json::Value::Null,
         tako_db::Value::Integer(value) => value.into(),

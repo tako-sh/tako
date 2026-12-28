@@ -1,4 +1,4 @@
-//! Transfer plain Turso databases and redb KV exports in chunks over
+//! Transfer PostgreSQL custom dumps and redb KV exports in chunks over
 //! the management protocol.
 
 use std::collections::HashMap;
@@ -239,7 +239,7 @@ pub(crate) async fn finish_import(
         .map_err(|e| format!("flush import: {e}"))?;
     let path = import.path.clone();
     let engine = state.hosted_database(id)?.engine;
-    // Limebase validates SQL files while importing into an isolated primary.
+    // pg_restore validates a custom archive in a new database.
     if engine == DatabaseEngine::Kv {
         let verify = path.clone();
         tokio::task::spawn_blocking(move || {
