@@ -1,6 +1,8 @@
 # Docker Assets
 
-Internal Docker tooling for debugging Tako.
+See [Tako PostgreSQL](postgres/) for the database image, HA example and recovery tests.
+
+## Internal debugging tools
 
 ## Files
 
