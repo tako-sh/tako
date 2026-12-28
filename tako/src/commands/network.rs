@@ -305,6 +305,8 @@ pub(super) struct Inventory {
     network_id: String,
     pub servers: Vec<serde_json::Value>,
     pub resources: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<InventoryProject>,
 }
@@ -348,6 +350,7 @@ pub(super) fn network_inventory(
         network_id: alias.id.clone(),
         servers,
         resources,
+        broker: None,
         projects: Vec::new(),
     })
 }

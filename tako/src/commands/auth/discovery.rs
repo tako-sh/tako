@@ -1,5 +1,5 @@
 //! Only the selected network's inventory may leave this device. Use the same
-//! allowlist as offline export and add only reviewed service metadata and counters.
+//! allowlist as offline export and only add reviewed service and broker metadata.
 use crate::commands::network::{
     EnvironmentServices, Inventory, InventoryProject, network_inventory, require_full_client,
 };
@@ -58,8 +58,13 @@ pub(super) fn preview(
                 network: alias.clone(),
                 server_id,
                 server_name: member.request.name,
-            });
-        doc.projects = rt.block_on(projects(targets));
+            })
+            .collect::<Vec<_>>();
+        (doc.projects, doc.broker) = rt.block_on(async {
+            // Independent read-only probes. Failure to sample the broker must
+            // not abort sign-in or erase an existing Console observation.
+            tokio::join!(projects(targets.iter().cloned()), broker(&targets),)
+        });
     }
     let databases = doc.resources.iter().filter(|r| r["kind"] == "db").count();
     ui.diagnostic(&format!(
@@ -70,6 +75,70 @@ pub(super) fn preview(
         doc.projects.len()
     ));
     Ok(doc)
+}
+
+async fn broker(targets: &[NativeTarget]) -> Option<serde_json::Value> {
+    let reports = stream::iter(targets)
+        .map(|target| async move {
+            let mut client = ManagementClient::for_target(target).await.ok()?;
+            if !client.can_manage_server() {
+                return None;
+            }
+            let Response::Ok { data } = client.send(&Command::BrokerStatus).await.ok()? else {
+                return None;
+            };
+            broker_preview(&target.network.id, &target.server_name.to_string(), data)
+        })
+        .buffer_unordered(2)
+        .filter_map(std::future::ready);
+    tokio::pin!(reports);
+    tokio::time::timeout(Duration::from_secs(5), reports.next())
+        .await
+        .ok()
+        .flatten()
+}
+
+// Project explicitly. Never forward raw server errors, connection details
+// or future fields from the operator's status command to the browser.
+fn broker_preview(
+    network: &str,
+    server: &str,
+    data: serde_json::Value,
+) -> Option<serde_json::Value> {
+    #[derive(serde::Deserialize)]
+    struct Sample {
+        hostname: String,
+        phase: String,
+        generation: u64,
+        hosts: Vec<u64>,
+        voters: Vec<u64>,
+        learners: Vec<u64>,
+        leader: Option<u64>,
+        online: bool,
+        probe_replicas: Option<usize>,
+        error: Option<serde::de::IgnoredAny>,
+    }
+    let sample: Sample = serde_json::from_value(data).ok()?;
+    if sample.hostname != "broker.tako"
+        || !matches!(
+            sample.phase.as_str(),
+            "absent" | "starting" | "expanding" | "serving"
+        )
+    {
+        return None;
+    }
+    let id = |id: u64| format!("{id:016x}");
+    let devices = |ids: Vec<u64>| ids.into_iter().map(id).collect::<Vec<_>>();
+    let mut report = serde_json::json!({
+        "network":network,"server":server,"hostname":sample.hostname,"phase":sample.phase,
+        "generation":sample.generation,"hosts":devices(sample.hosts),"voters":devices(sample.voters),
+        "learners":devices(sample.learners),"leader":sample.leader.map(id),"online":sample.online,
+        "issue":sample.error.is_some(),"observedAt":super::super::broker::observed_at()
+    });
+    if let Some(current) = sample.probe_replicas {
+        report["probe_replicas"] = current.into();
+    }
+    Some(report)
 }
 
 type Samples = BTreeMap<String, Vec<ServiceSample>>;
@@ -263,4 +332,21 @@ fn combines_replica_usage_within_an_environment_and_omits_partial_memory() {
         serde_json::to_value(&docs[0].services).unwrap(),
         serde_json::json!([{"environment":"production","items":[{"name":"api","kind":"http","instances":2,"cpuMillis":1400,"memoryBytes":null}]}])
     );
+}
+
+#[test]
+fn broker_discovery_limits_metadata_and_preserves_exact_ids() {
+    let status = serde_json::json!({
+        "hostname":"broker.tako","phase":"serving","generation":1,
+        "voters":[u64::MAX],"hosts":[u64::MAX],"learners":[1],"leader":u64::MAX,
+        "online":true,"probe_replicas":1,"error":"internal path","credential":"not for export"
+    });
+    let report = broker_preview(&"a".repeat(32), "edge", status).unwrap();
+    assert_eq!(report["leader"], "ffffffffffffffff");
+    assert_eq!(report["hosts"][0], "ffffffffffffffff");
+    assert_eq!(report["learners"][0], "0000000000000001");
+    assert_eq!(report["issue"], true);
+    assert!(report.get("error").is_none() && report.get("credential").is_none());
+    assert!(report["observedAt"].as_i64().unwrap() > 0);
+    assert!(broker_preview("x", "edge", serde_json::json!({})).is_none());
 }

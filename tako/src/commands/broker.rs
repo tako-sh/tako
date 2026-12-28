@@ -49,36 +49,11 @@ pub fn run(ctx: &Ctx, command: BrokerCommand) -> Result<(), Box<dyn std::error::
                     continue;
                 }
             };
-            // Raft IDs exceed JavaScript's safe integer range. Report
-            // device IDs from the directory, or the exact hex prefix for
-            // a host that is no longer in the inventory.
-            let device = |v: &mut serde_json::Value| {
-                if let Some(id) = v.as_u64() {
-                    let prefix = format!("{id:016x}");
-                    *v = homes
-                        .iter()
-                        .find(|h| h.device_id.starts_with(&prefix))
-                        .map(|h| h.device_id.clone())
-                        .unwrap_or(prefix)
-                        .into();
-                }
-            };
-            for field in ["hosts", "voters", "learners"] {
-                if let Some(ids) = value[field].as_array_mut() {
-                    ids.iter_mut().for_each(device);
-                }
-            }
-            device(&mut value["leader"]);
+            resolve_devices(&mut value, homes.iter().map(|h| h.device_id.as_str()));
             if ctx.ui.mode.json {
-                value["command"] = match command {
-                    BrokerCommand::Status => "broker status",
-                    BrokerCommand::Create => "broker create",
-                }
-                .into();
-                value["ok"] = true.into();
-                value["network"] = network.id.clone().into();
-                value["server"] = home.name.clone().into();
-                return ctx.ui.json_result(value);
+                return ctx
+                    .ui
+                    .json_result(status_json(value, &command, &network.id, &home.name));
             }
             let phase = value["phase"].as_str().unwrap_or("unknown");
             let replicas = value["hosts"].as_array().map_or(0, Vec::len);
@@ -126,4 +101,73 @@ pub fn run(ctx: &Ctx, command: BrokerCommand) -> Result<(), Box<dyn std::error::
         }
         Err(last.unwrap_or_else(|| "No network servers available.".into()))
     })
+}
+
+pub(super) fn observed_at() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+// Raft IDs exceed JavaScript's safe integer range. Use the directory's
+// device ID, or the exact hex prefix if the host has left the network.
+fn resolve_devices<'a>(value: &mut serde_json::Value, ids: impl Iterator<Item = &'a str> + Clone) {
+    let device = |v: &mut serde_json::Value| {
+        if let Some(id) = v.as_u64() {
+            let prefix = format!("{id:016x}");
+            *v = ids
+                .clone()
+                .find(|s| s.starts_with(&prefix))
+                .unwrap_or(&prefix)
+                .into();
+        }
+    };
+    for field in ["hosts", "voters", "learners"] {
+        if let Some(ids) = value[field].as_array_mut() {
+            ids.iter_mut().for_each(device);
+        }
+    }
+    device(&mut value["leader"]);
+}
+
+fn status_json(
+    mut value: serde_json::Value,
+    command: &BrokerCommand,
+    network: &str,
+    server: &str,
+) -> serde_json::Value {
+    value["command"] = match command {
+        BrokerCommand::Status => "broker status",
+        BrokerCommand::Create => "broker create",
+    }
+    .into();
+    value["ok"] = true.into();
+    value["observedAt"] = observed_at().into();
+    value["network"] = network.into();
+    value["server"] = server.into();
+    value
+}
+
+#[test]
+fn status_json_preserves_member_ids_and_identifies_the_observation() {
+    let host = "f".repeat(64);
+    let network = "a".repeat(32);
+    let mut raw = serde_json::json!({
+        "hosts": [u64::MAX], "voters": [u64::MAX], "learners": [2],
+        "leader": u64::MAX, "hostname":"broker.tako", "phase":"serving",
+        "generation":1, "online":true, "probe_replicas":1, "error":null,
+    });
+    resolve_devices(&mut raw, [host.as_str()].into_iter());
+    for (command, name) in [
+        (BrokerCommand::Create, "broker create"),
+        (BrokerCommand::Status, "broker status"),
+    ] {
+        let report = status_json(raw.clone(), &command, &network, "edge");
+        assert_eq!(report["command"], name);
+        assert_eq!(report["network"], network);
+        assert_eq!(report["server"], "edge");
+        assert!(report["observedAt"].as_i64().unwrap() > 0);
+        assert_eq!(report["leader"], host);
+        assert_eq!(report["voters"][0], host);
+        assert_eq!(report["hosts"][0], host);
+        assert_eq!(report["learners"][0], "0000000000000002");
+    }
 }
