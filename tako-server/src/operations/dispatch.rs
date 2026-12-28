@@ -413,7 +413,7 @@ impl crate::ServerState {
                 Ok(status) => Response::ok(status),
                 Err(error) => Response::error(error.to_string()),
             },
-            Command::BrokerStatus => Response::ok(self.databases.broker.status()),
+            Command::BrokerStatus => Response::ok(self.databases.broker.report().await),
             command @ (Command::CreateDatabase { .. }
             | Command::DeleteDatabase { .. }
             | Command::DatabaseStatus { .. }

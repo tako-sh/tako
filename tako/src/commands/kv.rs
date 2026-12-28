@@ -1,8 +1,7 @@
 //! `tako kv`: Tako-hosted KV stores of JSON values with optional expiry.
 //!
-//! A KV store is hosted like a SQL database: on one server of the
-//! network, recorded in the network state under a name no database or store
-//! shares, and bound per environment, here in `[envs.<env>].kv`.
+//! Each namespace uses the network broker and shares a naming directory
+//! with SQL databases. Apps bind namespaces under `[envs.<env>].kv`.
 
 use std::path::PathBuf;
 

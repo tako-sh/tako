@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+#MISE description="Exercise real broker growth, failover, KV and workflow recovery on Linux"
+set -euo pipefail
+if [[ "$(uname -s)" != Linux ]]; then
+    echo 'The broker integration tests need Linux loopback addresses.' >&2
+    exit 1
+fi
+if ! command -v nats-server >/dev/null || ! command -v nats >/dev/null; then
+    # Install the same verified tools as a native server, only for this run.
+    tools=$(mktemp -d)
+    trap 'rm -rf "$tools"' EXIT
+    source scripts/server-installer/51-broker.sh
+    install_broker_tools "$(uname -m)" "$tools" "$tools/bin"
+    export PATH="$tools/bin:$PATH"
+fi
+cargo test --locked -p tako-broker --lib
+cargo test --locked -p tako-broker --test expand -- --ignored
+cargo test --locked -p tako-kv --lib network_namespace -- --ignored
+cargo test --locked -p tako-workflows --lib jetstream_concurrent -- --ignored

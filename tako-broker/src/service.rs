@@ -48,6 +48,9 @@ pub struct Status {
     pub learners: Vec<u64>,
     pub leader: Option<u64>,
     pub online: bool,
+    /// Only sampled for management calls. Every stream has its own quorum.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_replicas: Option<usize>,
     pub error: Option<String>,
 }
 #[derive(Clone)]
@@ -68,6 +71,7 @@ impl Default for Broker {
                 learners: vec![],
                 leader: None,
                 online: false,
+                probe_replicas: None,
                 error: None,
             })),
             bus: Bus::default(),
@@ -112,6 +116,40 @@ impl Broker {
         let mut s = self.status.read().clone();
         s.online = s.phase == Phase::Serving && self.bus.online();
         s
+    }
+    /// A TCP connection can outlive a quorum. Report the health stream
+    /// separately without writing data or creating resources on inspection.
+    pub async fn report(&self) -> Status {
+        let mut status = self.status();
+        if !status.online {
+            return status;
+        }
+        if status.hosts.len() == 1 {
+            status.probe_replicas = Some(1);
+            return status;
+        }
+        let bus = self.bus.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let probe = bus.workflows("@broker/health");
+            bus.inspect(probe.name())
+        })
+        .await;
+        match result {
+            Ok(Ok(info)) if info["cluster"]["leader"].is_string() => {
+                let followers = info["cluster"]["replicas"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r["current"] == true && r["offline"] != true)
+                    .count();
+                status.probe_replicas = Some(1 + followers);
+            }
+            _ => {
+                status.probe_replicas = Some(0);
+                status.error = Some("JetStream health stream unavailable".into());
+            }
+        }
+        status
     }
     pub fn request(&self) {
         self.requested.store(true, Ordering::Release);
@@ -405,6 +443,7 @@ impl Agent {
                 learners: members.learners,
                 leader: (c.leader() != 0).then(|| c.leader()),
                 online: false,
+                probe_replicas: None,
                 error: self.observed.read().error.clone(),
             };
             let next = Some(Work { plan, peers });

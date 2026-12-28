@@ -2,7 +2,26 @@
 #![cfg(target_os = "linux")]
 use parking_lot::RwLock;
 use std::{sync::Arc, time::Duration};
-use tako_broker::{Broker, PeerMap};
+use tako_broker::{Broker, PeerMap, stream::Stream};
+
+/// Stream elections are independent. A successful KV write does not
+/// establish that the workflow leader has been elected yet.
+async fn wait_for_record(stream: &Stream, sequence: u64) -> Vec<u8> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match stream.next(sequence) {
+            Ok(Some(record)) => {
+                assert_eq!(record.seq, sequence);
+                return record.bytes;
+            }
+            Ok(None) => panic!("acknowledged sequence {sequence} missing"),
+            Err(error) if tokio::time::Instant::now() >= deadline => {
+                panic!("stream leader unavailable: {error}")
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+        }
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires nats-server and nats in PATH"]
@@ -78,6 +97,7 @@ async fn grow_while_preserving_data() {
             [1]
         );
     }
+    assert_eq!(nodes[1].report().await.probe_replicas, Some(3));
     nodes[0].stop();
     for _ in 0..45 {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -100,9 +120,34 @@ async fn grow_while_preserving_data() {
             .bytes,
         [1]
     );
-    for n in &nodes {
-        n.stop();
-    }
+    let log = nodes[2].bus.workflows("deploy");
+    assert_eq!(wait_for_record(&log, 1).await, [1]);
+    assert_eq!(log.append("tx", vec![2], Some(1), None).unwrap(), 2);
+    nodes[1].stop();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // A lone survivor may accept bytes into its log but must never
+    // acknowledge a commit until another replica returns.
+    assert!(log.append("tx", vec![3], Some(2), None).is_err());
+    assert!(nodes[2].report().await.probe_replicas.unwrap_or(0) < 2);
+    let recovered = Broker::default();
+    let peers = peers.clone();
+    recovered
+        .start(
+            root.path().join("2"),
+            "test".into(),
+            2,
+            "127.73.0.2".parse().unwrap(),
+            false,
+            Arc::new(move || peers.read().clone()),
+        )
+        .unwrap();
+    recovered.ensure().await.unwrap();
+    assert_eq!(
+        wait_for_record(&recovered.bus.workflows("deploy"), 2).await,
+        [2]
+    );
+    recovered.stop();
+    nodes[2].stop();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -111,7 +156,7 @@ async fn many_small_apps_and_restart() {
     let root = tempfile::tempdir().unwrap();
     let start = || {
         let b = Broker::default();
-        let ip = "127.73.5.1".parse().unwrap();
+        let ip = "::1".parse().unwrap();
         b.start(
             root.path().join("broker"),
             "many".into(),
