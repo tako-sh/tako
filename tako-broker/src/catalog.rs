@@ -52,7 +52,8 @@ fn valid(app: &str, releases: &[SharedRelease]) -> bool {
         return false;
     }
     let mut versions = BTreeSet::new();
-    releases.iter().filter(|r| r.release.current).count() <= 1
+    releases.len() <= 10
+        && releases.iter().filter(|r| r.release.current).count() <= 1
         && releases.iter().all(|r| {
             let v = r.release.version.as_str();
             !matches!(v, "" | "." | "..")
@@ -213,6 +214,11 @@ mod tests {
             .set([(APP.into(), vec![release("v1")])].into())
             .unwrap();
         let first = local.pending(None).unwrap();
+        let mut peer_request = raft::eraftpb::Message::default();
+        peer_request.from = 2;
+        peer_request.to = 1;
+        peer_request.set_msg_type(raft::eraftpb::MessageType::MsgPropose);
+        assert!(c.receive(peer_request).is_err());
         c.report(2, first.clone()).unwrap();
         c.ready().unwrap();
         assert!(c.releases().is_empty());

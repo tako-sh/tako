@@ -214,6 +214,20 @@ impl crate::ServerState {
             ));
         }
 
+        if self
+            .state_store
+            .release_routing(app, version)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            if self.is_release_active(app, version)? {
+                return Err("Cannot replace the active release's missing archive".into());
+            }
+            self.state_store
+                .forget_pruned_release(app, version)
+                .map_err(|e| e.to_string())?;
+        }
+
         // Only the authenticated receiver constructs this tree. Publish the
         // private links and control metadata together after verification.
         let archives_root = paths.archive_root.parent().ok_or("Invalid archive path")?;

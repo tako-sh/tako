@@ -47,9 +47,13 @@ fn inventory(store: &StateStore, root: &Path) -> Result<tako_broker::Inventory, 
     })?;
     let mut local = tako_broker::Inventory::new();
     for entry in entries {
-        // Retention can remove an old copy without removing its routing
-        // row. A new upload of that version is invisible until committed.
-        if !entry.current && entry.path.join("pending").try_exists()? {
+        // A rollback also writes a pending marker. A committed archive
+        // remains history while it is being prepared again. Recheck in case
+        // this version was pruned and reuploaded since the initial read.
+        if !entry.current
+            && entry.path.join("pending").try_exists()?
+            && store.release_routing(&entry.app, &entry.version)?.is_none()
+        {
             continue;
         }
         let manifest = entry.path.join("app.json");
@@ -185,6 +189,8 @@ mod tests {
         assert_eq!(rolled[APP][0].release.version, "v1");
         assert_eq!(rolled[APP][0].secrets_digest, Some("c".repeat(64)));
         assert_eq!(store.get_secrets(APP).unwrap()["API_KEY"], "rotated");
+        fs::write(archives.join("v2/pending"), b"rollback").unwrap();
+        assert_eq!(read(&store), rolled);
         fs::remove_dir_all(archives.join("v2")).unwrap();
         assert_eq!(read(&store)[APP].len(), 1);
         store.delete_app("shop", "production").unwrap();

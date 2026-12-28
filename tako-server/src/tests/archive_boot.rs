@@ -1543,3 +1543,62 @@ fn validate_deploy_routes_uses_shared_route_syntax() {
         assert!(error.contains("invalid route"), "{invalid}: {error}");
     }
 }
+
+#[tokio::test]
+async fn uploading_a_pruned_version_does_not_inherit_a_previous_commit() {
+    let temp = TempDir::new().unwrap();
+    let state = ServerState::new(
+        temp.path().into(),
+        Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: temp.path().join("certs"),
+            ..Default::default()
+        })),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    let app = "my-app/production";
+    let mut config = ProjectConfig {
+        name: "my-app".into(),
+        environment: "production".into(),
+        version: "old".into(),
+        secrets_digest: Some("a".repeat(64)),
+        ..Default::default()
+    };
+    state
+        .state_store
+        .upsert_app(&config, &["retired.example".into()])
+        .unwrap();
+    config.version = "live".into();
+    state.state_store.upsert_app(&config, &[]).unwrap();
+    state.project_manager.register_project(config);
+    let upload = temp.path().join("image-release");
+    write_test_release_images(&upload);
+    assert!(
+        state
+            .store_uploaded_release_images(app, "live", &upload)
+            .is_err()
+    );
+    assert!(
+        state
+            .state_store
+            .release_routing(app, "live")
+            .unwrap()
+            .is_some()
+    );
+    state
+        .store_uploaded_release_images(app, "old", &upload)
+        .unwrap();
+    assert!(
+        state
+            .state_store
+            .release_routing(app, "old")
+            .unwrap()
+            .is_none()
+    );
+    let Response::Ok { data } = state.list_releases(app).await else {
+        panic!("expected local history");
+    };
+    let history: tako_core::ListReleasesResponse = serde_json::from_value(data).unwrap();
+    assert!(history.releases.is_empty());
+}

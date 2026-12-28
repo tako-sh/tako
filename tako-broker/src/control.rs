@@ -206,6 +206,11 @@ impl Controller {
         if m.to != self.node.raft.id || m.from == m.to || m.from == 0 {
             return Err("incorrect Raft destination".into());
         }
+        // Only typed, authenticated controller requests can propose state
+        // changes. Peer Raft transport is for consensus messages only.
+        if m.get_msg_type() == raft::eraftpb::MessageType::MsgPropose {
+            return Err("peer proposals must go through the controller".into());
+        }
         self.node.step(m)?;
         Ok(())
     }

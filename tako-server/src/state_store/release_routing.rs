@@ -45,6 +45,20 @@ impl ReleaseRouting {
 }
 
 impl StateStore {
+    /// Called under the upload lock only when both the archive and the
+    /// expanded release are gone. Reusing a pruned version must not give a
+    /// new upload the old version's routes, secret pin or committed status.
+    pub(crate) fn forget_pruned_release(
+        &self,
+        app: &str,
+        version: &str,
+    ) -> Result<(), StateStoreError> {
+        self.write_app(|tx| {
+            tx.open_table(ROUTING)?.remove((app, version))?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn release_routing(
         &self,
         app: &str,

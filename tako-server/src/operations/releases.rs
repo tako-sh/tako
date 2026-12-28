@@ -367,6 +367,17 @@ impl crate::ServerState {
         };
 
         for (version, release_root) in entries {
+            // An upload is staged before activation. A rollback can stage
+            // an already committed release, which remains part of history.
+            if release_root.join("pending").exists() {
+                match self.state_store.release_routing(app_name, &version) {
+                    Ok(None) => continue,
+                    Ok(Some(_)) => {}
+                    Err(error) => {
+                        return Response::error(format!("Failed to read release history: {error}"));
+                    }
+                }
+            }
             let manifest_path = release_root.join("app.json");
             let metadata = read_release_manifest_metadata(&manifest_path);
             releases.push(ReleaseInfo {

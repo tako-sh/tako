@@ -810,6 +810,7 @@ async fn list_releases_reports_the_sdk_recorded_in_each_manifest() {
         ..Default::default()
     });
     for (version, sdk) in [
+        ("staged", None),
         ("without-sdk", None),
         (
             "with-sdk",
@@ -828,6 +829,9 @@ async fn list_releases_reports_the_sdk_recorded_in_each_manifest() {
             .join(version);
         std::fs::create_dir_all(&release).unwrap();
         std::fs::write(release.join("image-release"), b"original").unwrap();
+        if version == "staged" {
+            std::fs::write(release.join("pending"), []).unwrap();
+        }
         let mut manifest = serde_json::json!({});
         if let Some(sdk) = sdk {
             manifest["sdk"] = sdk;
@@ -842,6 +846,7 @@ async fn list_releases_reports_the_sdk_recorded_in_each_manifest() {
         panic!("expected a release list");
     };
     let listed: tako_core::ListReleasesResponse = serde_json::from_value(data).unwrap();
+    assert!(!listed.releases.iter().any(|r| r.version == "staged"));
     let sdk_of = |version: &str| {
         listed
             .releases
