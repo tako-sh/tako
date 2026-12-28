@@ -164,6 +164,7 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
     cd /
     set --
     for path in usr/local/bin/tako-run usr/local/libexec/tako/tako-network-helper \
+        usr/local/libexec/tako/nats-server usr/local/libexec/tako/nats \
         usr/local/libexec/tako/umoci \
         usr/local/libexec/tako/enter-runtime \
         usr/local/libexec/tako/check-runtime \

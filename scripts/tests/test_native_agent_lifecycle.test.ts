@@ -212,7 +212,8 @@ runuser() {
       mkdirSync(join(root, "usr/local/bin"), { recursive: true });
       writeFile(binary, "old");
       writeFile(`${binary}.prev`, "old");
-      writeFile(join(tools, "umoci"), "old");
+      const companions = ["umoci", "nats-server", "nats"];
+      for (const name of companions) writeFile(join(tools, name), "old");
       writeFile(
         join(tools, "service"),
         "cp usr/local/bin/tako-server.prev usr/local/bin/tako-server\n",
@@ -240,6 +241,7 @@ verify_oci_subids() { :; }
 systemctl() { [ "$1" != is-active ]; }
 install_upgrade_helpers() { cp service.new usr/local/libexec/tako/service; }
 install_umoci() { echo new > "$3"; }
+install_broker_tools() { echo new > "$3/nats-server"; echo new > "$3/nats"; }
 need_cmd() { return 1; }
 install() { echo 'simulated failure copying server' >&2; return 1; }
 `;
@@ -250,11 +252,11 @@ install() { echo 'simulated failure copying server' >&2; return 1; }
       });
       expect(result.status).not.toBe(0);
       expect(result.stderr).toContain("simulated failure copying server");
-      expect(readFile(join(tools, "umoci")).trim()).toBe("new");
+      for (const name of companions) expect(readFile(join(tools, name)).trim()).toBe("new");
       const rollback =
         "id() { echo 990; }\nsystemctl() { :; }\n" + readFile(join(tools, "service"));
       expectOk(sh(rollback, ["rollback"], { cwd: root, timeout: 5000 }));
-      expect(readFile(join(tools, "umoci"))).toBe("old");
+      for (const name of companions) expect(readFile(join(tools, name))).toBe("old");
       expect(readFile(binary)).toBe("old");
       expect(existsSync(join(tools, "upgrade.prev.tar"))).toBe(false);
     } finally {
@@ -329,6 +331,8 @@ runuser() {
         "usr/local/libexec/tako/tako-network-helper",
         "usr/local/libexec/tako/enter-runtime",
         "usr/local/libexec/tako/umoci",
+        "usr/local/libexec/tako/nats-server",
+        "usr/local/libexec/tako/nats",
         "etc/systemd/system/tako-network-agent.service",
         "etc/systemd/system/tako-server-standby.service",
         "etc/systemd/user/tako-runtime.service",
