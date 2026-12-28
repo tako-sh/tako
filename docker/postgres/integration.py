@@ -185,6 +185,7 @@ def strict_sync(leader):
     wait(lambda: ready(leader, 0))
     # Kill the client, never cancel the server's synchronous commit wait.
     # A timeout is an unknown outcome, not evidence of a rollback.
+    start = monotonic()
     with sp.Popen(
         [
             "docker",
@@ -213,7 +214,9 @@ def strict_sync(leader):
             ),
             6,
         )
-        assert client.wait(timeout=12) == 137, "client did not hit the expected deadline"
+        # uutils reports timeout (124), GNU timeout reports SIGKILL (137).
+        status = client.wait(timeout=12)
+        assert status in (124, 137) and monotonic() - start >= 8, f"unexpected client exit {status}"
     docker("start", container(standbys[0]))
     wait(lambda: ready(leader, 1))
     wait(lambda: commit(leader, 7))
