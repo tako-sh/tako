@@ -16,6 +16,7 @@ pub(super) struct RawTextInputOptions<'a> {
     pub(super) show_back: bool,
 }
 
+/// Takes over raw mode from the prompt renderer and restores it on exit.
 pub(super) fn raw_text_input(prompt: &str, options: RawTextInputOptions<'_>) -> io::Result<String> {
     use crossterm::{
         cursor,
@@ -152,7 +153,6 @@ pub(super) fn raw_text_input(prompt: &str, options: RawTextInputOptions<'_>) -> 
         }
     };
 
-    terminal::enable_raw_mode()?;
     let _ = crossterm::execute!(out, cursor::Show, EnableBracketedPaste);
 
     let (cr, cg, cb) = ACCENT;
@@ -163,7 +163,11 @@ pub(super) fn raw_text_input(prompt: &str, options: RawTextInputOptions<'_>) -> 
     draw(&buf, pos, &mut out, password, &placeholder, &suf);
 
     let result = loop {
-        match event::read()? {
+        let event = match event::read() {
+            Ok(event) => event,
+            Err(error) => break Err(error),
+        };
+        match event {
             Event::Paste(pasted) => {
                 let mut text = normalize_paste_for_text_input(&pasted, multiline_paste);
                 if trimmed && buf[..pos].iter().all(|ch| ch.is_whitespace()) {

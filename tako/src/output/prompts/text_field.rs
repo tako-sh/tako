@@ -217,6 +217,7 @@ impl<'a> TextField<'a> {
                 }
                 None => label,
             };
+            crossterm::terminal::enable_raw_mode()?;
             let value = match raw_text_input(
                 &display_label,
                 RawTextInputOptions {
@@ -267,25 +268,28 @@ impl<'a> TextField<'a> {
                 + 1
                 + footer_spacing
                 + self.footer_lines.len();
+            // A paste can arrive as soon as the label is visible. Disable terminal
+            // echo before printing it and use explicit line endings in raw mode.
+            crossterm::terminal::enable_raw_mode()?;
             for line in super::PROMPT.header(self.label, self.warning, active_error.is_some()) {
-                eprintln!("{line}");
+                eprint!("{line}\r\n");
             }
 
-            eprintln!();
+            eprint!("\r\n");
             if let Some(message) = active_error {
-                eprintln!("{}", super::PROMPT.error_line(message));
+                eprint!("{}\r\n", super::PROMPT.error_line(message));
             }
             if let Some(lines) = &hint_lines {
                 for line in lines {
-                    eprintln!("{line}");
+                    eprint!("{line}\r\n");
                 }
             }
-            eprintln!("{}", super::format_key_hints(self.show_back));
+            eprint!("{}\r\n", super::format_key_hints(self.show_back));
             if !self.footer_lines.is_empty() {
-                eprintln!();
+                eprint!("\r\n");
                 for line in &self.footer_lines {
                     // CodeQL[rust/cleartext-logging]: wizard footer completions already mask password values before reaching this renderer.
-                    eprintln!("{line}");
+                    eprint!("{line}\r\n");
                 }
             }
             let _ = crossterm::execute!(
