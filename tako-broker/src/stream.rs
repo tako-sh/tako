@@ -150,13 +150,13 @@ impl Connection {
         self.call(
             format!("$JS.API.{api}"),
             HeaderMap::new(),
-            serde_json::to_vec(&req)?,
+            serde_json::to_vec(&req)?.into(),
         )
     }
-    fn call(&self, subject: String, h: HeaderMap, bytes: Vec<u8>) -> Result<Value> {
+    fn call(&self, subject: String, h: HeaderMap, bytes: bytes::Bytes) -> Result<Value> {
         let c = self.client.clone();
         wait(async move {
-            let reply = c.request_with_headers(subject, h, bytes.into()).await?;
+            let reply = c.request_with_headers(subject, h, bytes).await?;
             let v: Value = serde_json::from_slice(&reply.payload)?;
             if let Some(error) = v.get("error") {
                 return Err(Rejected(error["err_code"].as_u64().unwrap_or_default()).into());
@@ -175,7 +175,7 @@ impl Stream {
             Ok(info) => info,
             Err(e) if matches!(e.downcast_ref::<Rejected>(), Some(Rejected(10059))) => {
                 let mut cfg = json!({"name": self.name,"storage":"file","num_replicas":c.replicas,"retention":"limits","discard":"new",
-                    "subjects":[format!("{}.>",self.subject)],"max_bytes":if self.kv{512i64<<20}else{2i64<<30}});
+                    "subjects":[format!("{}.>",self.subject)],"max_bytes":8i64<<20});
                 if self.kv {
                     cfg["max_msgs_per_subject"] = json!(1);
                     cfg["allow_msg_ttl"] = json!(true);
@@ -242,6 +242,22 @@ impl Stream {
     pub fn next(&self, seq: u64) -> Result<Option<Record>> {
         self.read(json!({"seq":seq,"next_by_subj":format!("{}.>",self.subject)}))
     }
+    // MaxBytes is a disk *reservation*. Reserve 8 MiB for each new stream
+    // and increase it only on a definitive maximum-bytes rejection. An
+    // existing stream keeps its reservation even if another stream fills.
+    fn grow(&self) -> Result<()> {
+        let mut config = self.bus.inspect(&self.name)?["config"].take();
+        let current = config["max_bytes"].as_i64().ok_or("missing reservation")?;
+        let limit = if self.kv { 512i64 << 20 } else { 2i64 << 30 };
+        if current <= 0 || current >= limit {
+            return Err(Rejected(10077).into());
+        }
+        config["max_bytes"] = json!((current * 2).min(limit));
+        self.bus
+            .link()?
+            .api(&format!("STREAM.UPDATE.{}", self.name), config)?;
+        Ok(())
+    }
     pub fn append(
         &self,
         key: &str,
@@ -266,10 +282,16 @@ impl Stream {
             h.insert("Nats-TTL", ttl.div_ceil(1000).max(1).to_string().as_str());
         }
         h.insert("Nats-Expected-Stream", self.name.as_str());
-        let ack = self
-            .bus
-            .link()?
-            .call(format!("{}.{key}", self.subject), h, data)?;
+        let subject = format!("{}.{key}", self.subject);
+        let client = self.bus.link()?;
+        let data = bytes::Bytes::from(data);
+        let ack = match client.call(subject.clone(), h.clone(), data.clone()) {
+            Err(e) if matches!(e.downcast_ref::<Rejected>(), Some(Rejected(10077))) => {
+                self.grow()?;
+                client.call(subject, h, data)?
+            }
+            result => result?,
+        };
         if ack["stream"] != self.name {
             return Err("invalid stream acknowledgement".into());
         }

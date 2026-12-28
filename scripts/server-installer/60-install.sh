@@ -198,6 +198,7 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
 fi
 
 install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
+install_broker_tools "$arch" "$tmp_extract" /usr/local/libexec/tako
 
 # Publish a complete helper before the supervisor can select it.
 if ! need_cmd cmp || ! cmp -s "$tmp_extract/tako-run" /usr/local/bin/tako-run; then

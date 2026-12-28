@@ -261,6 +261,11 @@ impl Controller {
         p.hosts = conf.voters;
         p.hosts.sort_unstable();
         p.generation += 1;
+        // Clients from the old generation must never reconnect to the
+        // target before every stream has been restored and verified.
+        let mut token = [0u8; 32];
+        getrandom::fill(&mut token).map_err(|e| e.to_string())?;
+        p.token = hex::encode(token);
         p.phase = Phase::Expanding;
         self.propose(p)
     }

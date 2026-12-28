@@ -322,8 +322,9 @@ async fn network_namespace_grants_ttl_and_recovery() {
     other.attach_broker(network.bus.clone(), "second".into());
     let id = StoreId::parse("sessions").unwrap();
     host.create_namespace(&id, "A").unwrap();
-    host.register(id.clone(), dir.path().join("archive"))
-        .unwrap();
+    let root = dir.path().join("archive");
+    KvHost::create_with_key(&root, [0x57; 32]).unwrap();
+    host.register(id.clone(), root.clone()).unwrap();
     let key = "α : *** . >";
     host.admin(&id, put(key, "null")).unwrap();
     let scope = "shop/production";
@@ -364,6 +365,16 @@ async fn network_namespace_grants_ttl_and_recovery() {
         .unwrap();
     assert_eq!(host.admin(&id, get(key)).unwrap(), serde_json::Value::Null);
     host.import(&id, &file).unwrap();
+    assert_eq!(other.call(scope, "token", get(key)).unwrap(), "null");
+    let archive = crate::store::test_archive(&root);
+    host.backup(&id, archive.clone()).await.unwrap().unwrap();
+    assert!(!host.has_changes(&id));
+    other.call(scope, "token", put(key, "123")).unwrap();
+    assert!(host.has_changes(&id));
+    let staged = tempfile::tempdir_in(dir.path()).unwrap();
+    drop(archive.restore(&staged.path().join("data")).await.unwrap());
+    std::fs::write(staged.path().join("key"), [0x57; 32]).unwrap();
+    host.restore(&id, staged.path()).unwrap();
     assert_eq!(other.call(scope, "token", get(key)).unwrap(), "null");
     host.publish_grants(scope, &BTreeSet::new(), "").unwrap();
     assert!(other.call(scope, "token", get(key)).is_err());

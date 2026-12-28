@@ -177,35 +177,36 @@ impl Broker {
         let mut executor = Executor::new(root, network, id, ip, self.bus.clone());
         let mut done = self.stop.subscribe();
         let mut latest = latest;
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _=done.changed()=>break,
-                    changed=latest.changed()=>if changed.is_err(){break},
-                    _=tokio::time::sleep(Duration::from_secs(1))=>{}
-                }
-                let Some(work) = latest.borrow_and_update().clone() else {
-                    continue;
-                };
-                let result = tokio::task::spawn_blocking(move || {
-                    let state = executor.reconcile(&work);
-                    (executor, state)
+        // Linux's parent-death signal tracks the spawning *thread*. An idle
+        // Tokio blocking worker can retire while its broker is still healthy.
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("tako-broker".to_owned())
+            .spawn(move || {
+                runtime.block_on(async move {
+                    loop {
+                        tokio::select! {
+                            _=done.changed()=>break,
+                            changed=latest.changed()=>if changed.is_err(){break},
+                            _=tokio::time::sleep(Duration::from_secs(1))=>{}
+                        }
+                        let Some(work) = latest.borrow_and_update().clone() else {
+                            continue;
+                        };
+                        let state = executor.reconcile(&work);
+                        *observed.write() = match state {
+                            Ok(generation) => Observed {
+                                generation,
+                                error: None,
+                            },
+                            Err(error) => Observed {
+                                generation: None,
+                                error: Some(error.to_string()),
+                            },
+                        };
+                    }
                 })
-                .await;
-                let Ok((returned, state)) = result else { break };
-                executor = returned;
-                *observed.write() = match state {
-                    Ok(generation) => Observed {
-                        generation,
-                        error: None,
-                    },
-                    Err(error) => Observed {
-                        generation: None,
-                        error: Some(error.to_string()),
-                    },
-                };
-            }
-        });
+            })?;
         let mut stop = self.stop.subscribe();
         tokio::spawn(async move {
             tokio::select! {

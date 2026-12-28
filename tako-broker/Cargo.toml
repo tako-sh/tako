@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+bytes = "1"
 async-nats = "0.53"
 base64 = "0.22"
 hex.workspace = true

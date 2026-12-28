@@ -93,7 +93,7 @@ install_server_dependencies() {
   set --
   if ! need_cmd curl && { [ -n "${console_requested:-}" ] || ! need_cmd wget; }; then set -- curl; fi
   if ! need_cmd sha256sum; then set -- "$@" coreutils; fi
-  for tool in tar sudo zstd; do
+  for tool in tar sudo unzip zstd; do
     if ! need_cmd "$tool"; then set -- "$@" "$tool"; fi
   done
   # Hosted archives and signed Console reporting both require OpenSSL.
@@ -114,7 +114,7 @@ install_server_dependencies() {
     fi
   fi
   install_oci_runtime "$@"
-  for tool in tar sudo zstd sha256sum useradd groupadd usermod wg ip nft /usr/sbin/sshd ssh-keygen; do
+  for tool in tar sudo unzip zstd sha256sum useradd groupadd usermod wg ip nft /usr/sbin/sshd ssh-keygen; do
     need_cmd "$tool" || { echo "error: missing server dependency: $tool" >&2; exit 1; }
   done
 }

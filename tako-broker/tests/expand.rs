@@ -104,3 +104,54 @@ async fn grow_while_preserving_data() {
         n.stop();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires nats-server in PATH"]
+async fn many_small_apps_and_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let start = || {
+        let b = Broker::default();
+        let ip = "127.73.5.1".parse().unwrap();
+        b.start(
+            root.path().join("broker"),
+            "many".into(),
+            1,
+            ip,
+            true,
+            Arc::new(move || [(1, ip)].into()),
+        )
+        .unwrap();
+        b
+    };
+    let broker = start();
+    broker.ensure().await.unwrap();
+    for n in 0..64 {
+        let app = format!("project{n}/prod");
+        broker.bus.workflows(&app).ensure().unwrap();
+        broker.bus.namespace(&app).ensure().unwrap();
+    }
+    let wf = broker.bus.workflows("project0/prod");
+    for n in 0..10 {
+        assert_eq!(
+            wf.append("commit", vec![n; 1024 * 1024], Some(n as u64), None)
+                .unwrap(),
+            u64::from(n) + 1
+        );
+    }
+    let config = root.path().join("broker/generation-1/server.conf");
+    let stamp = std::fs::metadata(&config).unwrap().modified().unwrap();
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(
+        stamp,
+        std::fs::metadata(&config).unwrap().modified().unwrap()
+    );
+    broker.stop();
+    drop(broker);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let broker = start();
+    broker.ensure().await.unwrap();
+    assert_eq!(broker.bus.stream_names().unwrap().len(), 128);
+    let wf = broker.bus.workflows("project0/prod");
+    assert_eq!(wf.next(10).unwrap().unwrap().bytes, vec![9; 1024 * 1024]);
+    broker.stop();
+}

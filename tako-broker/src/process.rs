@@ -44,8 +44,47 @@ fn server_name(id: u64) -> String {
 fn url(ip: IpAddr) -> String {
     format!("nats://{}", SocketAddr::new(ip, CLIENT))
 }
+fn program(name: &str) -> PathBuf {
+    let installed = Path::new("/usr/local/libexec/tako").join(name);
+    if installed.is_file() {
+        installed
+    } else {
+        PathBuf::from(name)
+    }
+}
+
+// The source is reopened with a different connection token during expansion.
+// Its JetStream encryption key must remain stable across that transition.
+fn storage_key(root: &Path) -> Result<String> {
+    let path = root.join("storage.key");
+    if !path.exists() {
+        if root.join("store").exists() {
+            return Err("missing broker storage key".into());
+        }
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).map_err(|e| e.to_string())?;
+        let temp = root.join("storage.pending");
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp)?;
+        f.write_all(&key)?;
+        f.sync_all()?;
+        fs::rename(temp, &path)?;
+        fs::File::open(root)?.sync_all()?;
+    }
+    let bytes = fs::read(path)?;
+    if bytes.len() != 32 {
+        return Err("invalid broker storage key".into());
+    }
+    Ok(hex::encode(bytes))
+}
+
 fn start(root: &Path, config: &str) -> Result<Server> {
     fs::create_dir_all(root)?;
+    let config = config.replace("@STORAGE_KEY@", &storage_key(root)?);
     let path = root.join("server.conf");
     let mut f = fs::OpenOptions::new()
         .write(true)
@@ -55,7 +94,7 @@ fn start(root: &Path, config: &str) -> Result<Server> {
         .open(&path)?;
     f.write_all(config.as_bytes())?;
     f.sync_all()?;
-    let mut cmd = Command::new("nats-server");
+    let mut cmd = Command::new(program("nats-server"));
     cmd.arg("-c")
         .arg(path)
         .current_dir(root)
@@ -93,6 +132,7 @@ authorization {{ token: "{token}" }}
 max_payload: 8388608
 jetstream {{
     store_dir: "./store"
+    key: "@STORAGE_KEY@"
     max_memory_store: 64MB
     sync_interval: always
 }}
@@ -193,6 +233,14 @@ impl Executor {
                 self.migrate(work, &target)?;
             }
             return Ok(Some(p.generation));
+        }
+        // Only the committed Serving placement allows removal of staging
+        // snapshots. Retain the encrypted original as a recovery point.
+        if p.source == self.id && p.generation > 1 {
+            let staging = self.root.join(format!("migration-{}", p.generation));
+            if staging.exists() {
+                fs::remove_dir_all(staging)?;
+            }
         }
         if self.endpoints != endpoints || !self.bus.online() {
             self.bus
@@ -308,7 +356,7 @@ fn aligned(info: &Value) -> Result<()> {
     Ok(())
 }
 fn cli(addr: SocketAddr, key: &str, args: &[&str]) -> Result<()> {
-    let status = Command::new("nats")
+    let status = Command::new(program("nats"))
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("NATS_URL", format!("nats://{key}@{addr}"))
