@@ -98,6 +98,15 @@ pub(crate) struct Observed {
     pub error: Option<String>,
 }
 
+struct Startup {
+    root: PathBuf,
+    network: String,
+    id: u64,
+    ip: IpAddr,
+    seed: bool,
+    members: Members,
+}
+
 impl Broker {
     pub fn status(&self) -> Status {
         let mut s = self.status.read().clone();
@@ -141,11 +150,74 @@ impl Broker {
             .recursive(true)
             .mode(0o700)
             .create(&root)?;
+        // During an upgrade the old primary keeps serving until its
+        // successor signals readiness. Waiting inline would deadlock that
+        // handshake. Hold a separate lease across both Raft and child exit.
+        use std::os::unix::fs::OpenOptionsExt;
+        let lease = Arc::new(
+            std::fs::OpenOptions::new()
+                .mode(0o600)
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(root.join("owner.lock"))?,
+        );
+        let startup = Startup {
+            root,
+            network,
+            id,
+            ip,
+            seed,
+            members,
+        };
+        self.stop.send_replace(false);
+        match lease.try_lock() {
+            Ok(()) => self.start_owned(startup, lease),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                self.status.write().error = Some("waiting for previous broker owner".into());
+                let broker = self.clone();
+                let mut stop = self.stop.subscribe();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _=stop.changed()=>break,
+                            _=tokio::time::sleep(Duration::from_millis(200))=>{}
+                        }
+                        let result = match lease.try_lock() {
+                            Err(std::fs::TryLockError::WouldBlock) => continue,
+                            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+                            Ok(()) => broker.start_owned(startup, lease),
+                        };
+                        if let Err(error) = result {
+                            tracing::error!(%error,"Failed to take over broker");
+                            broker.status.write().error = Some(error.to_string());
+                        }
+                        break;
+                    }
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn start_owned(&self, startup: Startup, lease: Arc<std::fs::File>) -> Result<()> {
+        let Startup {
+            root,
+            network,
+            id,
+            ip,
+            seed,
+            members,
+        } = startup;
+        if *self.stop.borrow() {
+            return Ok(());
+        }
         let controller = Controller::open(&root.join("state.redb"), &network, id, seed)?;
         let (tx, rx) = mpsc::channel(512);
         let (work, latest) = watch::channel(None);
         let observed = Arc::new(RwLock::new(Observed::default()));
-        self.stop.send_replace(false);
         let service = self.clone();
         let mut stop = self.stop.subscribe();
         let listener_members = members.clone();
@@ -166,6 +238,7 @@ impl Broker {
         });
         let agent = Agent {
             controller,
+            _lease: lease.clone(),
             members,
             tx,
             rx,
@@ -174,7 +247,7 @@ impl Broker {
             id,
             ip,
         };
-        let mut executor = Executor::new(root, network, id, ip, self.bus.clone());
+        let bus = self.bus.clone();
         let mut done = self.stop.subscribe();
         let mut latest = latest;
         // Linux's parent-death signal tracks the spawning *thread*. An idle
@@ -183,6 +256,8 @@ impl Broker {
         std::thread::Builder::new()
             .name("tako-broker".to_owned())
             .spawn(move || {
+                let _lease = lease;
+                let mut executor = Executor::new(root, network, id, ip, bus);
                 runtime.block_on(async move {
                     loop {
                         tokio::select! {
@@ -224,6 +299,7 @@ impl Broker {
 
 struct Agent {
     controller: Controller,
+    _lease: Arc<std::fs::File>,
     members: Members,
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,

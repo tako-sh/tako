@@ -145,10 +145,13 @@ async fn many_small_apps_and_restart() {
         stamp,
         std::fs::metadata(&config).unwrap().modified().unwrap()
     );
+    let successor = start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!successor.status().online);
+    assert!(broker.status().online);
     broker.stop();
     drop(broker);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let broker = start();
+    let broker = successor;
     broker.ensure().await.unwrap();
     assert_eq!(broker.bus.stream_names().unwrap().len(), 128);
     let wf = broker.bus.workflows("project0/prod");

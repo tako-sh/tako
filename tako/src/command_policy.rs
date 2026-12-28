@@ -218,6 +218,8 @@ static POLICIES: &[CommandPolicy] = &[
     networked(&["db", "export"]).dry_run(),
     networked(&["db", "reset"]).dry_run(),
     networked(&["db", "delete"]).dry_run(),
+    networked(&["broker", "create"]).dry_run(),
+    networked(&["broker", "status"]).read_only(),
     networked(&["kv", "create"]).dry_run(),
     networked(&["kv", "list"]).read_only(),
     networked(&["kv", "status"]).read_only(),

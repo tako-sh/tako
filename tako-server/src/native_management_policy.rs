@@ -558,6 +558,8 @@ mod tests {
     fn database_administration_requires_server_administrator_permission() {
         let id = "shop";
         for command in [
+            json!({"command":"create_broker"}),
+            json!({"command":"broker_status"}),
             json!({"command":"create_database","name":id,"recovery":false,"generation":"0123456789abcdef0123456789abcdef","backup_key_base64":"a2V5"}),
             json!({"command":"delete_database","name":id}),
             json!({"command":"database_status"}),
