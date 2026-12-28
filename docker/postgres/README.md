@@ -1,6 +1,6 @@
 # Tako PostgreSQL
 
-Stock PostgreSQL 19 on Debian Trixie, Patroni 5, pgBackRest and tini. Patroni runs as `postgres` and owns initialization, replication and shutdown. The official image's `POSTGRES_*` variables and `docker-entrypoint-initdb.d` scripts have no effect. Supply the configuration at runtime.
+The image uses the PostgreSQL Global Development Group (PGDG) packages for PostgreSQL 19, Patroni 5 and pgBackRest on Ubuntu 26.04 LTS. Patroni runs as `postgres` under tini and owns initialization, replication and shutdown. Mount configuration at runtime. The Docker Official Image's `POSTGRES_*` variables and `docker-entrypoint-initdb.d` scripts have no effect.
 
 ## Try it locally
 
@@ -82,4 +82,4 @@ gh attestation verify "oci://$image@$PLATFORM_DIGEST" --repo tako-sh/tako --pred
 
 Back up first. Update one replica at a time, verify streaming and catch-up, run `patronictl -c /etc/patroni/patroni.yml switchover tako`, then update the former writer. To roll back a compatible patch, repeat with the previous digest. For incompatible changes restore to a new cluster. PostgreSQL major upgrades require an explicit migration.
 
-The official Postgres image and Debian packages retain their upstream licenses. See the [base image notices](https://github.com/docker-library/docs/tree/master/postgres#license) and `/usr/share/doc/<package>/copyright` inside the image.
+The base digest and direct package versions are pinned. Builds apply signed Ubuntu updates to the base packages. See `results/packages.tsv` for exact versions and the [Ubuntu image notices](https://hub.docker.com/_/ubuntu) and `/usr/share/doc/<package>/copyright` for licenses.

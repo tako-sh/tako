@@ -240,6 +240,7 @@ def test():
         ).splitlines()
         == ["on"] * 4
     )
+    assert sql("pg1", "select xml_is_well_formed_document('<tako/>')") == "t"
     assert "archive-get" in sql("pg2", "show restore_command")
     sql("pg1", "create extension pg_stat_statements;create table proof(id integer primary key)")
     assert commit("pg2", 1)

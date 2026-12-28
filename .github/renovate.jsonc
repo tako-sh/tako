@@ -39,19 +39,23 @@
     {
       "matchFileNames": ["docker/postgres/Dockerfile"],
       "matchDatasources": ["deb"],
-      "registryUrls": ["https://deb.debian.org/debian?suite=trixie&components=main&binaryArch=amd64"],
+      "registryUrls": [
+        "https://archive.ubuntu.com/ubuntu?suite=resolute&components=main,universe&binaryArch=amd64",
+        "https://archive.ubuntu.com/ubuntu?suite=resolute-updates&components=main,universe&binaryArch=amd64",
+        "https://security.ubuntu.com/ubuntu?suite=resolute-security&components=main,universe&binaryArch=amd64",
+      ],
     },
     {
       "matchFileNames": ["docker/postgres/Dockerfile"],
       "matchDatasources": ["deb"],
-      "matchPackageNames": ["patroni", "pgbackrest", "python3-psycopg2"],
-      "registryUrls": ["https://apt.postgresql.org/pub/repos/apt?suite=trixie-pgdg&components=main&binaryArch=amd64"],
+      "matchPackageNames": ["patroni", "pgbackrest", "postgresql-19", "postgresql-common"],
+      "registryUrls": ["https://apt.postgresql.org/pub/repos/apt?suite=resolute-pgdg&components=main&binaryArch=amd64"],
     },
     {
       "matchFileNames": ["docker/postgres/Dockerfile"],
       "matchDatasources": ["docker"],
-      "matchPackageNames": ["postgres"],
-      "allowedVersions": "/^19[.][0-9]+-trixie$/",
+      "matchPackageNames": ["ubuntu"],
+      "allowedVersions": "/^26[.]04$/",
     },
     {
       "matchFileNames": ["docker/postgres/**", ".github/workflows/postgres.yml"],
