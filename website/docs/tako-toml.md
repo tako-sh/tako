@@ -286,13 +286,7 @@ db = "chat-prod-replay"
 The table is optional. When present, `db` is the name of a hosted Limebase database used by the channel runtime, not an app SQL alias. On a network with one trusted server, a full client's channel-capable deploy provisions a generated database for the app and environment and records its name here. On a larger network, create the database on the server you choose and name it here. Multiple environments can explicitly name one database without sharing rooms. `tako dev` keeps replay in the project's `.tako/data/tako/channels.limebase`. See [Deploy Replay Storage](/channels/#deploy-replay-storage) before changing a running environment's database.
 
 ## Workflow Storage
-
-```toml
-[envs.production.workflows]
-db = "shop-workflows"
-```
-
-The table is optional. When present, `db` is the name of the hosted Limebase database that holds the environment's workflow runs; it is not an app SQL alias and app code never receives its token. On a network with one trusted server, a full client's deploy of a release that runs workflows provisions a generated database for the app and environment and records its name here. On a larger network, create the database with `tako db create <name> --server <server>` and name it here. Channels and workflows may name the same database. `tako dev` keeps runs in the project's `.tako/data/tako/workflows.limebase`. See [Workflows](/workflows/#storage-and-multiple-servers).
+The server creates a [workflow stream](/workflows/#storage-and-multiple-servers) for each deployed project and environment on demand. Configure workers and history retention in `[workflows]`. Local development keeps runs in `.tako/data/tako/workflows.limebase`.
 
 ## KV Stores
 
@@ -364,7 +358,7 @@ Tako supervises a separate worker pool per group. Generated Bun and Node.js sour
 
 Worker settings resolve in this order, from lowest to highest priority: defaults (`workers = 0`, `concurrency = 10`), `[workflows]`, `[workflows.<group>]`, `[servers.<server>.workflows]`, and `[servers.<server>.workflows.<group>]`. Set `workers = 0` to start a worker on demand and scale it to zero after 300 seconds idle. A positive count sets the number of processes to start for that group. `concurrency` must be a positive integer. It sets how many runs each worker can handle at once, including workers started on demand. The server caps each managed worker at 500 active runs even if you set a higher value. Group and server names follow the app-name rules.
 
-Workflow runs live in a hosted database that every server of the environment shares. On a one-server network, a full client's deploy creates it and records the binding. On a larger network, create it with `tako db create <name> --server <server>` and name it in `[envs.<env>.workflows].db`. See [Workflows](/workflows/#storage-and-multiple-servers).
+See [workflow storage and recovery](/workflows/#storage-and-multiple-servers) for broker placement and run history.
 
 ## Complete Example
 

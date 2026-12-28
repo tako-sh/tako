@@ -35,6 +35,7 @@ Primary subcommands:
 - `release`
 - `workflow`
 - `db`
+- `broker`
 - `kv`
 - `upgrade`
 - `deploy`
@@ -100,7 +101,7 @@ cargo run -p tako-cli --bin tako -- deploy --help
 - Setting `name` explicitly is recommended for stable identity and uniqueness per server; renaming identity later creates a new app path and requires manual cleanup of old deployments.
 - Non-development environments must define `route` or `routes`; development defaults to `{app}.test`.
 - `[envs.<name>].ssl` is optional and defaults to `letsencrypt`; Cloudflare SSL and Let’s Encrypt wildcard routes require encrypted credentials from `tako credential set ssl.cloudflare`. Deploy checks required Cloudflare credentials from each target server during remote prepare.
-- Channel replay and workflow runs live in hosted databases. On a network with one trusted server, deploy creates them. On a larger network, create them with `tako db create` and set `[envs.<env>.channels].db` and `[envs.<env>.workflows].db`.
+- Channel replay uses SQL. On larger networks, create a database with `tako db create` and set `[envs.<env>.channels].db`. KV namespaces and workflows use one network broker. Check placement with `tako broker status`.
 - `[workflows].retention` defaults to `"184d"` for completed workflow runs and their steps. Set a positive duration or `"forever"`; the value is carried through local dev registration and deploy manifests.
 
 ## Related Docs

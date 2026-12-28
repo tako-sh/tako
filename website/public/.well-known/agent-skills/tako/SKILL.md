@@ -302,7 +302,7 @@ validation.
   one-time tokens, sessions, flags) belong in a KV store (`tako kv create`,
   bound in `[envs.<env>].kv`, read as `tako.kv.<binding>` with `get`, `put`
   with an optional TTL, and `delete` of JSON values; Go `tako.GetKV`, Rust
-  `tako::kv`): a store hosted on one server and reachable from all of them
+  `tako::kv`): a namespace on the network broker, reachable from every server
   through each app's internal socket. `tako.cache` is per server and evicts,
   so a value cached on one server is a miss on the next. KV stores use encrypted
   Limebase backups (`[envs.<env>].backup.storage` or `[kv.<name>].backup`).
@@ -359,13 +359,11 @@ leases live in memory on the server that holds the connection and are exchanged
 between trusted servers. Apps selecting one database share storage, not rooms; a restore or
 import resets replay cursors and clients resync. Replay is not permanent
 history, and credential failures must not trigger a backend fallback.
-Workflow runs, steps, and schedules also live in a hosted database:
-`[envs.<env>.workflows].db` names it (it may be the channel database);
-otherwise a deploy to a one-trusted-server network creates
-`workflows-<slug>-<hash>`, and on several servers deploy refuses until
-`tako db create <name>` has run and `db` is set. `tako dev` keeps both in the
-project's `.tako/data/tako/channels.limebase` and `.tako/data/tako/workflows.limebase`,
-served over the same libSQL HTTP protocol as production. See
+Workflow runs, steps and schedules use one JetStream stream per deployment
+on the network broker. Deploy prepares it automatically. Use `tako broker
+create` to provision early and `tako broker status` to check placement. One
+or two servers have a single replica. Three replicas tolerate one failure.
+Local dev keeps workflows and channels in project-local Limebase stores. See
 https://tako.sh/docs/channels/#deploy-replay-storage and
 https://tako.sh/docs/workflows/#storage-and-multiple-servers. Test expired
 history and the resulting authoritative-state reload.

@@ -37,7 +37,7 @@ Include the executable and its dependencies in the image. For the Go multi-stage
 
 Workers require `container_options.sdk = true`, the default. Set `run` for a named group when it needs a different command. Use `workers` and `concurrency` to [configure each group](/tako-toml/#workflows).
 
-Workflow state lives in a hosted database that every server of the environment shares. A single-server network gets one on deploy; on a larger network, create one with `tako db create` and set `[envs.<env>.workflows].db`. See [workflow storage](/workflows/#storage-and-multiple-servers).
+Tako creates a workflow stream on the network broker for each project and environment. All servers share run history. See [workflow storage](/workflows/#storage-and-multiple-servers).
 
 SDK-enabled HTTP containers can enqueue workflows and send signals over `/run/tako/internal.sock`.
 

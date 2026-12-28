@@ -37,7 +37,7 @@ On the web, use [llms.txt](/llms.txt) to discover topics and the `.md` version o
 | Keep database reads current in the UI | [Stores](/stores/)       | Invalidate after committed writes; Tako does not detect database changes automatically. |
 | Execute background jobs or schedules  | [Workflows](/workflows/) | Checkpointed side effects still need idempotency.                                       |
 
-Native networks support bounded channel replication, presence leases, and store invalidation fanout. Durable channel replay and workflow runs live in hosted Limebase databases that every server of an environment shares; ephemeral channels use memory-only delivery. Each primitive documents its requirements. Application databases, file storage, and caches are separate from this runtime state.
+Native networks support bounded channel replication, presence leases, and store invalidation fanout. Durable channel replay uses a hosted SQL database. [Workflow runs](/workflows/) and [KV namespaces](/kv/) use the [network broker](/cli/#broker). Ephemeral channels use memory-only delivery. Each primitive documents its requirements. Application databases, file storage, and caches are separate from this runtime state.
 
 ## Deploy and operate
 

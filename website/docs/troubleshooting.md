@@ -81,7 +81,7 @@ Deploy performs validation before build work starts. Check for:
 - Missing or invalid server `arch`/`libc` metadata. Check that the enrolled host uses a supported Linux architecture and glibc.
 - Expired app secrets, S3 credentials, or provider credentials.
 - Missing `ssl.cloudflare` for wildcard Let's Encrypt routes or Cloudflare SSL.
-- No workflow database on a multi-server network. Create one with `tako db create` and set `[envs.<env>.workflows].db`; see [workflow storage](/workflows/#storage-and-multiple-servers).
+- If the workflow broker is unavailable, check `tako broker status --json`, disk capacity and private connectivity. During expansion, keep the original host online. See [workflow storage](/workflows/#storage-and-multiple-servers).
 - Local storage used in a multi-server deploy environment.
 
 Use:

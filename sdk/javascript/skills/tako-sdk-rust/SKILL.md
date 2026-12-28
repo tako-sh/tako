@@ -166,7 +166,7 @@ In Compose, set `x-tako.sdk: true` on each service that needs the group’s bind
 ## KV stores
 
 Tako-hosted KV stores hold JSON values by key, each with an optional TTL, on
-one server of the network, reachable from apps on every server. Use them for
+the network broker, reachable from apps on every server. Use them for
 values any server may need next: login and WebAuthn challenges, one-time
 tokens, sessions, and feature flags. Create one with `tako kv create <name>`
 (administrator permission) and bind it in `[envs.<env>].kv`, such as
@@ -199,9 +199,9 @@ missing or expired key. `put_blocking(key, &value, ttl)` JSON-encodes any
 missing key. Calls stop after 30 seconds. Keys are 1 byte to 1 KiB; values are
 at most 256 KiB of JSON. A rejection is an `io::Error` wrapping
 `tako::KvRejected`; `tako::ErrorCode::of(&error)` is `Some(InvalidRequest)`, or
-`Some(Unavailable)` when the binding changed or the store's server is
-unreachable or restarting. A store has no size limit beyond its server's disk,
-and nothing is evicted. There are no atomic counters, compare-and-set, or
+`Some(Unavailable)` when the binding changed or the network broker is
+unavailable. Each namespace grows up to 512 MiB including overhead. The broker
+rejects writes at capacity and keeps existing records. There are no atomic counters, compare-and-set, or
 transactions: concurrent read-modify-write of one key can lose an update.
 
 An environment's `db` and `kv` share one set of binding names, and

@@ -7,8 +7,10 @@ mise run test:histories
 mise run test:histories 42
 ```
 
-Channel and workflow stores run against an in-process hosted database server
-(`tako_db::testing::TestServer`), over the same HTTP protocol servers use.
+The deterministic channel and workflow history tests use an in-process database
+(`tako_db::testing::TestServer`). Run `mise run test:broker` on Linux for the
+network path. It uses real NATS subprocesses on private loopback addresses
+and tests promotion, quorum loss, restart, KV backups and workflow recovery.
 
 Channel tests record invocation and completion order for concurrent appends and
 paginated reads. A bounded checker searches for a sequential explanation that

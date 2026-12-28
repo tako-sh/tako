@@ -3,12 +3,13 @@ title: "Backups"
 description: "Recover hosted SQL databases and KV stores from their latest confirmed Limebase backups."
 ---
 
-Tako backs up the data it hosts. Everything else is yours to protect:
+Choose a backup plan for each kind of data.
 
 | Data                                                   | Protection                                         | Configure                                             |
 | ------------------------------------------------------ | -------------------------------------------------- | ----------------------------------------------------- |
 | [Hosted databases](/databases/)                        | Latest confirmed encrypted Limebase backup         | `[envs.<env>].backup.storage` or `[db.<name>].backup` |
 | [KV stores](/kv/)                                      | Latest confirmed encrypted Limebase backup         | `[envs.<env>].backup.storage` or `[kv.<name>].backup` |
+| [Workflow history](/workflows/#storage-and-multiple-servers) | Broker replication only | No off-network backup |
 | Files in `TAKO_DATA_DIR` and `TAKO_SHARED_DATA_DIR`    | Copy them yourself or use S3 [storage](/storage/). | —                                                     |
 | Compose named volumes, external databases, S3 contents | Protect separately                                 | —                                                     |
 | Network membership, shared secrets, device keys        | Protect separately                                 | —                                                     |
@@ -63,7 +64,7 @@ Apps retain separate Unix users. Tako grants shared-directory access through the
 ## Recover on a fresh server
 
 1. Enroll the replacement server in the network. Restore access to the app's backup configuration and storage credentials.
-2. Recover each hosted database with `tako db restore <name> --server <new-server>`, and each KV store with `tako kv restore <name> --server <new-server>`. Each keeps its name and points its network record at the new server. A KV store without backups cannot be recovered: once the lost server is removed from the network, `tako kv delete <name>` forgets it, and `tako kv create <name> --server <new-server>` creates an empty one under the same name.
+2. Recover each hosted database with `tako db restore <name> --server <new-server>`, and each KV store with `tako kv restore <name> --server <new-server>`. Each keeps its name and points its network record at the new server. Restore requires a confirmed backup. If the broker still has quorum, deployed apps with valid grants may still have access to the namespace. Avoid deleting the record while recovering the administrative server.
 3. Deploy the app to the replacement server.
 4. Verify known records and app behavior before sending traffic to the replacement.
 

@@ -260,10 +260,10 @@ await db.batch([{ sql: "INSERT INTO events (kind) VALUES (?)", args: ["signup"] 
 
 ## KV stores
 
-Tako-hosted KV stores hold JSON values by key, each with an optional TTL, on one server of the network, reachable from apps on every server. Use them for values any server may need next: login and WebAuthn challenges, one-time tokens, sessions, and feature flags. Create one with the CLI (administrator permission), bind it in `tako.toml`, then call `get`, `put`, and `delete` on the binding:
+Tako-hosted KV stores hold JSON values by key, each with an optional TTL, in namespaces on the network broker. Use them for values any server may need next: login and WebAuthn challenges, one-time tokens, sessions, and feature flags. Create one with the CLI (administrator permission), bind it in `tako.toml`, then call `get`, `put`, and `delete` on the binding:
 
 ```bash
-tako kv create auth-sessions --server <server>
+tako kv create auth-sessions
 ```
 
 ```toml
@@ -286,7 +286,7 @@ await sessions.delete(`challenge:${userId}`);
 
 - `tako.kv.<binding>` is `undefined` when the environment does not bind that name. Bindings come from `[envs.<env>].kv = { <binding> = "<store>" }`; several apps and environments can bind one store and share its keys, so prefix keys with the app or feature. An environment's `db` and `kv` share one set of binding names, and store names share the network's namespace with databases; `tako kv list` shows the stores and their servers. A deploy fails when a bound name is not a KV store in the network.
 - `get<T>(key)` resolves to the value or `undefined` for a missing or expired key; a stored `null` comes back as `null`. `put(key, value, { ttl })` replaces the value and its TTL; `delete(key)` succeeds for a missing key. Keys are 1 byte to 1 KiB; values are at most 256 KiB of JSON. There are no atomic counters, compare-and-set, scans, or transactions: concurrent read-modify-write of one key can lose an update. Use a hosted database for that.
-- Rejections are `TakoError` with `code: "TAKO_RPC_ERROR"` and `reason` `invalid_request` or `unavailable` (binding changed, store's server unreachable or restarting). A store has no size limit beyond its server's disk, and nothing is evicted. Requests go through the internal socket with the binding's token; logging or serializing a binding never shows the token, and KV calls are server-only.
+- Rejections are `TakoError` with `code: "TAKO_RPC_ERROR"` and `reason` `invalid_request` or `unavailable` (binding changed, network broker unavailable). A namespace grows on demand up to 512 MiB including overhead, and nothing is evicted. Requests go through the internal socket with the binding's token; logging or serializing a binding never shows the token, and KV calls are server-only.
 - Every write is on disk before it is acknowledged. With `[envs.<env>].backup.storage` or `[kv.<store>].backup`, Limebase backs up the encrypted store. `tako kv backup <store>` updates the backup and `tako kv backups <store>` shows the latest confirmed backup. `tako kv restore <store>` recovers only that backup, discarding later writes. Pass `--server <server>` to recover on a replacement server. KV imports and exports use portable redb files.
 - `tako dev` and `tako run` serve bindings from `.tako/data/kv/<store>/` through their internal sockets. Development uses `[envs.development].kv`, else every `kv` binding of any environment. `tako run --env <other>` gets no KV stores.
 - On another server than the store's, the app's own server forwards each request over the private network, adding a round trip; place a store where most of its traffic runs.
@@ -813,7 +813,7 @@ export default defineWorkflow<{ userId: string; to: string }>("send-email", {
 });
 ```
 
-Runs, steps, and schedules live in a hosted database that every server of the environment shares: a run enqueued on one server can run on another, and each schedule fires once per due time. `[envs.<env>.workflows].db = "<name>"` binds one explicitly; it may be the same database as `[envs.<env>.channels].db`, but do not also bind it as app SQL. Without it, a deploy to a network with exactly one trusted server creates `workflows-<slug>-<hash>`. On a network with several servers, run `tako db create <name> --server <server>` and set `[envs.<env>.workflows].db`; otherwise deploy refuses with that hint. `tako dev` keeps runs in the project's `.tako/data/tako/workflows.limebase`, served over the same libSQL HTTP protocol as production.
+Runs, steps, and schedules live in a broker stream per project and environment. Deploy prepares the stream automatically. Servers share claims and completed steps. Use `tako broker status` to check placement and availability.
 
 ### Enqueuing
 

@@ -246,7 +246,7 @@ tako deploy --env production --dry-run --json
 
 `tako deploy` uses the environment's [network](#choosing-a-network) and records its ID in `[envs.<env>].network` in the selected project file; in an interactive terminal it offers to add a server when that network has none yet. Builds images on the client, transfers them over signed HTTPS, prepares every mapped server, runs the optional release command on the leader, rolls instances, and finalizes the release. Before a release command, Tako requests a backup of each bound [database](/databases/) and [KV store](/kv/) with backup storage configured. `--env` defaults to `production`. `development` is reserved for `tako dev`. Deploy requires the CLI, server, and release manifest to use the same protocol version; a mismatch fails before release commands, workflows, or app processes start. `--yes` skips confirmation.
 
-On a network with one trusted server, a full client's deploy creates missing app SQL databases and provisions generated databases for workflows and channel replay when the release needs them. Deploy records generated runtime bindings in the selected project file and reports each new database's name and home. A successful `--json` deploy lists these in `created_databases` (`name`, `server`); an empty list means it created none. With several trusted servers, use `tako db create <name> --server <server>` to place a missing database; for replay, set `[envs.<env>.channels].db` to that name. A restricted deploy client needs a full client to provision database access first. See [Deploy Replay Storage](/channels/#deploy-replay-storage).
+On a network with one trusted server, a full client's deploy creates missing app SQL databases and provisions a channel replay database when the release needs them. Deploy records generated runtime bindings in the selected project file and reports each new database's name and home. A successful `--json` deploy lists these in `created_databases` (`name`, `server`); an empty list means it created none. With several trusted servers, use `tako db create <name> --server <server>` to place a missing database; for replay, set `[envs.<env>.channels].db` to that name. A restricted deploy client needs a full client to provision database access first. See [Deploy Replay Storage](/channels/#deploy-replay-storage).
 
 `--dry-run --json` previews database creations (`create_databases`) and the selected replay database (`channel_database`, with `name`, `server`, and `implicit` when present) from cached network state. `channel_replay_unprovisioned` is true when a deploy-only client finds no replay database to use. It does not create anything, grant access, build, or deploy. In particular, a cached plan is not confirmation that every server currently has the required grants or that its database is reachable.
 
@@ -454,10 +454,31 @@ A database belongs to a network. Tako checks `--network` first, then the environ
 
 Global `--json` prints `{"ok":true,"command":"db",...}`: `databases` for `list` and `status`, `snapshots` for `backups` (empty or one confirmed revision), `migrations` for `migration list` and `apply`, `path` for `migration new`, and the created `database` for `create`. `query --json` prints the query result. See [Databases](/databases/).
 
+## Broker
+
+Each [network](/networks/) has one broker for [KV namespaces](/kv/) and [workflow runs](/workflows/#storage-and-multiple-servers). The first KV creation or workflow deployment starts it on demand. To provision it before deploying, use a full-access client.
+
+```bash
+tako broker create
+tako broker status --json
+```
+
+`create` is idempotent. `status` reports the placement phase, generation, host IDs, control voters and learners, and whether the responding server is connected. Both commands accept the global `--network` option and require full access. On a cluster, `probe_replicas` counts current replicas of a dedicated health stream. A value below two signals a possible outage. Each stream has its own write quorum.
+
+| Servers | Broker placement | Failure tolerance |
+| --- | --- | --- |
+| 1 | One file-backed replica | Requires that host and its disk |
+| 2 | One replica, second server learns the control state | Requires the original host |
+| 3 or more | Three replicas after the transition finishes | One replica can go offline |
+
+Tako admits new servers automatically. When two learners catch up, the control group promotes them together. During expansion, writes pause while Tako snapshots the original broker, restores the streams and checks that both replicas have caught up. Keep the original server online and allow disk space for the snapshot and restored copy. Check for `phase: serving` and three entries in `hosts` before taking a host offline. Extra servers can run workloads without hosting replicas. Permanent replacement of a failed voter is currently a manual recovery operation.
+
+There is no public broker endpoint. The server installer pins the NATS tools, and the servers communicate over WireGuard. Keep clocks synchronized across the network. Replication cannot recover a deleted namespace or a lost quorum. Configure [KV backups](/kv/#backups) separately. Workflow history currently has no off-network backup.
+
 ## KV Stores
 
 ```bash
-tako kv create <name> [--server <server>]
+tako kv create <name>
 tako kv list
 tako kv ls
 tako kv status [<name>]
@@ -475,7 +496,7 @@ tako kv rm ...
 
 A KV store belongs to a network, which `tako kv` selects like `tako db`. Databases and KV stores share the network's records, so a name identifies one of either; `create` refuses a name a database or store already has. `list` needs permission to deploy some app; the others require network and server administrator permission.
 
-`create` makes the store on `--server` (optional when the network has one server) and records it in the network; bind it by adding `kv = { <binding> = "<name>" }` under `[envs.<env>]` in `tako.toml`. `list` reads the network's records; `status` asks each store's server for its size, backups, and the app environments using it, for every store the project binds when no name is given.
+`create` creates a namespace on the broker and selects a server for administration and backups. Bind it by adding `kv = { <binding> = "<name>" }` under `[envs.<env>]` in `tako.toml`. `list` reads the network's records; `status` asks each store's server for its size, backups, and the app environments using it, for every store the project binds when no name is given.
 
 `get` prints a key's JSON value as stored, and exits with an error when the key is not set or has expired. `put` sets a key to a JSON value; text must be quoted as a JSON string (`'"hello"'`), and `-` reads the value from stdin. `--ttl` takes whole seconds or a number followed by `s`, `m`, `h`, or `d`; without it the key stays until deleted. `delete-key` removes one key, and succeeds when the key is not set.
 
@@ -495,7 +516,7 @@ tako workflow retry <run-id> [--env <env>] [--server <server>]
 tako workflow cancel <run-id> [--env <env>] [--server <server>] [-y|--yes]
 ```
 
-Workflow commands inspect and repair the durable runs of a deployed environment. They default to `production`, require project context, and target the deployment id `{app}/{env}`. Every server of the environment reads the same hosted store, so the CLI asks the mapped servers in order and uses the first that answers; `--server` asks only that one. They are not available for `development`; use the `tako dev` logs locally.
+Workflow commands inspect and repair the durable runs of a deployed environment. They default to `production`, require project context, and target the deployment id `{app}/{env}`. Every server of the environment reads the same broker stream, so the CLI asks the mapped servers in order and uses the first that answers; `--server` asks only that one. They are not available for `development`; use the `tako dev` logs locally.
 
 `list` shows the newest runs first: ID, workflow, status, attempts used of the retry budget, the next due time of a pending run or the finish time of a finished one, and the first line of the last error. `--status` accepts `pending`, `running`, `succeeded`, `cancelled`, or `dead`. `--name` selects one workflow. `--limit` accepts `1..200` and defaults to 50. `show` prints every run field, the payload and result, up to the 100 most recent saved steps oldest first, event waits, and the stored error. Servers cap large values; a capped value shows the start of its JSON text and its stored size.
 

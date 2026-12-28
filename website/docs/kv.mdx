@@ -3,7 +3,7 @@ title: KV stores
 description: "Create Tako-hosted key-value stores of JSON values with optional expiry, bind them to apps, back them up, and share challenges, sessions, and flags across every server of a network."
 ---
 
-A Tako KV store is a key-value store that `tako-server` hosts on one server of a [native network](/networks/). Apps `get`, `put`, and `delete` JSON values by key, each with an optional TTL, through the Tako SDK in JavaScript, Go, and Rust. Apps on every server of the network use the same store, which makes it the place for state that any server may need next: login and WebAuthn challenges, one-time tokens, sessions, and feature flags. Writes are on disk before they are acknowledged, stores support encrypted Limebase backups, and the same code runs under `tako dev`.
+A KV store is a named namespace on the [network broker](/cli/#broker). Apps on every server can `get`, `put`, and `delete` JSON values with optional expiry. Use a namespace for sessions, challenges or feature flags. Every namespace has its own stream, and workflows use separate streams. The same SDK calls work under `tako dev`.
 
 | Need                                                           | Use                                   |
 | -------------------------------------------------------------- | ------------------------------------- |
@@ -18,11 +18,11 @@ A Tako KV store is a key-value store that `tako-server` hosts on one server of a
 A KV store belongs to the network, like a database. Names start with a lowercase letter and contain lowercase letters, digits, `-`, and `_` (at most 63 characters), and are unique across the network's databases and KV stores. Creating one requires full access:
 
 ```bash
-tako kv create auth-sessions --server edge-a
-tako kv create rate-limits --server edge-a
+tako kv create auth-sessions
+tako kv create rate-limits
 ```
 
-`--server` can be omitted when the network has a single server. Bind the store in each environment that uses it; the key is the binding name the app reads, and the value is the store's name. An environment can bind several stores, and several apps and environments can bind the same store:
+The CLI selects a server for administration and backups. Bind the store in each environment that uses it. The key is the binding name the app reads, and the value is the store's name. An environment can bind several stores, and several apps and environments can bind the same store:
 
 ```toml
 [envs.production]
@@ -138,20 +138,20 @@ The SDKs check keys, values, and TTLs before sending, so most invalid requests f
 
 ## Expiry
 
-A TTL makes a key expire that long after the `put`. An expired key is never returned. Expired keys drop out of live counts immediately. Limebase reclaims expired rows during writes. Expiry times are absolute, so they survive restarts, backups, and restores; moving a server's clock moves them. Keys that have expired stay unavailable after a restore or import.
+A TTL makes a key expire that long after the `put`. An expired key is never returned. Expired keys drop out of live counts immediately. JetStream reclaims expired records asynchronously. Expiry times are absolute, so they survive restarts, backups, and restores; moving a server's clock moves them. Keys that have expired stay unavailable after a restore or import.
 
 ## Durability and limits
 
-- Every write is on disk before it is acknowledged, so an acknowledged write survives a crash or power loss. Writes arriving together share one flush to disk.
-- A store has no size limit: it can hold many gigabytes, up to the free space on its server's disk. Nothing is evicted; deletes and expiry free space. A write the disk has no room for fails without being stored. `tako kv status` reports a store's size.
-- Tako embeds Limebase on the selected server. Each live store has an encrypted database and a private key. Idle stores release their engine memory.
+- JetStream uses file storage with synchronous writes. Wait for the broker to finish [expanding](/cli/#broker) before relying on three replicas.
+- Each namespace reserves 8 MiB initially and grows on demand up to 512 MiB including record overhead. Disk capacity can limit growth sooner. The broker rejects writes at capacity and keeps existing data. Check `tako kv status` for usage.
+- Each broker host encrypts its store with a local key. Protect the server data directory and restrict access to backups.
 - Keys are 1 byte to 1 KiB of UTF-8. Values are at most 256 KiB as JSON text. A TTL must be longer than zero.
 - `get`, `put`, and `delete` are the whole API: there are no atomic counters, compare-and-set, scans, transactions, or pub/sub, so two servers that read, change, and put the same key can overwrite each other. Use a [hosted database](/databases/) for queries and transactions, [Workflows](/workflows/) for queues, and [Channels](/channels/) for pub/sub.
 - SDK-enabled HTTP containers, workflow workers and release hooks receive KV bindings. The SDK uses `/run/tako/internal.sock`, which accepts requests only for the deployment that owns it. Release hook tokens expire when the hook ends. In [Compose](/docker-compose/), only services with `x-tako.sdk: true` receive the group’s bindings.
 
 ## Backups
 
-Limebase backs up the encrypted store to private S3-compatible storage. Set the destination in the deploying environment's `backup.storage` or override it for one store.
+Tako exports a consistent snapshot into an encrypted Limebase backup on private S3-compatible storage. If the namespace changes during the snapshot, the backup needs another attempt. Set the destination in the deploying environment's `backup.storage` or override it for one store.
 
 ```toml
 [envs.production]
@@ -210,9 +210,9 @@ tako kv delete-key auth-sessions challenge:42
 
 ## Apps on other servers
 
-An app on another server than its store's calls its own server as usual. That server checks the token and forwards the request over the network's private WireGuard transport to the store's server on port 9848, which the network firewall opens only to other servers. The forwarded request carries the key of the grant that a full client's deploy gave the app environment on the store's server, so other processes on a granted server cannot act for the environment, and tokens are checked only on the app's server. Grants work as for [databases](/databases/#apps-on-other-servers): a deploy adds them before its rollout and narrows them once it succeeds.
+The app sends requests through its local SDK socket. Its server checks the binding token and reads the namespace from JetStream. For a remote binding, the broker catalog also checks the app environment’s grant and the namespace generation. Recreating a namespace invalidates grants to its previous generation.
 
-Each request to a store on another server adds a private-network round trip, so place a store on the server where most of its traffic runs. While a store's server is down, requests from every server fail with `unavailable`.
+Existing remote bindings can keep working during an outage of the administrative server while the broker has quorum. Commands that manage the namespace, change grants or run backups need that server. See [broker placement and failure tolerance](/cli/#broker).
 
 ## Delete a store
 
