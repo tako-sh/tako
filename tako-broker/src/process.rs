@@ -1,0 +1,326 @@
+//! Reconcile a committed placement with local processes. During promotion
+//! stop the old writer, reopen its data only on an isolated port and restore
+//! verified snapshots into a separate directory. Never mutate the old store
+//! into a new cluster or publish a partially restored generation.
+use crate::{Bus, Result, control::Phase, service::Work};
+use serde_json::Value;
+use std::{
+    fs,
+    io::Write,
+    net::{IpAddr, SocketAddr},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+const CLIENT: u16 = 9852;
+const ROUTE: u16 = 9853;
+
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+pub(crate) struct Executor {
+    root: PathBuf,
+    network: String,
+    id: u64,
+    ip: IpAddr,
+    bus: Bus,
+    host: Option<Server>,
+    generation: u64,
+    endpoints: Vec<String>,
+}
+
+fn server_name(id: u64) -> String {
+    format!("t{id:016x}")
+}
+fn url(ip: IpAddr) -> String {
+    format!("nats://{}", SocketAddr::new(ip, CLIENT))
+}
+fn start(root: &Path, config: &str) -> Result<Server> {
+    fs::create_dir_all(root)?;
+    let path = root.join("server.conf");
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)?;
+    f.write_all(config.as_bytes())?;
+    f.sync_all()?;
+    let mut cmd = Command::new("nats-server");
+    cmd.arg("-c")
+        .arg(path)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GOMAXPROCS", "2");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id();
+        // SAFETY: only async-signal-safe calls in the child after fork.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(Server(
+        cmd.spawn().map_err(|e| format!("start nats-server: {e}"))?,
+    ))
+}
+
+fn config(name: &str, addr: SocketAddr, token: &str) -> String {
+    format!(
+        r#"server_name: "{name}"
+listen: "{addr}"
+authorization {{ token: "{token}" }}
+max_payload: 8388608
+jetstream {{
+    store_dir: "./store"
+    max_memory_store: 64MB
+    sync_interval: always
+}}
+"#
+    )
+}
+
+impl Executor {
+    pub fn new(root: PathBuf, network: String, id: u64, ip: IpAddr, bus: Bus) -> Self {
+        Self {
+            root,
+            network,
+            id,
+            ip,
+            bus,
+            host: None,
+            generation: 0,
+            endpoints: vec![],
+        }
+    }
+    pub fn reconcile(&mut self, work: &Work) -> Result<Option<u64>> {
+        let p = &work.plan;
+        if p.phase == Phase::Absent || work.peers.get(&self.id) != Some(&self.ip) {
+            self.bus.pause();
+            self.host = None;
+            self.endpoints.clear();
+            return Ok(None);
+        }
+        let endpoints = p
+            .hosts
+            .iter()
+            .filter_map(|id| work.peers.get(id).copied().map(url))
+            .collect::<Vec<_>>();
+        if self.generation != p.generation {
+            self.bus.pause();
+            self.host = None;
+            self.endpoints.clear();
+            self.generation = p.generation;
+        }
+        if p.hosts.contains(&self.id) {
+            if let Some(child) = &mut self.host
+                && child.0.try_wait()?.is_some()
+            {
+                self.host = None;
+                return Err("nats-server exited; check the service log".into());
+            }
+            if self.host.is_none() {
+                let root = self.root.join(format!("generation-{}", p.generation));
+                let mut conf = config(
+                    &server_name(self.id),
+                    SocketAddr::new(self.ip, CLIENT),
+                    &p.token,
+                );
+                if p.hosts.len() > 1 {
+                    let mut routes = Vec::new();
+                    for id in p.hosts.iter().filter(|&&id| id != self.id) {
+                        if let Some(ip) = work.peers.get(id) {
+                            routes.push(format!(
+                                "\"nats://broker:{}@{}\"",
+                                p.route_key,
+                                SocketAddr::new(*ip, ROUTE)
+                            ));
+                        }
+                    }
+                    if routes.is_empty() {
+                        return Err("waiting for broker peer addresses".into());
+                    }
+                    let name = format!("T{}G{}", self.network, p.generation);
+                    conf.push_str(&format!(
+                        r#"cluster {{
+ name: "{name}"
+ listen: "{}"
+ authorization {{user: broker, password: "{}"}}
+ routes: [{}]
+}}
+"#,
+                        SocketAddr::new(self.ip, ROUTE),
+                        p.route_key,
+                        routes.join(",")
+                    ));
+                }
+                self.host = Some(start(&root, &conf)?);
+            }
+        }
+        if p.phase != Phase::Serving {
+            self.bus.pause();
+            if self.id != p.source {
+                return Ok(None);
+            }
+            let target = Bus::default();
+            target.connect(vec![url(self.ip)], p.token.clone(), p.hosts.len())?;
+            if p.hosts.len() == 3 {
+                let probe = target.workflows("@broker/health");
+                probe.ensure()?;
+                aligned(&target.inspect(probe.name())?)?;
+            }
+            if p.phase == Phase::Expanding {
+                self.migrate(work, &target)?;
+            }
+            return Ok(Some(p.generation));
+        }
+        if self.endpoints != endpoints || !self.bus.online() {
+            self.bus
+                .connect(endpoints.clone(), p.token.clone(), p.hosts.len())?;
+            self.endpoints = endpoints;
+        }
+        Ok(None)
+    }
+
+    fn migrate(&self, work: &Work, target: &Bus) -> Result<()> {
+        let p = &work.plan;
+        let dir = self.root.join(format!("migration-{}", p.generation));
+        fs::create_dir_all(&dir)?;
+        let manifest = dir.join("streams.json");
+        let old = self.root.join(format!("generation-{}", p.generation - 1));
+        if !old.join("store").is_dir() {
+            return Err("original broker data is missing".into());
+        }
+        if !manifest.is_file() {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+            let addr = std::net::TcpListener::bind(SocketAddr::new(ip, 0))?.local_addr()?;
+            let mut secret = [0u8; 32];
+            getrandom::fill(&mut secret).map_err(|e| e.to_string())?;
+            let key = hex::encode(secret);
+            let _source = start(&old, &config(&server_name(self.id), addr, &key))?;
+            let source = Bus::default();
+            let start = Instant::now();
+            while source
+                .connect(vec![format!("nats://{addr}")], key.clone(), 1)
+                .is_err()
+            {
+                if start.elapsed() > Duration::from_secs(10) {
+                    return Err("cannot open isolated migration source".into());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            let mut streams = Vec::new();
+            for name in source.stream_names()? {
+                if !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                    return Err("invalid snapshot name".into());
+                }
+                let path = dir.join(&name);
+                if path.exists() {
+                    fs::remove_dir_all(&path)?;
+                }
+                cli(
+                    addr,
+                    &key,
+                    &[
+                        "stream",
+                        &name,
+                        path.to_str().ok_or("invalid directory")?,
+                        "--check",
+                        "--consumers",
+                    ],
+                )?;
+                cli(addr, &key, &["validate", path.to_str().unwrap()])?;
+                let info = source.inspect(&name)?;
+                streams.push((
+                    name,
+                    info["state"]["last_seq"]
+                        .as_u64()
+                        .ok_or("missing sequence")?,
+                ));
+            }
+            let mut temp = fs::File::create(dir.join("pending"))?;
+            serde_json::to_writer(&mut temp, &streams)?;
+            temp.sync_all()?;
+            fs::rename(dir.join("pending"), &manifest)?;
+            fs::File::open(&dir)?.sync_all()?;
+        }
+        let streams: Vec<(String, u64)> = serde_json::from_slice(&fs::read(&manifest)?)?;
+        let existing = target.stream_names()?;
+        for (name, seq) in &streams {
+            if !existing.contains(name) {
+                cli(
+                    SocketAddr::new(self.ip, CLIENT),
+                    &p.token,
+                    &[
+                        "restore",
+                        "stream",
+                        dir.join(name).to_str().ok_or("invalid path")?,
+                        "--cluster",
+                        &format!("T{}G{}", self.network, p.generation),
+                        "--replicas",
+                        "3",
+                    ],
+                )?;
+            }
+            let info = target.inspect(name)?;
+            aligned(&info)?;
+            if info["state"]["last_seq"] != *seq {
+                return Err("migration checkpoint mismatch".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn aligned(info: &Value) -> Result<()> {
+    if info["config"]["num_replicas"] != 3
+        || !info["cluster"]["replicas"].as_array().is_some_and(|rs| {
+            rs.len() == 2
+                && rs.iter().all(|r| {
+                    r["current"] == true
+                        && r["offline"] != true
+                        && r["lag"].as_u64().unwrap_or_default() == 0
+                })
+        })
+    {
+        return Err("waiting for JetStream replicas to catch up".into());
+    }
+    Ok(())
+}
+fn cli(addr: SocketAddr, key: &str, args: &[&str]) -> Result<()> {
+    let status = Command::new("nats")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("NATS_URL", format!("nats://{key}@{addr}"))
+        .args(["--timeout", "2m", "backup"])
+        .args(args)
+        .arg("--no-progress")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err("broker snapshot operation failed".into());
+    }
+    Ok(())
+}

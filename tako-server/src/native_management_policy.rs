@@ -288,6 +288,8 @@ pub(crate) fn authorize_command(
         | Command::ChannelClose { .. }
         | Command::Cache { .. }
         | Command::Kv { .. }
+        | Command::CreateBroker
+        | Command::BrokerStatus
         | Command::CreateDatabase { .. }
         | Command::DeleteDatabase { .. }
         | Command::DatabaseStatus { .. }

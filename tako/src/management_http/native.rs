@@ -203,6 +203,8 @@ pub(super) fn rpc_action(
         | Command::EnterUpgrading { .. }
         | Command::ExitUpgrading { .. }
         | Command::InjectChallengeToken { .. }
+        | Command::CreateBroker
+        | Command::BrokerStatus
         | Command::CreateDatabase { .. }
         | Command::DeleteDatabase { .. }
         | Command::DatabaseStatus { .. }

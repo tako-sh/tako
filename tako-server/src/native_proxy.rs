@@ -284,6 +284,19 @@ impl NativeProxy {
             && self.invocations.lock().accept(call)
     }
 
+    pub(crate) fn broker_peers(&self) -> tako_broker::PeerMap {
+        let mut peers = tako_broker::PeerMap::new();
+        for (device, ip) in self.directory.read().server_addresses(now()) {
+            let Ok(id) = tako_broker::node_id(&device) else {
+                return Default::default();
+            };
+            if peers.insert(id, ip).is_some() {
+                return Default::default();
+            }
+        }
+        peers
+    }
+
     /// The private address of another server, for database forwarding.
     pub(crate) fn server_address(&self, server: &str) -> Option<IpAddr> {
         self.directory.read().server_address_by_id(server, now())

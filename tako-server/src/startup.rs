@@ -264,6 +264,32 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             crate::native_proxy::NativeProxy::start(&rt, state.clone(), config, state.drain_flag())
         })
         .transpose()?;
+    if !standby && let (Some(config), Some(proxy)) = (&native_config, &native_services) {
+        // An immutable admission order keeps later and partitioned joiners
+        // from founding a second group when the first server is unreachable.
+        let first = config
+            .bootstrap
+            .members
+            .iter()
+            .filter(|m| matches!(m.kind, tako_network::MemberKind::Server(_)))
+            .min_by_key(|m| (m.sequence, &m.device_id))
+            .ok_or("missing broker seed identity")?;
+        let id = tako_broker::node_id(&config.server_id.to_string()).map_err(|e| e.to_string())?;
+        let proxy = proxy.clone();
+        let _entered = rt.enter();
+        state
+            .databases
+            .broker
+            .start(
+                config.network_dir(&data_dir).join("broker"),
+                config.network.id.to_string(),
+                id,
+                proxy.address.into(),
+                first.device_id == config.server_id,
+                Arc::new(move || proxy.broker_peers()),
+            )
+            .map_err(|e| e.to_string())?;
+    }
     if let Err(e) = rt.block_on(async {
         let _guard = state.management_lock.lock().await;
         crate::drain_observer::spawn(&rt, state.clone());

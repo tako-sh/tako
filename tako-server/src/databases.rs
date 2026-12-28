@@ -37,6 +37,7 @@ pub(crate) mod work;
 const RELEASE_SCOPE_SUFFIX: &str = "#release";
 
 pub(crate) struct Databases {
+    pub(crate) broker: tako_broker::Broker,
     pub(crate) host: DatabaseHost,
     /// KV stores, which share the databases' names, bindings and grants.
     pub(crate) kv: tako_kv::KvHost,
@@ -121,6 +122,7 @@ pub(crate) type ReleaseConnections = (
 impl Databases {
     pub(crate) fn new(data_dir: &Path) -> Self {
         Self {
+            broker: Default::default(),
             host: DatabaseHost::new(HostConfig::default()),
             kv: tako_kv::KvHost::new(tako_kv::HostConfig::default()),
             root: data_dir.join("databases"),
@@ -800,6 +802,7 @@ impl ServerState {
             task.abort();
         }
         backups::stop_all(self).await;
+        self.databases.broker.stop();
         self.databases.host.close_all().await;
         let kv = self.databases.kv.clone();
         let _ = tokio::task::spawn_blocking(move || kv.close_all()).await;

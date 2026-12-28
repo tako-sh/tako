@@ -37,6 +37,7 @@ pub(crate) fn upgrading_blocked_operation(command: &Command) -> Option<&'static 
         Rollback { .. } | StageRollback { .. } => Some("rollback"),
         RetryWorkflowRun { .. } => Some("retry-workflow-run"),
         CancelWorkflowRun { .. } => Some("cancel-workflow-run"),
+        CreateBroker => Some("create-broker"),
         CreateDatabase { .. }
         | DeleteDatabase { .. }
         | ConfigureDatabaseBackup { .. }
@@ -63,7 +64,8 @@ pub(crate) fn command_policy(command: &Command) -> (ManagementLock, DuringDrain)
 
     match command {
         Command::EnterUpgrading { .. } => (Try, Allow),
-        Command::PrepareRelease { .. }
+        Command::CreateBroker
+        | Command::PrepareRelease { .. }
         | Command::PrepareReleaseUpload { .. }
         | Command::PrepareDeploy { .. }
         | Command::FinalizeRelease { .. }
@@ -120,6 +122,7 @@ pub(crate) fn command_policy(command: &Command) -> (ManagementLock, DuringDrain)
         | Command::GetSecretsHash { .. }
         | Command::ListWorkflowRuns { .. }
         | Command::GetWorkflowRun { .. }
+        | Command::BrokerStatus
         | Command::DatabaseStatus { .. }
         | Command::SnapshotDatabase { .. }
         | Command::ListDatabaseSnapshots { .. }
@@ -406,6 +409,11 @@ impl crate::ServerState {
                 }
                 self.stop_project(&app, service.as_deref()).await
             }
+            Command::CreateBroker => match self.databases.broker.ensure().await {
+                Ok(status) => Response::ok(status),
+                Err(error) => Response::error(error.to_string()),
+            },
+            Command::BrokerStatus => Response::ok(self.databases.broker.status()),
             command @ (Command::CreateDatabase { .. }
             | Command::DeleteDatabase { .. }
             | Command::DatabaseStatus { .. }

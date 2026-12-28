@@ -190,6 +190,10 @@ pub enum Commands {
     #[command(subcommand)]
     Storage(storage::StorageCommands),
 
+    /// Network broker for KV and workflow state
+    #[command(subcommand)]
+    Broker(commands::broker::BrokerCommand),
+
     /// Tako-hosted SQL databases
     Db(db::DbArgs),
 
@@ -460,6 +464,7 @@ impl Cli {
             Commands::Secret(cmd) => secret::run(ctx, cmd)?,
             Commands::Storage(cmd) => storage::run(ctx, cmd)?,
             Commands::Db(cmd) => db::run(ctx, cmd)?,
+            Commands::Broker(cmd) => commands::broker::run(ctx, cmd)?,
             Commands::Kv(cmd) => kv::run(ctx, cmd)?,
             Commands::Credential { command } => credentials::run(ctx, command)?,
             Commands::Release(cmd) => releases::run(ctx, cmd)?,

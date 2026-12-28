@@ -302,6 +302,11 @@ pub enum Command {
         ssl: SslBinding,
     },
 
+    /// Provision the one shared broker of this network.
+    CreateBroker,
+    /// A local observation of control membership and broker readiness.
+    BrokerStatus,
+
     /// Create a database hosted on this server.
     CreateDatabase {
         name: String,
@@ -807,6 +812,8 @@ impl Command {
             | Command::EnterUpgrading { .. }
             | Command::ExitUpgrading { .. }
             | Command::InjectChallengeToken { .. }
+            | Command::CreateBroker
+            | Command::BrokerStatus
             | Command::CreateDatabase { .. }
             | Command::DeleteDatabase { .. }
             | Command::DatabaseStatus { .. }
