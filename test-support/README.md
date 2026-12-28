@@ -11,6 +11,20 @@ The deterministic channel and workflow history tests use an in-process database
 (`tako_db::testing::TestServer`). Run `mise run test:broker` on Linux for the
 network path. It uses real NATS subprocesses on private loopback addresses
 and tests promotion, quorum loss, restart, KV backups and workflow recovery.
+It checks immediate reads through a follower, exhausts the KV reservation,
+kills the workflow leader just after a checkpoint and stops all brokers
+after a buffered signal. These are process crashes. The kernel and storage
+device keep running.
+
+Run `mise run test:broker --bench` separately on an idle Linux host with
+the Rust target directory on disk. The release benchmark compares the
+JetStream default with Tako’s `sync_interval: always` on one and three
+encrypted replicas. Four trials alternate the order of the two settings.
+Each trial warms up with 25 operations and measures 200 serial 1 KiB KV
+writes and 200 full workflows (enqueue, claim, save one step, complete).
+The workload uses loopback, one client at a time and one physical host.
+Use the results to compare settings on that host. Cross-host latency and
+saturated throughput require separate measurements.
 
 Channel tests record invocation and completion order for concurrent appends and
 paginated reads. A bounded checker searches for a sequential explanation that

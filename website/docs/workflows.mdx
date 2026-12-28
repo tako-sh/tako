@@ -470,11 +470,11 @@ Each server builds a disposable SQLite index from the stream. To claim a run or 
 
 A stream reserves 8 MiB initially and grows on demand up to 2 GiB including history. Checkpoints replace older journal entries once the broker acknowledges them. A large history that cannot fit in a checkpoint keeps its log. Monitor disk usage and choose a retention period appropriate for your workload. KV and workflows have independent stream limits but share the host's disk, CPU and network.
 
-Each claim receives a distinct ownership identifier. After a lease is reclaimed, a delayed earlier attempt cannot heartbeat, save a step, or change the new attempt’s run state, even when the same process claims the run again. This protects workflow state; external step side effects still have the at-least-once contract described above and need application-level idempotency.
+Each claim receives a distinct ownership identifier. After its lease expires, a worker cannot renew it, save a step, consume a signal or finish the run, even before the next sweep. A replacement worker receives committed step results. If the worker crashes after making an external payment but before saving the result, the next attempt can repeat the payment. Pass a stable idempotency key to the payment provider, such as the run ID plus the step name.
 
 All servers use the stream leader’s timestamp to renew and check leases. Keep broker and worker clocks synchronized, especially across leader elections, cron boundaries and sleep deadlines.
 
-Without a broker quorum, claims and writes fail until the broker recovers. A three-replica stream tolerates one host failure. Workflow history is outside SQL and KV backups. There is currently no recovery from losing all broker disks.
+The broker sets `sync_interval: always` on every replica. This adds disk latency to each write and reduces the risk of losing acknowledged checkpoints during simultaneous host failures. Without a broker quorum, claims and writes fail until the broker recovers. A three-replica stream tolerates one host failure. Workflow history is outside SQL and KV backups. There is currently no recovery from losing all broker disks.
 
 Tako keeps finished runs for at least 184 days by default, covering six calendar months, then removes them and their saved steps in small batches. The age is measured from completion, so long sleeps and waits do not shorten a run's history. Cleanup is best effort while the workflow runtime is active; stopped or retired stores can keep older rows until the runtime starts again. To change the age or keep history indefinitely, set `retention` in `tako.toml`:
 

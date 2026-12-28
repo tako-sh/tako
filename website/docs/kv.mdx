@@ -142,8 +142,8 @@ A TTL makes a key expire that long after the `put`. An expired key is never retu
 
 ## Durability and limits
 
-- JetStream uses file storage with synchronous writes. Wait for the broker to finish [expanding](/cli/#broker) before relying on three replicas.
-- Each namespace reserves 8 MiB initially and grows on demand up to 512 MiB including record overhead. Disk capacity can limit growth sooner. The broker rejects writes at capacity and keeps existing data. Check `tako kv status` for usage.
+- Tako configures JetStream file storage with `sync_interval: always`. Reads use the stream leader even when the app connects through a follower. If the broker cannot answer, the request can fail. Wait for the broker to finish [expanding](/cli/#broker) before relying on three replicas.
+- Each namespace reserves 8 MiB initially and grows on demand up to 512 MiB including record overhead. Disk capacity can limit growth sooner. At capacity the broker rejects writes and keeps existing keys. Only explicit operations and TTL expiry remove values. Check `tako kv status` for usage.
 - Each broker host encrypts its store with a local key. Protect the server data directory and restrict access to backups.
 - Keys are 1 byte to 1 KiB of UTF-8. Values are at most 256 KiB as JSON text. A TTL must be longer than zero.
 - `get`, `put`, and `delete` are the whole API: there are no atomic counters, compare-and-set, scans, transactions, or pub/sub, so two servers that read, change, and put the same key can overwrite each other. Use a [hosted database](/databases/) for queries and transactions, [Workflows](/workflows/) for queues, and [Channels](/channels/) for pub/sub.
