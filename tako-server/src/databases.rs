@@ -376,6 +376,20 @@ impl Databases {
                             token_hash: tako_kv::hash_token(&binding.token),
                             store,
                             home: match home {
+                                _ if self.kv.uses_broker()
+                                    && self.server_id().as_ref()
+                                        != Some(&binding.binding.server) =>
+                                {
+                                    match &binding.binding.peer_key {
+                                        Some(key) => tako_kv::Home::Broker {
+                                            authority: binding.binding.server.clone(),
+                                            key: key.clone(),
+                                        },
+                                        None => tako_kv::Home::Unavailable {
+                                            reason: "Missing KV grant".into(),
+                                        },
+                                    }
+                                }
                                 Home::Local => tako_kv::Home::Local,
                                 Home::Remote { upstream, key } => {
                                     tako_kv::Home::Remote { upstream, key }
@@ -667,6 +681,11 @@ impl ServerState {
             return Ok(());
         }
         if let Some(server_id) = server_id {
+            if self.runtime.data_dir.join("native-network.json").is_file() {
+                databases
+                    .kv
+                    .attach_broker(databases.broker.bus.clone(), server_id.clone());
+            }
             *databases.server_id.write() = Some(server_id);
         }
         let prepared = create_private_dir(&databases.root).and_then(|()| {
@@ -1038,6 +1057,13 @@ impl ServerState {
         if let Some(backup) = &backup {
             validate_backup_storage(backup)?;
         }
+        if engine == DatabaseEngine::Kv && self.databases.kv.uses_broker() {
+            self.databases
+                .broker
+                .ensure()
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         // Held until the database is recorded and registered, so a concurrent
         // create of the same name waits and then finds it, rather than
         // sharing (and on failure removing) its directory.
@@ -1102,11 +1128,22 @@ impl ServerState {
         }
         let databases = self.databases.clone();
         let register_id = id.clone();
-        let registered =
-            tokio::task::spawn_blocking(move || databases.register(&register_id, engine))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|registered| registered);
+        let namespace_generation = stored.generation.clone();
+        let registered = tokio::task::spawn_blocking(move || {
+            if engine == DatabaseEngine::Kv {
+                databases
+                    .kv
+                    .create_namespace(
+                        &tako_kv::StoreId::parse(&register_id)?,
+                        &namespace_generation,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            databases.register(&register_id, engine)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|registered| registered);
         if let Err(error) = registered {
             undo(true);
             return Err(format!("open database: {error}"));
@@ -1177,6 +1214,14 @@ impl ServerState {
             }
             DatabaseEngine::Kv => {
                 let store = tako_kv::StoreId::parse(id)?;
+                if self.databases.kv.uses_broker() {
+                    let kv = self.databases.kv.clone();
+                    let namespace = store.clone();
+                    tokio::task::spawn_blocking(move || kv.delete_namespace(&namespace))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?;
+                }
                 if self.databases.kv.is_registered(&store) {
                     let kv = self.databases.kv.clone();
                     tokio::task::spawn_blocking(move || kv.unregister(&store))
@@ -1418,12 +1463,42 @@ impl ServerState {
         {
             granted.extend(existing.databases);
         }
+        let kv_only = |names: &BTreeSet<String>| {
+            names
+                .iter()
+                .filter(|name| {
+                    self.hosted_database(name)
+                        .is_ok_and(|db| db.engine == DatabaseEngine::Kv)
+                })
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        let kv_names = kv_only(&granted);
+        let revokes_kv = self.databases.kv.uses_broker()
+            && self
+                .state_store
+                .all_database_grants()
+                .map_err(|e| e.to_string())?
+                .get(app)
+                .is_some_and(|prior| !kv_only(&prior.databases).is_subset(&kv_names));
+        if revokes_kv {
+            self.databases
+                .kv
+                .publish_grants(app, &BTreeSet::new(), "")
+                .map_err(|e| e.to_string())?;
+        }
         let key = self
             .state_store
             .set_database_grants(app, &granted)
             .map_err(|e| format!("store grants: {e}"))?;
         self.databases
             .set_remote_grants(app, &granted, key.as_deref().unwrap_or_default());
+        if !kv_names.is_empty() {
+            self.databases
+                .kv
+                .publish_grants(app, &kv_names, key.as_deref().unwrap_or_default())
+                .map_err(|e| e.to_string())?;
+        }
         // The deploying administrator hands the key to the app's servers.
         Ok(serde_json::json!({"app": app, "databases": granted, "peer_key": key}))
     }

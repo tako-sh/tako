@@ -10,6 +10,7 @@
 
 pub mod export;
 mod host;
+mod network;
 mod peer;
 mod store;
 

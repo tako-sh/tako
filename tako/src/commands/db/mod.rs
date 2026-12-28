@@ -810,6 +810,14 @@ pub(crate) async fn create(
     ctx.require_admin()?;
     let home = match server {
         Some(server) => ctx.home(server)?,
+        None if engine == DatabaseEngine::Kv => {
+            // This is the namespace's administration and backup coordinator.
+            // Data placement belongs to the network broker.
+            ctx.network_homes()?
+                .into_iter()
+                .min_by(|a, b| a.device_id.cmp(&b.device_id))
+                .ok_or("KV needs an enrolled server")?
+        }
         None => {
             let servers = crate::commands::helpers::resolve_network_servers(
                 &ctx.servers,

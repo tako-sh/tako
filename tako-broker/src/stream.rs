@@ -251,7 +251,14 @@ impl Stream {
     ) -> Result<u64> {
         let mut h = HeaderMap::new();
         if let Some(n) = expected {
-            h.insert("Nats-Expected-Last-Sequence", n.to_string().as_str());
+            h.insert(
+                if self.kv {
+                    "Nats-Expected-Last-Subject-Sequence"
+                } else {
+                    "Nats-Expected-Last-Sequence"
+                },
+                n.to_string().as_str(),
+            );
         }
         if let Some(ttl) = ttl_ms {
             // JetStream reclaims on whole seconds. The payload holds the

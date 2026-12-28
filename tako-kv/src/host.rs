@@ -93,6 +93,8 @@ pub enum Home {
     /// On another server of the network, reached at `upstream`. `key` is
     /// the key that server issued with its grant to this app environment.
     Remote { upstream: SocketAddr, key: String },
+    /// The server checks the replicated app grant before opening the bucket.
+    Broker { authority: String, key: String },
     /// On another server whose address is not known right now.
     Unavailable { reason: String },
 }
@@ -106,6 +108,7 @@ impl std::fmt::Debug for Home {
                 .field("upstream", upstream)
                 .field("key", &"[REDACTED]")
                 .finish(),
+            Self::Broker { authority, .. } => f.debug_tuple("Broker").field(authority).finish(),
             Self::Unavailable { reason } => f
                 .debug_struct("Unavailable")
                 .field("reason", reason)
@@ -186,6 +189,7 @@ impl From<StoreError> for KvError {
 }
 
 struct Inner {
+    network: std::sync::OnceLock<crate::network::Network>,
     config: HostConfig,
     stores: RwLock<HashMap<StoreId, Arc<Store>>>,
     lifecycle: Mutex<()>,
@@ -201,7 +205,7 @@ pub struct KvHost {
     inner: Arc<Inner>,
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -227,6 +231,7 @@ impl KvHost {
         let peers = PeerPool::new(config.connect_timeout, config.request_timeout);
         Self {
             inner: Arc::new(Inner {
+                network: Default::default(),
                 config,
                 stores: RwLock::default(),
                 lifecycle: Mutex::default(),
@@ -236,6 +241,39 @@ impl KvHost {
                 peers,
             }),
         }
+    }
+
+    /// The local store remains an encrypted staging area for the S3 archive.
+    pub fn attach_broker(&self, bus: tako_broker::Bus, authority: String) {
+        self.inner.network.get_or_init(|| {
+            crate::network::Network::new(bus, authority, self.inner.config.clock.clone())
+        });
+    }
+    pub fn uses_broker(&self) -> bool {
+        self.inner.network.get().is_some()
+    }
+    pub fn create_namespace(&self, id: &StoreId, generation: &str) -> Result<(), HostError> {
+        if let Some(n) = self.inner.network.get() {
+            n.create(id, generation)?;
+        }
+        Ok(())
+    }
+    pub fn delete_namespace(&self, id: &StoreId) -> Result<(), HostError> {
+        if let Some(n) = self.inner.network.get() {
+            n.delete(id)?;
+        }
+        Ok(())
+    }
+    pub fn publish_grants(
+        &self,
+        scope: &str,
+        names: &BTreeSet<String>,
+        token: &str,
+    ) -> Result<(), HostError> {
+        if let Some(n) = self.inner.network.get() {
+            n.grant(scope, names, token)?;
+        }
+        Ok(())
     }
 
     pub fn config(&self) -> &HostConfig {
@@ -367,6 +405,18 @@ impl KvHost {
         }
         match binding.home {
             Home::Local => self.serve(&binding.store, request),
+            Home::Broker { authority, key } => {
+                let n = self
+                    .inner
+                    .network
+                    .get()
+                    .ok_or_else(|| KvError::unavailable(NOT_SERVED))?;
+                Ok(reply(n.call(
+                    &binding.store,
+                    Some((&authority, environment_scope(&scope), &key)),
+                    request,
+                )?))
+            }
             Home::Remote { upstream, key } => self.inner.peers.request(
                 upstream,
                 &PeerRequest {
@@ -401,6 +451,9 @@ impl KvHost {
         let store = self
             .store(id)
             .ok_or_else(|| KvError::unavailable(NOT_SERVED))?;
+        if let Some(n) = self.inner.network.get() {
+            return Ok(reply(n.call(id, None, request)?));
+        }
         match request {
             KvRequest::Get { key } => Ok(reply(store.get(&key)?)),
             KvRequest::Put { key, json, ttl_ms } => {
@@ -416,6 +469,9 @@ impl KvHost {
 
     /// Bytes occupied by the engine files, including the native log.
     pub fn size_bytes(&self, id: &StoreId) -> Option<u64> {
+        if let Some(n) = self.inner.network.get() {
+            return n.size(id).ok();
+        }
         let path = self.path(id)?;
         std::fs::read_dir(path.join("data"))
             .ok()?
@@ -435,6 +491,9 @@ impl KvHost {
         let store = self
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
+        if let Some(n) = self.inner.network.get() {
+            return Ok(n.snapshot(id, None)?.0);
+        }
         Ok(store.stats()?)
     }
 
@@ -443,6 +502,9 @@ impl KvHost {
         let store = self
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
+        if let Some(n) = self.inner.network.get() {
+            return Ok(n.snapshot(id, Some(path))?.0);
+        }
         Ok(store.export(path)?)
     }
 
@@ -455,6 +517,21 @@ impl KvHost {
         let store = self
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
+        if let Some(network) = self.inner.network.get() {
+            let (n, staging, namespace) = (network.clone(), store.clone(), id.clone());
+            let revision = tokio::task::spawn_blocking(move || {
+                let temp = tempfile::tempdir_in(staging.path()).map_err(crate::store::storage)?;
+                let export = temp.path().join("snapshot");
+                let (_, revision) = n.snapshot(&namespace, Some(&export))?;
+                staging.import(&export)?;
+                Ok::<_, StoreError>(revision)
+            })
+            .await
+            .map_err(crate::store::storage)??;
+            let receipt = store.backup(archive).await?;
+            network.mark(id, revision);
+            return Ok(receipt);
+        }
         Ok(store.backup(archive).await?)
     }
 
@@ -464,17 +541,30 @@ impl KvHost {
         let store = self
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
-        Ok(store.restore(staged)?)
+        store.restore(staged)?;
+        if let Some(n) = self.inner.network.get() {
+            let temp = tempfile::tempdir_in(store.path()).map_err(crate::store::storage)?;
+            let export = temp.path().join("snapshot");
+            store.export(&export)?;
+            n.import(id, &export)?;
+        }
+        Ok(())
     }
 
     /// Whether a store may differ from its last backup. False for a store
     /// this server does not host.
     pub fn has_changes(&self, id: &StoreId) -> bool {
+        if let Some(n) = self.inner.network.get() {
+            return self.is_registered(id) && n.dirty(id);
+        }
         self.store(id).is_some_and(|store| store.has_changes())
     }
 
     /// Records that a store differs from its last backup.
     pub fn mark_changed(&self, id: &StoreId) {
+        if let Some(n) = self.inner.network.get() {
+            n.changed(id);
+        }
         if let Some(store) = self.store(id) {
             store.mark_changed();
         }
@@ -492,6 +582,9 @@ impl KvHost {
         let store = self
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
+        if let Some(n) = self.inner.network.get() {
+            return Ok(n.import(id, path)?);
+        }
         Ok(store.import(path)?)
     }
 

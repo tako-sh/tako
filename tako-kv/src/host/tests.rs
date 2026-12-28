@@ -299,3 +299,75 @@ async fn native_backup_and_restore_preserve_ownership_and_revision_tracking() {
     host.close_all();
     other.close_all();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires nats-server"]
+async fn network_namespace_grants_ttl_and_recovery() {
+    let (dir, host) = host();
+    let network = tako_broker::Broker::default();
+    let ip = "127.73.2.1".parse().unwrap();
+    network
+        .start(
+            dir.path().join("broker"),
+            "kv".into(),
+            1,
+            ip,
+            true,
+            Arc::new(move || [(1, ip)].into()),
+        )
+        .unwrap();
+    network.ensure().await.unwrap();
+    host.attach_broker(network.bus.clone(), "host".into());
+    let other = KvHost::new(HostConfig::default());
+    other.attach_broker(network.bus.clone(), "second".into());
+    let id = StoreId::parse("sessions").unwrap();
+    host.create_namespace(&id, "A").unwrap();
+    host.register(id.clone(), dir.path().join("archive"))
+        .unwrap();
+    let key = "α : *** . >";
+    host.admin(&id, put(key, "null")).unwrap();
+    let scope = "shop/production";
+    other.set_bindings(
+        scope,
+        vec![Binding {
+            token_hash: hash_token("token"),
+            store: id.clone(),
+            home: Home::Broker {
+                authority: "host".into(),
+                key: "secret".into(),
+            },
+        }],
+    );
+    assert!(other.call(scope, "token", get(key)).is_err());
+    host.publish_grants(scope, &["sessions".into()].into(), "secret")
+        .unwrap();
+    assert_eq!(other.call(scope, "token", get(key)).unwrap(), "null");
+    assert!(other.call("shop/preview", "token", get(key)).is_err());
+    host.admin(
+        &id,
+        KvRequest::Put {
+            key: "temp".into(),
+            json: "12".into(),
+            ttl_ms: Some(60),
+        },
+    )
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(85)).await;
+    assert_eq!(
+        host.admin(&id, get("temp")).unwrap(),
+        serde_json::Value::Null
+    );
+    let file = dir.path().join("export");
+    assert_eq!(host.export(&id, &file).unwrap().keys, 1);
+    other
+        .call(scope, "token", KvRequest::Delete { key: key.into() })
+        .unwrap();
+    assert_eq!(host.admin(&id, get(key)).unwrap(), serde_json::Value::Null);
+    host.import(&id, &file).unwrap();
+    assert_eq!(other.call(scope, "token", get(key)).unwrap(), "null");
+    host.publish_grants(scope, &BTreeSet::new(), "").unwrap();
+    assert!(other.call(scope, "token", get(key)).is_err());
+    host.delete_namespace(&id).unwrap();
+    assert!(host.admin(&id, get(key)).is_err());
+    network.stop();
+}

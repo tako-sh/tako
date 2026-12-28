@@ -21,13 +21,10 @@ pub struct KvArgs {
 
 #[derive(Subcommand)]
 pub enum KvCommands {
-    /// Create a KV store on a server of the network
+    /// Create a namespace on the shared network broker
     Create {
         /// Store name, unique within the network
         name: String,
-        /// Server that hosts the store (required when the network has several)
-        #[arg(long)]
-        server: Option<String>,
     },
 
     /// List the network's KV stores
@@ -137,9 +134,7 @@ async fn run_async(ctx: &Ctx, args: KvArgs) -> Result<(), Box<dyn std::error::Er
     let network = crate::network::network_flag();
     let ctx = Context::load(ctx, network).await?;
     match args.command {
-        KvCommands::Create { name, server } => {
-            db::create(&ctx, &name, server.as_deref(), DatabaseEngine::Kv).await
-        }
+        KvCommands::Create { name } => db::create(&ctx, &name, None, DatabaseEngine::Kv).await,
         KvCommands::List => db::list(&ctx, DatabaseEngine::Kv),
         KvCommands::Status { name } => db::status(&ctx, name.as_deref(), DatabaseEngine::Kv).await,
         KvCommands::Get { name, key } => {
