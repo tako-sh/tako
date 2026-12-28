@@ -203,6 +203,22 @@ runuser() {
     }
   });
 
+  test("an unverified staged broker cannot replace an installed binary", () => {
+    const root = tempDir();
+    try {
+      const installer = readFile(join(SCRIPTS, "server-installer/51-broker.sh"));
+      writeFile(join(root, "stage/nats-server"), "corrupt");
+      writeExecutable(join(root, "bin/nats-server"), "old");
+      const result = sh(`${installer}\ninstall_broker_tools x86_64 stage bin`, [], { cwd: root });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("invalid nats-server executable");
+      expect(readFile(join(root, "bin/nats-server"))).toBe("old");
+      expect(existsSync(join(root, "bin/nats-server.new"))).toBe(false);
+    } finally {
+      removeTemp(root);
+    }
+  });
+
   test("previous refresh can undo an early install failure", () => {
     const root = tempDir();
     try {

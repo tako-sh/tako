@@ -1437,7 +1437,6 @@ install_broker_tools() (
   done
 )
 
-
 # Console registration is independent of native pairing. The key is used
 # exclusively by the unprivileged, outbound-only metrics reporter.
 connect_console() (

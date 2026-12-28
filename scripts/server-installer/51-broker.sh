@@ -55,4 +55,3 @@ install_broker_tools() (
     mv -f "$target.new" "$target"
   done
 )
-
