@@ -1,0 +1,49 @@
+scope: tako
+name: @NODE@
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: @NODE@:8008
+  certfile: /etc/patroni/node.crt
+  keyfile: /etc/patroni/node.key
+  cafile: /etc/patroni/ca.crt
+  verify_client: required
+  authentication: {username: operator, password: "@ADMIN@"}
+ctl:
+  cacert: /etc/patroni/ca.crt
+  certfile: /etc/patroni/node.crt
+  keyfile: /etc/patroni/node.key
+etcd3:
+  hosts: etcd1:2379,etcd2:2379,etcd3:2379
+  protocol: https
+  cacert: /etc/patroni/ca.crt
+  cert: /etc/patroni/node.crt
+  key: /etc/patroni/node.key
+
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: @NODE@:5432
+  data_dir: /var/lib/postgresql/19/docker
+  bin_dir: /usr/lib/postgresql/19/bin
+  pgpass: /tmp/patroni.pgpass
+  use_unix_socket: true
+  authentication:
+    superuser:
+      username: postgres
+      password: "@SUPERUSER@"
+      sslmode: verify-full
+      sslrootcert: /etc/patroni/ca.crt
+    replication:
+      username: replicator
+      password: "@REPLICATION@"
+      sslmode: verify-full
+      sslrootcert: /etc/patroni/ca.crt
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+    ssl: 'on'
+    ssl_cert_file: /etc/patroni/node.crt
+    ssl_key_file: /etc/patroni/node.key
+    ssl_min_protocol_version: TLSv1.2
+  pg_hba:
+    - local all postgres peer
+    - hostssl replication replicator all scram-sha-256
+    - hostssl all all all scram-sha-256

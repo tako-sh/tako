@@ -1,0 +1,37 @@
+# First initialization only. Remove this section on established clusters.
+bootstrap:
+  initdb:
+    - encoding: UTF8
+    - locale: C.UTF-8
+    - data-checksums
+  dcs:
+    ttl: 20
+    loop_wait: 4
+    retry_timeout: 6
+    primary_start_timeout: 15
+    synchronous_mode: quorum
+    synchronous_mode_strict: true
+    synchronous_node_count: 1
+    check_timeline: true
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        fsync: 'on'
+        full_page_writes: 'on'
+        synchronous_commit: 'on'
+        wal_level: replica
+        wal_log_hints: 'on'
+        shared_preload_libraries: pg_stat_statements
+        shared_buffers: 512MB
+        effective_cache_size: 2GB
+        work_mem: 4MB
+        maintenance_work_mem: 128MB
+        max_connections: 80
+        max_slot_wal_keep_size: 4GB
+        jit: 'off'
+        password_encryption: scram-sha-256
+        archive_mode: 'on'
+        archive_timeout: 60s
+        archive_command: pgbackrest --stanza=tako archive-push %p
+        restore_command: pgbackrest --stanza=tako archive-get %f %p
