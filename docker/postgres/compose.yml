@@ -1,0 +1,137 @@
+# Single-host validation only. No published ports or external network access.
+x-image: &image ${IMAGE:-tako-postgres:test}
+x-db: &db
+  image: *image
+  shm_size: 256m
+  stop_grace_period: 90s
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  healthcheck:
+    test: ["CMD", "pg_isready", "-q"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+x-etcd: &voter
+  image: quay.io/coreos/etcd:v3.7.5@sha256:9d4c55d4ff7ba40f5571860249f505982eedbc35e8e652bc3e986d6e2cb09275
+  user: "999:999"
+  stop_grace_period: 30s
+  environment: &etcd
+    ETCD_DATA_DIR: /tmp/data
+    ETCD_INITIAL_CLUSTER: etcd1=https://etcd1:2380,etcd2=https://etcd2:2380,etcd3=https://etcd3:2380
+    ETCD_LISTEN_CLIENT_URLS: https://0.0.0.0:2379
+    ETCD_LISTEN_PEER_URLS: https://0.0.0.0:2380
+    ETCD_TRUSTED_CA_FILE: /tls/ca.crt
+    ETCD_CERT_FILE: /tls/node.crt
+    ETCD_KEY_FILE: /tls/node.key
+    ETCD_CLIENT_CERT_AUTH: "true"
+    ETCD_PEER_TRUSTED_CA_FILE: /tls/ca.crt
+    ETCD_PEER_CERT_FILE: /tls/node.crt
+    ETCD_PEER_KEY_FILE: /tls/node.key
+    ETCD_PEER_CLIENT_CERT_AUTH: "true"
+    ETCD_AUTO_COMPACTION_RETENTION: 1h
+    ETCD_LOG_LEVEL: warn
+
+services:
+  prepare:
+    image: *image
+    profiles: [tools]
+    entrypoint: ["/bin/sh", "/example/prepare.sh"]
+    network_mode: none
+    tmpfs: [/tmp]
+    volumes:
+      - identities:/etc/patroni
+      - ./example:/example:ro
+  store:
+    networks: [default, recovery]
+    image: rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+    user: "999:999"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mkdir -p /tmp/data/tako
+        export RCLONE_AUTH_KEY=$$(printf '"%s"' "$$(cat /tls/auth)")
+        exec rclone serve s3 /tmp/data --config /dev/null --addr :9000 --cert /tls/node.crt --key /tls/node.key
+    volumes:
+      - store:/tmp
+      - {type: volume, source: identities, target: /tls, read_only: true, volume: {subpath: issued/store}}
+
+  etcd1:
+    <<: *voter
+    environment:
+      <<: *etcd
+      ETCD_NAME: etcd1
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: https://etcd1:2380
+      ETCD_ADVERTISE_CLIENT_URLS: https://etcd1:2379
+    volumes:
+      - etcd1:/tmp
+      - {type: volume, source: identities, target: /tls, read_only: true, volume: {subpath: issued/etcd1}}
+
+  etcd2:
+    <<: *voter
+    environment:
+      <<: *etcd
+      ETCD_NAME: etcd2
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: https://etcd2:2380
+      ETCD_ADVERTISE_CLIENT_URLS: https://etcd2:2379
+    volumes:
+      - etcd2:/tmp
+      - {type: volume, source: identities, target: /tls, read_only: true, volume: {subpath: issued/etcd2}}
+
+  etcd3:
+    <<: *voter
+    environment:
+      <<: *etcd
+      ETCD_NAME: etcd3
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: https://etcd3:2380
+      ETCD_ADVERTISE_CLIENT_URLS: https://etcd3:2379
+    volumes:
+      - etcd3:/tmp
+      - {type: volume, source: identities, target: /tls, read_only: true, volume: {subpath: issued/etcd3}}
+
+  pg1:
+    <<: *db
+    command: ["/etc/patroni/${TAKO_PG_CONFIG:-patroni.yml}"]
+    volumes:
+      - pg1:/var/lib/postgresql
+      - {type: volume, source: identities, target: /etc/patroni, read_only: true, volume: {subpath: issued/pg1}}
+      - {type: volume, source: identities, target: /etc/pgbackrest, read_only: true, volume: {subpath: issued/pg1}}
+
+  pg2:
+    <<: *db
+    volumes:
+      - pg2:/var/lib/postgresql
+      - {type: volume, source: identities, target: /etc/patroni, read_only: true, volume: {subpath: issued/pg2}}
+      - {type: volume, source: identities, target: /etc/pgbackrest, read_only: true, volume: {subpath: issued/pg2}}
+
+  pg3:
+    <<: *db
+    volumes:
+      - pg3:/var/lib/postgresql
+      - {type: volume, source: identities, target: /etc/patroni, read_only: true, volume: {subpath: issued/pg3}}
+      - {type: volume, source: identities, target: /etc/pgbackrest, read_only: true, volume: {subpath: issued/pg3}}
+
+  restore:
+    <<: *db
+    profiles: [tools]
+    entrypoint: ["/bin/sh", "/example/restore.sh"]
+    environment: [BACKUP, TARGET]
+    networks: [recovery]
+    volumes:
+      - restore:/var/lib/postgresql
+      - {type: volume, source: identities, target: /etc/patroni, read_only: true, volume: {subpath: issued/pg1}}
+      - {type: volume, source: identities, target: /etc/pgbackrest, read_only: true, volume: {subpath: issued/pg1}}
+      - ./example:/example:ro
+
+networks:
+  default: {internal: true}
+  recovery: {internal: true}
+volumes:
+  identities:
+  etcd1:
+  etcd2:
+  etcd3:
+  pg1:
+  pg2:
+  pg3:
+  store:
+  restore:
