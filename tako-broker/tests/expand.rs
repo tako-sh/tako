@@ -128,7 +128,16 @@ async fn grow_while_preserving_data() {
     // A lone survivor may accept bytes into its log but must never
     // acknowledge a commit until another replica returns.
     assert!(log.append("tx", vec![3], Some(2), None).is_err());
-    assert!(nodes[2].report().await.probe_replicas.unwrap_or(0) < 2);
+    // The independent health stream can take an election timeout to notice
+    // both failures. The write above must already have failed regardless.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while nodes[2].report().await.probe_replicas.unwrap_or(0) >= 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "health still reports quorum"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     let recovered = Broker::default();
     let peers = peers.clone();
     recovered

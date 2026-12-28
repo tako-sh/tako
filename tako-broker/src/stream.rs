@@ -174,8 +174,16 @@ impl Stream {
         let info = match self.bus.inspect(&self.name) {
             Ok(info) => info,
             Err(e) if matches!(e.downcast_ref::<Rejected>(), Some(Rejected(10059))) => {
-                let mut cfg = json!({"name": self.name,"storage":"file","num_replicas":c.replicas,"retention":"limits","discard":"new",
-                    "subjects":[format!("{}.>",self.subject)],"max_bytes":8i64<<20});
+                let mut cfg = json!({
+                    "name": self.name,
+                    "storage": "file",
+                    "num_replicas": c.replicas,
+                    "retention": "limits",
+                    "discard": "new",
+                    "allow_direct": false,
+                    "subjects": [format!("{}.>", self.subject)],
+                    "max_bytes": 8i64 << 20,
+                });
                 if self.kv {
                     cfg["max_msgs_per_subject"] = json!(1);
                     cfg["allow_msg_ttl"] = json!(true);
@@ -190,6 +198,13 @@ impl Stream {
         if config["num_replicas"] != c.replicas
             || config["storage"] != "file"
             || config["discard"] != "new"
+            || config["retention"] != "limits"
+            || config["allow_direct"] == true
+            || config["max_age"].as_u64().unwrap_or_default() != 0
+            || (!self.kv
+                && config["max_msgs_per_subject"]
+                    .as_i64()
+                    .is_some_and(|n| n > 0))
             || config["subjects"] != json!([format!("{}.>", self.subject)])
             || (self.kv && (config["max_msgs_per_subject"] != 1 || config["allow_msg_ttl"] != true))
         {
