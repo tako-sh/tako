@@ -366,14 +366,14 @@ export default async function fetch(request: Request) {
     if (request.method === "POST") await db.execute("INSERT INTO items VALUES ('item')");
     const result = await db.execute("SELECT count(*) AS count FROM items");
     return Response.json({ env: tako.env, greeting: process.env.GREETING,
-      secret: tako.secrets.TEST_VALUE, envSecret: tako.secrets.ENV,
+      secret: tako.secrets.TEST_VALUE,
       dataDir: process.env.TAKO_DATA_DIR,
       count: Number(result.rows[0].count), pid: process.pid });
   } finally { db.close(); }
 }
 `,
     );
-    async function cli(args: string[], stdin?: string) {
+    async function cli(args: string[], stdin?: string, reserved = false) {
       const proc = Bun.spawn([TAKO_BIN, "-f", "app.toml", ...args, "--json"], {
         cwd: pd,
         env: { ...process.env, NO_COLOR: "1" },
@@ -386,6 +386,11 @@ export default async function fetch(request: Request) {
         new Response(proc.stderr).text(),
         proc.exited,
       ]);
+      if (reserved) {
+        expect(code).not.toBe(0);
+        expect(`${stdout}\n${stderr}`).toContain("reserved");
+        return;
+      }
       expect(code, `${stdout}\n${stderr}`).toBe(0);
       return JSON.parse(stdout);
     }
@@ -401,8 +406,9 @@ export default async function fetch(request: Request) {
     try {
       await cli(["secret", "set", "TEST_VALUE", "--env", "development"], "dev-secret");
       await cli(["secret", "set", "TEST_VALUE", "--env", "test-e2e"], "test-secret");
-      await cli(["secret", "set", "ENV", "--env", "test-e2e"], "production");
-      await cli(["secret", "set", "TAKO_DATA_DIR", "--env", "test-e2e"], "not-the-runtime-dir");
+      for (const name of ["ENV", "TAKO_DATA_DIR"]) {
+        await cli(["secret", "set", name, "--env", "test-e2e"], "override", true);
+      }
       const dev = await cli(["dev", "--background"]);
       const test = await cli(["dev", "--env", "test-e2e", "--background"]);
       expect(test.url).not.toBe(dev.url);
@@ -419,7 +425,6 @@ export default async function fetch(request: Request) {
         env: "test-e2e",
         greeting: "test",
         secret: "test-secret",
-        envSecret: "production",
         count: 0,
       });
       expect(isolated.dataDir).not.toBe(normal.dataDir);

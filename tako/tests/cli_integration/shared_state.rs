@@ -440,6 +440,9 @@ fn cached_network_secrets_do_not_block_draft_key_recovery() {
         ("inferred", false, false),
         ("passphrase", true, true),
     ] {
+        // Each recovery case publishes into the same workspace. Reusing
+        // a previous case's key would correctly conflict with its draft.
+        let draft_name = format!("LOCAL_{}", name.to_ascii_uppercase());
         let project = server.project(name);
         let config = fs::read(project.join("tako.toml")).unwrap();
         // Create a local draft before selecting a network.
@@ -466,7 +469,7 @@ fn cached_network_secrets_do_not_block_draft_key_recovery() {
         server.ok(
             &server.owner_home,
             &project,
-            &["secret", "set", "LOCAL", "--env", "production"],
+            &["secret", "set", &draft_name, "--env", "production"],
             Some("recovered-local"),
         );
         let local = project.join(".tako/state.local.json");
@@ -519,7 +522,10 @@ fn cached_network_secrets_do_not_block_draft_key_recovery() {
                 .join(env["key_id"].as_str().unwrap()),
         )
         .unwrap();
-        for (name, expected) in [("LOCAL", "recovered-local"), ("REMOTE", "published")] {
+        for (name, expected) in [
+            (draft_name.as_str(), "recovered-local"),
+            ("REMOTE", "published"),
+        ] {
             let ciphertext = env["app"][name]["value"].as_str().unwrap();
             assert!(
                 super::secret_commands::decrypt_test_secret(ciphertext, &local_key) == expected
