@@ -639,6 +639,17 @@ async fn restore_from_state_store_restarts_internal_socket_for_apps_with_workflo
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn restored_apps_serve_while_their_workflow_database_is_unreachable() {
+    recover_workflow_store(false).await;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_workflow_recovery_releases_the_lock_for_the_next_deploy() {
+    recover_workflow_store(true).await;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+async fn recover_workflow_store(deferred: bool) {
     let temp = TempDir::new().unwrap();
     let app_id = "workflow-app/production";
     let cert_manager = Arc::new(CertManager::new(CertManagerConfig {
@@ -706,9 +717,25 @@ async fn restored_apps_serve_while_their_workflow_database_is_unreachable() {
     assert!(!state_b.workflows.has(app_id));
     assert!(state_b.workflows_waiting.lock().contains_key(app_id));
 
-    // Once the database answers, the retry starts the workflow runtime.
+    // Model the deferred Compose startup with a zero-instance project so
+    // this exercises the real locks and finalization without a container daemon.
+    let project = state_b.project_manager.get_project(app_id).unwrap();
+    if deferred {
+        project.set_state(ProjectState::Deploying);
+        state_b
+            .workflows_waiting
+            .lock()
+            .get_mut(app_id)
+            .unwrap()
+            .cold_compose = Some(Arc::downgrade(&project));
+    }
     let _workflow_db = super::workflows::serve_workflows(&state_b);
-    state_b.retry_waiting_workflows().await;
+    tokio::time::timeout(Duration::from_secs(10), state_b.retry_waiting_workflows())
+        .await
+        .expect("workflow recovery deadlocked during finalization");
+    let lock = state_b.get_deploy_lock(app_id).await;
+    assert!(lock.try_lock().is_ok(), "deployment lock must be free");
+    assert_ne!(project.state(), ProjectState::Deploying);
     assert!(state_b.workflows.has(app_id));
     assert!(state_b.workflows_waiting.lock().is_empty());
 }

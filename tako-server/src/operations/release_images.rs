@@ -299,7 +299,7 @@ impl crate::ServerState {
         self.finalize_release_locked(app, version).await
     }
 
-    pub(super) async fn finalize_release_locked(
+    pub(crate) async fn finalize_release_locked(
         &self,
         app: &str,
         version: &str,

@@ -450,7 +450,12 @@ impl ServerState {
                 } else {
                     mode == Restore::Startup(RecoveryMode::Primary)
                 };
-                if let Err(error) = self.start_restored_project(&app, cold_start).await {
+                let lock = self.get_deploy_lock(&app_name).await;
+                let guard = lock.lock().await;
+                if let Err(error) = self
+                    .start_restored_project_locked(&app, cold_start, &guard)
+                    .await
+                {
                     errors.push(format!("{app_name}: {error}"));
                 }
             } else {
@@ -479,10 +484,13 @@ impl ServerState {
         Ok(())
     }
 
-    pub(super) async fn start_restored_project(
+    /// Hold one deploy lock through startup and finalization. The deferred
+    /// workflow retry already took it before checking the release identity.
+    pub(super) async fn start_restored_project_locked(
         &self,
         app: &crate::instances::Project,
         cold_start: bool,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), String> {
         let app_name = app.name();
         if let Err(error) = self
@@ -510,7 +518,7 @@ impl ServerState {
             ProjectState::Running
         });
         if let Err(error) = self
-            .finalize_release_inner(&app_name, &config.version)
+            .finalize_release_locked(&app_name, &config.version)
             .await
         {
             tracing::warn!(app = %app_name, %error, "Could not finalize restored release");

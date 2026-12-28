@@ -401,7 +401,7 @@ impl ServerState {
                 return;
             }
             let lock = self.get_deploy_lock(&app_name).await;
-            let _guard = lock.lock().await;
+            let guard = lock.lock().await;
             // A drain may have begun while this waited for the lock.
             if self.is_draining() {
                 return;
@@ -446,7 +446,7 @@ impl ServerState {
                 && !self.is_draining()
             {
                 // The shared startup path records any failure on the project.
-                let _ = self.start_restored_project(app, true).await;
+                let _ = self.start_restored_project_locked(app, true, &guard).await;
             }
             self.workflows_waiting.lock().remove(&app_name);
         }
