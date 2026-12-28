@@ -191,6 +191,32 @@ The optional `sdk` record carries `language`, `name` and `version` detected
 from the application's dependency files. The server reports it in
 `list_releases` for information only.
 
+`list_releases { app }` returns `{ app, releases, replicas }` for the exact
+project/environment permitted by the caller's grant. Only `releases` describes
+the responding server's local archives. A server without a local deployment can
+return an empty local list alongside committed reports from its peers. Each
+`replicas` entry has `server` (16 hex digits of the network device ID),
+`revision` (the last committed Raft index for this owner), and `releases`.
+A reported item holds `release` (including that owner's `current` flag),
+`manifest_sha256` of the archived app.json and an optional `secrets_digest`.
+The digest identifies the applied record versions. It cannot recover old
+values. Releasing the same version again updates its pin.
+
+Servers rebuild the inventory after a local commit, pruning, deletion or
+restart. Each report covers at most ten retained versions of one deployment,
+with up to 768 UTF-8 bytes each of description and commit message. A server
+proposes only its own inventory. The leader authenticates the reporting peer
+and checks its base revision before proposing a change. An empty replacement
+withdraws a deployment and advances the owner's revision. The catalog is
+bounded at 4 MiB, with a 128 KiB limit per update. Local deployment success
+does not wait for a control quorum. Reports can lag until quorum returns.
+
+The CLI prefers a live response, even an empty one. On connection failure or
+timeout, it selects the highest observed revision from the same network for
+that owner, including empty withdrawals. Only live responses contribute to
+the aggregate `current` flag. Neither rollback readiness nor authorization
+uses these reports. Image archives stay on their target servers.
+
 Standalone releases use the same image for HTTP, workflow workers and the
 release hook. The `hook` and worker `command` fields carry argument arrays for
 the container entrypoint. The `workers` map gives each group's command, worker
@@ -202,7 +228,7 @@ no command line. The server sets `TAKO_RELEASE_ROLE` to `http`, `worker` or
 
 The deploy database plan uses one home per network database name, not per app target. A full client may create missing declared SQL or replay databases when exactly one trusted server belongs to the network. Creation publishes a directory record and generation-specific backup key before the release uses the database. Existing records keep their home. With multiple servers, a missing database requires explicit administrator placement; a deploy-only identity cannot create one, choose a different home, or issue a grant. Planning in `deploy --dry-run` reads cached membership and database records, without provisioning or contacting the home. Successful deploy output reports each database actually created once, with name and server.
 
-No management command carries secret values. Before a deploy, the CLI publishes its secret drafts and sends `secrets_digest { app, published }` to the leader server, which waits until it holds every published record version (`{ kind, name, revision }`) and returns `{ digest }`: a hash over the app environment's current record versions, deletions included. `PrepareRelease`, `RunRelease`, `PrepareDeploy` and `Deploy` carry that `secrets_digest`. Each target server waits, bounded, until its own digest matches, then opens the values with its own key grants through the local network agent and supplies app secrets, provider credentials (`ssl.cloudflare`) and S3 access keys itself. Clients send bindings without secret parts: S3 storage bindings name their `resource` and the SSL binding carries only the provider; servers drop any secret parts a client sends. A `Deploy` without a digest keeps the secrets and credentials the server last applied. Preparation uses the pinned app secrets, including Compose interpolation on a first deploy, without persisting them; activation persists them after preparation succeeds. Rollback reuses the release's last-applied values. `get_secrets_hash` returns only a hash of the last-applied app secrets.
+No management command carries secret values. Before a deploy, the CLI publishes its secret drafts and sends `secrets_digest { app, published }` to the leader server, which waits until it holds every published record version (`{ kind, name, revision }`) and returns `{ digest }`: a hash over the addresses and IDs of current records applicable to this deployment. Removing a bound value drops it from that set. `PrepareRelease`, `RunRelease`, `PrepareDeploy` and `Deploy` carry that `secrets_digest`. Each target server waits, bounded, until its own digest matches, then opens the values with its own key grants through the local network agent and supplies app secrets, provider credentials (`ssl.cloudflare`) and S3 access keys itself. Clients send bindings without secret parts: S3 storage bindings name their `resource` and the SSL binding carries only the provider; servers drop any secret parts a client sends. A `Deploy` without a digest keeps the secrets and credentials the server last applied. Preparation uses the pinned app secrets, including Compose interpolation on a first deploy, without persisting them; activation persists them after preparation succeeds. Rollback keeps the deployment's currently applied values and their pin, even when the target version originally used different credentials. `get_secrets_hash` returns only a hash of the last-applied app secrets.
 
 Server upgrades reload the candidate binary. If a failure happens after reload starts, Tako restores and restarts the previous binary before leaving upgrade mode.
 
@@ -672,7 +698,7 @@ Full-access clients send `CreateBroker` or `BrokerStatus`. Creation is idempoten
 
 Each workspace admits one broker. The control log keys placements by broker ID. Native DNS reserves `broker.tako` for the default broker and `broker-<name>.tako` for future named brokers. The protected local service export includes `brokers`, a map from each connected, serving broker hostname to one or three sorted, unique, nonzero Raft IDs. The network agent derives AAAA records only from enforced server membership. Records expire with the local export (15 seconds) or membership, whichever expires first. Broker records never enter application leases, Compose DNS, or HTTP routing.
 
-Each server runs a raft-rs controller. The original server initializes the group. The control listener accepts only effective server peers on their private addresses at TCP 9851. Each connection carries a big-endian u32 byte length, a JSON frame of up to 512 KiB and a one-byte receipt. A receipt confirms queueing. A Raft commit requires a voting majority. The receiver checks the Raft sender and destination against the WireGuard peer and local IDs. A redb transaction persists the applied snapshot, vote, term, commit and remaining log suffix before messages are sent. Membership changes admit learners before promoting two caught-up servers together through joint consensus. Extra servers stay learners.
+Each server runs a raft-rs controller. The original server initializes the group. The control listener accepts only effective server peers on their private addresses at TCP 9851. Each connection carries a big-endian u32 byte length, a JSON frame and a one-byte receipt. Raft frames carry base64 protobufs up to a 6 MiB encoded frame limit to accommodate snapshots. Other frames are limited to 512 KiB. A receipt confirms queueing. A Raft commit requires a voting majority. The receiver checks the Raft sender and destination against the WireGuard peer and local IDs. A redb transaction persists the applied snapshot, vote, term, commit and remaining log suffix before messages are sent. Membership changes admit learners before promoting two caught-up servers together through joint consensus. Extra servers stay learners.
 
 JetStream runs separately on the selected servers. Private NATS clients use port 9852 and routes use 9853. Each server uses one broker connection for all deployments. JetStream uses file storage with `sync_interval: always`, local encryption keys and explicit replication of one or three. Streams discard new writes on capacity exhaustion. Reads use `STREAM.MSG.GET` through the stream leader. Direct follower reads are disabled. New streams reserve 8 MiB. An explicit maximum-bytes rejection permits reservation growth, up to 512 MiB per KV stream and 2 GiB per workflow stream. Other write errors never trigger an automatic republish.
 

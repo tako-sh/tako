@@ -777,6 +777,24 @@ run_cli_post_deploy_checks() {
   require_file_contains "$releases_log" "$release_version" "tako release list"
   require_file_contains "$releases_log" "[current]" "tako release list"
 
+  # A real deploy publishes to the Raft group even without a KV broker.
+  # The target can answer live before the report has committed.
+  local deadline=$((SECONDS + 40))
+  until HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --json --file "$PROJECT_DIR/tako.toml" release list --env production >"$releases_log" &&
+    jq -e --arg version "$release_version" '
+      any(.servers[]; .source == "live" and .current == $version and .revision > 0
+        and .reported.version == $version
+        and (.reported.manifest_sha256 | test("^[a-f0-9]{64}$"))
+        and (.reported.secrets_digest | test("^[a-f0-9]{64}$")))
+    ' "$releases_log" >/dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "Release report did not converge on $server_host" >&2
+      cat "$releases_log" >&2
+      return 1
+    fi
+    sleep 1
+  done
+
   ssh_exec "$server_host" "mkdir -p '$remote_log_dir' && printf '%s [out] [e2e] ${log_marker}\n' \"\$(date -u '+%Y-%m-%dT%H:%M:%S.000Z')\" >> '$remote_log_file' && grep -F '$log_marker' '$remote_log_file' >/dev/null"
 
   if ! HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" logs --env production --json --days 1 >"$logs_log" 2>&1; then

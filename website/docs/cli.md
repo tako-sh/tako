@@ -298,7 +298,11 @@ tako release rollback <release-id> [--env <env>] [-y|--yes]
 
 Release descriptions default to the commit subject for clean checkouts, `Uncommitted changes based on: <commit subject>` for dirty checkouts, or `Local source snapshot` without Git history. Set `tako deploy --description "Fix reconnect handling"` to override the description. The dirty status remains visible with a custom description. `release list --json` includes `description`, `commit_message`, `git_dirty`, and `sdk` for each release. `sdk` is `{ "language", "name", "version" }` for the Tako SDK detected at deploy time, or `null` when the release has none.
 
-Lists release/build history or rolls an environment back to a previous release. Rollback uses the standard rolling-update flow and reports partial server failures individually.
+Run `tako release list --env production --json` to compare a rollout across servers. Each entry in `servers` lists its `current` version, retained `versions`, and `source`. A reachable server reports `live`. If the connection fails, another server in the same network can supply the target's `last_reported` history and report `revision`. Treat that history as a hint. Only a live server can mark a build current in the combined `releases` list. A target with no usable response is `unavailable`.
+
+Compare `servers.<name>.reported` across targets to check the last committed build version, `manifest_sha256`, and `secrets_digest`. The digest identifies the applied secret record versions. The report can lag a live deployment, including a redeploy of the same build after rotating secrets.
+
+Rollback checks each target's local archive, keeps its currently applied secrets, and reports partial failures individually. A peer's release history cannot substitute for a missing image.
 
 ## Networks
 

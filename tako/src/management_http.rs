@@ -30,6 +30,10 @@ const HEADER_LOG_TRUNCATED: &str = "x-tako-log-truncated";
 pub(crate) enum ManagementError {
     #[error("{0}")]
     Message(String),
+    /// No response from the target. Never substitute a cached result for
+    /// a server refusal, a local permissions error or an invalid response.
+    #[error("{0}")]
+    Unavailable(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +132,13 @@ impl ManagementClient {
             .body(body)
             .send()
             .await
-            .map_err(|error| ManagementError::Message(error.to_string()))?;
+            .map_err(|error| {
+                if error.is_connect() || error.is_timeout() {
+                    ManagementError::Unavailable(error.to_string())
+                } else {
+                    ManagementError::Message(error.to_string())
+                }
+            })?;
         parse_response(response).await
     }
 

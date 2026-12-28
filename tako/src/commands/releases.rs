@@ -10,9 +10,11 @@ use crate::app::require_app_name_from_config_path;
 use crate::commands::project_context;
 use crate::config::{ServerEntry, ServerInventory, TakoToml};
 use crate::context::{Ctx, Ui};
-use crate::management_http::ManagementClient;
+use crate::management_http::{ManagementClient, ManagementError};
 use crate::output;
-use tako_core::{Command, ListReleasesResponse, ReleaseInfo, Response, RollbackPhase};
+use tako_core::{
+    Command, ListReleasesResponse, ReleaseInfo, ReleaseReplica, Response, RollbackPhase,
+};
 use tracing::Instrument;
 
 static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
@@ -135,66 +137,120 @@ async fn list_releases(
         output::strong(env)
     ));
 
-    let mut tasks = Vec::new();
-    for server_name in server_names {
-        let Some(server) = servers.get(server_name) else {
-            continue;
+    let deployment = remote_app_name.as_str();
+    let targets = server_names.iter().map(|name| async move {
+        let Some(server) = servers.get(name) else {
+            return (
+                name,
+                Err(ManagementError::Message(format!("Unknown server '{name}'"))),
+            );
         };
-        let server_name = server_name.clone();
-        let server = server.clone();
-        let remote_app_name = remote_app_name.clone();
-        let span = output::scope(&server_name);
-        tasks.push(tokio::spawn(
-            async move {
-                let result = fetch_releases_for_server(&server, &remote_app_name).await;
-                (server_name, result)
-            }
-            .instrument(span),
-        ));
-    }
-
-    let mut merged: BTreeMap<String, ReleaseInfo> = BTreeMap::new();
-    let mut any_success = false;
-    let task_results = output::with_spinner_async_simple(
+        let result = fetch_releases_for_server(server, deployment)
+            .instrument(output::scope(name))
+            .await;
+        (name, result)
+    });
+    let responses = output::with_spinner_async_simple(
         &format!("Loading releases from {} server(s)", server_names.len()),
-        async {
-            let mut results = Vec::new();
-            for task in tasks {
-                results.push(task.await);
-            }
-            results
-        },
+        join_all(targets),
     )
     .await;
-    for task in task_results {
-        let (server_name, result) = task?;
-        match result {
-            Ok(releases) => {
-                any_success = true;
-                for release in releases {
-                    let entry = merged
-                        .entry(release.version.clone())
-                        .or_insert_with(|| release.clone());
-                    entry.current = entry.current || release.current;
-                    entry.deployed_at_unix_secs =
-                        max_unix_secs(entry.deployed_at_unix_secs, release.deployed_at_unix_secs);
-                    if entry.commit_message.is_none() && release.commit_message.is_some() {
-                        entry.commit_message = release.commit_message.clone();
-                    }
-                    if entry.description.is_none() {
-                        entry.description = release.description.clone();
-                    }
-                    entry.git_dirty = merge_git_dirty(entry.git_dirty, release.git_dirty);
-                    if entry.sdk.is_none() {
-                        entry.sdk = release.sdk.clone();
-                    }
-                }
+    // env_network::servers returns one network. Consult other admitted peers
+    // when a target is unreachable, even for a single-server environment.
+    let mut reports = Reports::default();
+    for (_, result) in &responses {
+        if let Ok(response) = result {
+            reports.observe(&response.replicas);
+        }
+    }
+    if responses
+        .iter()
+        .any(|(_, r)| matches!(r, Err(ManagementError::Unavailable(_))))
+    {
+        let peers = servers
+            .names()
+            .into_iter()
+            .filter(|peer| !server_names.iter().any(|target| target == peer))
+            .filter_map(|peer| servers.get(peer))
+            .map(|peer| fetch_releases_for_server(peer, &remote_app_name));
+        for response in join_all(peers).await.into_iter().flatten() {
+            reports.observe(&response.replicas);
+        }
+    }
+    let mut merged: BTreeMap<String, ReleaseInfo> = BTreeMap::new();
+    let mut origins = BTreeMap::new();
+    let mut live_versions = std::collections::BTreeSet::new();
+    let mut any_success = false;
+    for (name, result) in responses {
+        let id = server_prefix(servers, name);
+        let (releases, revision) = match reports.history(id.as_deref(), result) {
+            Ok(history) => history,
+            Err(error) => {
+                output::warning(&format!(
+                    "{}: failed to load releases ({error})",
+                    output::strong(name)
+                ));
+                origins.insert(name, serde_json::json!({"source":"unavailable"}));
+                continue;
             }
-            Err(error) => output::warning(&format!(
-                "{}: failed to load releases ({})",
-                output::strong(&server_name),
-                error
-            )),
+        };
+        any_success = true;
+        let current = releases
+            .iter()
+            .find(|r| r.current)
+            .map(|r| r.version.as_str());
+        if revision.is_some() {
+            output::warning(&format!(
+                "{} is unreachable. Last reported active release: {}.",
+                output::strong(name),
+                current.unwrap_or("none")
+            ));
+        } else if server_names.len() > 1 {
+            output::info(&format!(
+                "{}: {}",
+                output::strong(name),
+                current.unwrap_or("no active release")
+            ));
+        }
+        // Keep the applied report separate from live data. A report may
+        // still have the previous pin during a same-version redeploy.
+        let report = id.as_ref().and_then(|key| reports.0.get(key));
+        origins.insert(
+            name,
+            serde_json::json!({
+                "source": if revision.is_some() { "last_reported" } else { "live" },
+                "revision": report.map(|r| r.revision),
+                "reported": report.and_then(|r| r.releases.iter().find(|v| v.release.current)).map(|v| serde_json::json!({
+                    "version": v.release.version,
+                    "manifest_sha256": v.manifest_sha256,
+                    "secrets_digest": v.secrets_digest,
+                })),
+                "current": current,
+                "versions": releases.iter().map(|r| &r.version).collect::<Vec<_>>(),
+            }),
+        );
+        for mut release in releases {
+            if revision.is_some() {
+                // A disconnected target cannot confirm a live deployment.
+                if live_versions.contains(&release.version) {
+                    continue;
+                }
+                release.current = false;
+            } else if live_versions.insert(release.version.clone()) {
+                // A stale report must never override live manifest metadata.
+                merged.insert(release.version.clone(), release);
+                continue;
+            }
+            let entry = merged
+                .entry(release.version.clone())
+                .or_insert_with(|| release.clone());
+            entry.current |= release.current;
+            entry.deployed_at_unix_secs =
+                max_unix_secs(entry.deployed_at_unix_secs, release.deployed_at_unix_secs);
+            entry.commit_message = entry.commit_message.take().or(release.commit_message);
+            entry.description = entry.description.take().or(release.description);
+            entry.git_dirty = merge_git_dirty(entry.git_dirty, release.git_dirty);
+            entry.sdk = entry.sdk.take().or(release.sdk);
         }
     }
 
@@ -216,6 +272,7 @@ async fn list_releases(
             "app": app_name,
             "environment": env,
             "releases": releases,
+            "servers": origins,
         }));
     }
 
@@ -226,6 +283,9 @@ async fn list_releases(
 
     for release in releases {
         output_release_lines(&release);
+        if !live_versions.contains(&release.version) {
+            output::muted("  Last reported only");
+        }
     }
 
     Ok(())
@@ -319,25 +379,77 @@ fn should_confirm_production_rollback(env: &str, assume_yes: bool, interactive: 
     env == "production" && !assume_yes && interactive
 }
 
+// Use the same identity as Raft. Never match a report by server name or
+// accept an ambiguous prefix after a membership change.
+fn server_prefix(servers: &ServerInventory, name: &str) -> Option<String> {
+    let id = servers.get(name)?.native.as_ref()?.server_id.to_string();
+    let prefix = id.get(..16)?;
+    let ambiguous = servers
+        .servers
+        .values()
+        .filter_map(|s| s.native.as_ref())
+        .any(|peer| {
+            let other = peer.server_id.to_string();
+            other != id && other.starts_with(prefix)
+        });
+    (!ambiguous).then(|| prefix.to_owned())
+}
+
+#[derive(Default)]
+struct Reports(BTreeMap<String, ReleaseReplica>);
+
+impl Reports {
+    fn observe(&mut self, replicas: &[ReleaseReplica]) {
+        for report in replicas {
+            // Empty reports are withdrawals. They must win over older copies.
+            if self
+                .0
+                .get(&report.server)
+                .is_none_or(|old| old.revision < report.revision)
+            {
+                self.0.insert(report.server.clone(), report.clone());
+            }
+        }
+    }
+
+    fn history(
+        &self,
+        id: Option<&str>,
+        result: Result<ListReleasesResponse, ManagementError>,
+    ) -> Result<(Vec<ReleaseInfo>, Option<u64>), ManagementError> {
+        match result {
+            Ok(response) => Ok((response.releases, None)),
+            Err(error @ ManagementError::Unavailable(_)) => {
+                let Some(report) = id.and_then(|id| self.0.get(id)) else {
+                    return Err(error);
+                };
+                let releases = report.releases.iter().map(|r| r.release.clone()).collect();
+                Ok((releases, Some(report.revision)))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 async fn fetch_releases_for_server(
     server: &ServerEntry,
     app_name: &str,
-) -> Result<Vec<ReleaseInfo>, String> {
+) -> Result<ListReleasesResponse, ManagementError> {
     let _t = output::timed(&format!("Fetch releases for {app_name}"));
-    let mut client = ManagementClient::for_server(server)
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut client = ManagementClient::for_server(server).await?;
     let response = client
         .send(&Command::ListReleases {
             app: app_name.to_string(),
         })
-        .await
-        .map_err(|e| e.to_string())?;
-    let result = parse_release_list_response(response);
-    if let Ok(ref releases) = result {
-        tracing::debug!("Returned {} release(s)", releases.len());
+        .await?;
+    let parsed: ListReleasesResponse =
+        crate::management_http::parse_ok_data(response, "list_releases")?;
+    if parsed.app != app_name {
+        return Err(ManagementError::Message(
+            "release history for a different deployment".into(),
+        ));
     }
-    result
+    Ok(parsed)
 }
 
 // Every target must prepare its own archive and installation before any
@@ -435,17 +547,6 @@ async fn rollback_server_release(
         .await
         .map_err(|e| e.to_string())?;
     client.send(&command).await.map_err(|e| e.to_string())
-}
-
-fn parse_release_list_response(response: Response) -> Result<Vec<ReleaseInfo>, String> {
-    match response {
-        Response::Ok { data } => {
-            let parsed: ListReleasesResponse = serde_json::from_value(data)
-                .map_err(|e| format!("invalid list_releases response: {}", e))?;
-            Ok(parsed.releases)
-        }
-        Response::Error { message, .. } => Err(message),
-    }
 }
 
 fn parse_ok_response(response: Response) -> Result<(), String> {
@@ -599,6 +700,58 @@ fn format_relative_within_24h(unix_secs: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reported_history_only_fills_transport_gaps_and_respects_withdrawals() {
+        let server = "0000000000000001";
+        let mut reports = Reports::default();
+        let unavailable = || Err(ManagementError::Unavailable("unreachable".into()));
+        let mut report = ReleaseReplica {
+            server: server.into(),
+            revision: 21,
+            releases: vec![tako_core::SharedRelease {
+                release: ReleaseInfo {
+                    version: "v1".into(),
+                    current: true,
+                    deployed_at_unix_secs: None,
+                    commit_message: None,
+                    description: None,
+                    git_dirty: None,
+                    sdk: None,
+                },
+                manifest_sha256: "b".repeat(64),
+                secrets_digest: None,
+            }],
+        };
+        reports.observe(&[report.clone()]);
+        assert!(reports.history(None, unavailable()).is_err());
+        assert!(reports.history(Some("other"), unavailable()).is_err());
+        assert!(
+            reports
+                .history(Some(server), Err(ManagementError::Message("denied".into())))
+                .is_err()
+        );
+        let (history, revision) = reports.history(Some(server), unavailable()).unwrap();
+        assert_eq!(revision, Some(21));
+        assert_eq!(history[0].version, "v1");
+        let live = ListReleasesResponse {
+            app: "shop/production".into(),
+            releases: vec![],
+            replicas: vec![],
+        };
+        assert_eq!(
+            reports.history(Some(server), Ok(live)).unwrap(),
+            (vec![], None)
+        );
+        let stale = report.clone();
+        report.releases.clear();
+        report.revision = 24;
+        reports.observe(&[report, stale]);
+        assert_eq!(
+            reports.history(Some(server), unavailable()).unwrap(),
+            (vec![], Some(24))
+        );
+    }
 
     #[test]
     fn merge_git_dirty_prefers_dirty_when_any_source_is_dirty() {
