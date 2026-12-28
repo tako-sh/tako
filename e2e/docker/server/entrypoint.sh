@@ -10,6 +10,13 @@ fi
 # systemd owns only this disposable container's private cgroup namespace.
 test "$(cat /proc/1/cgroup)" = "0::/"
 
+# Nested Docker can omit the device node even when the kernel provides
+# TUN. Give slirp4netns the same access as on a regular Linux host.
+if [ ! -e /dev/net/tun ] && grep -Eq '^[[:space:]]*200[[:space:]]+tun$' /proc/misc; then
+  mkdir -p /dev/net
+  mknod -m 0666 /dev/net/tun c 10 200
+fi
+
 # The AlmaLinux container image masks logind. Use a regular host's user
 # manager so the runtime can create delegated task cgroups.
 if [ "$(readlink /etc/systemd/system/systemd-logind.service || true)" = /dev/null ]; then
