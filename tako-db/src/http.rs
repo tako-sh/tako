@@ -110,7 +110,7 @@ pub async fn serve(host: DatabaseHost, listener: TcpListener, access: Access) {
     }
 }
 
-/// Serve libSQL over a deployment's private mount. All such listeners share
+/// Serve PostgreSQL over a deployment's private mount. All such listeners share
 /// the host's connection budget. An idle listener never holds a permit.
 #[cfg(unix)]
 pub async fn serve_app(host: DatabaseHost, listener: tokio::net::UnixListener, app: String) {

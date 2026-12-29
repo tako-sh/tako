@@ -104,19 +104,42 @@ async fn native_postgres() -> anyhow::Result<()> {
             .get::<_, i64>(0),
         1
     );
+    // Exercise the deployed path too. Bun connects to the SDK's loopback
+    // relay, which can reach only its deployment's private Unix socket.
+    let listen_app = |app: &str| -> std::io::Result<PathBuf> {
+        let socket = root.path().join(format!("{app}.sock"));
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        tokio::spawn(http::serve_app(
+            host.clone(),
+            listener,
+            format!("{app}/production"),
+        ));
+        Ok(socket)
+    };
     let status = Command::new("bun")
-        .env("TEST_DB", url(address))
+        .env("TEST_TOKEN", &token)
+        .env("TEST_SOCKET", listen_app("shop")?)
+        .env("OTHER_SOCKET", listen_app("other")?)
         .arg("-e")
-        .arg(r#"
+        .arg(
+            r#"
         import { SQL } from "bun";
-        const { createDbBag } = await import("../sdk/javascript/src/db.ts");
-        const url = new URL(process.env.TEST_DB);
-        const bindings = createDbBag(() => ({ main: { url: "http://" + url.host, authToken: url.password } }));
-        const db = new SQL(bindings.main.url);
+        import { createDbBag } from "../sdk/javascript/src/db.ts";
+        import { listen } from "../sdk/javascript/src/tako/database-relay.ts";
+        function connect(socket) {
+          const main = { url: listen(socket), authToken: process.env.TEST_TOKEN };
+          return new SQL(createDbBag(() => ({ main })).main.url);
+        }
+        const other = connect(process.env.OTHER_SOCKET);
+        const denied = await other`SELECT 1`.then(() => false, () => true);
+        await other.close();
+        if (!denied) throw new Error("Token accepted on another deployment's socket");
+        const db = connect(process.env.TEST_SOCKET);
         const [row] = await db`INSERT INTO orders(value) VALUES (${{n:42}}::jsonb) RETURNING value`;
         if (row.value.n !== 42) throw new Error("JSONB mismatch");
         await db.close();
-    "#)
+    "#,
+        )
         .status()?;
     assert!(status.success());
     let peer = listen(
