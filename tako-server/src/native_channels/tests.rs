@@ -300,6 +300,60 @@ async fn current(store: &Arc<ChannelStore>, message: &ChannelMessage) {
 async fn rows(store: &Arc<ChannelStore>) -> Vec<ChannelMessage> {
     store.read_after_async("events", None, 100).await.unwrap()
 }
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires nats-server"]
+async fn jetstream_registration_keeps_the_agent_endpoint_private() {
+    use crate::state_store::{STATE_FILE, StateStore};
+    let root = tempfile::tempdir().unwrap();
+    let state = StateStore::open(root.path().join(STATE_FILE), [7; 32]).unwrap();
+    let mut cluster = tako_broker::testing::Cluster::new(root.path(), 13, 1);
+    cluster.start();
+    let bus = cluster.connect(0);
+    let listener = tokio::net::UnixListener::bind(state.replay_socket()).unwrap();
+    let task = tokio::spawn(tako_channels::broker::serve(listener, bus.clone(), || {}));
+    let target = ChannelTarget::for_app(&state, app().as_str()).unwrap();
+    let reader = Arc::new(target.open_store(&app(), true, None).unwrap());
+    let mut agent = Broker::new(Budget::new(8 * MAX_FRAME), local_id());
+    agent.replay_socket = root.path().join("replay.sock");
+
+    let registration = serde_json::to_value(Request::Register { app: app(), target }).unwrap();
+    assert_eq!(
+        registration["target"],
+        serde_json::json!({"kind": "broker"})
+    );
+    let mut forged = registration.clone();
+    forged["target"]["socket"] = "/tmp/other.sock".into();
+    assert!(serde_json::from_value::<Request>(forged).is_err());
+    let reply = agent
+        .local(serde_json::from_value(registration).unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::Response(Response::Ok)));
+    assert!(bus.stream_names().unwrap().is_empty());
+    let published = publish(&mut agent, 1).await;
+    assert_eq!(rows(&reader).await, vec![published]);
+    assert_eq!(
+        bus.stream_names().unwrap(),
+        vec![bus.channels(app().as_str()).name()]
+    );
+    task.abort();
+    task.await.unwrap_err();
+    let live = agent
+        .local(Request::Publish {
+            app: app(),
+            channel: "typing".into(),
+            payload: payload(2),
+            ephemeral: true,
+            lifecycle: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(live, Reply::Response(Response::Published { message }) if message.id.is_empty())
+    );
+}
+
 #[tokio::test]
 async fn fifo_commit_and_mesh_order_across_concurrent_local_duplex_publishers() {
     let (_temp, broker) = new_broker().await;

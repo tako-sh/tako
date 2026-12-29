@@ -2,9 +2,8 @@ use super::*;
 use crate::channels::ChannelTarget;
 
 impl TakoProxy {
-    /// The app's channel replay binding, resolved once per credential
-    /// generation rather than on every channel request. An app without one
-    /// has no channels: [`ChannelError::NotProvisioned`].
+    /// Resolve the trusted local replay target once per deployment generation.
+    /// Registering a target does not open a JetStream stream.
     async fn channel_target_for(
         &self,
         app_name: &str,

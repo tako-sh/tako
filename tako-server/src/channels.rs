@@ -298,7 +298,7 @@ pub(crate) fn trusted_publication(
     registry: &registry::ChannelRegistry,
     request: tako_workflows::ChannelPublishRequest<'_>,
 ) -> Result<TrustedPublication, ChannelError> {
-    let publication = parse_trusted_publication(&request)?;
+    let mut publication = parse_trusted_publication(&request)?;
     let Some(build) = request.build else {
         return Ok(publication);
     };
@@ -312,6 +312,19 @@ pub(crate) fn trusted_publication(
         }
         registry::CachedDefinition::Defined(definition) => {
             validate_publication(&definition, &publication, request.params)?;
+            // A publisher can omit lifecycle metadata. Never persist an event
+            // the loaded definition explicitly marked as live-only.
+            if definition.lifecycle.ephemeral {
+                if request
+                    .channel
+                    .starts_with(live_store::STORE_CHANNEL_PREFIX)
+                {
+                    return Err(ChannelError::BadRequest(
+                        "Store invalidations require replay".into(),
+                    ));
+                }
+                publication.lifecycle = Some(definition.lifecycle);
+            }
         }
     }
     Ok(publication)
@@ -453,6 +466,20 @@ mod tests {
                 },
             )
         };
+        let live = trusted_publication(
+            &registry,
+            tako_workflows::ChannelPublishRequest {
+                app: "app/production",
+                channel: "live",
+                params: &serde_json::json!({"room":"a"}),
+                build: Some("v1"),
+                write: tako_workflows::ChannelWrite::Publish(
+                    serde_json::json!({"type":"typing","data":1}),
+                ),
+            },
+        )
+        .unwrap();
+        assert!(live.ephemeral());
         let closed = close("chat", serde_json::json!({"room": "a"})).unwrap();
         assert!(closed.is_close());
         assert_eq!(

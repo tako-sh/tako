@@ -25,7 +25,7 @@ use tokio::{
     sync::oneshot,
 };
 
-// Intentionally no Debug: Register can contain a database credential.
+// Keep application payloads and invocation data out of debug logs.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {

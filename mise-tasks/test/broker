@@ -23,4 +23,5 @@ cargo test --locked -p tako-broker --test expand -- --ignored
 cargo test --locked -p tako-kv --lib network_namespace -- --ignored
 cargo test --locked -p tako-workflows --lib jetstream_ -- --ignored
 cargo test --locked -p tako-channels --test broker -- --ignored
+cargo test --locked -p tako-server --bin tako-server native_channels::tests::jetstream_registration -- --ignored
 cargo test --locked -p tako-workflows --test jetstream -- --ignored --skip sync_interval
