@@ -69,6 +69,8 @@ services:
 
   recovery:
     profiles: [recovery]
+    # The test S3 endpoint runs on host loopback. Recovery uses Unix sockets only.
+    network_mode: host
     image: ${POSTGRES_IMAGE}
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

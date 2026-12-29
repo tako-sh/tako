@@ -1,5 +1,6 @@
 """Disposable Linux Docker drill for the generated three-host configs, on loopback."""
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import secrets
@@ -89,7 +90,7 @@ exec rclone serve s3 /data --config /dev/null --addr 127.0.0.1:19444 --cert /tls
     stack.callback(docker, "rm", "-f", storage)
     one, two, three = nodes = [root / f"node{i}" for i in range(1, 4)]
     for node in nodes:
-        stack.callback(compose, node, "down", "-v", "-t", "10")
+        stack.callback(compose, node, "--profile", "recovery", "down", "-v", "-t", "10")
         run("env", "ETCD_STATE=new", "docker", "compose", "up", "-d", "etcd", cwd=node)
     manage(one, "seed")
     for node in (two, three):
@@ -105,6 +106,10 @@ exec rclone serve s3 /data --config /dev/null --addr 127.0.0.1:19444 --cert /tls
     assert sql(two, "insert into proof values(1) returning id") == "1"
     manage(one, "full")
     manage(one, "incr")
+    info = compose(one, "exec", "-T", "postgres", "pgbackrest", "--stanza=tako", "--output=json", "info")
+    backups = json.loads(info)[0]["backup"]
+    assert [backup["type"] for backup in backups] == ["full", "incr"]
+    incremental = backups[-1]["label"]
     compose(three, "up", "-d", "--force-recreate", "postgres")
     wait(synced)
     assert sql(two, "insert into proof values(2) returning id") == "2"
@@ -118,6 +123,30 @@ exec rclone serve s3 /data --config /dev/null --addr 127.0.0.1:19444 --cert /tls
     assert elapsed < 60
     assert sql(two, "select string_agg(id::text, ',' order by id) from proof") == "1,2,3"
     print(f"Routed commits resumed in {elapsed:.1f}s. Both synchronous commits survived.", flush=True)
+
+
+    # Restore the incremental backup from the original writer through the
+    # promotion. Include a committed row on each side of the recovery target.
+    target = sql(two, "select clock_timestamp()::text")
+    assert sql(two, "insert into proof values(4) returning id") == "4"
+    for node in (two, three):
+        manage(node, "check")
+    run("env", f"BACKUP={incremental}", f"TARGET={target}", "docker", "compose",
+        "--profile", "recovery", "up", "-d", "recovery", cwd=one)
+
+    def recovered():
+        return compose(one, "--profile", "recovery", "exec", "-T", "recovery",
+                       "psql", "-XAtqw", "-v", "ON_ERROR_STOP=1", "-c",
+                       "select not pg_is_in_recovery(), current_setting('archive_mode'), "
+                       "current_setting('listen_addresses'), string_agg(id::text, ',' order by id) from proof") == "t|off||1,2,3"
+
+    try:
+        wait(recovered)
+    except TimeoutError:
+        print(compose(one, "--profile", "recovery", "logs", "--tail=25", "recovery"))
+        raise
+    assert sql(two, "select count(*) from proof") == "4"
+    print("Isolated PITR crossed failover, excluded the later commit and left the live writer intact.", flush=True)
 
 
 if __name__ == "__main__":
