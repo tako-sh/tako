@@ -8,7 +8,6 @@ use crate::tls::{AcmeClient, AcmeConfig, CertManager, ChallengeTokens};
 use tokio::runtime::Runtime;
 
 pub(super) struct AcmeInitConfig {
-    pub(super) standby: bool,
     pub(super) acme_staging: bool,
     pub(super) acme_email: Option<String>,
     pub(super) no_acme: bool,
@@ -18,12 +17,8 @@ pub(super) struct AcmeInitConfig {
 }
 
 pub(super) fn init_acme_client(rt: &Runtime, config: AcmeInitConfig) -> Option<Arc<AcmeClient>> {
-    if config.no_acme || config.standby {
-        if config.standby {
-            tracing::info!("ACME disabled (standby mode)");
-        } else {
-            tracing::info!("ACME disabled, using manual certificate management");
-        }
+    if config.no_acme {
+        tracing::info!("ACME disabled, using manual certificate management");
         return None;
     }
 
@@ -59,7 +54,7 @@ pub(super) fn spawn_certificate_renewals(
     state: Arc<ServerState>,
     renewal_interval_hours: u64,
 ) {
-    if !state.runtime.no_acme && !state.runtime.standby {
+    if !state.runtime.no_acme {
         rt.spawn(certificate_renewal_task(
             state,
             Duration::from_secs(renewal_interval_hours * 3600),

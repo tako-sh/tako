@@ -1,10 +1,8 @@
-use super::boot::{
-    install_rustls_crypto_provider, read_server_config, should_signal_parent_on_ready,
-};
+use super::boot::{install_rustls_crypto_provider, read_server_config};
 use super::release::{
     should_use_self_signed_route_cert, validate_app_name, validate_deploy_routes,
 };
-use super::{Args, SIGNAL_PARENT_ON_READY_ENV, ServerRuntimeConfig, ServerState};
+use super::{Args, ServerRuntimeConfig, ServerState};
 use crate::instances::ProjectConfig;
 use crate::runtime_events::{handle_idle_event, handle_instance_event};
 use crate::socket::{Command, InstanceState, ProjectState, Response};
@@ -206,11 +204,6 @@ fn write_test_release_images(archive_path: &Path) {
         .to_string(),
     )
     .unwrap();
-}
-
-fn signal_parent_env_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 // Install flow tests are covered by e2e tests (e2e/fixtures/javascript/*).

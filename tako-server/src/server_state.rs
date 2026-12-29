@@ -36,7 +36,6 @@ pub struct ServerRuntimeConfig {
     pub(crate) no_acme: bool,
     pub(crate) acme_staging: bool,
     pub(crate) renewal_interval_hours: u64,
-    pub(crate) standby: bool,
     pub(crate) metrics_port: Option<u16>,
     pub(crate) server_name: Option<String>,
     pub(crate) network_member_name: Option<String>,
@@ -55,7 +54,6 @@ impl ServerRuntimeConfig {
             no_acme: false,
             acme_staging: false,
             renewal_interval_hours: 12,
-            standby: false,
             metrics_port: Some(9898),
             server_name: None,
             network_member_name: None,
@@ -85,7 +83,6 @@ impl ServerRuntimeConfig {
             acme_staging: self.acme_staging,
             acme_email: None,
             renewal_interval_hours: self.renewal_interval_hours,
-            standby: self.standby,
             metrics_port: self.metrics_port,
             server_name: self.server_name.clone(),
             server_identity: self.server_identity.clone(),
@@ -94,12 +91,7 @@ impl ServerRuntimeConfig {
     }
 }
 
-/// Server state shared across components
-/// Set when a reloaded successor process is ready and this one is about to
-/// shut down.
-pub(crate) static RELOAD_SUCCESSOR_READY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
+/// Management state owned by the node agent.
 pub struct ServerState {
     pub(crate) native_services:
         std::sync::OnceLock<std::sync::Weak<crate::native_proxy::NativeProxy>>,
@@ -131,17 +123,6 @@ pub struct ServerState {
     /// Process-local retirement must never trigger a shared drain/resume.
     retiring: AtomicBool,
     pub(crate) drain_activity: parking_lot::Mutex<Option<crate::state_store::DrainLease>>,
-    /// A standby's shared lease on the standby lock, held for as long as
-    /// this process may run app instances; release cleanup skips while any
-    /// standby holds one.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(
-            dead_code,
-            reason = "the standby lease is held until drop outside Linux"
-        )
-    )]
-    pub(crate) standby_lock: parking_lot::Mutex<Option<crate::state_store::DrainLease>>,
     pub(crate) drain_observer_started: AtomicBool,
     /// Coalesce image-store cleanup into the release maintenance loop.
     pub(crate) image_gc_pending: Arc<AtomicBool>,
@@ -229,10 +210,6 @@ impl ServerState {
         self.drain_requested.clone()
     }
 
-    pub(crate) fn load_balancer(&self) -> Arc<LoadBalancer> {
-        self.load_balancer.clone()
-    }
-
     pub(crate) fn runtime_config(&self) -> &ServerRuntimeConfig {
         &self.runtime
     }
@@ -289,36 +266,22 @@ impl ServerState {
     }
 
     pub(crate) fn ensure_internal_socket_started(&self) -> Result<(), StateStoreError> {
-        if !self.owns_sdk_sockets() {
-            return Ok(());
-        }
         self.workflows
             .start_socket()
             .map_err(|error| StateStoreError::InvalidData(error.to_string()))
     }
 
     pub(crate) async fn shutdown_runtime(&self) {
-        tracing::info!("Shutting down managed app runtime");
+        tracing::info!("Detaching management agent from running tasks");
         self.retiring.store(true, Ordering::Release);
         self.project_manager.spawner().readiness.suspend();
         self.workflows.detach_workers();
-        // Prevent replacements racing with the snapshot. The shared drain
-        // flag stays untouched because the successor is already serving.
+        // Wait for in-flight launches. The runtime and proxy own the live
+        // workloads and requests. Only release local handles and listeners.
         let _spawns = self.spawn_gate.write().await;
-        // Pingora still accepts requests until the shutdown signal handler
-        // returns. Keep healthy upstreams routable through the last request.
         self.project_manager.detach_containers();
-        // With a reloaded successor serving, hand databases over first so new
-        // connections reach the process that knows every current token.
-        // Otherwise detach the workflow clients while the stores are open.
-        let successor = RELOAD_SUCCESSOR_READY.load(std::sync::atomic::Ordering::Acquire);
-        if successor {
-            self.stop_databases().await;
-        }
         self.workflows.detach_all().await;
-        if !successor {
-            self.stop_databases().await;
-        }
+        self.stop_databases().await;
     }
 
     pub(crate) async fn reject_mutating_when_upgrading(&self, command: &str) -> Option<Response> {

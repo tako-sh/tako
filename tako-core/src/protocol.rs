@@ -11,7 +11,6 @@ use crate::database::{DatabaseBinding, DatabaseMigration, SnapshotReason};
 use crate::storage::StorageBinding;
 
 pub const PROTOCOL_VERSION: u32 = 0;
-pub const UPGRADE_RELOAD_MARKER_FILE: &str = ".upgrade-reload";
 pub const MAX_RELEASE_IMAGES_BYTES: u64 = 512 * 1024 * 1024;
 pub const RELEASE_IMAGES_MEDIA_TYPE: &str = "application/vnd.tako.release-images";
 /// Operations on the authenticated caller's server-local cache.
@@ -1317,8 +1316,6 @@ pub struct ServerRuntimeInfo {
     #[serde(default)]
     pub acme_email: Option<String>,
     pub renewal_interval_hours: u64,
-    #[serde(default)]
-    pub standby: bool,
     #[serde(default)]
     pub metrics_port: Option<u16>,
     #[serde(default)]

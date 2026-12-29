@@ -45,54 +45,6 @@ async fn scale_command_rejects_instances_above_app_limit() {
     assert!(app.get_instances().is_empty());
 }
 
-#[tokio::test]
-async fn standby_scale_still_caps_before_app_limit() {
-    let temp = TempDir::new().unwrap();
-    let cert_manager = Arc::new(CertManager::new(CertManagerConfig {
-        cert_dir: temp.path().join("certs"),
-        ..Default::default()
-    }));
-    let runtime = ServerRuntimeConfig {
-        standby: true,
-        ..ServerRuntimeConfig::for_defaults(temp.path().to_path_buf())
-    };
-
-    let state = ServerState::new_with_runtime(
-        temp.path().to_path_buf(),
-        cert_manager,
-        None,
-        empty_challenge_tokens(),
-        runtime,
-    )
-    .unwrap();
-
-    let app = state.project_manager.register_project(ProjectConfig {
-        name: "my-app/production".to_string(),
-        version: "v1".to_string(),
-        min_instances: 1,
-        max_instances: 4,
-        ..Default::default()
-    });
-    let instance = app.allocate_instance();
-    app.set_instance_state(&instance, InstanceState::Healthy);
-
-    let response = state
-        .handle_command(Command::Scale {
-            app: "my-app/production".to_string(),
-            instances: Some(100),
-            service: None,
-            reset: false,
-        })
-        .await;
-
-    let data = response.data().expect("standby scale should succeed");
-    assert_eq!(data["instances"], 1);
-    assert_eq!(data["requested_instances"], 100);
-    assert_eq!(data["standby_limited"], true);
-    assert_eq!(app.config.read().min_instances, 1);
-    assert_eq!(app.config.read().max_instances, 4);
-}
-
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
 async fn deploy_rejects_persisted_instances_above_app_limit() {

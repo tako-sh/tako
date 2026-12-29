@@ -318,10 +318,6 @@ impl crate::ServerState {
         app: &str,
         version: &str,
     ) -> Result<(), String> {
-        // A standby's local view cannot finalize or collect the primary's releases.
-        if self.runtime.standby {
-            return Ok(());
-        }
         let paths = self.release_paths(app, version)?;
         if !paths.release_path.is_dir() {
             return Err(format!(
@@ -436,7 +432,7 @@ impl crate::ServerState {
         }
         // Recover abandoned preparations after restarts too. A concurrent
         // release deletion sets the flag for another blob collection pass.
-        if !self.runtime.standby && self.image_gc_pending.swap(false, Ordering::AcqRel) {
+        if self.image_gc_pending.swap(false, Ordering::AcqRel) {
             let data_dir = self.runtime.data_dir.clone();
             if !matches!(
                 tokio::task::spawn_blocking(move || collect_image_store(&data_dir)).await,
@@ -580,14 +576,10 @@ impl crate::ServerState {
     async fn release_cleanup_lease(
         &self,
     ) -> Result<Option<crate::state_store::DrainLease>, String> {
-        if self.runtime.standby
-            || self.is_draining()
-            || *self.server_mode.read().await != tako_core::UpgradeMode::Normal
-        {
+        if self.is_draining() || *self.server_mode.read().await != tako_core::UpgradeMode::Normal {
             return Ok(None);
         }
-        // A companion may still serve an older release unknown to this process.
-        crate::state_store::DrainLease::try_standby_in(&self.runtime.data_dir, true)
+        crate::state_store::DrainLease::try_cleanup_in(&self.runtime.data_dir)
             .map_err(|error| error.to_string())
     }
 
@@ -809,17 +801,12 @@ pub(crate) enum RecoveryMode {
     /// directory (startup checks the drain activity lease every serving
     /// process holds; otherwise it starts as a successor).
     Primary,
-    /// An upgrade reload, a native promotion child, or a normal start beside
-    /// another serving process: each takes over from or runs beside a server
-    /// that may still be running.
+    /// Another process holds the activity lease, so skip destructive recovery.
     Successor,
-    /// A standby beside a running primary.
-    Standby,
 }
 
 pub(crate) fn sweep_release_staging_dirs(data_dir: &Path, mode: RecoveryMode) {
-    // Only cold-start recovery holds an exclusive data-dir lease. A successor
-    // or standby may share this directory with an upload that is still running.
+    // Only exclusive recovery can safely remove interrupted uploads.
     if mode != RecoveryMode::Primary {
         return;
     }
@@ -1218,12 +1205,13 @@ pub(crate) fn available_bytes(_path: &Path) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use filetime::FileTime;
 
     fn create_release(root: &Path, name: &str, modified: SystemTime) -> PathBuf {
         let path = root.join(name);
         std::fs::create_dir_all(&path).expect("create release dir");
-        filetime::set_file_mtime(&path, FileTime::from_system_time(modified))
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(modified)
             .expect("set release mtime");
         path
     }
@@ -1241,7 +1229,10 @@ mod tests {
         let archive_root = create_release(&root.with_file_name("archives"), name, modified);
         let archive = archive_root.join("image-release");
         std::fs::write(&archive, b"oci").unwrap();
-        filetime::set_file_mtime(archive, FileTime::from_system_time(modified)).unwrap();
+        std::fs::File::open(archive)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
         release
     }
 
@@ -1300,22 +1291,20 @@ mod tests {
             let archive_root = create_release(&archives, &version, now);
             let archive = archive_root.join("image-release");
             std::fs::write(&archive, b"oci").unwrap();
-            filetime::set_file_mtime(
-                &archive,
-                FileTime::from_system_time(now - Duration::from_secs(index)),
-            )
-            .unwrap();
+            std::fs::File::open(&archive)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(index))
+                .unwrap();
             if index % 2 == 0 {
                 create_release(&root, &version, now);
             }
         }
         let expired = create_release(&archives, "expired", now);
         std::fs::write(expired.join("image-release"), b"oci").unwrap();
-        filetime::set_file_mtime(
-            expired.join("image-release"),
-            FileTime::from_system_time(now - OLD_RELEASE_RETENTION * 2),
-        )
-        .unwrap();
+        std::fs::File::open(expired.join("image-release"))
+            .unwrap()
+            .set_modified(now - OLD_RELEASE_RETENTION * 2)
+            .unwrap();
         prune_old_releases(&root, Some(&active), &Default::default());
         assert_eq!(
             release_entries(&root).unwrap().len(),
@@ -1497,13 +1486,8 @@ mod tests {
         std::fs::create_dir_all(outside.join("production/releases/.extract-keep")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, temp.path().join("apps/redirected")).unwrap();
-        for mode in [
-            super::super::RecoveryMode::Standby,
-            super::super::RecoveryMode::Successor,
-        ] {
-            sweep_release_staging_dirs(temp.path(), mode);
-            assert!(staged.iter().all(|path| path.is_dir()));
-        }
+        sweep_release_staging_dirs(temp.path(), super::super::RecoveryMode::Successor);
+        assert!(staged.iter().all(|path| path.is_dir()));
         sweep_release_staging_dirs(temp.path(), super::super::RecoveryMode::Primary);
         assert!(staged.iter().all(|path| !path.exists()));
         for path in retained {

@@ -133,18 +133,16 @@ pub(super) fn spawn_idle_monitoring(rt: &Runtime, state: Arc<ServerState>) {
 pub(super) fn spawn_management_socket(
     rt: &Runtime,
     state: Arc<ServerState>,
-    socket_listener: Option<std::os::unix::net::UnixListener>,
+    socket_listener: std::os::unix::net::UnixListener,
 ) {
-    if let Some(socket_listener) = socket_listener {
-        rt.spawn(async move {
-            if let Err(e) = SocketServer::serve(socket_listener, move |cmd| {
-                let state = state.clone();
-                async move { crate::management_rpc::handle_rpc_command(state, cmd).await }
-            })
-            .await
-            {
-                tracing::error!("Socket server error: {}", e);
-            }
-        });
-    }
+    rt.spawn(async move {
+        if let Err(e) = SocketServer::serve(socket_listener, move |cmd| {
+            let state = state.clone();
+            async move { crate::management_rpc::handle_rpc_command(state, cmd).await }
+        })
+        .await
+        {
+            tracing::error!("Socket server error: {}", e);
+        }
+    });
 }

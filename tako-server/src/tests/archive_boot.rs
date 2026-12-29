@@ -210,9 +210,7 @@ async fn periodic_cleanup_expires_archives_without_another_deployment() {
     let root = temp.path().join("apps").join(app_name);
     let upload = temp.path().join("upload");
     write_test_release_images(&upload);
-    let expired = filetime::FileTime::from_system_time(
-        std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60),
-    );
+    let expired = std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
     for version in [
         "current",
         "archived",
@@ -226,10 +224,16 @@ async fn periodic_cleanup_expires_archives_without_another_deployment() {
             .unwrap();
         let archive = root.join("archives").join(version);
         if version != "fresh" {
-            filetime::set_file_mtime(archive.join("image-release"), expired).unwrap();
+            std::fs::File::open(archive.join("image-release"))
+                .unwrap()
+                .set_modified(expired)
+                .unwrap();
         }
         match version {
-            "abandoned" => filetime::set_file_mtime(archive.join("pending"), expired).unwrap(),
+            "abandoned" => std::fs::File::open(archive.join("pending"))
+                .unwrap()
+                .set_modified(expired)
+                .unwrap(),
             "pending" => {}
             _ => std::fs::remove_file(archive.join("pending")).unwrap(),
         }
@@ -286,17 +290,21 @@ async fn periodic_cleanup_finds_interrupted_first_deployments() {
     let root = temp.path().join("apps").join(app);
     let upload = temp.path().join("upload");
     write_test_release_images(&upload);
-    let expired = filetime::FileTime::from_system_time(
-        std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60),
-    );
+    let expired = std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
     for version in ["abandoned", "pending"] {
         state
             .store_uploaded_release_images(app, version, &upload)
             .unwrap();
         let archive = root.join("archives").join(version);
-        filetime::set_file_mtime(archive.join("image-release"), expired).unwrap();
+        std::fs::File::open(archive.join("image-release"))
+            .unwrap()
+            .set_modified(expired)
+            .unwrap();
     }
-    filetime::set_file_mtime(root.join("archives/abandoned/pending"), expired).unwrap();
+    std::fs::File::open(root.join("archives/abandoned/pending"))
+        .unwrap()
+        .set_modified(expired)
+        .unwrap();
     let staged = root.join("releases/.extract-in-progress");
     std::fs::create_dir(&staged).unwrap();
     // Discovery must not follow an app symlink outside the managed tree.
@@ -304,7 +312,10 @@ async fn periodic_cleanup_finds_interrupted_first_deployments() {
     let outside_archive = outside.join("archives/expired/image-release");
     std::fs::create_dir_all(outside_archive.parent().unwrap()).unwrap();
     std::fs::write(&outside_archive, b"outside").unwrap();
-    filetime::set_file_mtime(&outside_archive, expired).unwrap();
+    std::fs::File::open(&outside_archive)
+        .unwrap()
+        .set_modified(expired)
+        .unwrap();
     std::os::unix::fs::symlink(temp.path().join("outside"), temp.path().join("apps/linked"))
         .unwrap();
     assert!(state.project_manager.list_projects().is_empty());
@@ -393,73 +404,6 @@ async fn interrupted_release_deletion_restores_from_the_unchanged_archive() {
     state.compact_app_releases(app).await.unwrap();
     assert!(!removed.exists());
     assert!(Path::new(&restored.path).join("app.json").is_file());
-}
-
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-#[tokio::test]
-async fn standby_recovery_and_compaction_preserve_the_primarys_releases() {
-    let temp = crate::isolation::fixture::TestDataDir::new().unwrap();
-    let certs = Arc::new(CertManager::new(CertManagerConfig {
-        cert_dir: temp.path().join("certs"),
-        ..Default::default()
-    }));
-    let primary = ServerState::new(
-        temp.path().into(),
-        certs.clone(),
-        None,
-        empty_challenge_tokens(),
-    )
-    .unwrap();
-    let app = "my-app/production";
-    let root = temp.path().join("apps").join(app);
-    for version in ["v1", "v2"] {
-        let release = root.join("releases").join(version);
-        std::fs::create_dir_all(&release).unwrap();
-        write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
-        retain_test_release(&release);
-    }
-    assert!(primary.finalize_release(app, "v1").await.is_ok());
-    // Recreate the second release after v1's initial compaction.
-    let release = root.join("releases/v2");
-    std::fs::create_dir_all(&release).unwrap();
-    write_release_manifest(&release, "native", "", &["/bin/true"], None, 300);
-    std::fs::write(root.join("archives/v2/pending"), []).unwrap();
-    let config = ProjectConfig {
-        name: "my-app".into(),
-        environment: "production".into(),
-        version: "v2".into(),
-        path: release,
-        stopped: true,
-        ..Default::default()
-    };
-    primary
-        .state_store
-        .upsert_app(&config, &["my-app.localhost".into()])
-        .unwrap();
-    primary.project_manager.register_project(config);
-    let mut runtime = ServerRuntimeConfig::for_defaults(temp.path().into());
-    runtime.standby = true;
-    let standby = ServerState::new_with_runtime(
-        temp.path().into(),
-        certs,
-        None,
-        empty_challenge_tokens(),
-        runtime,
-    )
-    .unwrap();
-    standby.restore_from_state_store().await.unwrap();
-    assert!(standby.project_manager.get_project(app).is_some());
-    standby.compact_app_releases(app).await.unwrap();
-    primary.compact_app_releases(app).await.unwrap();
-    assert!(root.join("releases/v1/app.json").is_file());
-    assert_eq!(
-        std::fs::read_link(root.join("current")).unwrap(),
-        root.join("releases/v1")
-    );
-    assert!(root.join("archives/v2/pending").is_file());
-    drop(standby);
-    assert!(primary.finalize_release(app, "v2").await.is_ok());
-    assert!(!root.join("releases/v1").exists());
 }
 
 #[test]
@@ -987,38 +931,6 @@ fn install_rustls_crypto_provider_is_idempotent() {
 }
 
 #[test]
-fn should_signal_parent_on_ready_defaults_to_false() {
-    let _guard = signal_parent_env_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    unsafe {
-        std::env::remove_var(SIGNAL_PARENT_ON_READY_ENV);
-    }
-    assert!(!should_signal_parent_on_ready());
-}
-
-#[test]
-fn should_signal_parent_on_ready_reads_env_toggle() {
-    let _guard = signal_parent_env_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    unsafe {
-        std::env::set_var(SIGNAL_PARENT_ON_READY_ENV, "1");
-    }
-    assert!(should_signal_parent_on_ready());
-
-    unsafe {
-        std::env::set_var(SIGNAL_PARENT_ON_READY_ENV, "0");
-    }
-    assert!(!should_signal_parent_on_ready());
-
-    unsafe {
-        std::env::remove_var(SIGNAL_PARENT_ON_READY_ENV);
-    }
-}
-
-#[test]
 fn validate_deploy_routes_rejects_empty_routes() {
     let err = validate_deploy_routes(&[]).unwrap_err();
     assert!(err.contains("at least one route"));
@@ -1475,11 +1387,15 @@ async fn compaction_preserves_persisted_active_release_without_app_or_current_li
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => panic!("remove current: {error}"),
     }
-    let expired = filetime::FileTime::from_system_time(
-        std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60),
-    );
-    filetime::set_file_mtime(root.join("archives/v1/image-release"), expired).unwrap();
-    filetime::set_file_mtime(&plan.path, expired).unwrap();
+    let expired = std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
+    std::fs::File::open(root.join("archives/v1/image-release"))
+        .unwrap()
+        .set_modified(expired)
+        .unwrap();
+    std::fs::File::open(&plan.path)
+        .unwrap()
+        .set_modified(expired)
+        .unwrap();
     state
         .state_store
         .upsert_app(

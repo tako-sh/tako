@@ -53,19 +53,7 @@ fn prepare_data_dir_keeps_certificate_and_account_directories_private() {
     assert_eq!(mode_of(&tmp.path().join("acme")), 0o700);
 }
 
-#[test]
-fn upgrade_reload_marker_is_consumed() {
-    let tmp = tempfile::tempdir().unwrap();
-    let marker = tmp.path().join(tako_core::UPGRADE_RELOAD_MARKER_FILE);
-    std::fs::write(&marker, "controller-a\n").unwrap();
-
-    let owner = take_upgrade_reload_owner(tmp.path()).unwrap();
-
-    assert_eq!(owner.as_deref(), Some("controller-a"));
-    assert!(!marker.exists());
-}
-
-fn start_state(data_dir: &Path, standby: bool) -> Result<ServerState, String> {
+fn start_state(data_dir: &Path) -> Result<ServerState, String> {
     ServerState::new_with_runtime(
         data_dir.to_path_buf(),
         Arc::new(crate::tls::CertManager::new(
@@ -76,76 +64,9 @@ fn start_state(data_dir: &Path, standby: bool) -> Result<ServerState, String> {
         )),
         None,
         Arc::new(parking_lot::RwLock::new(HashMap::new())),
-        crate::ServerRuntimeConfig {
-            standby,
-            ..crate::ServerRuntimeConfig::for_defaults(data_dir.to_path_buf())
-        },
+        crate::ServerRuntimeConfig::for_defaults(data_dir.to_path_buf()),
     )
     .map_err(|error| error.to_string())
-}
-
-#[test]
-fn restarting_a_standby_preserves_the_primary_upgrade_lock() {
-    let temp = tempfile::tempdir().unwrap();
-    let primary = start_state(temp.path(), false).unwrap();
-    assert!(
-        primary
-            .state_store
-            .try_acquire_upgrade_lock("upgrade-test")
-            .unwrap()
-    );
-    primary
-        .state_store
-        .set_server_mode(tako_core::UpgradeMode::Upgrading)
-        .unwrap();
-    let standby = start_state(temp.path(), true).unwrap();
-    assert_eq!(
-        primary.state_store.server_mode().unwrap(),
-        tako_core::UpgradeMode::Upgrading
-    );
-    assert_eq!(
-        primary.state_store.upgrade_lock_owner().unwrap().as_deref(),
-        Some("upgrade-test")
-    );
-    drop(standby);
-}
-
-/// A standby never runs apps while release cleanup runs: its start waits
-/// for cleanup's exclusive standby lock, fails once the wait runs out, and
-/// holds a shared one for as long as it runs, which cleanup skips under.
-#[test]
-fn a_standby_start_waits_for_release_cleanup_and_then_locks_it_out() {
-    use crate::state_store::DrainLease;
-    let tmp = tempfile::tempdir().unwrap();
-    let cleaning = |exclusive| DrainLease::try_standby_in(tmp.path(), exclusive).unwrap();
-
-    let cleanup = cleaning(true).unwrap();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        drop(cleanup);
-    });
-    let standby = start_state(tmp.path(), true);
-    release.join().unwrap();
-    assert!(standby.is_ok(), "the standby must start once cleanup ends");
-    assert!(
-        cleaning(true).is_none(),
-        "a running standby must lock release cleanup out"
-    );
-    drop(standby);
-    assert!(cleaning(true).is_some(), "a stopped standby holds nothing");
-
-    let primary = start_state(tmp.path(), false);
-    assert!(
-        primary.is_ok() && cleaning(true).is_some(),
-        "only a standby holds the standby lock"
-    );
-    drop(primary);
-
-    let _cleanup = cleaning(true).unwrap();
-    assert!(
-        start_state(tmp.path(), true).is_err(),
-        "a standby must not start while release cleanup runs"
-    );
 }
 
 /// A normal start holds the drain activity lease exclusively while it
@@ -161,24 +82,22 @@ fn a_start_waits_while_another_start_recovers_the_data_directory() {
         std::thread::sleep(Duration::from_millis(100));
         drop(recovering);
     });
-    let standby = start_state(tmp.path(), true);
+    let other = start_state(tmp.path());
     release.join().unwrap();
     assert!(
-        standby.is_ok(),
+        other.is_ok(),
         "a start must wait for another start's recovery"
     );
-    drop(standby);
+    drop(other);
 
     let _recovering = DrainLease::try_exclusive_in(tmp.path()).unwrap().unwrap();
     assert!(
-        start_state(tmp.path(), false).is_err_and(|error| error.contains("retry startup")),
+        start_state(tmp.path()).is_err_and(|error| error.contains("retry startup")),
         "a start must fail once the wait runs out"
     );
 }
 
-/// A normal start never sweeps while another server process (a hot standby
-/// serving the same apps) holds the drain activity lease, and none can start
-/// serving app data while a normal start sweeps.
+/// Only sweep interrupted work when no other agent holds an activity lease.
 #[test]
 fn a_normal_start_only_sweeps_while_no_other_server_serves_the_data() {
     use crate::operations::RecoveryMode;
@@ -186,14 +105,14 @@ fn a_normal_start_only_sweeps_while_no_other_server_serves_the_data() {
     let store =
         crate::state_store::StateStore::open(tmp.path().join("state.redb"), [7u8; 32]).unwrap();
 
-    let standby = store.try_drain_activity(false).unwrap();
-    assert!(standby.is_some(), "a serving process holds a shared lease");
-    let (mode, lease) = startup_recovery_mode(tmp.path(), RecoveryMode::Primary);
+    let other = store.try_drain_activity(false).unwrap();
+    assert!(other.is_some(), "a serving process holds a shared lease");
+    let (mode, lease) = startup_recovery_mode(tmp.path());
     assert_eq!(mode, RecoveryMode::Successor);
     assert!(lease.is_none());
-    drop(standby);
+    drop(other);
 
-    let (mode, lease) = startup_recovery_mode(tmp.path(), RecoveryMode::Primary);
+    let (mode, lease) = startup_recovery_mode(tmp.path());
     assert_eq!(mode, RecoveryMode::Primary);
     assert!(lease.is_some());
     assert!(
@@ -202,10 +121,13 @@ fn a_normal_start_only_sweeps_while_no_other_server_serves_the_data() {
     );
     drop(lease);
     assert!(store.try_drain_activity(false).unwrap().is_some());
+}
 
-    for other in [RecoveryMode::Successor, RecoveryMode::Standby] {
-        let (mode, lease) = startup_recovery_mode(tmp.path(), other);
-        assert_eq!(mode, other);
-        assert!(lease.is_none());
-    }
+#[test]
+fn node_ownership_is_exclusive_until_agent_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = claim_node(tmp.path()).unwrap();
+    assert!(claim_node(tmp.path()).is_err());
+    drop(agent);
+    claim_node(tmp.path()).unwrap();
 }

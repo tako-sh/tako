@@ -1,6 +1,8 @@
 use std::fs::{OpenOptions, Permissions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use redb::{Database, ReadableDatabase, ReadableTable, WriteTransaction, backends::FileBackend};
@@ -20,7 +22,6 @@ mod release_routing;
 mod schema;
 pub(crate) use release_routing::ReleaseRouting;
 mod upgrade;
-pub(crate) use upgrade::promotion_allowed;
 
 #[cfg(test)]
 pub(crate) use app_registry::load_persisted_releases_read_only;
@@ -92,13 +93,13 @@ pub struct StateStore {
 
 fn builder() -> redb::Builder {
     let mut builder = Database::builder();
-    // The primary and standby share this file. Their working set is server metadata.
     builder
         .set_concurrency_mode(redb::ConcurrencyMode::MultiWriter)
         .set_cache_size(4 * 1024 * 1024);
     builder
 }
 
+#[cfg(test)]
 fn read_only(path: &Path) -> Result<redb::ReadOnlyDatabase, StateStoreError> {
     let file = OpenOptions::new()
         .read(true)

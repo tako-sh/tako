@@ -52,6 +52,7 @@ impl IpRequestTracker {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn try_acquire(&self, ip: IpAddr) -> bool {
         self.try_acquire_key(RateLimitKey::Ip(ip))
     }
@@ -78,6 +79,7 @@ impl IpRequestTracker {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn release(&self, ip: IpAddr) {
         self.release_key(RateLimitKey::Ip(ip));
     }

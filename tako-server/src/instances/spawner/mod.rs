@@ -67,7 +67,7 @@ impl Spawner {
         if let ProjectLaunch::Container { image, port } = config.launch.clone() {
             if config.observe_http {
                 return Err(InstanceError::HealthCheckFailed(
-                    "Standby cannot launch HTTP replicas".into(),
+                    "The proxy cannot launch HTTP replicas".into(),
                 ));
             }
             return self

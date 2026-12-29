@@ -256,7 +256,7 @@ Draining an old instance waits up to 30 seconds for its in-flight requests to fi
 
 Each server retains the original uploaded images, release manifest, and optional Compose model together. After image pruning, Tako can reimport those files on a cold start or rollback. A registry release needs the prepared local image or an accessible registry digest. Pin a digest for reproducible recovery.
 
-After finalize, inactive working directories are removed once no HTTP instances, draining workflow workers, or Compose containers reference them. Deferred cleanup runs every minute and waits while a standby or server upgrade may still use an older release. A candidate being prepared stays available until it is finalized or cleaned up. Container images have a separate lifecycle.
+After finalize, inactive working directories are removed once no HTTP instances, draining workflow workers, or Compose containers reference them. Deferred cleanup runs every minute and waits while a server upgrade may still use an older release. A candidate being prepared stays available until it is finalized or cleaned up. Container images have a separate lifecycle.
 
 Cleanup moves a directory out of the reusable release path before deleting its contents, so an interruption cannot leave a partially deleted release that a later rollback reuses. Cold-start recovery sweeps abandoned extraction, upload, and deletion staging directories.
 

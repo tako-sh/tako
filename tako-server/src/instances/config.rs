@@ -21,7 +21,7 @@ pub struct ProjectConfig {
     /// The installation committed with this deployment. An in-flight
     /// redeploy of the same version can have a different prepared layer.
     pub install_key: Option<String>,
-    /// Standby attachments can observe an existing replica but cannot replace it.
+    /// Proxy attachments can observe an existing replica but cannot replace it.
     pub observe_http: bool,
     /// Derived path to the active app directory
     pub path: PathBuf,

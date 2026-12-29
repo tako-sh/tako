@@ -411,7 +411,7 @@ async fn resume_does_not_reactivate_uncommitted_app_configuration() {
 async fn shared_drain_cannot_complete_while_another_runtime_holds_activity() {
     let (dir, first) = fixture();
     let second = open_state(dir.path());
-    let app = app(&second, "standby");
+    let app = app(&second, "second");
     let instance = app.allocate_instance();
     app.set_instance_state(&instance, InstanceState::Healthy);
     let response = first.drain_server(0).await;

@@ -268,7 +268,7 @@ impl Rollout {
     }
 
     /// Only the first primary after a shutdown can repair the previous
-    /// server's port helpers. A standby must leave live peers alone.
+    /// server's port helpers. An observer must leave live peers alone.
     pub async fn restore_after_shutdown(&mut self) -> Result<(), String> {
         self.apply_inner(true).await
     }

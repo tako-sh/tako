@@ -14,15 +14,11 @@ pub(crate) struct WorkflowBindings<'a> {
 }
 
 impl ServerState {
-    /// Snapshot the workers belonging to this data directory only when this
-    /// process owns the SDK sockets. A standby cannot signal the primary's tasks.
+    /// Reconcile only workers belonging to this node.
     pub(crate) async fn reconcile_workflow_workers(
         &self,
         exclusive: bool,
     ) -> Result<(), StateStoreError> {
-        if !self.owns_sdk_sockets() {
-            return Ok(());
-        }
         let active: HashMap<_, _> = self
             .state_store
             .load_apps()?
@@ -289,7 +285,7 @@ impl ServerState {
         let workers = server
             .and_then(|key| manifest.server_workers.get(key))
             .unwrap_or(&manifest.workers);
-        if workers.is_empty() || !self.owns_sdk_sockets() {
+        if workers.is_empty() {
             return Ok(None);
         }
         let Some(store) = self

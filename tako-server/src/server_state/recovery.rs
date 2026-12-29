@@ -4,19 +4,13 @@ use crate::operations::RecoveryMode;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Restore {
     Startup(RecoveryMode),
-    Promotion,
     Resume,
 }
 
 impl ServerState {
     #[cfg(test)]
     pub async fn restore_from_state_store(&self) -> Result<(), StateStoreError> {
-        self.restore_at_startup(if self.runtime.standby {
-            RecoveryMode::Standby
-        } else {
-            RecoveryMode::Primary
-        })
-        .await
+        self.restore_at_startup(RecoveryMode::Primary).await
     }
 
     pub(crate) async fn restore_at_startup(
@@ -24,10 +18,6 @@ impl ServerState {
         mode: RecoveryMode,
     ) -> Result<(), StateStoreError> {
         self.restore_apps(Restore::Startup(mode)).await
-    }
-
-    pub(crate) async fn restore_deferred_apps(&self) -> Result<(), StateStoreError> {
-        self.restore_apps(Restore::Promotion).await
     }
 
     pub(crate) async fn resume_apps_from_state_store(&self) -> Result<(), StateStoreError> {
@@ -68,7 +58,6 @@ impl ServerState {
             // before it could stop detached tasks. Never infer teardown from
             // an in-memory gate or a failed read of the shared intent.
             if mode == Restore::Startup(RecoveryMode::Primary)
-                && self.owns_sdk_sockets()
                 && let Some(_operation) = self.state_store.try_drain_operation()?
                 && let Some(_exclusive) = self.state_store.try_drain_activity(true)?
                 && self.state_store.drain_requested()?
@@ -100,36 +89,9 @@ impl ServerState {
         // Interrupted Compose deployments whose candidates could not be
         // removed. Their app is not started over containers left running.
         let mut pending_cleanup_errors = HashMap::new();
-        let mut apps = self.state_store.load_apps()?;
-        let authoritative = self.owns_sdk_sockets();
-        let exclusive = authoritative && !matches!(mode, Restore::Startup(RecoveryMode::Successor));
-        if mode == Restore::Promotion {
-            // Standby observations may be stale after an intervening deploy,
-            // stop or delete. Detach them and reload the committed generation.
-            for name in self.project_manager.list_projects() {
-                if let Some(app) = self.project_manager.get_project(&name)
-                    && app.config.read().observe_http
-                {
-                    let _gate = app.lifecycle_gate.write().await;
-                    for instance in app.get_instances() {
-                        instance.detach_containers();
-                        let _ = instance.kill().await;
-                        app.remove_instance(&instance.id);
-                    }
-                    self.project_manager.remove_project(&name);
-                    self.load_balancer.unregister_app(&name);
-                    self.routes.write().remove_app_routes(&name);
-                    self.workflows_waiting.lock().remove(&name);
-                    if !apps.iter().any(|app| app.config.deployment_id() == name) {
-                        self.databases.remove_bindings(&name);
-                        self.retire_sdk_socket(&name).await;
-                    }
-                }
-            }
-        }
-        if authoritative {
-            self.reconcile_workflow_workers(exclusive).await?;
-        }
+        let apps = self.state_store.load_apps()?;
+        let exclusive = !matches!(mode, Restore::Startup(RecoveryMode::Successor));
+        self.reconcile_workflow_workers(exclusive).await?;
         if exclusive {
             for (app, generation) in self.state_store.pending_http_deployments()? {
                 if let Err(error) = self.discard_http_deployment(&app, &generation).await {
@@ -138,17 +100,7 @@ impl ServerState {
                 }
             }
         }
-        let mut pending = self.state_store.pending_compose_deployments()?;
-        if !self.owns_sdk_sockets() {
-            // The primary may still be rolling out these projects. Even
-            // reconciling their committed versions could remove candidates.
-            apps.retain(|app| {
-                !pending
-                    .iter()
-                    .any(|(id, _)| *id == app.config.deployment_id())
-            });
-            pending.clear();
-        }
+        let pending = self.state_store.pending_compose_deployments()?;
         for (app, project) in pending {
             self.restore_failures.write().remove(&app);
             let existing = apps
@@ -201,15 +153,6 @@ impl ServerState {
                 }
             }
         }
-        if mode == Restore::Promotion {
-            // Re-read deferred releases after the handover, preserving
-            // already restored apps and their running instances.
-            apps.retain(|app| {
-                self.project_manager
-                    .get_project(&app.config.deployment_id())
-                    .is_none()
-            });
-        }
         if apps.is_empty() {
             if strict && !errors.is_empty() {
                 return Err(StateStoreError::InvalidData(errors.join("; ")));
@@ -244,10 +187,6 @@ impl ServerState {
                 continue;
             }
             if config.compose.is_none() {
-                if !authoritative && config.min_instances > 1 {
-                    config.min_instances = 1;
-                    config.max_instances = config.max_instances.max(1);
-                }
                 if let Some((requested_instances, max_instances)) =
                     clamp_instances_to_limit(&mut config)
                 {
@@ -263,7 +202,6 @@ impl ServerState {
                 config.launch,
                 crate::instances::ProjectLaunch::Container { .. }
             );
-            config.observe_http = http && !authoritative;
             // An on-demand replica may still be serving traffic despite its
             // minimum of zero. Reconnect it before deciding the app is idle.
             let should_start = http || config.compose.is_some() || config.min_instances > 0;
@@ -365,7 +303,7 @@ impl ServerState {
                     }
                 }
             }
-            if http && config.http_generation.is_empty() && authoritative {
+            if http && config.http_generation.is_empty() {
                 config.http_generation = nanoid::nanoid!(24);
                 if let Err(error) = self.state_store.upsert_app(&config, &routes) {
                     tracing::error!(app = %app_name, %error, "Failed to persist restored release state");
@@ -524,7 +462,6 @@ impl ServerState {
             tracing::warn!(app = %app_name, %error, "Could not finalize restored release");
         }
         if config.compose.is_some()
-            && self.owns_sdk_sockets()
             && let Err(error) = self.state_store.clear_compose_deployment(&app_name)
         {
             tracing::error!(app = %app_name, %error, "Could not clear restored Compose deployment marker");

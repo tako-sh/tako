@@ -204,6 +204,7 @@ impl ProjectManager {
     }
 
     /// Close local observers only after the proxy has finished serving.
+    #[cfg(test)]
     pub async fn shutdown_all(&self) {
         let projects: Vec<(String, Arc<Project>)> = self
             .projects

@@ -12,7 +12,7 @@ pub(super) struct Pending {
 
 impl WorkflowManager {
     /// Called only by an authoritative server, before restoring its apps.
-    /// A standby must never compete with the primary for another observer's workers.
+    /// An observer must leave another agent's workers alone.
     pub async fn reconcile_workers(
         &self,
         active: &HashMap<String, String>,

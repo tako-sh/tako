@@ -139,12 +139,6 @@ async fn run_async(
                         ""
                     }
                 ));
-                if scale_result.standby_limited {
-                    output::warning(&format!(
-                        "{server_name}: standby mode limited scale to {} instance(s)",
-                        scale_result.instances
-                    ));
-                }
             }
             Ok((server_name, Err(error))) => {
                 output::error(&format!("{server_name}: {error}"));
@@ -169,7 +163,6 @@ async fn run_async(
 struct ScaleResult {
     instances: u8,
     service: Option<String>,
-    standby_limited: bool,
     stopped: bool,
 }
 
@@ -207,15 +200,10 @@ async fn scale_server(
                     .and_then(|value| value.as_u64())
                     .and_then(|value| u8::try_from(value).ok())
                     .ok_or("Scale response is missing the effective instance count")?,
-                standby_limited: data
-                    .get("standby_limited")
-                    .and_then(|value| value.as_bool())
-                    .unwrap_or(false),
             };
             tracing::info!(
                 service = result.service.as_deref(),
                 instances = result.instances,
-                standby_limited = result.standby_limited,
                 "Scaled {app_name}"
             );
             Ok(result)

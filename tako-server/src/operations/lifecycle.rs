@@ -154,20 +154,14 @@ impl crate::ServerState {
             return Response::error("--service and --reset require a Compose app");
         }
         let requested_instances = requested_instances.unwrap();
-        let effective_instances = if self.runtime.standby {
-            requested_instances.min(1)
-        } else {
-            requested_instances
-        };
-
         let mut next_config = previous_config.clone();
         if let Err(message) = validate_requested_instances(
-            u32::from(effective_instances),
+            u32::from(requested_instances),
             previous_config.max_instances,
         ) {
             return Response::error(message);
         }
-        next_config.min_instances = effective_instances as u32;
+        next_config.min_instances = requested_instances as u32;
         let routes = self.routes.read().routes_for_app(app_name);
         // Persist the desired replica count before changing runtime state. A
         // failed durable write leaves the app exactly as it was, and a crash
@@ -178,9 +172,8 @@ impl crate::ServerState {
         if next_config.stopped {
             app.update_config(next_config);
             return Response::ok(serde_json::json!({
-                "status":"scaled", "app":app_name, "instances":effective_instances,
+                "status":"scaled", "app":app_name, "instances":requested_instances,
                 "requested_instances":requested_instances, "stopped":true,
-                "standby_limited":self.runtime.standby && effective_instances != requested_instances
             }));
         }
         app.update_config(next_config.clone());
@@ -196,8 +189,8 @@ impl crate::ServerState {
             })
             .count();
 
-        if effective_instances as usize > running_before {
-            let to_add = effective_instances as usize - running_before;
+        if requested_instances as usize > running_before {
+            let to_add = requested_instances as usize - running_before;
             let mut started_instances = Vec::with_capacity(to_add);
 
             for _ in 0..to_add {
@@ -226,7 +219,7 @@ impl crate::ServerState {
                     }
                 }
             }
-        } else if (effective_instances as usize) < running_before {
+        } else if (requested_instances as usize) < running_before {
             let mut candidates: Vec<_> = app
                 .get_instances()
                 .into_iter()
@@ -239,7 +232,7 @@ impl crate::ServerState {
                 .collect();
             candidates.sort_by_key(|instance| std::cmp::Reverse(instance.idle_time()));
 
-            let to_remove = running_before - effective_instances as usize;
+            let to_remove = running_before - requested_instances as usize;
             for instance in candidates.into_iter().take(to_remove) {
                 if let Err(error) = self.drain_and_stop_instance(&app, &instance).await {
                     app.update_config(previous_config.clone());
@@ -259,7 +252,7 @@ impl crate::ServerState {
         // The operator just set the instance count and saw it take effect;
         // earlier crash history and its backoff no longer apply.
         app.reset_recovery();
-        if app.get_instances().is_empty() && effective_instances == 0 {
+        if app.get_instances().is_empty() && requested_instances == 0 {
             app.set_state(ProjectState::Idle);
             self.cold_start.reset(app_name);
         } else {
@@ -269,9 +262,8 @@ impl crate::ServerState {
         Response::ok(serde_json::json!({
             "status": "scaled",
             "app": app_name,
-            "instances": effective_instances,
+            "instances": requested_instances,
             "requested_instances": requested_instances,
-            "standby_limited": self.runtime.standby && effective_instances != requested_instances
         }))
     }
 

@@ -69,8 +69,7 @@ impl Spawner {
         let mut accepted = 0usize;
         let limit = super::super::effective_instance_limit(config.max_instances) as usize;
         for replica in replicas {
-            // A standby or reload can overlap the primary's deployment.
-            // Never evict another process's candidates on that path.
+            // Only an exclusive recovery may discard abandoned candidates.
             if !adoptable(&replica, config)
                 || accepted >= limit
                 || app.get_instance(&replica.instance_id).is_some()

@@ -19,9 +19,7 @@ use crate::native_services::{LocalServices, PrivateRoute, ServiceDirectory, Serv
 pub(crate) struct NativeProxy {
     directory: RwLock<ServiceDirectory>,
     path: PathBuf,
-    /// Only the primary publishes the local inventory. A standby shares the
-    /// data directory, but its application set stops at its own startup, so
-    /// owning the export would freeze what the network sees from this host.
+    /// Only the agent publishes inventory. Proxy processes consume the projection.
     export_owner: Option<String>,
     export_replaced: AtomicBool,
     invocations: parking_lot::Mutex<crate::native_invocation::ReplayGuard>,
@@ -125,11 +123,7 @@ impl NativeProxy {
         config: &NodeConfig,
         draining: Arc<AtomicBool>,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
-        let service = Self::new(
-            config,
-            &state.runtime_config().data_dir,
-            !state.runtime_config().standby,
-        )?;
+        let service = Self::new(config, &state.runtime_config().data_dir, true)?;
         let directory = Directory::open(&service.path, true)?;
         {
             let router = Arc::downgrade(&service);
@@ -517,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn standby_proxy_consumes_the_projection_without_taking_the_export() {
+    fn proxy_consumes_the_projection_without_taking_the_export() {
         let temp = crate::isolation::fixture::private_tempdir();
         let data = crate::isolation::fixture::TestDataDir::new().unwrap();
         let state = crate::ServerState::new(
@@ -536,7 +530,7 @@ mod tests {
         claim_export(&directory, "primary").unwrap();
         assert!(publish_export(&directory, "primary", b"primary apps").unwrap());
         directory.write("services.json", b"null").unwrap();
-        // A standby that starts after the primary only reads the projection.
+        // The proxy only reads the projection.
         proxy(temp.path(), None).refresh(&state, false).unwrap();
         assert_eq!(
             directory

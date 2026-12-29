@@ -364,6 +364,7 @@ impl ServiceDirectory {
     }
 
     /// A request from a mesh peer can terminate only on this server.
+    #[cfg(test)]
     pub(crate) fn destination(
         &self,
         target: &ServiceTarget,

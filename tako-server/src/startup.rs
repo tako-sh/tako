@@ -50,8 +50,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         "/var/lib/tako".to_string()
     });
 
-    let standby = false;
-
     tracing::info!("Tako Server v{}", crate::server_version());
     tracing::info!("Socket: {}", socket);
     tracing::info!("HTTP port: {}", args.http_port);
@@ -60,15 +58,14 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let data_dir = PathBuf::from(&data_dir_str);
     prepare_data_dir(&data_dir)?;
-    let server_identity = if standby {
-        None
-    } else {
-        Some(
-            load_or_create_server_identity(&data_dir)
-                .map_err(|e| format!("Failed to load server identity: {e}"))?
-                .fingerprint,
-        )
-    };
+    // Hold ownership before binding either Unix socket. A second agent
+    // must fail before it can replace a live listener or reset upgrade state.
+    let _ownership = claim_node(&data_dir)?;
+    let server_identity = Some(
+        load_or_create_server_identity(&data_dir)
+            .map_err(|e| format!("Failed to load server identity: {e}"))?
+            .fingerprint,
+    );
 
     if let Some(parent) = PathBuf::from(&socket).parent() {
         std::fs::create_dir_all(parent)?;
@@ -96,15 +93,10 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         crate::compose_runtime::configure_native_network(config, &data_dir)?;
     }
 
-    let (_socket_server, socket_listener) = if standby {
-        (None, None)
-    } else {
-        let server = SocketServer::new(&socket);
-        let listener = server
-            .bind()
-            .map_err(|e| format!("Failed to bind management socket: {e}"))?;
-        (Some(server), Some(listener))
-    };
+    let server = SocketServer::new(&socket);
+    let socket_listener = server
+        .bind()
+        .map_err(|e| format!("Failed to bind management socket: {e}"))?;
 
     let server_config = read_server_config(&data_dir);
     let challenge_tokens: ChallengeTokens = Arc::new(parking_lot::RwLock::new(HashMap::new()));
@@ -112,7 +104,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let acme_client = init_acme_client(
         &rt,
         AcmeInitConfig {
-            standby,
             acme_staging: args.acme_staging,
             acme_email: server_config.acme_email.clone(),
             no_acme: args.no_acme,
@@ -137,7 +128,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         no_acme: args.no_acme,
         acme_staging: args.acme_staging,
         renewal_interval_hours: args.renewal_interval_hours,
-        standby,
         metrics_port: if args.metrics_port == 0 {
             None
         } else {
@@ -161,7 +151,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     #[cfg(target_os = "linux")]
-    let native_handoff = if native_config.is_some() && !standby {
+    let native_handoff = if native_config.is_some() {
         Some(
             rt.block_on(crate::native_management_ownership::PrimaryHandoff::claim(
                 &data_dir,
@@ -172,8 +162,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let (recovery_mode, recovery_lease) =
-        startup_recovery_mode(&data_dir, crate::operations::RecoveryMode::Primary);
+    let (recovery_mode, recovery_lease) = startup_recovery_mode(&data_dir);
     crate::operations::sweep_release_staging_dirs(&data_dir, recovery_mode);
     crate::operations::sweep_retired_archive_state(&data_dir, recovery_mode);
     // This process takes its own shared lease below.
@@ -186,17 +175,15 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         runtime,
     )?);
     // Apps restored below reach their databases as soon as they start.
-    if !standby {
-        #[cfg(target_os = "linux")]
-        if let Some(config) = &native_config {
-            crate::native_proxy::NativeProxy::start_relay(&rt, config, &data_dir)?;
-        }
-        let server_id = native_config
-            .as_ref()
-            .map(|config| config.server_id.to_string());
-        if let Err(error) = rt.block_on(state.open_databases(server_id)) {
-            tracing::error!(%error, "Failed to open hosted databases");
-        }
+    #[cfg(target_os = "linux")]
+    if let Some(config) = &native_config {
+        crate::native_proxy::NativeProxy::start_relay(&rt, config, &data_dir)?;
+    }
+    let server_id = native_config
+        .as_ref()
+        .map(|config| config.server_id.to_string());
+    if let Err(error) = rt.block_on(state.open_databases(server_id)) {
+        tracing::error!(%error, "Failed to open hosted databases");
     }
     let native_services = native_config
         .as_ref()
@@ -204,7 +191,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             crate::native_proxy::NativeProxy::start(&rt, state.clone(), config, state.drain_flag())
         })
         .transpose()?;
-    if !standby && let (Some(config), Some(proxy)) = (&native_config, &native_services) {
+    if let (Some(config), Some(proxy)) = (&native_config, &native_services) {
         // An immutable admission order keeps later and partitioned joiners
         // from founding a second group when the first server is unreachable.
         let first = config
@@ -251,27 +238,25 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     spawn_idle_monitoring(&rt, state.clone());
     spawn_certificate_renewals(&rt, state.clone(), args.renewal_interval_hours);
     spawn_management_socket(&rt, state.clone(), socket_listener);
-    if !standby {
-        let database_network = native_config
-            .as_ref()
-            .zip(native_services.as_ref())
-            .map(|(config, proxy)| (config.server_id.to_string(), proxy.clone()));
-        if let Err(error) = rt.block_on(state.start_databases(database_network)) {
-            tracing::error!(%error, "Failed to start hosted databases");
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(handoff) = native_handoff {
-            let management = rt.block_on(crate::native_management_listener::prepare(
-                data_dir.clone(),
-                state.clone(),
-                handoff,
-            ))?;
-            rt.spawn(async move {
-                if let Err(error) = management.run().await {
-                    tracing::error!(%error, "Native management listener stopped");
-                }
-            });
-        }
+    let database_network = native_config
+        .as_ref()
+        .zip(native_services.as_ref())
+        .map(|(config, proxy)| (config.server_id.to_string(), proxy.clone()));
+    if let Err(error) = rt.block_on(state.start_databases(database_network)) {
+        tracing::error!(%error, "Failed to start hosted databases");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(handoff) = native_handoff {
+        let management = rt.block_on(crate::native_management_listener::prepare(
+            data_dir.clone(),
+            state.clone(),
+            handoff,
+        ))?;
+        rt.spawn(async move {
+            if let Err(error) = management.run().await {
+                tracing::error!(%error, "Native management listener stopped");
+            }
+        });
     }
 
     metrics::init(state.runtime_config().server_name.as_deref());
@@ -420,24 +405,27 @@ pub(super) fn proxy(args: crate::ProxyArgs) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// What startup cleanup may do. A normal start removes what interrupted
-/// work left only while no other server process serves this data directory:
-/// each holds a shared drain activity lease, a hot standby included, whose
-/// app instances use the same releases. The returned exclusive lease keeps
-/// any from starting to serve until cleanup is done.
+fn claim_node(data: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let dir = std::fs::File::open(data)?;
+    dir.try_lock().map_err(|error| {
+        std::io::Error::other(format!(
+            "Cannot take exclusive ownership of {}: {error}",
+            data.display()
+        ))
+    })?;
+    Ok(dir)
+}
+
+/// Hold the activity lease through cleanup of interrupted work.
 fn startup_recovery_mode(
     data_dir: &std::path::Path,
-    mode: crate::operations::RecoveryMode,
 ) -> (
     crate::operations::RecoveryMode,
     Option<crate::state_store::DrainLease>,
 ) {
     use crate::operations::RecoveryMode;
-    if mode != RecoveryMode::Primary {
-        return (mode, None);
-    }
     match crate::state_store::DrainLease::try_exclusive_in(data_dir) {
-        Ok(Some(lease)) => (mode, Some(lease)),
+        Ok(Some(lease)) => (RecoveryMode::Primary, Some(lease)),
         Ok(None) => {
             tracing::warn!(
                 "Another server process serves this data directory; this start leaves interrupted release uploads in place"
@@ -450,23 +438,6 @@ fn startup_recovery_mode(
             );
             (RecoveryMode::Successor, None)
         }
-    }
-}
-
-#[cfg(test)]
-fn take_upgrade_reload_owner(data_dir: &std::path::Path) -> std::io::Result<Option<String>> {
-    let marker_path = data_dir.join(tako_core::UPGRADE_RELOAD_MARKER_FILE);
-    let owner = match std::fs::read_to_string(&marker_path) {
-        Ok(owner) => owner,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    std::fs::remove_file(marker_path)?;
-    let owner = owner.trim();
-    if owner.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(owner.to_string()))
     }
 }
 

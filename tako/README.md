@@ -50,8 +50,8 @@ Operational behavior highlights:
 
 - `tako upgrade` upgrades only the local CLI. On macOS it supports Apple Silicon and Intel and preserves the signed `Tako.app` + `tako` symlink layout used by the hosted installer. Every build is a rolling `latest` build while Tako's protocol is v0. Intel builds publish independently after the main release; Intel installs and upgrades are temporarily unavailable until the matching build finishes.
 - `tako status` prints one global snapshot and exits.
-- `tako network server upgrade <name>` verifies the signed `tako-server-sha256s.txt` release manifest and passes the archive name and SHA-256 to a root-owned helper. The helper downloads only official releases and verifies the archive before installing it. Upgrade mode, service reload, readiness checks, and rollback keep the previous binary available until the replacement is ready. Service-user upgrades reject `TAKO_DOWNLOAD_BASE_URL`; install custom builds as administrator. GitHub-backed CLI update checks use `GH_TOKEN` when set, falling back to `GITHUB_TOKEN`.
-- Installer-managed hosts configure scoped passwordless sudo helpers for the `tako` SSH user, so upgrade/reload maintenance flows run non-interactively by default.
+- `tako network server upgrade [name]` takes rolling SSH locks and verifies membership and health between nodes. The unprivileged `tako-updater` verifies signatures, switches releases atomically and rolls back on failure. Add `--allow-breaking` for an approved breaking server release.
+- Routine upgrades use narrowly scoped Polkit rules. The administrator installer manages privileged helpers separately.
 - Status output shows separate lines for concurrently running builds of the same app.
 - App heading lines show `app (environment) state`; build/version is shown on the nested `build:` line.
 - `tako deploy` packages source files from the app's source root (git root when available; otherwise app directory), filtered by `.gitignore`.

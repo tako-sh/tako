@@ -15,7 +15,6 @@ const UNFINISHED: [&str; 2] = [".data-restore-prev-", ".data-restore-abandoned-"
 const FINISHED: &str = ".data-restore-done-";
 
 pub(crate) fn sweep_retired_archive_state(data_dir: &Path, mode: RecoveryMode) {
-    // An earlier process may still run beside a successor or a standby.
     if mode != RecoveryMode::Primary {
         return;
     }
@@ -107,7 +106,7 @@ mod tests {
         }
         std::fs::write(data.join("restore-generation"), "g1").unwrap();
 
-        sweep_retired_archive_state(data, RecoveryMode::Standby);
+        sweep_retired_archive_state(data, RecoveryMode::Successor);
         assert!(data.join("tmp/backups").exists());
 
         sweep_retired_archive_state(data, RecoveryMode::Primary);

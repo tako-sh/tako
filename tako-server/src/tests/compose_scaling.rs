@@ -5,7 +5,7 @@ use tako_compose::ComposeRuntime;
 
 const APP: &str = "scale/production";
 
-fn state(dir: &Path, standby: bool) -> ServerState {
+fn state(dir: &Path) -> ServerState {
     ServerState::new_with_runtime(
         dir.into(),
         Arc::new(CertManager::new(CertManagerConfig {
@@ -14,10 +14,7 @@ fn state(dir: &Path, standby: bool) -> ServerState {
         })),
         None,
         empty_challenge_tokens(),
-        ServerRuntimeConfig {
-            standby,
-            ..ServerRuntimeConfig::for_defaults(dir.into())
-        },
+        ServerRuntimeConfig::for_defaults(dir.into()),
     )
     .unwrap()
 }
@@ -259,7 +256,7 @@ volumes:
     }
     let _cleanup = Cleanup(runtimes[0].project.clone());
     let runtime = &runtimes[0];
-    let server = state(dir.path(), false);
+    let server = state(dir.path());
     deploy(&server, dir.path(), "v1").await;
     let initial = assert_replicas(&server, runtime, 1).await;
     let worker = runtime
@@ -324,7 +321,7 @@ volumes:
     assert_eq!(assert_replicas(&server, runtime, 5).await, five);
     server.project_manager.shutdown_all().await;
     drop(server);
-    let server = state(dir.path(), true);
+    let server = state(dir.path());
     server.restore_from_state_store().await.unwrap();
     assert_eq!(assert_replicas(&server, runtime, 5).await, five);
     // Rolling back code preserves the override too.
@@ -499,7 +496,7 @@ services:
     .unwrap();
     let _cleanup = Cleanup(runtime.project.clone());
     runtime.prepare(&runtime.directory).await.unwrap();
-    let server = state(dir.path(), false);
+    let server = state(dir.path());
     ok(server
         .handle_command(
             serde_json::from_value(serde_json::json!({
@@ -710,7 +707,7 @@ services:
     );
     server.project_manager.shutdown_all().await;
     drop(server);
-    let restarted = state(dir.path(), false);
+    let restarted = state(dir.path());
     restarted.restore_from_state_store().await.unwrap();
     // The state store loads routes in lexical order, independently of service order.
     rotate_dependency_secret(
@@ -773,7 +770,7 @@ services:
     assert!(runtime.containers().await.unwrap().is_empty());
     restarted.project_manager.shutdown_all().await;
     drop(restarted);
-    let restarted = state(dir.path(), false);
+    let restarted = state(dir.path());
     restarted.restore_from_state_store().await.unwrap();
     assert_eq!(
         restarted.project_manager.get_project(APP).unwrap().state(),
@@ -892,7 +889,7 @@ services:
     );
     restarted.project_manager.shutdown_all().await;
     drop(restarted);
-    let private_server = state(dir.path(), false);
+    let private_server = state(dir.path());
     private_server.restore_from_state_store().await.unwrap();
     let status = ok(private_server.get_status(APP).await);
     assert_eq!(status["kind"], "application_group");

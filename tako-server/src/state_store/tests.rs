@@ -53,14 +53,14 @@ fn temp_store() -> (TempDir, StateStore) {
 #[test]
 fn drain_write_times_out_while_another_store_holds_the_writer() {
     let (_dir, primary) = temp_store();
-    let standby = StateStore::open(primary.path.clone(), TEST_KEY).unwrap();
+    let contender = StateStore::open(primary.path.clone(), TEST_KEY).unwrap();
     let held = primary.db.begin_write().unwrap();
     std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::channel();
-        let standby = &standby;
+        let contender = &contender;
         scope.spawn(move || {
             let start = Instant::now();
-            let result = standby.request_drain_until(1234);
+            let result = contender.request_drain_until(1234);
             send.send((result, start.elapsed())).unwrap();
         });
         let attempt = receive.recv_timeout(WRITE_LOCK_TIMEOUT + Duration::from_secs(10));
@@ -72,7 +72,7 @@ fn drain_write_times_out_while_another_store_holds_the_writer() {
         assert!(elapsed >= WRITE_LOCK_TIMEOUT);
     });
     assert!(!primary.drain_requested().unwrap());
-    standby.request_drain_until(1234).unwrap();
+    contender.request_drain_until(1234).unwrap();
     assert_eq!(primary.drain_deadline_unix_ms().unwrap(), 1234);
 }
 
@@ -540,16 +540,15 @@ fn fresh_server_starts_with_an_empty_app_registry() {
 }
 
 #[test]
-fn primary_and_standby_share_upgrade_state_across_processes() {
+fn primary_and_contender_share_upgrade_state_across_processes() {
     const CHILD_PATH: &str = "TAKO_TEST_STANDBY_STATE_PATH";
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let path = PathBuf::from(path);
-        let standby = StateStore::open(path.clone(), TEST_KEY).unwrap();
-        assert!(!promotion_allowed(&path).unwrap());
-        assert!(!standby.try_acquire_upgrade_lock("standby").unwrap());
+        let contender = StateStore::open(path.clone(), TEST_KEY).unwrap();
+        assert!(!contender.try_acquire_upgrade_lock("contender").unwrap());
         let releases = load_persisted_releases_read_only(&path).unwrap();
         assert_eq!(releases[0].app_id, "my-app/production");
-        standby.request_drain_until(1234).unwrap();
+        contender.request_drain_until(1234).unwrap();
         return;
     }
     let (_dir, primary) = temp_store();
@@ -558,7 +557,7 @@ fn primary_and_standby_share_upgrade_state_across_processes() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "state_store::tests::primary_and_standby_share_upgrade_state_across_processes",
+            "state_store::tests::primary_and_contender_share_upgrade_state_across_processes",
             "--nocapture",
         ])
         .env(CHILD_PATH, &primary.path)
@@ -566,12 +565,12 @@ fn primary_and_standby_share_upgrade_state_across_processes() {
         .unwrap();
     assert!(
         output.status.success(),
-        "standby failed: {}",
+        "contender failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(primary.drain_deadline_unix_ms().unwrap(), 1234);
     assert!(primary.release_upgrade_lock("primary").unwrap());
-    assert!(promotion_allowed(&primary.path).unwrap());
+    assert!(primary.upgrade_lock_owner().unwrap().is_none());
 }
 
 #[test]

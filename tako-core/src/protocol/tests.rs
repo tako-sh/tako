@@ -796,7 +796,6 @@ fn test_server_runtime_info_pid_roundtrip() {
         acme_staging: false,
         acme_email: None,
         renewal_interval_hours: 12,
-        standby: false,
         metrics_port: Some(9898),
         server_name: Some("la".to_string()),
         server_identity: Some("SHA256:testidentity".to_string()),

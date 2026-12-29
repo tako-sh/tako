@@ -645,8 +645,7 @@ pub(crate) fn kv_connections(
 impl ServerState {
     /// Opens the hosted databases and serves them to this server's apps.
     /// Runs before apps are restored, so they reach their databases at boot;
-    /// their bindings are applied as each app is restored. Only a primary
-    /// process opens databases: a standby would hold their file locks.
+    /// their bindings are applied as each app is restored.
     pub(crate) async fn open_databases(
         self: &Arc<Self>,
         server_id: Option<String>,
@@ -749,20 +748,7 @@ impl ServerState {
         }
     }
 
-    /// A standby restores the same mount paths as the primary. Its copy of
-    /// the SQL and KV hosts stays closed until in-process promotion. Native
-    /// promotion instead launches a fresh primary without the standby flag.
-    pub(crate) fn owns_sdk_sockets(&self) -> bool {
-        !self.runtime.standby
-            || self
-                .databases
-                .started
-                .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Starts what needs the network: other servers' addresses, grants for
-    /// apps on other servers, the peer listener, and snapshots. A promoted
-    /// standby runs this, with [`Self::open_databases`], on promotion.
+    /// Start database grants, peer listeners and snapshots after network discovery.
     pub(crate) async fn start_databases(
         self: &Arc<Self>,
         native: Option<(String, Arc<crate::native_proxy::NativeProxy>)>,
@@ -794,11 +780,8 @@ impl ServerState {
         Ok(())
     }
 
-    /// Stops serving databases before this process exits, for example when
-    /// a reloaded process has taken over: closes the listeners, so new
-    /// connections reach the successor (which knows every current token),
-    /// uploads what capture still has and stops it, and releases streams and
-    /// file locks.
+    /// Stop local management tasks and close client handles. The OCI
+    /// runtime keeps the broker and PostgreSQL processes running.
     pub(crate) async fn stop_databases(&self) {
         for (_, task) in self.databases.app_sockets.lock().drain() {
             task.abort();

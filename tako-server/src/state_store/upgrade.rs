@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
@@ -17,13 +16,6 @@ fn mode(tx: &ReadTransaction) -> Result<UpgradeMode, StateStoreError> {
             "invalid server mode: {other:?}"
         ))),
     }
-}
-
-/// Observe mode and ownership in one snapshot without opening a writable store.
-pub(crate) fn promotion_allowed(path: &Path) -> Result<bool, StateStoreError> {
-    let tx = super::read_only(path)?.begin_read()?;
-    super::schema::validate(&tx)?;
-    Ok(mode(&tx)? == UpgradeMode::Normal && tx.open_table(LOCK)?.get(())?.is_none())
 }
 
 impl StateStore {

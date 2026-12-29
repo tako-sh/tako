@@ -92,7 +92,6 @@ pub(crate) use crate::release::is_private_local_hostname;
 pub use server_state::{ServerRuntimeConfig, ServerState};
 
 const DEFAULT_SERVER_LOG_FILTER: &str = "warn";
-const SIGNAL_PARENT_ON_READY_ENV: &str = "TAKO_SIGNAL_PARENT_ON_READY";
 
 fn server_version() -> &'static str {
     static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -292,7 +291,6 @@ pub struct Args {
     /// Prometheus metrics port (default: 9898, set to 0 to disable)
     #[arg(long, default_value_t = 9898)]
     pub metrics_port: u16,
-
 }
 
 #[cfg(target_os = "linux")]

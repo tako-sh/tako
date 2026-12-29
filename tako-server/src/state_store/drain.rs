@@ -9,10 +9,8 @@ use std::time::{Duration, Instant};
 /// Every server process that serves app data holds a shared lease on this
 /// file, beside `state.redb`, until it drains or retires.
 const DRAIN_ACTIVITY_LOCK_FILE: &str = "drain-activity.lock";
-/// Every standby server process holds a shared lease on this file, in the
-/// data directory, for as long as it may run app instances. Release cleanup
-/// holds it exclusively, so it never removes a release a standby serves.
-const STANDBY_LOCK_FILE: &str = "standby.lock";
+/// Serialize garbage collection across concurrent deployment and cleanup jobs.
+const CLEANUP_LOCK_FILE: &str = "release-cleanup.lock";
 /// How often a start that waits for a lease tries again.
 const LEASE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 /// How often a start that waits for a lease says so.
@@ -73,14 +71,10 @@ impl DrainLease {
         Self::try_acquire(&data_dir.join(DRAIN_ACTIVITY_LOCK_FILE), true)
     }
 
-    /// A standby's shared lease on the standby lock of the data directory
-    /// `data_dir`, or release cleanup's exclusive one, unless a conflicting
-    /// one is held.
-    pub(crate) fn try_standby_in(
+    pub(crate) fn try_cleanup_in(
         data_dir: &std::path::Path,
-        exclusive: bool,
     ) -> Result<Option<Self>, StateStoreError> {
-        Self::try_acquire(&data_dir.join(STANDBY_LOCK_FILE), exclusive)
+        Self::try_acquire(&data_dir.join(CLEANUP_LOCK_FILE), true)
     }
 }
 
