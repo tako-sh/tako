@@ -323,8 +323,13 @@ Each running copy of a service is an instance. The internal names
 strings, status response fields and on-disk locations used by existing servers.
 
 During interactive login, a full client can call the server-admin
-`service_inventory` command. It returns a map of deployment IDs to service
-samples. Each sample carries `name`, `kind` (standalone, http, worker, tcp or
+`service_inventory` command. It returns `projects`, a map of deployment IDs to service
+samples, and `system`, the server's local PostgreSQL and broker samples.
+The CLI projects the latter onto each server as `systemServices` with
+`name` (`postgres` or `broker`), `instances`, `cpuMillis` and `memoryBytes`.
+An empty list clears that device's snapshot. An unavailable probe leaves
+it untouched. Only owners and admins can see these workspace services.
+Each project sample carries `name`, `kind` (standalone, http, worker, tcp or
 dependency), running `instances`, nullable `cpuMillis` (1000 per core) and
 nullable `memoryBytes`. The reviewed Console projection adds `projects` with
 `name`, `environments` and optional `services` groups (`environment`, `items`).

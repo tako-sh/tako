@@ -7,13 +7,17 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use tako_core::{Response, ServiceKind, ServiceSample, compose::ComposeServiceKind};
+use tako_core::{
+    Response, ServiceInventory, ServiceKind, ServiceSample, SystemSample, SystemService,
+    compose::ComposeServiceKind,
+};
 
 #[derive(Default)]
 struct Inventory {
     projects: BTreeMap<String, String>,
     standalone: BTreeMap<String, String>,
     services: BTreeMap<String, BTreeMap<String, Workload>>,
+    system: BTreeMap<SystemService, Vec<Option<PathBuf>>>,
 }
 
 struct Workload {
@@ -36,6 +40,13 @@ impl Inventory {
     fn observe(&mut self, task: &Value) -> Option<()> {
         let labels = &task["labels"];
         let workload = match labels["sh.tako.kind"].as_str()? {
+            "system" if labels["sh.tako.service"] == "postgres" => {
+                let tasks = self.system.entry(SystemService::Postgres).or_default();
+                if task["running"] == true {
+                    tasks.push(task_scope(task));
+                }
+                return Some(());
+            }
             "compose" => {
                 let id = self
                     .projects
@@ -57,39 +68,66 @@ impl Inventory {
         Some(())
     }
 
-    fn sample(self) -> BTreeMap<String, Vec<ServiceSample>> {
+    fn sample(mut self, brokers: Option<Vec<Option<PathBuf>>>) -> ServiceInventory {
+        let complete = brokers.is_some();
+        if let Some(tasks) = brokers
+            && !tasks.is_empty()
+        {
+            self.system.insert(SystemService::Broker, tasks);
+        }
         // All services share a sampling window, independent of replica count.
         let starts: BTreeMap<_, _> = self
             .services
             .values()
             .flat_map(|group| group.values())
-            .flat_map(|workload| workload.tasks.iter().flatten())
+            .map(|workload| &workload.tasks)
+            .chain(self.system.values())
+            .flat_map(|tasks| tasks.iter().flatten())
             .filter_map(|path| Some((path.clone(), (usage(path)?, Instant::now()))))
             .collect();
         if !starts.is_empty() {
             std::thread::sleep(Duration::from_millis(500));
         }
-        self.services
+        let measure = |tasks: &[Option<PathBuf>]| {
+            let cpu_millis = total(tasks, |path| {
+                let (start, instant) = starts.get(path)?;
+                millicores(*start, usage(path)?, instant.elapsed())
+            });
+            let memory_bytes = total(tasks, |path| {
+                fs::read_to_string(path.join("memory.current"))
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+            });
+            (tasks.len() as u32, cpu_millis, memory_bytes)
+        };
+        let system = complete.then(|| {
+            self.system
+                .into_iter()
+                .map(|(name, tasks)| {
+                    let (instances, cpu_millis, memory_bytes) = measure(&tasks);
+                    SystemSample {
+                        name,
+                        instances,
+                        cpu_millis,
+                        memory_bytes,
+                    }
+                })
+                .collect()
+        });
+        let projects = self
+            .services
             .into_iter()
             .map(|(id, group)| {
                 let items = group
                     .into_iter()
                     .map(|(name, workload)| {
-                        let cpu_millis = total(&workload.tasks, |path| {
-                            let (start, instant) = starts.get(path)?;
-                            millicores(*start, usage(path)?, instant.elapsed())
-                        });
-                        let memory_bytes = total(&workload.tasks, |path| {
-                            fs::read_to_string(path.join("memory.current"))
-                                .ok()?
-                                .trim()
-                                .parse()
-                                .ok()
-                        });
+                        let (instances, cpu_millis, memory_bytes) = measure(&workload.tasks);
                         ServiceSample {
                             name,
                             kind: workload.kind,
-                            instances: workload.tasks.len() as u32,
+                            instances,
                             cpu_millis,
                             memory_bytes,
                         }
@@ -97,7 +135,8 @@ impl Inventory {
                     .collect();
                 (id, items)
             })
-            .collect()
+            .collect();
+        ServiceInventory { projects, system }
     }
 }
 
@@ -186,9 +225,6 @@ impl crate::ServerState {
                 inventory.service(id.clone(), name.into(), ServiceKind::Standalone);
             }
         }
-        if inventory.services.is_empty() {
-            return Response::ok(serde_json::json!({}));
-        }
         let Ok(tasks) = tako_oci::client::list(&["sh.tako.managed=true".into()]).await else {
             return Response::error("Service inventory unavailable");
         };
@@ -196,7 +232,7 @@ impl crate::ServerState {
             for task in tasks {
                 inventory.observe(&task);
             }
-            inventory.sample()
+            inventory.sample(tako_broker::local_replicas().ok())
         })
         .await
         {
@@ -243,11 +279,33 @@ mod tests {
             fs::write(path.join("memory.current"), memory).unwrap();
             workload.tasks.push(Some(path));
         }
-        let samples = inventory.sample();
+        let samples = inventory.sample(Some(vec![])).projects;
         let web = &samples["web/dev"][0];
         assert_eq!(web.instances, 2);
         assert_eq!(web.cpu_millis, Some(0));
         assert_eq!(web.memory_bytes, Some(100));
+    }
+
+    #[test]
+    fn system_only_hosts_report_local_writers_and_skip_jobs() {
+        let mut inventory = Inventory::default();
+        for role in ["postgres", "initdb", "pg_dump"] {
+            inventory.observe(
+                &json!({"running":true,"labels":{"sh.tako.kind":"system","sh.tako.service":role}}),
+            );
+        }
+        let report = inventory.sample(Some(vec![None]));
+        assert!(report.projects.is_empty());
+        let services = report.system.unwrap();
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[0].name, SystemService::Postgres);
+        assert_eq!(services[1].name, SystemService::Broker);
+        assert!(
+            services
+                .iter()
+                .all(|s| s.instances == 1 && s.cpu_millis.is_none())
+        );
+        assert!(Inventory::default().sample(None).system.is_none());
     }
 
     #[test]
@@ -259,7 +317,7 @@ mod tests {
         inventory.observe(&task);
         task["labels"]["sh.tako.compose.project"] = json!("another");
         inventory.observe(&task);
-        let samples = inventory.sample();
+        let samples = inventory.sample(Some(vec![])).projects;
         let services = &samples["web/dev"];
         assert_eq!(services.len(), 2);
         assert_eq!(services[0].instances, 0);

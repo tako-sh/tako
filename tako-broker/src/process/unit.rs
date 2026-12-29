@@ -11,7 +11,7 @@ pub(super) struct Unit {
 
 enum State {
     Missing,
-    Running(String),
+    Running(String, Option<PathBuf>),
 }
 
 impl Unit {
@@ -28,7 +28,7 @@ impl Unit {
             .args([
                 "--user",
                 "show",
-                "--property=LoadState,ActiveState,Description",
+                "--property=LoadState,ActiveState,Description,ControlGroup",
                 &self.name,
             ])
             .output()?;
@@ -46,7 +46,23 @@ impl Unit {
         if property("ActiveState=") != Some("active") {
             return Err("waiting for broker unit to settle".into());
         }
-        Ok(State::Running(description.into()))
+        let scope = property("ControlGroup=")
+            .and_then(|s| s.strip_prefix('/'))
+            .map(Path::new)
+            .filter(|p| {
+                p.components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+                    && p.file_name().is_some_and(|name| name == self.name.as_str())
+            })
+            .map(|p| Path::new("/sys/fs/cgroup").join(p));
+        Ok(State::Running(description.into(), scope))
+    }
+
+    pub fn running(&self) -> Result<Option<Option<PathBuf>>> {
+        match self.state()? {
+            State::Missing => Ok(None),
+            State::Running(_, scope) => Ok(Some(scope)),
+        }
     }
 
     fn stop(&mut self) -> Result<()> {
@@ -63,7 +79,7 @@ impl Unit {
 
     pub fn withdraw(&mut self) -> Result<()> {
         if !self.stopped {
-            if let State::Running(_) = self.state()? {
+            if let State::Running(..) = self.state()? {
                 self.stop()?;
             }
             self.stopped = true;
@@ -81,20 +97,20 @@ impl Unit {
         }
         self.stopped = false;
         let current = self.state()?;
-        if matches!(current, State::Running(_))
+        if matches!(current, State::Running(..))
             && self.checked.is_some_and(|(g, _)| g == generation)
         {
             self.checked = Some((generation, Instant::now()));
             return Ok(());
         }
-        let binary = Path::new("/usr/local/libexec/tako/nats-server");
+        let binary = PathBuf::from("/usr/local/libexec/tako/nats-server");
         #[cfg(test)]
         let binary = std::env::var_os("TEST_NATS")
             .map(PathBuf::from)
-            .unwrap_or_else(|| binary.to_owned());
+            .unwrap_or(binary);
         let mut hash = Sha256::new();
         use std::io::Read;
-        let mut exe = fs::File::open(binary.as_os_str())?;
+        let mut exe = fs::File::open(&binary)?;
         let mut buf = [0; 65536];
         loop {
             let n = exe.read(&mut buf)?;
@@ -105,10 +121,10 @@ impl Unit {
         }
         hash.update(root.as_os_str().as_encoded_bytes());
         let desired = format!("Tako broker {}", hex::encode(hash.finalize()));
-        if !matches!(&current, State::Running(version) if version == &desired) {
+        if !matches!(&current, State::Running(version, _) if version == &desired) {
             // Validate the replacement before interrupting an active writer.
-            let path = write_config(root, config, Some(binary.as_ref()))?;
-            if matches!(current, State::Running(_)) {
+            let path = write_config(root, config, Some(&binary))?;
+            if matches!(current, State::Running(..)) {
                 self.stop()?;
             }
             if !Command::new("systemd-run")

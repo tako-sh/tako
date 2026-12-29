@@ -188,6 +188,29 @@ pub struct ServiceSample {
     pub memory_bytes: Option<u64>,
 }
 
+/// System tasks have no project, release or application permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemService {
+    Postgres,
+    Broker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemSample {
+    pub name: SystemService,
+    pub instances: u32,
+    pub cpu_millis: Option<u64>,
+    pub memory_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ServiceInventory {
+    pub projects: BTreeMap<String, Vec<ServiceSample>>,
+    pub system: Option<Vec<SystemSample>>,
+}
+
 /// Commands that can be sent to the server
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]

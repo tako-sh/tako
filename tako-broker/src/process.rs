@@ -32,6 +32,15 @@ pub(crate) const PRIMARY_PORTS: Ports = Ports {
 
 mod unit;
 
+/// One cgroup per running local replica. Missing counters do not imply
+/// an idle process. Remote replicas must be sampled on their own server.
+pub fn local_replicas() -> Result<Vec<Option<PathBuf>>> {
+    let Some(unit) = unit::Unit::installed(crate::control::PRIMARY) else {
+        return Ok(vec![]);
+    };
+    Ok(unit.running()?.into_iter().collect())
+}
+
 struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {

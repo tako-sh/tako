@@ -11,7 +11,7 @@ use crate::output;
 use futures_util::{StreamExt, stream};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
-use tako_core::{Command, Response, ServiceSample};
+use tako_core::{Command, Response, ServiceInventory, ServiceSample, SystemSample};
 
 pub(super) fn candidate(ui: Ui) -> Result<Option<LocalNetwork>> {
     if !ui.mode.interactive {
@@ -60,11 +60,18 @@ pub(super) fn preview(
                 server_name: member.request.name,
             })
             .collect::<Vec<_>>();
-        (doc.projects, doc.broker) = rt.block_on(async {
+        let ((projects, mut system), broker) = rt.block_on(async {
             // Independent read-only probes. Failure to sample the broker must
             // not abort sign-in or erase an existing Console observation.
             tokio::join!(projects(targets.iter().cloned()), broker(&targets),)
         });
+        doc.projects = projects;
+        doc.broker = broker;
+        for server in &mut doc.servers {
+            if let Some(items) = server["id"].as_str().and_then(|id| system.remove(id)) {
+                server["systemServices"] = serde_json::to_value(items)?;
+            }
+        }
     }
     let databases = doc.resources.iter().filter(|r| r["kind"] == "db").count();
     ui.diagnostic(&format!(
@@ -141,33 +148,32 @@ fn broker_preview(
     Some(report)
 }
 
-type Samples = BTreeMap<String, Vec<ServiceSample>>;
+type SystemSamples = BTreeMap<String, Vec<SystemSample>>;
 type Totals = BTreeMap<String, BTreeMap<String, ServiceSample>>;
 
-async fn list(target: NativeTarget) -> Option<(Vec<String>, Option<Samples>)> {
+async fn list(target: NativeTarget) -> Option<(String, Vec<String>, Option<ServiceInventory>)> {
     let mut client = ManagementClient::for_target(&target).await.ok()?;
     if !client.can_manage_server() {
         return None;
     }
     let response = client.send(&Command::List).await.ok()?;
     let names = crate::commands::status::parse_list_projects_response(response).ok()?;
-    let samples = if names.is_empty() {
-        Some(Samples::new())
-    } else {
-        match tokio::time::timeout(
-            Duration::from_secs(4),
-            client.send(&Command::ServiceInventory),
-        )
-        .await
-        {
-            Ok(Ok(Response::Ok { data })) => serde_json::from_value(data).ok(),
-            _ => None,
-        }
+    let samples = match tokio::time::timeout(
+        Duration::from_secs(4),
+        client.send(&Command::ServiceInventory),
+    )
+    .await
+    {
+        Ok(Ok(Response::Ok { data })) => serde_json::from_value(data).ok(),
+        _ => None,
     };
-    Some((names, samples))
+    Some((target.server_id.to_string(), names, samples))
 }
 
-async fn projects(targets: impl Iterator<Item = NativeTarget>) -> Vec<InventoryProject> {
+async fn projects(
+    targets: impl Iterator<Item = NativeTarget>,
+) -> (Vec<InventoryProject>, SystemSamples) {
+    let mut system = SystemSamples::new();
     let mut responses = stream::iter(targets)
         .map(|target| async move {
             tokio::time::timeout(Duration::from_secs(12), list(target))
@@ -181,10 +187,16 @@ async fn projects(targets: impl Iterator<Item = NativeTarget>) -> Vec<InventoryP
     let mut missing = BTreeSet::new();
     let mut skipped = 0;
     while let Some(result) = responses.next().await {
-        let Some((entries, mut samples)) = result else {
+        let Some((server, entries, samples)) = result else {
             skipped += 1;
             continue;
         };
+        let mut samples = samples.map(|report| {
+            if let Some(items) = report.system {
+                system.insert(server, items);
+            }
+            report.projects
+        });
         for id in &entries {
             match samples.as_mut().and_then(|map| map.remove(id)) {
                 Some(items) if !items.is_empty() => {
@@ -213,7 +225,7 @@ async fn projects(targets: impl Iterator<Item = NativeTarget>) -> Vec<InventoryP
             totals.remove(&id);
         }
     }
-    group_projects(&names, &totals)
+    (group_projects(&names, &totals), system)
 }
 
 // An idle replica adds nothing. A missing counter on a running replica
