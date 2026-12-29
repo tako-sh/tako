@@ -136,31 +136,7 @@ async fn run(path: &Path) -> io::Result<()> {
     .await
     .map_err(|_| io::Error::other("Rootless namespace anchor unavailable"))?;
 
-    // Use the helper's explicit readiness byte. It configures tap0 in the
-    // child while its outbound sockets and DNS resolver remain on the host.
-    let mut uplink = helper("slirp4netns")
-        .args([
-            "--configure",
-            "--disable-host-loopback",
-            "--enable-ipv6",
-            "--ready-fd=1",
-            "--netns-type=path",
-        ])
-        .arg(format!("--userns-path=/proc/{pid}/ns/user"))
-        .arg(format!("/proc/{pid}/ns/net"))
-        .arg("tap0")
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut ready = uplink
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("Missing slirp ready pipe"))?;
-    let byte = tokio::time::timeout(Duration::from_secs(15), ready.read_u8())
-        .await
-        .map_err(io::Error::other)??;
-    if byte != b'1' {
-        return Err(io::Error::other("slirp4netns failed to initialize"));
-    }
+    let mut uplink = start_uplink(helper("slirp4netns"), &pid).await?;
     let resolv = path.join("owner-resolv.conf");
     fs::write(&resolv, "nameserver 10.0.2.3\n")?;
     // Host resolver stubs on 127.0.0.53 are unreachable in a private netns.
@@ -189,6 +165,33 @@ async fn run(path: &Path) -> io::Result<()> {
     result
 }
 
+// slirp4netns writes its experimental IPv6 warning to stdout and diagnostics
+// to stderr. It never reads stdin, so give fd 0 a dedicated write-only pipe.
+async fn start_uplink(mut command: Command, pid: &str) -> io::Result<tokio::process::Child> {
+    let (writer, mut ready) = tokio::net::unix::pipe::pipe()?;
+    let uplink = command
+        .args([
+            "--configure",
+            "--disable-host-loopback",
+            "--enable-ipv6",
+            "--ready-fd=0",
+            "--netns-type=path",
+        ])
+        .arg(format!("--userns-path=/proc/{pid}/ns/user"))
+        .arg(format!("/proc/{pid}/ns/net"))
+        .arg("tap0")
+        .stdin(Stdio::from(writer.into_blocking_fd()?))
+        .spawn()?;
+    drop(command);
+    let byte = tokio::time::timeout(Duration::from_secs(15), ready.read_u8())
+        .await
+        .map_err(io::Error::other)??;
+    if byte != b'1' {
+        return Err(io::Error::other("slirp4netns failed to initialize"));
+    }
+    Ok(uplink)
+}
+
 fn anchor_ready(pid: &str) -> bool {
     let uid = rustix::process::geteuid().as_raw();
     let dir = PathBuf::from(format!("/proc/{pid}"));
@@ -207,4 +210,23 @@ fn anchor_ready(pid: &str) -> bool {
             let current = fs::read_link(Path::new("/proc/self").join(path));
             matches!((target, current), (Ok(target), Ok(current)) if target != current)
         })
+}
+
+#[tokio::test]
+async fn slirp_diagnostics_are_never_readiness_signals() {
+    let mut helper_with_warning = helper("sh");
+    helper_with_warning.args([
+        "-ec",
+        r#"test "$4" = --ready-fd=0; echo 'WARNING: IPv6'; printf 1 >&0"#,
+        "slirp",
+    ]);
+    let mut child = start_uplink(helper_with_warning, "123").await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+
+    let mut failed = helper("sh");
+    failed.args(["-ec", "printf 1; exit 1", "slirp"]);
+    assert_eq!(
+        start_uplink(failed, "123").await.unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
 }
