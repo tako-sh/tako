@@ -28,6 +28,7 @@ Repository scripts used by installers, CI checks, and local development workflow
   - Existing operator SSH keys are retained. A new key is installed only when explicitly supplied.
   - Installs a systemd unit with `Type=notify`, `ExecReload=/bin/kill -HUP $MAINPID`, high file-descriptor limits, and capability bounding for bind, app-user switching, and app-process stop capabilities.
   - Installs Netavark, Aardvark DNS, slirp4netns, Bubblewrap, Skopeo and the UID mapping helpers. The signed release includes the tako-run launcher and the pinned umoci unpacker. The service account's three independent user units maintain the namespaces, network broker and runtime.
+  - Installs the NATS CLI for snapshots. The broker server and built-in PostgreSQL writer run as [OCI system services](../tako-server/README.md#system-services) using images pinned by digest. Hosts that pull these images need Skopeo.
 - `check_critical_coverage.sh`: coverage gate for selected critical source files.
 
 ## Typical Usage

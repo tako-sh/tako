@@ -20,7 +20,7 @@ Rust crate for the remote Tako runtime and proxy.
 - Validate app ids, release ids, and deploy paths at the management socket boundary.
 - Persist app runtime registration (config/routes + release metadata) to redb and restore it on restart.
 - Merge release variables with the app’s decrypted secrets at process startup. SDKs consume secret names, the internal token and service bindings from `TAKO_BOOTSTRAP_DATA`. For metadata larger than 60 KiB in a container, this variable holds `file:/run/tako-bootstrap.json` and the SDK reads the read-only mount.
-- Reconcile network broker placement through Raft. Supervise private NATS processes and use separate JetStream streams for KV namespaces and deployment workflow journals.
+- Reconcile network broker placement through Raft. Run each NATS replica as a private OCI service. KV, workflows and channel replay have separate JetStream accounts and storage budgets.
 - Back up SQL databases and KV stores to private S3-compatible storage as encrypted snapshots and restore the latest confirmed backup.
 - Serve durable channel pub-sub over shared WebSockets at `/_tako/channels/ws`, dedicated WebSockets at `/_tako/channels/ws/<name>`, and SSE at `/_tako/channels/sse/<name>`, with bounded replay history per project environment on JetStream.
 - Serve public optimized WebP image URLs under `/_tako/image`, with optional AVIF when configured, request guardrails, short-lived source caching, queued isolated child-process transforms, same-key in-flight dedupe, and a pruned origin disk cache for successful variants.
@@ -30,7 +30,17 @@ Rust crate for the remote Tako runtime and proxy.
 - Serve signed remote management through native pinned HTTPS and the private native-network listener.
 - Enable zero-downtime reload handoff with SIGHUP child spawn, `SO_REUSEPORT` listener overlap, and pid-specific management sockets (`tako-{pid}.sock`) behind stable symlink `tako.sock`.
 
-Routing policy notes:
+## System services
+
+Use the rootless OCI runtime for long-running infrastructure. The host owns startup, networking, routing and service supervision. The built-in [PostgreSQL writer](../tako-db/src/postgres/system.rs) and [NATS replica](../tako-broker/src/process/unit.rs) each own a persistent volume. Keep credentials out of image references, arguments and service labels.
+
+On a server handoff, reuse a healthy container with the expected image, configuration and volume. Pull the new image before replacing a running service. Allow up to 90 seconds for PostgreSQL fast shutdown (`SIGINT`) or NATS shutdown (`SIGTERM`). A missing broker peer alone must never trigger replacement of the remaining voters.
+
+The optional [three-host PostgreSQL profile](../scripts/postgres-ha/README.md) runs PostgreSQL with Patroni, etcd and HAProxy in separate containers per host. Docker Compose owns their lifecycle. Tako connects through the local router and reports usage without access to the Docker socket.
+
+Image transforms currently use an on-demand pool of isolated host processes. The server owns URL verification, source access and caching. Workers receive framed image data, transform options and limits over stdio. The pool reclaims workers that have been idle for at least five minutes.
+
+## Routing policy
 
 Connection memory: the pinned Pingora core releases empty L4 read buffers on an
 idle read while retaining 64 KiB transfer reads. It also releases completed
