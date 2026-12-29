@@ -140,6 +140,12 @@ impl Databases {
         }
     }
 
+    pub(crate) fn ready(&self) -> bool {
+        self.started.load(std::sync::atomic::Ordering::Acquire)
+            && self.tasks.lock().iter().all(|t| !t.is_finished())
+            && self.app_sockets.lock().values().all(|t| !t.is_finished())
+    }
+
     /// Pins the databases a deploy binds until the returned guard drops.
     /// Fails for a database being deleted.
     pub(crate) fn pin<'a>(
@@ -211,7 +217,7 @@ impl Databases {
         }
     }
 
-    fn is_registered(&self, name: &str, engine: DatabaseEngine) -> bool {
+    pub(crate) fn is_registered(&self, name: &str, engine: DatabaseEngine) -> bool {
         match engine {
             DatabaseEngine::Sql => {
                 DatabaseId::parse(name).is_ok_and(|id| self.host.is_registered(&id))

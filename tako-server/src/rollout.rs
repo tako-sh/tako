@@ -92,6 +92,113 @@ fn outcome(root: &Path, turn: Turn) -> io::Result<Option<Outcome>> {
     ))
 }
 
+fn available(task: &serde_json::Value) -> bool {
+    task["running"] == true && !matches!(task["health"].as_str(), Some("unhealthy" | "starting"))
+}
+
+fn replicas_ready(state: tako_core::ProjectState, minimum: u32, healthy: usize) -> bool {
+    use tako_core::ProjectState::*;
+    match state {
+        Running => healthy >= minimum.max(1) as usize,
+        Idle => minimum == 0,
+        _ => false,
+    }
+}
+
+async fn workloads(state: &ServerState, tasks: &[serde_json::Value]) -> Option<()> {
+    use futures_util::{StreamExt, TryStreamExt};
+    use tako_core::{DatabaseEngine, ProjectState};
+    let mut probes = Vec::new();
+    for saved in state.state_store.load_apps().ok()? {
+        let config = saved.config;
+        if config.stopped {
+            continue;
+        }
+        let id = config.deployment_id();
+        let app = state.project_manager.get_project(&id)?;
+        {
+            let live = app.config.read();
+            if live.version != config.version
+                || live.http_generation != config.http_generation
+                || live.stopped
+            {
+                return None;
+            }
+        }
+        let healthy = app.healthy_instances();
+        if let Some(group) = &config.compose {
+            if !matches!(app.state(), ProjectState::Running | ProjectState::Idle) {
+                return None;
+            }
+            let data =
+                crate::release::app_runtime_data_paths(&state.runtime_config().data_dir, &id);
+            let project = tako_compose::production_project(&data.app);
+            for name in group.services.keys() {
+                if config.compose_stopped.contains(name) {
+                    continue;
+                }
+                let desired = app
+                    .compose_desired_replicas(name)
+                    .or_else(|| config.compose_replicas.get(name).copied())
+                    .unwrap_or(1);
+                let current = tasks
+                    .iter()
+                    .filter(|t| {
+                        available(t)
+                            && t["labels"]["sh.tako.compose.project"] == project
+                            && t["labels"]["sh.tako.compose.service"] == *name
+                    })
+                    .count();
+                if current < desired as usize {
+                    return None;
+                }
+            }
+        } else if !replicas_ready(app.state(), config.min_instances, healthy.len()) {
+            return None;
+        }
+        for instance in healthy {
+            probes.push((
+                instance,
+                config.health_check_host.clone(),
+                config.health_check_path.clone(),
+            ));
+        }
+    }
+    futures_util::stream::iter(probes.into_iter().map(|(instance, host, path)| async move {
+        crate::instances::probe_instance_health(&instance, &host, &path, Duration::from_secs(2))
+            .await
+    }))
+    .buffer_unordered(16)
+    .try_collect::<Vec<_>>()
+    .await
+    .ok()?;
+    if !state.databases.ready() {
+        return None;
+    }
+    let mut writers = vec![];
+    for db in state.state_store.list_databases().ok()? {
+        if !state.databases.is_registered(&db.name, db.engine) {
+            return None;
+        }
+        match db.engine {
+            DatabaseEngine::Sql => writers.push(state.databases.database_path(&db.name)),
+            DatabaseEngine::Kv => {
+                let kv = state.databases.kv.clone();
+                let id = tako_kv::StoreId::parse(&db.name).ok()?;
+                tokio::task::spawn_blocking(move || kv.size_bytes(&id))
+                    .await
+                    .ok()??;
+            }
+        }
+    }
+    futures_util::stream::iter(writers.into_iter().map(tako_db::postgres::probe_writer))
+        .buffer_unordered(4)
+        .try_collect::<Vec<_>>()
+        .await
+        .ok()?;
+    Some(())
+}
+
 async fn healthy(state: &ServerState) -> bool {
     if state.is_draining() || *state.server_mode.read().await != tako_core::UpgradeMode::Normal {
         return false;
@@ -113,16 +220,28 @@ async fn healthy(state: &ServerState) -> bool {
         }
         state.proxy_progress.wait_for_proxy().await.ok()?;
         tako_oci::client::check_runtime().await.ok()?;
-        let tasks = tako_oci::client::list(&["sh.tako.kind=system".into()])
+        let tasks = tako_oci::client::list(&["sh.tako.managed=true".into()])
             .await
             .ok()?;
         if tasks.iter().any(|t| {
-            t["labels"]["sh.tako.service"] != "images"
-                && (t["running"] != true
-                    || matches!(t["health"].as_str(), Some("unhealthy" | "starting")))
+            t["labels"]["sh.tako.kind"] == "system"
+                && t["labels"]["sh.tako.service"] != "images"
+                && !available(t)
         }) {
             return None;
         }
+        if Path::new("/etc/tako/postgres-ha/node.json").is_file() {
+            for service in ["postgres", "postgres_router", "etcd"] {
+                if !tasks.iter().any(|t| {
+                    t["labels"]["sh.tako.kind"] == "system"
+                        && t["labels"]["sh.tako.service"] == service
+                        && available(t)
+                }) {
+                    return None;
+                }
+            }
+        }
+        workloads(state, &tasks).await?;
         let broker = state.databases.brokers.primary().report().await;
         match broker.phase {
             tako_broker::Phase::Absent if broker.error.is_none() => Some(()),

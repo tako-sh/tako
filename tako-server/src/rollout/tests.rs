@@ -214,3 +214,16 @@ async fn racing_updaters_wait_for_health_and_a_durable_outcome() {
     .await
     .unwrap();
 }
+
+#[test]
+fn only_intentional_idle_and_healthy_deployments_pass_readiness() {
+    use tako_core::ProjectState::*;
+    assert!(replicas_ready(Idle, 0, 0));
+    assert!(replicas_ready(Running, 2, 2));
+    assert!(!replicas_ready(Running, 2, 1));
+    assert!(!replicas_ready(Running, 0, 0));
+    assert!(!replicas_ready(Idle, 1, 0));
+    for state in [Deploying, Stopped, Error] {
+        assert!(!replicas_ready(state, 0, 1));
+    }
+}

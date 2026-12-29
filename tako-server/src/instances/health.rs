@@ -56,7 +56,7 @@ pub enum HealthEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct HealthProbeFailure {
+pub(crate) struct HealthProbeFailure {
     reason: &'static str,
     detail: String,
 }
@@ -317,7 +317,7 @@ fn app_has_starting_instance(app: &Project) -> bool {
     app.has_starting_instance()
 }
 
-async fn probe_instance_health(
+pub(crate) async fn probe_instance_health(
     instance: &Instance,
     health_host: &str,
     health_path: &str,

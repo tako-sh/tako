@@ -406,6 +406,26 @@ fn message(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
+/// Verify the actual application login and writer. A running router with
+/// a valid configuration can still have no writable backend.
+pub async fn probe_writer(path: PathBuf) -> Result<()> {
+    let db = tokio::task::spawn_blocking(move || Database::open(&path)).await??;
+    let client = db.client().await?;
+    let row = client
+        .query_one(
+            "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'",
+            &[],
+        )
+        .await?;
+    ensure!(row.try_get::<_, bool>(0)?, "PostgreSQL writer unavailable");
+    if db.cluster.container.is_none() {
+        let admin = db.cluster.admin().await?;
+        let row = admin.query_one("SELECT current_setting('synchronous_standby_names') = '' OR EXISTS (SELECT 1 FROM pg_stat_replication WHERE state = 'streaming' AND sync_state IN ('sync','quorum'))", &[]).await?;
+        ensure!(row.try_get::<_, bool>(0)?, "no synchronous standby");
+    }
+    Ok(())
+}
+
 pub fn create(path: &Path) -> Result<(), String> {
     (|| -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
