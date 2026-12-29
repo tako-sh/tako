@@ -23,15 +23,9 @@
   "customManagers": [
     {
       "customType": "regex",
-      "managerFilePatterns": ["/^tako-db/src/postgres/cluster[.]rs$/"],
-      "matchStrings": ["// (?<depName>ghcr\\.io/tako-sh/postgres):(?<currentValue>19\\.\\d+-r\\d+)\\s+pub const IMAGE: &str =\\s*\"ghcr\\.io/tako-sh/postgres@(?<currentDigest>sha256:[a-f0-9]{64})\""],
-      "datasourceTemplate": "docker",
-      "versioningTemplate": "regex:^(?<major>19)[.](?<minor>[0-9]+)-r(?<patch>[0-9]+)$",
-    },
-    {
-      "customType": "regex",
-      "managerFilePatterns": ["/^\\.github/workflows/postgres\\.yml$/"],
-      "matchStrings": ["TRIVY: (?<depName>aquasec/trivy):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "managerFilePatterns": ["/^tako-db/postgres[.]image$/"],
+      "matchStrings": ["^(?<depName>ghcr[.]io/tako-sh/postgres)@(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "currentValueTemplate": "19",
       "datasourceTemplate": "docker",
     },
   ],
@@ -42,31 +36,9 @@
       "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
       "automerge": true,
     },
-    // Native Dockerfile manager reads the exact apt package pins.
     {
-      "matchFileNames": ["docker/postgres/Dockerfile"],
-      "matchDatasources": ["deb"],
-      "registryUrls": [
-        "https://archive.ubuntu.com/ubuntu?suite=resolute&components=main,universe&binaryArch=amd64",
-        "https://archive.ubuntu.com/ubuntu?suite=resolute-updates&components=main,universe&binaryArch=amd64",
-        "https://security.ubuntu.com/ubuntu?suite=resolute-security&components=main,universe&binaryArch=amd64",
-      ],
-    },
-    {
-      "matchFileNames": ["docker/postgres/Dockerfile"],
-      "matchDatasources": ["deb"],
-      "matchPackageNames": ["patroni", "pgbackrest", "postgresql-19", "postgresql-common"],
-      "registryUrls": ["https://apt.postgresql.org/pub/repos/apt?suite=resolute-pgdg&components=main&binaryArch=amd64"],
-    },
-    {
-      "matchFileNames": ["docker/postgres/Dockerfile"],
-      "matchDatasources": ["docker"],
-      "matchPackageNames": ["ubuntu"],
-      "allowedVersions": "/^26[.]04$/",
-    },
-    {
-      "matchFileNames": ["docker/postgres/**", ".github/workflows/postgres.yml", "tako-db/src/postgres/cluster.rs"],
-      "groupName": "PostgreSQL image and release tools",
+      "matchFileNames": ["tako-db/postgres.image"],
+      "groupName": "Tako PostgreSQL image",
       "automerge": false,
     },
     // refresh in-range Cargo updates with the full dependency graph

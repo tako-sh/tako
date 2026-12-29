@@ -188,8 +188,8 @@ if [[ "$E2E_USE_PREBUILT" == 1 ]]; then
 else
   host_args=()
   if [[ "$E2E_POSTGRES" == 1 ]]; then
-    docker build -t tako-postgres:test docker/postgres
-    host_args+=(--build-arg UBUNTU_IMAGE=tako-postgres:test)
+    image=$(cat tako-db/postgres.image)
+    host_args+=(--build-arg UBUNTU_IMAGE="$image")
   fi
   "${COMPOSE[@]}" build "${host_args[@]}" server-ubuntu server-alma runner
 fi

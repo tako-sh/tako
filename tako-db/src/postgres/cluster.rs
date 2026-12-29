@@ -11,8 +11,7 @@ use std::{
 };
 use tokio_postgres::{Client, Config, NoTls, config::Host};
 
-// ghcr.io/tako-sh/postgres:19.0-r2
-pub const IMAGE: &str = "ghcr.io/tako-sh/postgres@sha256:6eccbb78933211526c4f09929efa3bd68953c24e7c2d0f0f2022f007855a8aa3";
+pub const IMAGE: &str = include_str!("../../postgres.image").trim_ascii();
 
 #[derive(Serialize, Deserialize)]
 struct Managed {

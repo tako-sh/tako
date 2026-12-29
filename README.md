@@ -2,7 +2,6 @@
 
 [![npm: tako.sh](https://img.shields.io/npm/v/tako.sh?label=npm%3A%20tako.sh&color=9BC4B6)](https://www.npmjs.com/package/tako.sh)
 [![cargo: tako](https://img.shields.io/crates/v/tako?label=cargo%3A%20tako&color=9BC4B6)](https://crates.io/crates/tako)
-[![PostgreSQL 19 image guide](https://img.shields.io/badge/GHCR-PostgreSQL%2019-9BC4B6)](https://github.com/tako-sh/tako/tree/master/docker/postgres)
 [![skills.sh](https://skills.sh/b/tako-sh/tako)](https://skills.sh/tako-sh/tako)
 
 > [!NOTE]

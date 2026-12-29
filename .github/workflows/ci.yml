@@ -187,10 +187,9 @@ jobs:
           sh scripts/build-server-installer.sh --check
           bun test scripts/tests
 
-      - name: Start PostgreSQL for server tests
+      - name: Prepare the pinned PostgreSQL image
         run: |
-          docker build -t tako-postgres:test docker/postgres
-          echo "TAKO_POSTGRES_IMAGE=tako-postgres:test" >> "$GITHUB_ENV"
+          docker pull "$(cat tako-db/postgres.image)"
           echo "TAKO_POSTGRES_ROOT=$RUNNER_TEMP/tako-postgres" >> "$GITHUB_ENV"
 
       - name: Run workspace tests
@@ -380,10 +379,9 @@ jobs:
       - name: Add E2E bin to PATH
         run: echo "${{ github.workspace }}/.e2e-bin" >> "$GITHUB_PATH"
 
-      - name: Build the PostgreSQL test image
+      - name: Prepare the pinned PostgreSQL image
         run: |
-          docker build -t tako-postgres:test docker/postgres
-          echo "TAKO_POSTGRES_IMAGE=tako-postgres:test" >> "$GITHUB_ENV"
+          docker pull "$(cat tako-db/postgres.image)"
           echo "TAKO_POSTGRES_ROOT=$RUNNER_TEMP/tako-postgres" >> "$GITHUB_ENV"
 
       - name: Run CLI tests
@@ -400,7 +398,7 @@ jobs:
           cd e2e/cli
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          sudo --preserve-env=GITHUB_TOKEN,TAKO_POSTGRES_IMAGE,TAKO_POSTGRES_ROOT env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
+          sudo --preserve-env=GITHUB_TOKEN,TAKO_POSTGRES_ROOT env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
 
   cli-macos:
     name: CLI Tests (macOS)
@@ -683,7 +681,7 @@ jobs:
             target/aarch64-apple-darwin/release/Tako.app
           if-no-files-found: error
 
-  postgres-release:
+  postgres-verification:
     name: Verify released PostgreSQL image
     if: github.event_name == 'workflow_dispatch' && github.repository == 'tako-sh/tako'
     runs-on: ubuntu-latest
@@ -705,13 +703,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          image=$(grep -oE 'ghcr.io/tako-sh/postgres@sha256:[0-9a-f]{64}' tako-db/src/postgres/cluster.rs)
-          gh attestation verify "oci://$image" --repo tako-sh/tako --signer-workflow tako-sh/tako/.github/workflows/postgres.yml
+          image=$(cat tako-db/postgres.image)
+          gh attestation verify "oci://$image" --repo tako-sh/postgres --signer-workflow tako-sh/postgres/.github/workflows/postgres.yml
           docker buildx imagetools inspect --raw "$image" > "$RUNNER_TEMP/index.json"
           jq -e '[.manifests[].platform.architecture] | sort == ["amd64","arm64"]' "$RUNNER_TEMP/index.json"
           for digest in $(jq -r '.manifests[].digest' "$RUNNER_TEMP/index.json"); do
-            gh attestation verify "oci://ghcr.io/tako-sh/postgres@$digest" --repo tako-sh/tako \
-              --signer-workflow tako-sh/tako/.github/workflows/postgres.yml --predicate-type https://spdx.dev/Document/v2.3
+            gh attestation verify "oci://ghcr.io/tako-sh/postgres@$digest" --repo tako-sh/postgres \
+              --signer-workflow tako-sh/postgres/.github/workflows/postgres.yml --predicate-type https://spdx.dev/Document/v2.3
           done
           docker run --rm --entrypoint postgres "$image" --version | grep '^postgres (PostgreSQL) 19[.]'
 
@@ -752,8 +750,8 @@ jobs:
         run: |
           set -euo pipefail
           sh e2e/prepare-ci-host.sh
-          docker build -t tako-postgres:test docker/postgres
-          docker compose -p tako-e2e -f e2e/docker/compose.yml build --build-arg UBUNTU_IMAGE=tako-postgres:test server-ubuntu server-alma runner
+          image=$(cat tako-db/postgres.image)
+          docker compose -p tako-e2e -f e2e/docker/compose.yml build --build-arg UBUNTU_IMAGE="$image" server-ubuntu server-alma runner
           docker run --rm --privileged --cgroupns=private \
             -e TAKO_TEST_SERVER_BIN=/workspace/.e2e-bin/glibc/tako-server \
             -v "$PWD:/workspace:ro" tako-e2e-server-ubuntu \
