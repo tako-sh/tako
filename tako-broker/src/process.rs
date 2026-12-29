@@ -30,11 +30,14 @@ pub(crate) const PRIMARY_PORTS: Ports = Ports {
     route: 9853,
 };
 
+mod unit;
+
 struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {
         if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
+            // SAFETY: this is our live, unreaped child. Let JetStream flush.
+            unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
             let _ = self.0.wait();
         }
     }
@@ -48,6 +51,7 @@ pub(crate) struct Executor {
     ip: IpAddr,
     bus: Bus,
     host: Option<Server>,
+    unit: Option<unit::Unit>,
     generation: u64,
     endpoints: Vec<String>,
 }
@@ -96,10 +100,10 @@ fn storage_key(root: &Path) -> Result<String> {
     Ok(hex::encode(bytes))
 }
 
-fn start(root: &Path, config: &str) -> Result<Server> {
+fn write_config(root: &Path, config: &str, validate: Option<&Path>) -> Result<PathBuf> {
     fs::create_dir_all(root)?;
     let config = config.replace("@STORAGE_KEY@", &storage_key(root)?);
-    let path = root.join("server.conf");
+    let path = root.join("server.conf.pending");
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -108,6 +112,25 @@ fn start(root: &Path, config: &str) -> Result<Server> {
         .open(&path)?;
     f.write_all(config.as_bytes())?;
     f.sync_all()?;
+    if let Some(binary) = validate
+        && !Command::new(binary)
+            .args(["-t", "-c"])
+            .arg(&path)
+            .current_dir(root)
+            .output()?
+            .status
+            .success()
+    {
+        return Err("broker configuration rejected".into());
+    }
+    let target = root.join("server.conf");
+    fs::rename(path, &target)?;
+    fs::File::open(root)?.sync_all()?;
+    Ok(target)
+}
+
+fn start(root: &Path, config: &str) -> Result<Server> {
+    let path = write_config(root, config, None)?;
     let mut cmd = Command::new(program("nats-server"));
     cmd.arg("-c")
         .arg(path)
@@ -123,7 +146,7 @@ fn start(root: &Path, config: &str) -> Result<Server> {
         // SAFETY: only async-signal-safe calls in the child after fork.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if libc::getppid() as u32 != parent {
@@ -206,15 +229,22 @@ impl Executor {
             ip,
             bus,
             host: None,
+            unit: unit::Unit::installed(broker),
             generation: 0,
             endpoints: vec![],
         }
     }
     pub fn reconcile(&mut self, work: &Work) -> Result<Option<u64>> {
         let p = &work.plan;
-        if p.phase == Phase::Absent || work.peers.get(&self.id) != Some(&self.ip) {
-            self.bus.pause();
+        let admitted = work.peers.get(&self.id) == Some(&self.ip);
+        if p.phase == Phase::Absent || !admitted || !p.hosts.contains(&self.id) {
             self.host = None;
+            if let Some(unit) = &mut self.unit {
+                unit.withdraw()?;
+            }
+        }
+        if p.phase == Phase::Absent || !admitted {
+            self.bus.pause();
             self.endpoints.clear();
             return Ok(None);
         }
@@ -260,7 +290,11 @@ impl Executor {
                             .filter_map(|id| work.peers.get(id).copied()),
                     )?);
                 }
-                self.host = Some(start(&root, &conf)?);
+                if let Some(unit) = &mut self.unit {
+                    unit.ensure(&root, p.generation, &conf)?;
+                } else {
+                    self.host = Some(start(&root, &conf)?);
+                }
             }
         }
         if p.phase != Phase::Serving {

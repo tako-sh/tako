@@ -64,9 +64,11 @@ impl Cluster {
         }
     }
 
-    /// Dropping a server sends SIGKILL and waits for process exit.
+    /// Simulate a crash, bypassing the normal SIGTERM shutdown.
     pub fn kill(&mut self, id: usize) {
-        drop(self.hosts[id].2.take().expect("running broker"));
+        let mut server = self.hosts[id].2.take().expect("running broker");
+        server.0.kill().unwrap();
+        server.0.wait().unwrap();
     }
 
     pub fn connect(&self, id: usize) -> Bus {

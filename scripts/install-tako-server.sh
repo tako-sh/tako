@@ -819,6 +819,7 @@ case "$action" in
         }
         # The proxy does not own workload lifetimes. Fail closed on partial
         # cleanup before stopping the namespace owner or deleting any data.
+        runtime_as_user systemctl --user stop 'tako-broker-*.service'
         runtime_as_user systemctl --user start tako-runtime.service
         runtime_as_user /usr/local/bin/tako-server runtime-ctl reset
         runtime_as_user systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
@@ -2068,6 +2069,7 @@ Group=$TAKO_USER
 # DAC_READ_SEARCH stays bounding-only for PAM shadow reads by those helpers.
 NoNewPrivileges=false
 SupplementaryGroups=tako-app
+Environment=TAKO_SYSTEM_SERVICES=1
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
 Delegate=yes
@@ -2104,6 +2106,7 @@ User=$TAKO_USER
 Group=$TAKO_USER
 NoNewPrivileges=false
 SupplementaryGroups=tako-app
+Environment=TAKO_SYSTEM_SERVICES=1
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
 Delegate=yes
