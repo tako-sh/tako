@@ -468,7 +468,7 @@ ldd() { if [ "\${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fo
     }
   });
 
-  test("bootstrap rejects legacy VPN settings before modifying the host", () => {
+  test("bootstrap refuses VPN overrides and provider markers before modifying the host", () => {
     const tmp = tempDir();
     try {
       const marker = join(tmp, "vpn-provider");
@@ -478,6 +478,7 @@ ldd() { if [ "\${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fo
 
       expect(check().status).toBe(0);
       for (const env of [
+        { TAKO_VPN: "native" },
         { TAKO_VPN: "netbird", TAKO_VPN_PROVIDER: "native" },
         { TAKO_VPN: "native", TAKO_VPN_PROVIDER: "tailscale" },
       ]) {
@@ -489,9 +490,9 @@ ldd() { if [ "\${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fo
       expect(existsSync(marker)).toBe(false);
 
       writeFile(marker, "native\n");
-      expect(check({ TAKO_VPN: "native" }).status).toBe(0);
+      expect(check().status).toBe(1);
       writeFile(marker, "netbird\n");
-      const result = check({ TAKO_VPN: "native" });
+      const result = check();
       expect(result.status).toBe(1);
       expect(result.stderr).toContain(marker);
       expect(result.stderr).toContain("tako network server add");

@@ -166,16 +166,11 @@ if [ "$TAKO_USER" != tako ] || [ "$TAKO_HOME" != /opt/tako ]; then
   exit 1
 fi
 
-# Refuse to migrate a legacy installation, even if the environment says native.
-legacy_provider=/usr/local/libexec/tako/vpn-provider
-if [ -e "$legacy_provider" ] && { [ ! -f "$legacy_provider" ] || [ "$(cat "$legacy_provider")" != native ]; }; then
-  echo "error: only native Tako networking is supported. Found a legacy setting in $legacy_provider." >&2
-  echo 'Re-enroll with tako network server add --network <network>. See https://tako.sh/docs/servers/#re-enroll-after-using-an-external-vpn' >&2
-  exit 1
-fi
-# Older refresh helpers export TAKO_VPN=native.
-if [ "${TAKO_VPN:-native}" != native ] || [ "${TAKO_VPN_PROVIDER:-native}" != native ]; then
-  echo 'error: only native Tako networking is supported. Unset TAKO_VPN and TAKO_VPN_PROVIDER and re-enroll with tako network server add --network <network>.' >&2
+# Never repurpose a host with a provider-managed network. Do not open a
+# stale marker, which may be a symlink, FIFO or other special file.
+provider=/usr/local/libexec/tako/vpn-provider
+if [ -e "$provider" ] || [ -L "$provider" ] || [ -n "${TAKO_VPN:-}${TAKO_VPN_PROVIDER:-}" ]; then
+  echo "error: only native Tako networking is supported. Remove VPN overrides and use a fresh host without $provider for tako network server add." >&2
   exit 1
 fi
 

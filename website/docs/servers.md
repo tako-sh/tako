@@ -56,19 +56,9 @@ tako network sync production
 tako status --network production --json
 ```
 
-A full client selects the network by local alias or ID. With one local network, selection is automatic. With several, the CLI prompts or requires `--network` in automation. The token carries a reachable address and host certificate pin. The workstation verifies the TLS peer before sending the secret. The host generates its private keys locally and proves possession. For the first server the workstation supplies the network authority. Later additions also obtain approval through the active network. When expanding a network created with an older release, first upgrade the enrolled server that will approve the new member (`tako network server upgrade <selector>`). It needs a version that implements server pairing.
+A full client selects the network by local alias or ID. With one local network, selection is automatic. With several, the CLI prompts or requires `--network` in automation. The token carries a reachable address and host certificate pin. The workstation verifies the TLS peer before sending the secret. The host generates its private keys locally and proves possession. For the first server the workstation supplies the network authority. Later additions also obtain approval through the active network.
 
-If pairing is interrupted, run `tako network server add --network production --name edge --resume` on the original workstation, using the original network and server name. Once a workstation claims the host, reinstall preserves that claim. If the CLI reports completed admission and pending readiness, check the configured HTTPS port and the host services with `systemctl status tako-pairing-complete tako-network-agent tako-server`, then run the sync and status commands again.
-
-<a id="choose-the-vpn-provider"></a>
-
-### Re-enroll after using an external VPN
-
-Tako manages its own WireGuard network. A server upgrade cannot convert a Tailscale or NetBird installation. The installer stops if it finds an external provider in `/usr/local/libexec/tako/vpn-provider`.
-
-1. Keep an independent administrator login open. [Back up](/backups/) your application data and preserve any legacy secret keys.
-2. Remove `TAKO_VPN` and `TAKO_VPN_PROVIDER` from provisioning scripts. [Install Tako](/servers/#server-setup) on a fresh host and [enroll it](/servers/#add-a-server) in the native network.
-3. Restore your data and set each environment's network ID in `tako.toml`. To select placement, set `servers` to the enrolled server names. Verify the apps and administrator access before retiring the old VPN.
+If pairing is interrupted, run `tako network server add --network production --name edge --resume` on the original workstation, using the original network and server name. Once a workstation claims the host, reinstall preserves that claim. If the CLI reports completed admission and pending readiness, check the configured HTTPS port and the host services with `systemctl status tako-pairing-complete tako-network-agent tako-agent tako-proxy`, then run the sync and status commands again.
 
 ### Install directly on the server
 

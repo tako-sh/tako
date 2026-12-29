@@ -39,7 +39,7 @@ async fn native_removal_requires_publication_with_ssh_still_connected() {
         let events = RefCell::new(Vec::new());
         let connected = Cell::new(false);
         let result = remove_remote_with(
-            &server,
+            enrolled_target(&server).unwrap(),
             Removal::Reset,
             async {
                 events.borrow_mut().push("connect");
@@ -75,7 +75,7 @@ async fn native_removal_requires_publication_with_ssh_still_connected() {
                 "{error}"
             );
             assert!(
-                error.contains("nothing on the server was deleted"),
+                error.contains("Nothing on the server was deleted"),
                 "{error}"
             );
             assert_eq!(*events.borrow(), ["connect", "revoke"]);
@@ -87,7 +87,7 @@ async fn native_removal_requires_publication_with_ssh_still_connected() {
 #[tokio::test]
 async fn unavailable_ssh_does_not_revoke_or_delete_the_server() {
     let error = remove_remote_with(
-        &native_server(),
+        enrolled_target(&native_server()).unwrap(),
         Removal::Reset,
         async { Err::<(), _>("SSH unavailable".into()) },
         |_| panic!("must establish SSH before revoking"),
@@ -103,7 +103,7 @@ async fn unavailable_ssh_does_not_revoke_or_delete_the_server() {
 async fn remote_cleanup_failure_reports_revoked_membership_and_how_to_finish() {
     let revoked = Cell::new(false);
     let error = remove_remote_with(
-        &native_server(),
+        enrolled_target(&native_server()).unwrap(),
         Removal::Reset,
         async { Ok(()) },
         |_| {
@@ -133,7 +133,7 @@ async fn becoming_the_last_server_after_revocation_keeps_its_data() {
     // Another operator removed the other server meanwhile: stop before wiping.
     let revoked = Cell::new(false);
     let error = remove_remote_with(
-        &native_server(),
+        enrolled_target(&native_server()).unwrap(),
         Removal::Reset,
         async { Ok(()) },
         |_| {
@@ -162,23 +162,9 @@ async fn becoming_the_last_server_after_revocation_keeps_its_data() {
     );
 }
 
-#[tokio::test]
-async fn legacy_removal_does_not_require_network_revocation() {
-    let removed = Cell::new(false);
-    remove_remote_with(
-        &ServerEntry::default(),
-        Removal::Uninstall,
-        async { Ok(()) },
-        |_| panic!("legacy servers have no native membership"),
-        |_| panic!("legacy servers have no native membership"),
-        async |()| {
-            removed.set(true);
-            Ok(())
-        },
-    )
-    .await
-    .unwrap();
-    assert!(removed.get());
+#[test]
+fn unenrolled_server_cannot_be_selected_for_removal() {
+    assert!(enrolled_target(&ServerEntry::default()).is_err());
 }
 
 #[test]
@@ -198,7 +184,7 @@ fn the_last_server_of_a_network_is_detected() {
     let server = native_server();
     let mut servers = ServerInventory::default();
     servers.servers.insert("fleet/node".into(), server.clone());
-    assert!(is_last_server(&servers, &server));
+    assert!(is_last_server(&servers, enrolled_target(&server).unwrap()));
 
     let mut other = server.clone();
     if let Some(target) = &mut other.native {
@@ -206,6 +192,5 @@ fn the_last_server_of_a_network_is_detected() {
         target.server_name = "edge".parse().unwrap();
     }
     servers.servers.insert("fleet/edge".into(), other);
-    assert!(!is_last_server(&servers, &server));
-    assert!(!is_last_server(&servers, &ServerEntry::default()));
+    assert!(!is_last_server(&servers, enrolled_target(&server).unwrap()));
 }

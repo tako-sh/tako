@@ -153,13 +153,11 @@ fn refuse_last_server(
     entry: &crate::config::ServerEntry,
     servers: &crate::config::ServerInventory,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(target) = &entry.native else {
-        return Ok(());
-    };
+    let target = super::remove::enrolled_target(entry)?;
     // Unlike removal, which deletes data, membership that cannot be refreshed
     // does not block a revocation: an unreachable server is often why it is
     // revoked. The inventory or a successful refresh must show no other one.
-    if !super::remove::is_last_server(servers, entry)
+    if !super::remove::is_last_server(servers, target)
         && (ui.mode.dry_run || !matches!(super::remove::other_server_remains(target), Ok(false)))
     {
         return Ok(());
@@ -172,19 +170,16 @@ fn refuse_last_server(
 }
 
 fn revoke_entry(entry: &crate::config::ServerEntry) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(target) = &entry.native {
-        tokio::task::block_in_place(|| {
-            crate::network::revocation::run(&target.network, &target.server_id.to_string())?;
-            if let Err(error) = crate::network::state::pull(&target.network, None) {
-                output::hint(&format!(
-                    "Membership changed; refresh network state with `tako network sync`: {error}"
-                ));
-            }
-            Ok(())
-        })
-    } else {
-        Err("Server is not enrolled in a network".into())
-    }
+    let target = super::remove::enrolled_target(entry)?;
+    tokio::task::block_in_place(|| {
+        crate::network::revocation::run(&target.network, &target.server_id.to_string())?;
+        if let Err(error) = crate::network::state::pull(&target.network, None) {
+            output::hint(&format!(
+                "Membership changed; refresh network state with `tako network sync`: {error}"
+            ));
+        }
+        Ok(())
+    })
 }
 
 pub(super) async fn list_servers(ui: Ui) -> Result<(), Box<dyn std::error::Error>> {

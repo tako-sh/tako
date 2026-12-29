@@ -133,8 +133,7 @@ pub(super) fn stop_masters(alias: &LocalNetwork) -> Result<()> {
 }
 
 /// Fails while a live control master for this server exists under another
-/// path: one from an earlier approval, or from a release before
-/// settings-derived paths. A second WireGuard transport would roam the
+/// path after an approval change. A second WireGuard transport would roam the
 /// server's peer endpoint away from it. `own` is the caller's control path.
 pub(super) fn refuse_other_transport(
     alias: &LocalNetwork,
@@ -142,18 +141,13 @@ pub(super) fn refuse_other_transport(
     own: Option<&std::path::Path>,
 ) -> Result<()> {
     let siblings = server_prefix(alias, server);
-    let legacy = format!(
-        "{}-{}",
-        prefix(alias),
-        &hex::encode(Sha256::digest(server))[..24]
-    );
     let own = own.map(|path| path.file_name().unwrap().to_string_lossy().into_owned());
     for entry in fs::read_dir(control_directory()?)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         // OpenSSH binds `<path>.<random>` before renaming it into place.
         if !own.as_deref().is_some_and(|own| name.starts_with(own))
-            && (name.starts_with(&siblings) || name == legacy)
+            && name.starts_with(&siblings)
             && entry.file_type()?.is_socket()
             && control(&entry.path(), "check")?.status.success()
         {
