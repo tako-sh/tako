@@ -117,21 +117,31 @@ Tako uses fixed TCP ports 9847 for SQL and 9848 for KV on the private WireGuard 
 
 `reload` starts a replacement HTTP proxy with the same listening sockets. The old proxy drains after the replacement is ready. If startup fails, the old process continues to serve. Use `--force` to restart the management agent.
 
+`network server revoke <selector>` revokes the server's network membership after confirmation. Enforcement on offline peers remains pending until they reconnect. It does not uninstall the service or delete app data.
+
 ### Signed updates
 
 `tako network server upgrade` requires maintenance SSH access to every member. The CLI locks the network, checks each member and upgrades one server at a time. A missing or unhealthy member stops the rollout. The dedicated `tako-updater` account verifies the official release manifest and archive, switches releases atomically and activates only the changed components. A failed activation restores the previous release. A restart after an interrupted update uses the saved recovery journal.
 
 Use `--allow-breaking` to approve a breaking Tako Server release. Database major upgrades and privileged host helpers require separate administrator action. Routine updates use narrowly scoped Polkit rules and work independently of Tako Platform.
 
-To opt in to automatic updates on a single-server network, create `/etc/tako/updates.json` as root. This example allows stable releases marked as safe patches between 02:00 and 05:00 UTC.
+#### Automatic rolling updates
+
+Install a stable Tako Server release with rollout support on every server first. On each server you want to update automatically, create `/etc/tako/updates.json` as root. This example allows safe patch releases from 02:00 until 05:00 UTC. The hourly timer checks at a randomized time within the first 15 minutes of the hour.
 
 ```json
 {"automatic":true,"window_utc":[2,5]}
 ```
 
-Set `pin` to an exact version to hold that release. The timer skips development builds and multi-server networks. Use the coordinated CLI rollout for those networks.
+Each server checks both release signatures, its archive digest and the local policy. Only a newer patch explicitly marked safe for the installed major and minor version qualifies. A server on `1.2.3` can update to `1.2.4` even after a development build replaces `latest`. Moving to `1.3.0` requires a manual upgrade. Set `pin` to an exact version to hold that release. Development builds, breaking changes and database major upgrades require operator action.
 
-`network server revoke <selector>` revokes the server's network membership after confirmation. Enforcement on offline peers remains pending until they reconnect. It does not uninstall the service or delete app data.
+The network's Raft group gives one server at a time permission to switch releases. All enrolled servers, including learners and hosts with automatic updates disabled, must report healthy against the same membership. If a member is offline, membership is changing or quorum is lost, the next server waits. The timer retries on its next run. The server rechecks its maintenance window and pin before switching. Each host has its own schedule.
+
+Before and after the switch, Tako checks that the proxy has applied a fresh routing snapshot, the network agent is active, the OCI runtime responds, and running system services are healthy. A failed check after activation rolls the server back and suspends that release across the network. Other servers keep running. Check `journalctl -u 'tako-updater*'` on the affected server. Recover the failed server first. For a supervised upgrade, check the current `latest` release before running `tako network server upgrade`. Otherwise, wait for a newer eligible patch.
+
+If the server holding the update stops responding, restore that server so its updater can finish or roll back. Other servers cannot take its turn on a timeout. A mismatch between the network and the Raft membership also pauses updates.
+
+Automatic updates work with one server or many, including networks without a NATS broker or a Tako Platform account.
 
 ### What happens to running apps
 

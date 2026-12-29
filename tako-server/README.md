@@ -29,7 +29,7 @@ The old release stays available in `previous`. A failed activation rolls
 back. A pending journal at boot restores the old pointer before startup.
 Inspect `journalctl -u 'tako-updater*'` after a failed update.
 
-Opt in on single-server networks with a root-owned `/etc/tako/updates.json`.
+Opt in on each server with a root-owned `/etc/tako/updates.json`.
 
 ```json
 {"automatic":true,"window_utc":[2,5]}
@@ -37,8 +37,22 @@ Opt in on single-server networks with a root-owned `/etc/tako/updates.json`.
 
 The hourly timer admits signed, explicitly safe stable patches within
 the UTC hours [2,5) in this example. Use `"pin":"1.2.3"` to hold a specific
-version. Development releases never qualify. Multi-server networks use
-the coordinated CLI rollout. Neither path requires Tako Platform.
+version. Development releases never qualify. A network-wide Raft turn
+serializes updates, including on networks without JetStream. Every member
+must report healthy before a switch. The local updater retains the lock
+through verification and rollback. A failed switch suspends the signed
+release across architectures until a newer patch is available. An operator
+can retry through the CLI. Both paths work independently of Tako Platform.
+
+For maintainers, the Release workflow defaults to a development build.
+A manual dispatch on a verified master build accepts `server_version` in
+`X.Y.Z` form and `server_change` set to `stable`, `safe-patch` or `breaking`.
+Select `safe-patch` only after verifying mixed-version operation and rollback.
+Both Linux archives carry the same classification under the signed manifest.
+Only `safe-patch` publishes `patch-X.Y-` aliases for the archives, manifest
+and signatures. Ordinary builds leave these assets on the `latest` release.
+Use a new version for a corrected patch. A different manifest with the same
+version cannot restart a suspended rollout.
 
 ## Responsibilities
 

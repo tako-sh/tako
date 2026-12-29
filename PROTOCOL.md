@@ -41,7 +41,7 @@ Secret deletion publishes a tombstone. Publication retries reuse the original
 revision and ciphertext from the durable outbox until the request expires.
 See [shared-record publication](tako-network/src/runtime/shared.rs) and the
 [secrets guide](website/docs/secrets.mdx). Host recovery uses
-[`sudo tako-server admin invite`](website/docs/networks.md#recover-access),
+[`sudo /usr/local/libexec/tako/tako-agent client invite`](website/docs/networks.md#recover-access),
 which requires host root access and a surviving network agent with intact state.
 
 A member's `permissions` is `"full"`, `{"deploy": ["app/env", ...]}` or
@@ -230,11 +230,13 @@ The deploy database plan uses one home per network database name, not per app ta
 
 No management command carries secret values. Before a deploy, the CLI publishes its secret drafts and sends `secrets_digest { app, published }` to the leader server, which waits until it holds every published record version (`{ kind, name, revision }`) and returns `{ digest }`: a hash over the addresses and IDs of current records applicable to this deployment. Removing a bound value drops it from that set. `PrepareRelease`, `RunRelease`, `PrepareDeploy` and `Deploy` carry that `secrets_digest`. Each target server waits, bounded, until its own digest matches, then opens the values with its own key grants through the local network agent and supplies app secrets, provider credentials (`ssl.cloudflare`) and S3 access keys itself. Clients send bindings without secret parts: S3 storage bindings name their `resource` and the SSL binding carries only the provider; servers drop any secret parts a client sends. A `Deploy` without a digest keeps the secrets and credentials the server last applied. Preparation uses the pinned app secrets, including Compose interpolation on a first deploy, without persisting them; activation persists them after preparation succeeds. Rollback keeps the deployment's currently applied values and their pin, even when the target version originally used different credentials. `get_secrets_hash` returns only a hash of the last-applied app secrets.
 
-Server upgrades reload the candidate binary. If a failure happens after reload starts, Tako restores and restarts the previous binary before leaving upgrade mode.
+Server upgrades use the dedicated updater account. The CLI locks `/etc/tako` through maintenance SSH on each server and uses a fresh owner ID for `EnterUpgrading` and `ExitUpgrading`. The agent rejects entry while a conflicting management command holds the lock. A stopped agent releases its management gate. The host locks survive replacement of the agent.
 
-Each upgrade attempt uses a fresh owner ID. If another management operation holds the lock, the server rejects `EnterUpgrading` immediately. It records ownership and upgrade mode in one transaction. If the entry reply is lost, the CLI sends `ExitUpgrading` with the same owner ID. Only that owner can release the lock.
+Each automatic updater holds the same host lock locally and verifies the signed archive and local policy. The agent and updater check Unix peer credentials on `/var/lib/tako-rollout/agent.sock`. Each attempt has a fresh nonce, a version, the digest of the common manifest and the digest of the local architecture's archive. An incoming control frame can report readiness or request a turn. Only the local updater selects and installs signed bytes.
 
-Before the controlled reload, the CLI writes a one-shot upgrade-owner marker under the server data directory. The candidate consumes it and preserves the matching persisted upgrade fence through state restoration and the post-readiness check. An ordinary reload has no marker, so it still clears a stale upgrade lock.
+The control log commits a reservation, then a grant after fresh readiness reports from every voter and learner in the same enforced membership. Reports are bound to the term, membership and committed rollout revision. The sender's identity comes from the server transport. The owner must see the grant within ten seconds of its first readiness vote in that election. An expired vote cancels an unstarted attempt without transferring ownership. Only the owner can finish a turn. The updater records the nonce under an exclusive file lock before activation and retains the rollback journal through post-update checks. The local agent waits for the lock to be released and the journal to clear before comparing the nonce and installed digest. Cancellation, success and failure are distinct outcomes. A failed activation suspends the release on all architectures. Failover and timeouts never transfer a live grant.
+
+The proxy sends the next refresh on a connection only after applying the previous snapshot. The agent records when it captured each acknowledged snapshot using its own monotonic clock. Update checks and HTTP-01 challenges wait for confirmation of a snapshot captured after the check or token insertion. A reconnect starts a new sequence.
 
 ## Executable owners
 
