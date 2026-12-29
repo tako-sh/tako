@@ -87,7 +87,7 @@ pub struct RegisterAppRequest {
     /// Database bindings: binding name → local SQL database directory the daemon serves.
     #[serde(default)]
     pub databases: std::collections::HashMap<String, String>,
-    /// KV store bindings: binding name → local store file the daemon serves.
+    /// KV store bindings: binding name → local KV namespace directory.
     #[serde(default)]
     pub kv: std::collections::HashMap<String, String>,
     #[serde(default)]

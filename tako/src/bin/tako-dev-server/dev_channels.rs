@@ -1,6 +1,5 @@
-//! Channel support for `tako dev`. Replay lives in each project's dev
-//! database, `.tako/data/tako/channels.sqlite`, which the daemon serves with
-//! its other local databases; presence stays in the daemon's memory.
+//! Local channel replay and Store invalidations use the deployment JetStream
+//! history. Presence and ephemeral messages stay in the daemon.
 //!
 //! Subscribe and connect are authorized by the running app exactly as in
 //! production (`tako-server/src/proxy/service/channels.rs`): the proxy has
@@ -24,8 +23,8 @@ use tako_channels::live_store::{
 use tako_channels::params::ParamsError;
 use tako_channels::{
     ChannelAuthResponse, ChannelDefinitionMeta, ChannelError, ChannelOperation, ChannelStore,
-    ChannelStoreConfig, ChannelStream, ChannelTransport, ReplayFrom, TrustedPublication,
-    parse_channel_route, parse_message_id_cursor, parse_replay_from, parse_ws_last_message_id,
+    ChannelStream, ChannelTransport, ReplayFrom, TrustedPublication, parse_channel_route,
+    parse_message_id_cursor, parse_replay_from, parse_ws_last_message_id,
 };
 
 /// The dev proxy listens only on HTTPS, so a cookie-authenticated socket's
@@ -44,7 +43,7 @@ pub struct DevChannelStore {
 struct DevApp {
     /// The registration whose binding this is.
     scope: String,
-    connection: tako_core::DatabaseConnection,
+    bus: tako_broker::Bus,
     store: Option<Arc<ChannelStore>>,
 }
 
@@ -61,7 +60,7 @@ impl DevChannelStore {
 
     /// Hand `app_id` its replay binding. A registration renamed since keeps
     /// one entry, under its new name.
-    fn provision(&self, scope: &str, app_id: &str, connection: tako_core::DatabaseConnection) {
+    pub(crate) fn provision(&self, scope: &str, app_id: &str, bus: tako_broker::Bus) {
         let key = store_key(app_id);
         let mut apps = self.apps.lock().unwrap();
         apps.retain(|other, app| {
@@ -73,7 +72,7 @@ impl DevChannelStore {
         });
         if apps
             .get(&key)
-            .is_some_and(|app| app.connection == connection && app.scope == scope)
+            .is_some_and(|app| app.bus == bus && app.scope == scope)
         {
             return;
         }
@@ -84,14 +83,14 @@ impl DevChannelStore {
             key,
             DevApp {
                 scope: scope.into(),
-                connection,
+                bus,
                 store: None,
             },
         );
     }
 
     /// Forget the registration's store. Its live subscribers reload.
-    fn release(&self, scope: &str) {
+    pub(crate) fn release(&self, scope: &str) {
         self.apps.lock().unwrap().retain(|_, app| {
             if app.scope == scope
                 && let Some(store) = &app.store
@@ -102,31 +101,22 @@ impl DevChannelStore {
         });
     }
 
-    /// The app's replay store. Blocking: the first call opens the database.
+    /// The first lookup creates the live hub. JetStream is contacted only
+    /// by durable operations on the blocking executor.
     fn store_for_app(&self, app_id: &str) -> std::result::Result<Arc<ChannelStore>, ChannelError> {
-        let key = store_key(app_id);
-        let connection = {
-            let apps = self.apps.lock().unwrap();
-            let app = apps.get(&key).ok_or(ChannelError::NotProvisioned)?;
-            if let Some(store) = &app.store {
-                return Ok(store.clone());
-            }
-            app.connection.clone()
-        };
-        // Opened without the lock, so one app's database does not hold up
-        // every other app's requests.
-        let config =
-            ChannelStoreConfig::hosted(&connection.url, &connection.auth_token, key.as_str());
-        let store = Arc::new(ChannelStore::open_config(config)?);
         let mut apps = self.apps.lock().unwrap();
-        let app = apps.get_mut(&key).ok_or(ChannelError::NotProvisioned)?;
-        if app.connection != connection {
-            // Registered again meanwhile: the store is for the old binding.
-            return Err(ChannelError::Unavailable(
-                "the app's replay binding changed while it opened".into(),
-            ));
+        let app = apps
+            .get_mut(&store_key(app_id))
+            .ok_or(ChannelError::NotProvisioned)?;
+        if let Some(store) = &app.store {
+            return Ok(store.clone());
         }
-        Ok(app.store.get_or_insert(store).clone())
+        let store = Arc::new(ChannelStore::open_local_broker(
+            app.bus.clone(),
+            tako_cli::local::scope(&app.scope),
+        )?);
+        app.store = Some(store.clone());
+        Ok(store)
     }
 
     /// Apply a server-side publication from the internal socket's
@@ -139,43 +129,6 @@ impl DevChannelStore {
     ) -> std::result::Result<tako_channels::ChannelMessage, ChannelError> {
         self.store_for_app(app_id)?.publish_trusted(publication)
     }
-}
-
-/// The host scope of a registration's channel replay binding.
-fn replay_scope(config_path: &str) -> String {
-    format!("{config_path}#channels")
-}
-
-/// The project's replay database, as the binding the dev host serves.
-fn replay_bindings(project_dir: &str) -> HashMap<String, String> {
-    let path = crate::databases::runtime_database_path(project_dir, "channels");
-    HashMap::from([("@channels".to_string(), path.display().to_string())])
-}
-
-/// Serve the project's dev replay database to the app registered at
-/// `config_path`, creating the database on first use.
-pub(crate) async fn provision(
-    channels: &DevChannelStore,
-    config_path: &str,
-    project_dir: &str,
-    app_id: &str,
-) -> std::result::Result<(), String> {
-    let scope = replay_scope(config_path);
-    let connection = crate::databases::connect(&scope, &replay_bindings(project_dir))
-        .await?
-        .remove("@channels")
-        .ok_or("the channel replay binding was not served")?;
-    channels.provision(&scope, app_id, connection);
-    Ok(())
-}
-
-/// Stop serving the replay database of the app registered at `config_path`.
-pub(crate) async fn release(channels: Option<&DevChannelStore>, config_path: &str) {
-    let scope = replay_scope(config_path);
-    if let Some(channels) = channels {
-        channels.release(&scope);
-    }
-    crate::databases::release(&scope).await;
 }
 
 /// Bind an internal-socket publish or close to its stream. A close appends
@@ -212,7 +165,7 @@ pub async fn try_handle(
             internal_token_header: INTERNAL_TOKEN_HEADER,
             internal_token: context.token.clone(),
         };
-        let store = match store_for(dev_store, &target.channel_store_key).await {
+        let store = match dev_store.store_for_app(&target.channel_store_key) {
             Ok(store) => store,
             Err(error) => return write_channel_error(session, target, error).await,
         };
@@ -389,7 +342,7 @@ async fn serve_websocket(
     requested: ReplayFrom,
     auth: DevSocketAuth,
 ) -> Result<bool> {
-    let store = match store_for(dev_store, &target.channel_store_key).await {
+    let store = match dev_store.store_for_app(&target.channel_store_key) {
         Ok(store) => store,
         Err(error) => return write_channel_error(session, target, error).await,
     };
@@ -420,18 +373,6 @@ async fn serve_websocket(
         },
     };
     tako_channels::websocket::serve(session, &store, stream, requested, auth, params, reader).await
-}
-
-/// The app's store, opened off the async executor: the hosted client blocks.
-async fn store_for(
-    dev_store: &DevChannelStore,
-    app_id: &str,
-) -> std::result::Result<Arc<ChannelStore>, ChannelError> {
-    let dev_store = dev_store.clone();
-    let app_id = app_id.to_owned();
-    tokio::task::spawn_blocking(move || dev_store.store_for_app(&app_id))
-        .await
-        .map_err(|error| ChannelError::Storage(error.to_string()))?
 }
 
 /// Production's status and body for a failed channel request. When the app
@@ -543,7 +484,7 @@ pub async fn try_handle_store(
             Err(error) => write_store_error(session, error).await,
         };
     }
-    let store = match store_for(dev_store, &target.channel_store_key).await {
+    let store = match dev_store.store_for_app(&target.channel_store_key) {
         Ok(store) => store,
         Err(error) => return write_channel_error(session, target, error).await,
     };
@@ -578,7 +519,7 @@ async fn serve_sse(
     from_start: bool,
     auth: ChannelAuthResponse,
 ) -> Result<bool> {
-    let store = match store_for(dev_store, app_id).await {
+    let store = match dev_store.store_for_app(app_id) {
         Ok(store) => store,
         Err(error) => {
             let (status, body) = error_response(&error);
@@ -716,29 +657,17 @@ mod tests {
         assert!(parse_channel_route("/_tako/channels/").is_err());
     }
 
-    /// Replay ids are opaque cursors scoped to the database epoch and
+    /// Replay ids are opaque cursors scoped to the history epoch and
     /// stream; only the trailing position is comparable across stores.
     fn position(id: &str) -> i64 {
         id.parse::<tako_channels::ReplayCursor>().unwrap();
         id.rsplit('.').next().unwrap().parse().unwrap()
     }
 
-    #[test]
-    fn registrations_serve_the_projects_dev_replay_database() {
-        assert_eq!(replay_scope("/p/tako.toml"), "/p/tako.toml#channels");
-        assert_eq!(
-            replay_bindings("/p"),
-            HashMap::from([(
-                "@channels".to_string(),
-                "/p/.tako/data/tako/channels.sqlite".to_string()
-            )])
-        );
-    }
-
     #[tokio::test]
     async fn publish_and_read_via_store() {
-        let (dev_store, _server) = test_app::registered_as("demo").await;
-        let store = store_for(&dev_store, "demo").await.unwrap();
+        let dev_store = test_app::registered_as("demo");
+        let store = dev_store.store_for_app("demo").unwrap();
         store
             .sync_channel_async("test", &lifecycle())
             .await
@@ -748,7 +677,7 @@ mod tests {
             data: serde_json::json!({"text": "hello"}),
         };
         let msg = store.append_async("test", &payload).await.unwrap();
-        assert_eq!(position(&msg.id), 1);
+        assert!(position(&msg.id) > 0);
         assert_eq!(msg.channel, "test");
 
         let messages = store.read_after_async("test", None, 100).await.unwrap();
@@ -758,33 +687,27 @@ mod tests {
 
     #[tokio::test]
     async fn publish_increments_ids() {
-        let (dev_store, _server) = test_app::registered_as("demo").await;
-        let store = store_for(&dev_store, "demo").await.unwrap();
+        let dev_store = test_app::registered_as("demo");
+        let store = dev_store.store_for_app("demo").unwrap();
         store.sync_channel_async("ch", &lifecycle()).await.unwrap();
         let p = ChannelPublishPayload {
             r#type: "message".to_string(),
             data: serde_json::json!(null),
         };
-        for id in 1..=3 {
-            assert_eq!(
-                position(&store.append_async("ch", &p).await.unwrap().id),
-                id
-            );
+        let mut last = 0;
+        for _ in 0..3 {
+            let position = position(&store.append_async("ch", &p).await.unwrap().id);
+            assert!(position > last);
+            last = position;
         }
     }
 
     #[tokio::test]
     async fn dev_channel_store_keeps_apps_in_separate_histories() {
-        let server = tako_db::testing::TestServer::start();
-        let database = server.database("/p/one.toml#channels");
         let dev_store = DevChannelStore::new();
-        // Two registrations of one project share its database.
-        for (scope, app) in [
-            ("/p/one.toml#channels", "app/one"),
-            ("/p/two.toml#channels", "app/two"),
-        ] {
-            let token = server.bind(scope, &database.id);
-            dev_store.provision(scope, app, test_app::connection(&server, token));
+        let bus = tako_cli::local::broker().unwrap();
+        for app in ["app/one", "app/two"] {
+            dev_store.provision(&tako_db::generate_token(), app, bus.clone());
         }
         let payload = serde_json::json!({"type": "message", "data": {"text": "hello"}});
         let publication =
@@ -804,11 +727,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_survives_a_new_daemon_but_never_crosses_environments() {
+        let bus = tako_cli::local::broker().unwrap();
+        let project = format!("/{}/tako.toml", tako_db::generate_token());
+        let first = DevChannelStore::new();
+        first.provision(&project, "shop", bus.clone());
+        let publication = TrustedPublication::parse(
+            "alerts",
+            &serde_json::Value::Null,
+            serde_json::json!({"type":"message","data":"sent"}),
+        )
+        .unwrap();
+        let ack = test_app::publish(&first, "shop", publication)
+            .await
+            .unwrap();
+        drop(first);
+        let second = DevChannelStore::new();
+        second.provision(&format!("staging:{project}"), "shop", bus.clone());
+        assert!(test_app::read(&second, "shop", "alerts").await.is_empty());
+        second.provision(&project, "shop", bus);
+        let replay = test_app::read(&second, "shop", "alerts").await;
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].id, ack.id);
+    }
+
+    #[tokio::test]
     async fn released_and_renamed_registrations_keep_one_store() {
-        let server = tako_db::testing::TestServer::start();
-        let scope = "/p/tako.toml#channels";
-        let database = server.database(scope);
-        let connection = test_app::connection(&server, database.token);
+        let id = tako_db::generate_token();
+        let scope = id.as_str();
+        let bus = tako_cli::local::broker().unwrap();
         let dev_store = DevChannelStore::new();
         let publication = TrustedPublication::parse(
             "chat",
@@ -820,32 +767,29 @@ mod tests {
             test_app::publish(&dev_store, "demo", publication.clone()).await,
             Err(ChannelError::NotProvisioned)
         ));
-        dev_store.provision(scope, "demo", connection.clone());
-        let store = store_for(&dev_store, "demo").await.unwrap();
+        dev_store.provision(scope, "demo", bus.clone());
+        let store = dev_store.store_for_app("demo").unwrap();
         let mut gap = store.resets("chat");
         test_app::publish(&dev_store, "demo", publication.clone())
             .await
             .unwrap();
         // Registering again keeps the open store.
-        dev_store.provision(scope, "demo", connection.clone());
+        dev_store.provision(scope, "demo", bus.clone());
         assert!(Arc::ptr_eq(
             &store,
-            &store_for(&dev_store, "demo").await.unwrap()
+            &dev_store.store_for_app("demo").unwrap()
         ));
         assert!(!gap.has_changed().unwrap());
         // A renamed registration keeps one store, under its new name.
-        dev_store.provision(scope, "renamed", connection);
+        dev_store.provision(scope, "renamed", bus);
         assert!(gap.has_changed().unwrap());
         gap.borrow_and_update();
         assert!(matches!(
-            store_for(&dev_store, "demo").await,
+            dev_store.store_for_app("demo"),
             Err(ChannelError::NotProvisioned)
         ));
-        assert!(
-            test_app::read(&dev_store, "renamed", "chat")
-                .await
-                .is_empty()
-        );
+        // Changing a local display name preserves this registration's identity.
+        assert_eq!(test_app::read(&dev_store, "renamed", "chat").await.len(), 1);
         dev_store.release(scope);
         assert!(matches!(
             test_app::publish(&dev_store, "renamed", publication).await,

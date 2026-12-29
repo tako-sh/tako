@@ -16,7 +16,7 @@ async fn shared_websocket_is_routed_and_authorized_by_the_dev_proxy() {
     routes.set_routes("app".into(), vec!["app.test".into()], app_port, true);
     routes.set_store_auth("app", "app.tako".into(), test_app::TOKEN.into());
     let (events, _events_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (channels, _database) = test_app::registered().await;
+    let channels = test_app::registered();
     let proxy = crate::proxy::DevProxy {
         routes,
         events,
@@ -120,7 +120,7 @@ fn authorize(input: &Value) -> (u16, Value) {
 #[tokio::test]
 async fn sse_subscribe_is_authorized_and_denied_by_the_app() {
     let (app_port, calls) = fake_app(definitions(), authorize).await;
-    let (dev_store, _database) = test_app::registered().await;
+    let dev_store = test_app::registered();
     let (endpoint, _) = dev_proxy(app_port, &dev_store).await;
     let client = reqwest::Client::new();
     let subscribe = |channel: &str, header: Option<(&str, &str)>| {
@@ -180,7 +180,7 @@ async fn sse_subscribe_is_authorized_and_denied_by_the_app() {
 #[tokio::test]
 async fn transport_paths_reject_mismatches_before_authorization() {
     let (app_port, calls) = fake_app(definitions(), authorize).await;
-    let (dev_store, _database) = test_app::registered().await;
+    let dev_store = test_app::registered();
     let (endpoint, _) = dev_proxy(app_port, &dev_store).await;
     for path in ["/_tako/channels/ws", "/_tako/channels/ws/room"] {
         assert_eq!(
@@ -240,7 +240,7 @@ async fn stored(dev_store: &DevChannelStore, app_id: &str, count: usize) -> Vec<
 #[tokio::test]
 async fn websocket_connect_uses_the_grant_and_first_frame_auth() {
     let (app_port, calls) = fake_app(definitions(), authorize).await;
-    let (dev_store, _database) = test_app::registered().await;
+    let dev_store = test_app::registered();
     let (endpoint, app_id) = dev_proxy(app_port, &dev_store).await;
     let publish = |data: i64| Message::text(json!({"type": "msg", "data": data}).to_string());
 
@@ -368,7 +368,7 @@ async fn unreachable_app_fails_with_a_clear_error_instead_of_allowing() {
     };
     let (failing_port, _) = fake_app(definitions(), |_| (500, json!({}))).await;
     for app_port in [closed_port, failing_port] {
-        let (dev_store, _database) = test_app::registered().await;
+        let dev_store = test_app::registered();
         let (endpoint, _) = dev_proxy(app_port, &dev_store).await;
         let response = reqwest::Client::new()
             .get(format!("http://{endpoint}/_tako/channels/sse/chat?room=1"))

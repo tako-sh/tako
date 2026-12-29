@@ -19,7 +19,9 @@ async fn subscription_uses_the_granted_mode_before_first_publish() {
         },
     )
     .await;
-    let (dev_store, _database) = test_app::registered().await;
+    // Even a fully disconnected bus must allow the whole live-only path.
+    let dev_store = DevChannelStore::new();
+    dev_store.provision("live-only", "app", tako_broker::Bus::default());
     let (endpoint, app_id) = test_app::dev_proxy(app_port, &dev_store).await;
     let mut response = reqwest::get(format!("http://{endpoint}/_tako/channels/sse/progress"))
         .await
@@ -55,10 +57,5 @@ async fn subscription_uses_the_granted_mode_before_first_publish() {
     assert_eq!(delivered["type"], "progress");
     assert_eq!(delivered["data"], 42);
     assert_eq!(delivered["eventId"]["sequence"], 1);
-    assert!(
-        test_app::read(&dev_store, &app_id, "progress")
-            .await
-            .is_empty()
-    );
     assert_eq!(calls.lock().unwrap()[0]["operation"], "subscribe");
 }

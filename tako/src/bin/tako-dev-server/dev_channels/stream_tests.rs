@@ -24,7 +24,7 @@ async fn params_select_the_stream_subscribers_and_publishers_share() {
         "maxConnectionLifetimeMs": 2000,
     }]))
     .await;
-    let (dev_store, _database) = test_app::registered().await;
+    let dev_store = test_app::registered();
     let (endpoint, app_id) = test_app::dev_proxy(app_port, &dev_store).await;
     let subscribe =
         |query: &str| reqwest::get(format!("http://{endpoint}/_tako/channels/sse/chat?{query}"));
@@ -85,7 +85,7 @@ async fn closed_streams_replay_from_start_and_end_readers_as_in_production() {
         "maxConnectionLifetimeMs": 3000,
     }]))
     .await;
-    let (dev_store, _database) = test_app::registered().await;
+    let dev_store = test_app::registered();
     let (endpoint, app_id) = test_app::dev_proxy(app_port, &dev_store).await;
     // The internal socket's close command, as main.rs applies it.
     let write = async |write: tako_workflows::ChannelWrite| {
@@ -205,7 +205,7 @@ async fn undeclared_params_are_rejected_as_in_production() {
         |_| (200, json!({"ok": true, "maxConnectionLifetimeMs": 500})),
     )
     .await;
-    let (dev_store, _database) = test_app::registered().await;
+    let dev_store = test_app::registered();
     let (endpoint, _) = test_app::dev_proxy(app_port, &dev_store).await;
     let subscribe =
         |query: &str| reqwest::get(format!("http://{endpoint}/_tako/channels/sse/open?{query}"));

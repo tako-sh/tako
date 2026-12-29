@@ -82,7 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // publish from the outside) and by the internal socket's
     // `Command::ChannelPublish` handler (server-side publish from app/workflow
     // code). Same stores so both paths see the same messages. Registrations
-    // hand each app its replay database.
+    // scope each app's replay to its project and environment.
     let channels = dev_channels::DevChannelStore::new();
     let ca = load_or_create_ca()?;
     let proxy_ca_pem = ca.ca_cert_pem().to_owned();

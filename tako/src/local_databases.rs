@@ -116,7 +116,7 @@ pub(crate) fn dev_database_paths(
 
 /// Binding name → absolute path of its local KV store directory, for the dev
 /// daemon.
-pub(crate) fn dev_kv_files(
+pub(crate) fn dev_kv_paths(
     project_dir: &Path,
     config: &TakoToml,
     environment: &str,
@@ -642,7 +642,7 @@ route = "empty.test"
             ])
         );
         let dir = tempfile::tempdir().unwrap();
-        let files = dev_kv_files(dir.path(), &config, "development");
+        let files = dev_kv_paths(dir.path(), &config, "development");
         assert!(files["auth"].ends_with("/.tako/data/kv/sessions"));
         assert!(development_bindings(&config).is_empty());
     }

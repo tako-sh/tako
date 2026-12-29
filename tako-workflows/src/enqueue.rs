@@ -36,7 +36,7 @@ pub const DEFAULT_RETENTION_MS: i64 = 184 * 24 * 60 * 60 * 1000;
 
 pub use tako_core::RunResult;
 
-/// A network journal or the database endpoint used in local development.
+/// Workflow store connection. Local development and deployments both use a JetStream journal.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WorkflowStoreConfig {
     pub app_id: String,

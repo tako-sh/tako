@@ -49,7 +49,7 @@ pub struct RegisterAppRequest<'a> {
     pub storages: &'a std::collections::HashMap<String, tako_core::StorageBinding>,
     /// Binding name → absolute path of the local SQL database directory the daemon serves.
     pub databases: &'a std::collections::BTreeMap<String, String>,
-    /// Binding name → absolute path of the local KV store file the daemon serves.
+    /// Binding name → absolute path of the local KV namespace directory.
     pub kv: &'a std::collections::BTreeMap<String, String>,
     pub readiness_failure_hint: Option<&'a str>,
     pub worker_command: Option<&'a [String]>,

@@ -29,11 +29,6 @@ struct Registrations {
 
 static SERVER: OnceCell<Server> = OnceCell::const_new();
 
-/// Storage for a project's workflow or channel database.
-pub(crate) fn runtime_database_path(project_dir: &str, name: &str) -> PathBuf {
-    tako_db::local_path(&Path::new(project_dir).join(".tako/data/tako"), name)
-}
-
 async fn server() -> Result<&'static Server, String> {
     SERVER
         .get_or_try_init(|| async {
@@ -72,9 +67,11 @@ pub(crate) async fn connect(
         return Ok(HashMap::new());
     }
     for (binding, directory) in bindings {
-        if !Path::new(directory).is_absolute() {
+        if !Path::new(directory).is_absolute()
+            || !tako_db::postgres::is_postgres(Path::new(directory))
+        {
             return Err(format!(
-                "database binding {binding} must name an absolute path, got {directory}"
+                "database binding {binding} must name an absolute PostgreSQL metadata path, got {directory}"
             ));
         }
     }
@@ -187,42 +184,45 @@ async fn close_unused(server: &Server, registrations: &mut Registrations) {
 mod tests {
     use super::*;
 
-    async fn query(connection: &DatabaseConnection, sql: &str) -> reqwest::Response {
-        let body = serde_json::json!({"baton": null, "requests": [
-            {"type": "execute", "stmt": {"sql": sql}},
-            {"type": "close"}
-        ]});
-        reqwest::Client::new()
-            .post(format!("{}/v2/pipeline", connection.url))
-            .bearer_auth(&connection.auth_token)
-            .json(&body)
-            .send()
-            .await
-            .unwrap()
+    async fn query(
+        connection: &DatabaseConnection,
+        sql: &str,
+    ) -> Result<(), tokio_postgres::Error> {
+        let url = format!(
+            "postgresql://tako:{}@{}/tako?sslmode=disable",
+            connection.auth_token,
+            connection.url.trim_start_matches("http://")
+        );
+        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        tokio::spawn(connection);
+        client.batch_execute(sql).await
     }
 
     #[tokio::test]
     async fn registrations_share_databases_and_keep_tokens() {
         let dir = tempfile::tempdir().unwrap();
-        let database = tako_db::local_path(dir.path(), "shop");
+        let database = tako_db::postgres::local_path(dir.path(), "shop");
         let bindings = HashMap::from([("db".to_string(), database.display().to_string())]);
 
         let first = connect("/a/tako.toml", &bindings).await.unwrap();
         assert!(database.is_dir());
         let other = connect("/b/tako.toml", &bindings).await.unwrap();
         assert_ne!(first["db"].auth_token, other["db"].auth_token);
-        let response = query(&first["db"], "CREATE TABLE t (x)").await;
-        assert!(response.status().is_success());
+        query(&first["db"], "CREATE TABLE t (x integer)")
+            .await
+            .unwrap();
 
         let again = connect("/a/tako.toml", &bindings).await.unwrap();
         assert_eq!(again["db"].auth_token, first["db"].auth_token);
 
-        let invalid = tako_db::local_path(dir.path(), "invalid");
+        let invalid = tako_db::postgres::local_path(dir.path(), "invalid");
         std::fs::write(&invalid, b"not a directory").unwrap();
         let failed = HashMap::from([
             (
                 "new".to_owned(),
-                tako_db::local_path(dir.path(), "new").display().to_string(),
+                tako_db::postgres::local_path(dir.path(), "new")
+                    .display()
+                    .to_string(),
             ),
             ("invalid".to_owned(), invalid.display().to_string()),
         ]);
@@ -238,15 +238,11 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(query(&first["db"], "SELECT 1").await.status(), 200);
+        query(&first["db"], "SELECT 1").await.unwrap();
 
         release("/a/tako.toml").await;
-        assert_eq!(query(&first["db"], "SELECT 1").await.status(), 401);
-        let response = query(&other["db"], "SELECT count(*) FROM t").await;
-        assert!(
-            response.status().is_success(),
-            "the database stays open for /b"
-        );
+        assert!(query(&first["db"], "SELECT 1").await.is_err());
+        query(&other["db"], "SELECT count(*) FROM t").await.unwrap();
 
         release("/b/tako.toml").await;
         assert!(
@@ -259,11 +255,16 @@ mod tests {
                 .databases
                 .is_empty()
         );
+        for path in [database, tako_db::postgres::local_path(dir.path(), "new")] {
+            if path.exists() {
+                tako_db::postgres::delete(&path).unwrap();
+            }
+        }
     }
 
     #[tokio::test]
     async fn relative_paths_are_rejected() {
-        let bindings = HashMap::from([("db".to_string(), "shop.sqlite".to_string())]);
+        let bindings = HashMap::from([("db".to_string(), "shop.pg".to_string())]);
         assert!(connect("/c/tako.toml", &bindings).await.is_err());
     }
 }

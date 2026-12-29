@@ -153,7 +153,6 @@ daemonize = "0.5"
 tokio-postgres = "0.7"
 tokio = { version = "=1.53.3", features = ["test-util"] }
 # Dev channel tests serve each test's replay database from its own host.
-tako-db = { path = "../tako-db", features = ["testing"] }
 # The tako.toml JSON Schema is generated and checked only by tests.
 tako-core = { path = "../tako-core", features = ["schema"] }
 tako-images = { path = "../tako-images", features = ["schema"] }

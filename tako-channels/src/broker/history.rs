@@ -200,7 +200,7 @@ fn prune(stream: &Stream, now: i64, offset: usize) -> Result<usize> {
     Ok(if count == 0 { 0 } else { offset + count })
 }
 
-fn execute(bus: &Bus, req: Request) -> Result<serde_json::Value> {
+pub(super) fn execute(bus: &Bus, req: Request) -> Result<serde_json::Value> {
     let stream = bus.channels(&req.app);
     stream.ensure().map_err(unavailable)?;
     for _ in 0..16 {

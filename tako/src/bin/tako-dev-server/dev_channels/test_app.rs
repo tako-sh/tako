@@ -116,29 +116,18 @@ pub(super) async fn dev_proxy(app_port: u16, dev_store: &DevChannelStore) -> (So
     (endpoint, app_id)
 }
 
-/// A dev channel store with app `app` registered, its replay database served
-/// by the test's own host.
-pub(super) async fn registered() -> (DevChannelStore, tako_db::testing::TestServer) {
-    registered_as("app").await
+pub(super) fn registered() -> DevChannelStore {
+    registered_as("app")
 }
 
-pub(super) async fn registered_as(app_id: &str) -> (DevChannelStore, tako_db::testing::TestServer) {
-    let server = tako_db::testing::TestServer::start();
-    let scope = replay_scope("/project/tako.toml");
-    let database = server.database(&scope);
+pub(super) fn registered_as(app_id: &str) -> DevChannelStore {
     let store = DevChannelStore::new();
-    store.provision(&scope, app_id, connection(&server, database.token));
-    (store, server)
-}
-
-pub(super) fn connection(
-    server: &tako_db::testing::TestServer,
-    token: String,
-) -> tako_core::DatabaseConnection {
-    tako_core::DatabaseConnection {
-        url: server.url.clone(),
-        auth_token: token,
-    }
+    store.provision(
+        &tako_db::generate_token(),
+        app_id,
+        tako_cli::local::broker().unwrap(),
+    );
+    store
 }
 
 /// Publish as the internal socket does, off the async executor.
@@ -159,8 +148,8 @@ pub(super) async fn read(
     app_id: &str,
     stream: &str,
 ) -> Vec<tako_channels::ChannelMessage> {
-    store_for(dev_store, app_id)
-        .await
+    dev_store
+        .store_for_app(app_id)
         .unwrap()
         .read_after_async(stream, None, 100)
         .await

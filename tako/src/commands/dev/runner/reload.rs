@@ -230,7 +230,7 @@ async fn register_updated_app(
     };
     let databases =
         crate::local_databases::dev_database_paths(&ctx.project_dir, cfg, &ctx.environment);
-    let kv = crate::local_databases::dev_kv_files(&ctx.project_dir, cfg, &ctx.environment);
+    let kv = crate::local_databases::dev_kv_paths(&ctx.project_dir, cfg, &ctx.environment);
     if !apply_dev_migrations(ctx, cfg).await {
         return;
     }

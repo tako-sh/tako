@@ -1,140 +1,56 @@
-//! Workflow storage for `tako dev`.
-//!
-//! Each registered app keeps its runs in the project's
-//! `.tako/data/tako/workflows.sqlite`, served by the daemon's database host
-//! over the same protocol as on servers, so the workflow store behaves as it
-//! does in production.
-
+//! The local worker supervisor uses the same JetStream journal as a deployment.
+//! Runtime names can be reused. Storage follows the registration across renames.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-
+use std::sync::{Arc, LazyLock, Mutex};
+use tako_broker::Bus;
 use tako_workflows::{StoreResolver, WorkflowStoreConfig};
 
-/// A registration's store, by the app name its workflow runtime uses.
-struct Store {
-    /// The registration's host scope, see [`scope`].
-    scope: String,
-    config: WorkflowStoreConfig,
-}
+static STORES: LazyLock<Mutex<HashMap<String, WorkflowStoreConfig>>> =
+    LazyLock::new(Mutex::default);
 
-/// App name → the store its workflow runtime opens. Names are unique among
-/// registrations, but a name can pass to another registration while the
-/// one that held it is still being released.
-fn stores() -> &'static Mutex<HashMap<String, Store>> {
-    static STORES: OnceLock<Mutex<HashMap<String, Store>>> = OnceLock::new();
-    STORES.get_or_init(Mutex::default)
-}
-
-/// The workflow manager's view of [`provision`]ed stores.
 pub(crate) fn resolver() -> StoreResolver {
-    Arc::new(|app| {
-        stores()
-            .lock()
-            .unwrap()
-            .get(app)
-            .map(|store| store.config.clone())
-    })
+    Arc::new(|app| STORES.lock().unwrap().get(app).cloned())
 }
 
-/// The host scope of a registration's workflow binding.
-fn scope(config_path: &str) -> String {
-    format!("{config_path}#workflows")
+pub(crate) fn provision(config_path: &str, app_name: &str, bus: Bus) {
+    let id = tako_cli::local::scope(config_path);
+    let mut stores = STORES.lock().unwrap();
+    stores.retain(|_, store| store.app_id != id);
+    stores.insert(
+        app_name.to_owned(),
+        WorkflowStoreConfig::broker(bus, &id, true),
+    );
 }
 
-/// Serve the project's workflow database to the app registered at
-/// `config_path`, creating the database on first use. Its token stays stable
-/// while the database path stays the same, so running workers keep working across reloads.
-pub(crate) async fn provision(
-    config_path: &str,
-    project_dir: &str,
-    app_name: &str,
-) -> Result<(), String> {
-    let config = serve(config_path, project_dir, app_name).await?;
-    let scope = scope(config_path);
-    let mut stores = stores().lock().unwrap();
-    // A renamed registration keeps one entry, under its new name.
-    stores.retain(|name, store| name == app_name || store.scope != scope);
-    stores.insert(app_name.to_owned(), Store { scope, config });
-    Ok(())
-}
-
-#[cfg(not(test))]
-async fn serve(
-    config_path: &str,
-    project_dir: &str,
-    app_name: &str,
-) -> Result<WorkflowStoreConfig, String> {
-    let path = crate::databases::runtime_database_path(project_dir, "workflows");
-    let bindings = HashMap::from([(
-        tako_core::WORKFLOWS_BINDING.to_string(),
-        path.display().to_string(),
-    )]);
-    let connection = crate::databases::connect(&scope(config_path), &bindings)
-        .await?
-        .remove(tako_core::WORKFLOWS_BINDING)
-        .ok_or("the workflow database binding was not served")?;
-    Ok(WorkflowStoreConfig::hosted(
-        connection.url,
-        connection.auth_token,
-        app_name,
-    ))
-}
-
-/// The daemon's database host lives on the runtime that first used it,
-/// which a test's runtime is not; tests share one host of their own.
-#[cfg(test)]
-async fn serve(
-    _config_path: &str,
-    _project_dir: &str,
-    app_name: &str,
-) -> Result<WorkflowStoreConfig, String> {
-    static SERVER: OnceLock<(tako_db::testing::TestServer, String)> = OnceLock::new();
-    let (server, token) = SERVER.get_or_init(|| {
-        let server = tako_db::testing::TestServer::start();
-        let token = server.database("tests#workflows").token;
-        (server, token)
-    });
-    Ok(WorkflowStoreConfig::hosted(
-        server.url.clone(),
-        token.clone(),
-        app_name,
-    ))
-}
-
-/// Stop serving the workflow database of the app registered at `config_path`.
-pub(crate) async fn release(config_path: &str, app_name: &str) {
-    let scope = scope(config_path);
-    // Only its own entry: another registration may hold the name by now.
-    stores()
-        .lock()
-        .unwrap()
-        .retain(|name, store| name != app_name || store.scope != scope);
-    crate::databases::release(&scope).await;
+pub(crate) fn release(config_path: &str, app_name: &str) {
+    let id = tako_cli::local::scope(config_path);
+    let mut stores = STORES.lock().unwrap();
+    if stores.get(app_name).is_some_and(|store| store.app_id == id) {
+        stores.remove(app_name);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn releasing_a_registration_keeps_a_store_another_has_taken_since() {
-        provision("/a/tako.toml", "/a", "dev-store-shop")
-            .await
-            .unwrap();
-        // The name passes to another registration before the first is released.
-        provision("/b/tako.toml", "/b", "dev-store-shop")
-            .await
-            .unwrap();
-        release("/a/tako.toml", "dev-store-shop").await;
+    #[test]
+    fn history_follows_registration_and_never_leaks_to_a_reused_name() {
         let resolve = resolver();
-        assert!(resolve("dev-store-shop").is_some());
-
-        // A renamed registration keeps one entry.
-        provision("/b/tako.toml", "/b", "dev-store-shop-2")
-            .await
-            .unwrap();
+        let bus = Bus::default();
+        let first = "/a/tako.toml";
+        let other = "test-e2e:/a/tako.toml";
+        provision(first, "dev-store-shop", bus.clone());
+        let development = resolve("dev-store-shop").unwrap();
+        provision(other, "dev-store-shop", bus.clone());
+        let test = resolve("dev-store-shop").unwrap();
+        assert_ne!(development.app_id, test.app_id);
+        release(first, "dev-store-shop");
+        assert_eq!(resolve("dev-store-shop"), Some(test.clone()));
+        provision(other, "dev-store-shop-2", bus);
         assert!(resolve("dev-store-shop").is_none());
-        release("/b/tako.toml", "dev-store-shop-2").await;
+        assert_eq!(resolve("dev-store-shop-2"), Some(test));
+        release(other, "dev-store-shop-2");
         assert!(resolve("dev-store-shop-2").is_none());
     }
 }

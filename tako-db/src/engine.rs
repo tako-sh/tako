@@ -1,4 +1,4 @@
-//! Private SQLite storage for local channel replay and workflows.
+//! Private SQLite engine for internal database fixtures and runtime queries.
 //! App databases only use PostgreSQL, including in development.
 use crate::proto::{Col, DescribeParam, DescribeResult, Error, NamedArg, StmtResult, Value};
 use crate::response_budget::{Budget, col_size, escaped_len};

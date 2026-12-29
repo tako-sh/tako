@@ -328,7 +328,19 @@ impl ChannelStore {
         app: String,
         read_only: bool,
     ) -> Result<Self, ChannelError> {
-        Self::from_backend(crate::broker::Client::new(socket, app), read_only)
+        Self::from_backend(
+            crate::broker::Client::new(crate::broker::Endpoint::Socket(socket), app),
+            read_only,
+        )
+    }
+
+    /// The dev daemon owns both delivery and the broker client. Opening a
+    /// live-only channel must never start a container.
+    pub fn open_local_broker(bus: tako_broker::Bus, app: String) -> Result<Self, ChannelError> {
+        Self::from_backend(
+            crate::broker::Client::new(crate::broker::Endpoint::Direct(bus), app),
+            false,
+        )
     }
 
     fn open_mode(config: ChannelStoreConfig, read_only: bool) -> Result<Self, ChannelError> {

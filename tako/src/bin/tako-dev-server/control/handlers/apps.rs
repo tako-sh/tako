@@ -167,6 +167,22 @@ pub(super) async fn register_app(
                 })
         })
         .transpose()?;
+    let bus = tako_cli::local::broker()?;
+    // Check required infrastructure before stopping the previous registration.
+    // Channel-only apps can stay entirely live-only, so replay starts on demand.
+    if worker_command.as_ref().is_some_and(|cmd| !cmd.is_empty())
+        || compose
+            .as_ref()
+            .is_some_and(|r| r.config.has_sdk_services())
+    {
+        let journal = bus.workflows(&tako_cli::local::scope(&config_path));
+        tokio::task::spawn_blocking(move || journal.ensure())
+            .await?
+            .map_err(|e| format!("failed to open the local workflow journal: {e}"))?;
+    }
+    let pending_kv = crate::kv::prepare(&config_path, kv)
+        .await
+        .map_err(|e| format!("failed to serve local KV stores: {e}"))?;
     crate::compose::stop(&state, &config_path).await?;
 
     let route_id = format!("reg:{}", config_path);
@@ -198,19 +214,14 @@ pub(super) async fn register_app(
             )
         })
         .transpose()?;
-    // The channel replay binding first: it never changes for a registration,
-    // so a later failure leaves it as the running app holds it.
-    provision_channels(&state, &config_path, &project_dir, &app_name).await?;
-    crate::dev_workflows::provision(&config_path, &project_dir, &app_name)
-        .await
-        .map_err(|e| format!("failed to serve the local workflow database: {e}"))?;
-    let pending_kv = crate::kv::prepare(&config_path, kv)
-        .await
-        .map_err(|e| format!("failed to serve local KV stores: {e}"))?;
     let databases = crate::databases::connect(&config_path, &databases)
         .await
         .map_err(|e| format!("failed to serve local databases: {e}"))?;
     let kv = crate::kv::install(&config_path, pending_kv);
+    if let Some(channels) = state.lock().unwrap().channels.clone() {
+        channels.provision(&config_path, &app_name, bus.clone());
+    }
+    crate::dev_workflows::provision(&config_path, &app_name, bus);
     let app_kv = kv.clone();
     let app_storages = storages.clone();
     let app_secrets = secrets.clone();
@@ -507,26 +518,6 @@ async fn ensure_workflow_runtime(
     }
 }
 
-/// Serve the project's dev replay database to the app's channel store.
-async fn provision_channels(
-    state: &Arc<Mutex<State>>,
-    config_path: &str,
-    project_dir: &str,
-    app_name: &str,
-) -> Result<(), String> {
-    let Some(channels) = state.lock().unwrap().channels.clone() else {
-        return Ok(());
-    };
-    crate::dev_channels::provision(&channels, config_path, project_dir, app_name)
-        .await
-        .map_err(|e| format!("failed to serve the local channel replay database: {e}"))
-}
-
-async fn release_channels(state: &Arc<Mutex<State>>, config_path: &str) {
-    let channels = state.lock().unwrap().channels.clone();
-    crate::dev_channels::release(channels.as_ref(), config_path).await;
-}
-
 pub(super) async fn unregister_app(state: &Arc<Mutex<State>>, config_path: String) -> Response {
     cancel_app_startup(state, &config_path);
     let lock = crate::compose::app_lock(state, &config_path);
@@ -602,8 +593,10 @@ pub(super) async fn unregister_app(state: &Arc<Mutex<State>>, config_path: Strin
     }
     crate::databases::release(&config_path).await;
     crate::kv::release(&config_path);
-    release_channels(state, &config_path).await;
-    crate::dev_workflows::release(&config_path, &app_name).await;
+    if let Some(channels) = state.lock().unwrap().channels.clone() {
+        channels.release(&config_path);
+    }
+    crate::dev_workflows::release(&config_path, &app_name);
 
     Response::AppUnregistered { config_path }
 }

@@ -1,5 +1,5 @@
-//! Deployed replay. Only tako-server has a JetStream connection. Its local
-//! channel agent and proxy send typed operations over an owner-only socket.
+//! Channel replay uses the same JetStream history for the development daemon
+//! and deployed servers. Only a separate proxy process needs the owner socket.
 //! Presence and ephemeral delivery do not open a stream or make replay calls.
 mod history;
 use crate::{
@@ -48,33 +48,48 @@ struct Request {
     op: Operation,
 }
 
+pub(crate) enum Endpoint {
+    Socket(PathBuf),
+    Direct(Bus),
+}
+
 pub(crate) struct Client {
     app: String,
-    socket: PathBuf,
+    endpoint: Endpoint,
     used: AtomicBool,
     prune_offset: Mutex<usize>,
     polled: Mutex<Option<(Vec<String>, u64)>>,
 }
 impl Client {
-    pub(crate) fn new(socket: PathBuf, app: String) -> Self {
+    pub(crate) fn new(endpoint: Endpoint, app: String) -> Self {
         Self {
             app,
-            socket,
+            endpoint,
             used: AtomicBool::new(false),
             prune_offset: Mutex::default(),
             polled: Mutex::default(),
         }
     }
     fn call<T: DeserializeOwned>(&self, op: Operation) -> Result<T> {
-        let req = serde_json::to_vec(&Request {
+        let request = Request {
             app: self.app.clone(),
             op,
-        })
-        .map_err(invalid)?;
+        };
+        let value = match &self.endpoint {
+            Endpoint::Direct(bus) => {
+                serde_json::from_value(history::execute(bus, request)?).map_err(invalid)?
+            }
+            Endpoint::Socket(path) => Self::send(path, request)?,
+        };
+        self.used.store(true, Ordering::Relaxed);
+        Ok(value)
+    }
+    fn send<T: DeserializeOwned>(path: &std::path::Path, request: Request) -> Result<T> {
+        let req = serde_json::to_vec(&request).map_err(invalid)?;
         if req.len() > MAX_FRAME {
             return Err(ChannelError::BadRequest("channel request too large".into()));
         }
-        let mut socket = UnixStream::connect(&self.socket).map_err(unavailable)?;
+        let mut socket = UnixStream::connect(path).map_err(unavailable)?;
         socket
             .set_write_timeout(Some(TIMEOUT))
             .map_err(unavailable)?;
@@ -93,9 +108,7 @@ impl Client {
         }
         let mut bytes = vec![0; len];
         socket.read_exact(&mut bytes).map_err(unavailable)?;
-        let value = serde_json::from_slice::<Result<T>>(&bytes).map_err(invalid)??;
-        self.used.store(true, Ordering::Relaxed);
-        Ok(value)
+        serde_json::from_slice::<Result<T>>(&bytes).map_err(invalid)?
     }
 }
 impl Replay for Client {
