@@ -2,7 +2,7 @@
 //! Match tasks against installed deployments before reading any counters.
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -21,6 +21,7 @@ struct Inventory {
 }
 
 struct Workload {
+    dependencies: BTreeSet<String>,
     kind: ServiceKind,
     tasks: Vec<Option<PathBuf>>,
 }
@@ -32,6 +33,7 @@ impl Inventory {
             .or_default()
             .entry(name)
             .or_insert_with(|| Workload {
+                dependencies: BTreeSet::new(),
                 kind,
                 tasks: vec![],
             })
@@ -40,8 +42,13 @@ impl Inventory {
     fn observe(&mut self, task: &Value) -> Option<()> {
         let labels = &task["labels"];
         let workload = match labels["sh.tako.kind"].as_str()? {
-            "system" if labels["sh.tako.service"] == "postgres" => {
-                let tasks = self.system.entry(SystemService::Postgres).or_default();
+            "system" => {
+                let service = match labels["sh.tako.service"].as_str()? {
+                    "postgres" => SystemService::Postgres,
+                    "etcd" => SystemService::Etcd,
+                    _ => return None,
+                };
+                let tasks = self.system.entry(service).or_default();
                 if task["running"] == true {
                     tasks.push(task_scope(task));
                 }
@@ -54,7 +61,14 @@ impl Inventory {
                     .clone();
                 let name = labels["sh.tako.compose.service"].as_str()?;
                 // Dependencies without x-tako only appear in the runtime.
-                self.service(id, name.to_owned(), ServiceKind::Dependency)
+                let service = self.service(id, name.to_owned(), ServiceKind::Dependency);
+                if task["running"] == true
+                    && let Some(raw) = labels["sh.tako.compose.dependencies"].as_str()
+                    && let Ok(deps) = serde_json::from_str::<BTreeMap<String, Value>>(raw)
+                {
+                    service.dependencies.extend(deps.into_keys());
+                }
+                service
             }
             "http" | "worker" => {
                 let id = self.standalone.get(labels["sh.tako.data"].as_str()?)?;
@@ -120,13 +134,20 @@ impl Inventory {
             .services
             .into_iter()
             .map(|(id, group)| {
+                // Never export an unrelated name from a stale task label.
+                let names: BTreeSet<_> = group.keys().cloned().collect();
                 let items = group
                     .into_iter()
                     .map(|(name, workload)| {
                         let (instances, cpu_millis, memory_bytes) = measure(&workload.tasks);
                         ServiceSample {
-                            name,
                             kind: workload.kind,
+                            depends_on: workload
+                                .dependencies
+                                .into_iter()
+                                .filter(|dep| dep != &name && names.contains(dep))
+                                .collect(),
+                            name,
                             instances,
                             cpu_millis,
                             memory_bytes,
@@ -314,6 +335,8 @@ mod tests {
         inventory.projects.insert("p".into(), "web/dev".into());
         inventory.service("web/dev".into(), "api".into(), ServiceKind::Http);
         let mut task = json!({"running":true,"labels":{"sh.tako.kind":"compose","sh.tako.compose.project":"p","sh.tako.compose.service":"cache"}});
+        task["labels"]["sh.tako.compose.dependencies"] =
+            json!(r#"{"api":"started","stale":"started","cache":"started"}"#);
         inventory.observe(&task);
         task["labels"]["sh.tako.compose.project"] = json!("another");
         inventory.observe(&task);
@@ -323,6 +346,7 @@ mod tests {
         assert_eq!(services[0].instances, 0);
         assert_eq!(services[1].instances, 1);
         assert_eq!(services[1].kind, ServiceKind::Dependency);
+        assert_eq!(services[1].depends_on, ["api"]);
         assert_eq!(services[1].memory_bytes, None);
     }
 }

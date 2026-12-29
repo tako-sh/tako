@@ -253,6 +253,10 @@ fn merge(group: &mut BTreeMap<String, ServiceSample>, items: Vec<ServiceSample>)
         let Some(instances) = total.instances.checked_add(item.instances) else {
             return false;
         };
+        // During a rollout different replicas can still require different services.
+        total.depends_on.extend(item.depends_on);
+        total.depends_on.sort();
+        total.depends_on.dedup();
         total.instances = instances;
         total.cpu_millis = total
             .cpu_millis
@@ -318,6 +322,7 @@ fn combines_replica_usage_within_an_environment_and_omits_partial_memory() {
     let sample = ServiceSample {
         name: "api".into(),
         kind: tako_core::ServiceKind::Http,
+        depends_on: vec![],
         instances: 1,
         cpu_millis: Some(700),
         memory_bytes: Some(100),

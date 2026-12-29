@@ -181,6 +181,9 @@ pub enum ServiceKind {
 pub struct ServiceSample {
     pub name: String,
     pub kind: ServiceKind,
+    /// Compose requirements observed in this deployment, across replicas.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
     pub instances: u32,
     /// Millicores consumed over the sampling interval. 1000 = one CPU.
     pub cpu_millis: Option<u64>,
@@ -193,6 +196,7 @@ pub struct ServiceSample {
 #[serde(rename_all = "snake_case")]
 pub enum SystemService {
     Postgres,
+    Etcd,
     Broker,
 }
 
