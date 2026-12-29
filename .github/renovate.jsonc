@@ -20,47 +20,12 @@
   // vendor/pingora-core is the published pingora-core 0.9.0 source with local
   // patches (see vendor/README.md); its manifest must match that release
   "ignorePaths": ["**/node_modules/**", "e2e/fixtures/**", "vendor/**"],
-  "customManagers": [
-    {
-      "customType": "regex",
-      "managerFilePatterns": ["/^\\.github/workflows/postgres\\.yml$/"],
-      "matchStrings": ["TRIVY: (?<depName>aquasec/trivy):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
-      "datasourceTemplate": "docker",
-    },
-  ],
   "packageRules": [
     // renovate-approve only approves PRs with automerge enabled;
     // keep major updates human-reviewed
     {
       "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
       "automerge": true,
-    },
-    // Native Dockerfile manager reads the exact apt package pins.
-    {
-      "matchFileNames": ["docker/postgres/Dockerfile"],
-      "matchDatasources": ["deb"],
-      "registryUrls": [
-        "https://archive.ubuntu.com/ubuntu?suite=resolute&components=main,universe&binaryArch=amd64",
-        "https://archive.ubuntu.com/ubuntu?suite=resolute-updates&components=main,universe&binaryArch=amd64",
-        "https://security.ubuntu.com/ubuntu?suite=resolute-security&components=main,universe&binaryArch=amd64",
-      ],
-    },
-    {
-      "matchFileNames": ["docker/postgres/Dockerfile"],
-      "matchDatasources": ["deb"],
-      "matchPackageNames": ["patroni", "pgbackrest", "postgresql-19", "postgresql-common"],
-      "registryUrls": ["https://apt.postgresql.org/pub/repos/apt?suite=resolute-pgdg&components=main&binaryArch=amd64"],
-    },
-    {
-      "matchFileNames": ["docker/postgres/Dockerfile"],
-      "matchDatasources": ["docker"],
-      "matchPackageNames": ["ubuntu"],
-      "allowedVersions": "/^26[.]04$/",
-    },
-    {
-      "matchFileNames": ["docker/postgres/**", ".github/workflows/postgres.yml"],
-      "groupName": "PostgreSQL image and release tools",
-      "automerge": false,
     },
     // refresh in-range Cargo updates with the full dependency graph
     {
