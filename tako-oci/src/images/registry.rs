@@ -170,15 +170,32 @@ fn skopeo(arch: &str, stage: &Path, seconds: u64, unit: &str) -> Command {
             "--property=LimitFSIZE=536870912",
         ])
         .arg(format!("--property=RuntimeMaxSec={seconds}"))
-        .arg(format!("--setenv=TMPDIR={}", stage.display()))
-        .args([
-            "--",
-            SKOPEO,
-            "--override-os",
-            "linux",
-            "--override-arch",
-            arch,
-        ]);
+        .arg(format!("--setenv=TMPDIR={}", stage.display()));
+    // A transient unit inherits the user manager's environment, which can
+    // differ from the runtime unit's. Pass only configured registry network
+    // settings by name. Proxy credentials must never appear in argv.
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ] {
+        if std::env::var_os(name).is_some() {
+            cmd.arg(format!("--setenv={name}"));
+        }
+    }
+    cmd.args([
+        "--",
+        SKOPEO,
+        "--override-os",
+        "linux",
+        "--override-arch",
+        arch,
+    ]);
     cmd
 }
 
@@ -555,6 +572,17 @@ mod tests {
                 .get_args()
                 .any(|arg| arg.to_string_lossy() == expected)
         );
+        for name in ["HTTPS_PROXY", "https_proxy", "SSL_CERT_FILE", "NO_PROXY"] {
+            let option = format!("--setenv={name}");
+            let passed = cmd
+                .as_std()
+                .get_args()
+                .find(|arg| arg.to_string_lossy().starts_with(&option));
+            assert_eq!(
+                passed,
+                std::env::var_os(name).map(|_| std::ffi::OsStr::new(&option))
+            );
+        }
     }
 
     #[test]
