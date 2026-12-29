@@ -147,6 +147,9 @@ impl Index {
                 .next(next)
                 .map_err(unavailable)?
                 .ok_or_else(|| unavailable("missing commit"))?;
+            if record.seq > last {
+                return Err(unavailable("journal compacted during refresh"));
+            }
             let data = zstd::bulk::decompress(&record.bytes, 128 * 1024 * 1024).map_err(invalid)?;
             let frame: Frame = serde_json::from_slice(&data).map_err(invalid)?;
             if frame.version != 0
@@ -247,6 +250,37 @@ fn encode(frame: &Frame) -> Result<Vec<u8>> {
     zstd::bulk::compress(&bytes, 1).map_err(invalid)
 }
 
+fn checkpoint(db: &Connection, tables: &[Table]) -> Result<Vec<Vec<u8>>> {
+    let mut frames = vec![];
+    let mut frame = Frame {
+        version: 0,
+        full: true,
+        changes: vec![],
+    };
+    let mut size = 0;
+    for t in tables {
+        let mut stmt = db.prepare(&t.dump).map_err(sql)?;
+        let mut rows = stmt.query([]).map_err(sql)?;
+        while let Some(row) = rows.next().map_err(sql)? {
+            let record: String = row.get(2).map_err(sql)?;
+            if size + record.len() > 4 * 1024 * 1024 && !frame.changes.is_empty() {
+                frames.push(encode(&frame)?);
+                frame.full = false;
+                frame.changes.clear();
+                size = 0;
+            }
+            size += record.len() + 48;
+            frame.changes.push(Change(
+                row.get::<_, u32>(0).map_err(sql)? as usize,
+                row.get(1).map_err(sql)?,
+                Some(serde_json::from_str(&record).map_err(invalid)?),
+            ));
+        }
+    }
+    frames.push(encode(&frame)?);
+    Ok(frames)
+}
+
 impl Journal {
     pub(super) fn open(bus: &Bus, app: &str, create: bool) -> Result<Self> {
         let log = bus.workflows(app);
@@ -265,7 +299,7 @@ impl Journal {
     fn batch(&self, statements: &[Statement]) -> Result<Vec<Rows>> {
         let mut index = self.index.lock();
         for _ in 0..16 {
-            let (first, last, stamp) = self.log.bounds_at().map_err(unavailable)?;
+            let (first, last, stamp, usage) = self.log.bounds_with_usage().map_err(unavailable)?;
             let now = chrono::DateTime::parse_from_rfc3339(&stamp)
                 .map_err(invalid)?
                 .timestamp_millis();
@@ -289,28 +323,22 @@ impl Journal {
             if changes.is_empty() {
                 return Ok(results);
             }
-            let mut frame = Frame {
-                version: 0,
-                full: false,
-                changes,
-            };
-            // Never truncate history until its replacement has a quorum ack.
-            if last.saturating_sub(first) >= 1023 && last.is_multiple_of(128) {
-                let mut snapshot = Frame {
+            // A full image may exceed a single NATS message. Its first
+            // frame resets the index, subsequent frames append to it. The
+            // entire batch shares one compare-and-set and one broker ack.
+            let full = last.is_multiple_of(128)
+                && (last.saturating_sub(first) >= 1023 || usage >= 256 << 20);
+            let frames = if full {
+                checkpoint(&tx, tables)?
+            } else {
+                vec![encode(&Frame {
                     version: 0,
-                    full: true,
-                    changes: vec![],
-                };
-                for t in tables.iter() {
-                    collect(&tx, &t.dump, &mut snapshot.changes)?;
-                }
-                if encode(&snapshot).is_ok_and(|bytes| bytes.len() < 7 * 1024 * 1024) {
-                    frame = snapshot;
-                }
-            }
-            let bytes = encode(&frame)?;
+                    full: false,
+                    changes,
+                })?]
+            };
             tx.execute("DELETE FROM delta", []).map_err(sql)?;
-            let seq = match self.log.append("commit", bytes, Some(*applied), None) {
+            let seq = match self.log.checkpoint(*applied, frames) {
                 Ok(seq) => seq,
                 Err(e) if tako_broker::stream::conflict(&e) => continue,
                 // A missing ack may mean the commit succeeded. Never replay
@@ -320,9 +348,7 @@ impl Journal {
             tx.commit()
                 .map_err(|_| ClientError::Uncertain("local index commit failed".into()))?;
             *applied = seq;
-            if frame.full
-                && let Err(error) = self.log.compact(seq)
-            {
+            if full && let Err(error) = self.log.compact(last + 1) {
                 tracing::warn!(%error,"Workflow history compaction deferred");
             }
             return Ok(results);

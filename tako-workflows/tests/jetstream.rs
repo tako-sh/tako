@@ -249,3 +249,28 @@ fn sync_interval() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires nats-server in PATH"]
+fn multipart_checkpoint_has_a_single_fenced_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::new(root.path(), 29, 3);
+    cluster.start();
+    let bus = cluster.connect(0);
+    let stream = bus.workflows("chunks");
+    ready(&stream);
+    let leader = cluster.leader(&bus, &stream, 3);
+    let data = || vec![vec![1; 4 << 20], vec![2; 4 << 20], vec![3; 512]];
+    assert_eq!(stream.checkpoint(0, data()).unwrap(), 3);
+    let err = stream.checkpoint(0, vec![vec![1], vec![2]]).unwrap_err();
+    assert!(tako_broker::stream::conflict(&err), "{err}");
+    assert_eq!(stream.bounds().unwrap(), (1, 3));
+    cluster.kill(leader);
+    let live = cluster.connect((leader + 1) % 3);
+    let stream = live.workflows("chunks");
+    cluster.leader(&live, &stream, 2);
+    for (i, bytes) in data().into_iter().enumerate() {
+        let record = stream.next(i as u64 + 1).unwrap().unwrap();
+        assert!(record.bytes == bytes);
+    }
+}

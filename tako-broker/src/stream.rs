@@ -264,6 +264,9 @@ impl Stream {
                     "subjects": [format!("{}.>", self.subject)],
                     "max_bytes": 8i64 << 20,
                 });
+                if self.kind == Kind::Workflow {
+                    cfg["allow_atomic"] = json!(true);
+                }
                 if self.kind == Kind::Kv {
                     cfg["max_msgs_per_subject"] = json!(1);
                     cfg["allow_msg_ttl"] = json!(true);
@@ -276,6 +279,7 @@ impl Stream {
         };
         let config = &info["config"];
         if config["num_replicas"] != c.replicas
+            || (self.kind == Kind::Workflow && config["allow_atomic"] != true)
             || (self.kind == Kind::Replay
                 && !matches!(config["max_bytes"].as_i64(), Some(1..=REPLAY_LIMIT)))
             || config["storage"] != "file"
@@ -306,12 +310,18 @@ impl Stream {
     }
     /// The timestamp belongs to the same leader response as the sequence.
     pub fn bounds_at(&self) -> Result<(u64, u64, String)> {
+        self.bounds_with_usage()
+            .map(|(first, last, time, _)| (first, last, time))
+    }
+
+    pub fn bounds_with_usage(&self) -> Result<(u64, u64, String, u64)> {
         let info = self.bus.inspect(&self.name)?;
         let s = &info["state"];
         Ok((
             s["first_seq"].as_u64().ok_or("no first sequence")?,
             s["last_seq"].as_u64().ok_or("no last sequence")?,
             info["ts"].as_str().ok_or("missing broker time")?.to_owned(),
+            s["bytes"].as_u64().ok_or("missing usage")?,
         ))
     }
     /// Go through the stream leader. Direct gets may read a lagging replica.
@@ -443,6 +453,69 @@ impl Stream {
         }
         Ok(ack["seq"].as_u64().ok_or("missing commit sequence")?)
     }
+    /// Keep every part of a workflow checkpoint in one JetStream transaction.
+    /// The leader checks the prior head at commit, just as for a single delta.
+    pub fn checkpoint(&self, expected: u64, mut frames: Vec<Vec<u8>>) -> Result<u64> {
+        if self.kind != Kind::Workflow || frames.is_empty() || frames.len() > 1000 {
+            return Err("invalid workflow checkpoint".into());
+        }
+        if frames.len() == 1 {
+            return self.append("commit", frames.pop().unwrap(), Some(expected), None);
+        }
+        let count = frames.len() as u64;
+        let required: u64 = frames.iter().map(|b| b.len() as u64 + 512).sum();
+        loop {
+            let info = self.bus.inspect(&self.name)?;
+            let used = info["state"]["bytes"]
+                .as_u64()
+                .ok_or("missing stream usage")?;
+            let reserved = info["config"]["max_bytes"]
+                .as_u64()
+                .ok_or("missing stream reservation")?;
+            if required + used <= reserved {
+                break;
+            }
+            self.grow()?;
+        }
+        let c = self.bus.link(self.kind)?.client;
+        let subject = format!("{}.commit", self.subject);
+        let name = self.name.clone();
+        let batch = c.new_inbox().to_string().replace('.', "");
+        let id = batch.clone();
+        let ack = wait(async move {
+            for (i, frame) in frames.into_iter().enumerate() {
+                let mut headers = HeaderMap::new();
+                headers.insert("Nats-Expected-Stream", name.as_str());
+                headers.insert("Nats-Batch-Id", id.as_str());
+                headers.insert("Nats-Batch-Sequence", (i + 1).to_string().as_str());
+                if i == 0 {
+                    headers.insert("Nats-Expected-Last-Sequence", expected.to_string().as_str());
+                }
+                if i as u64 + 1 == count {
+                    headers.insert("Nats-Batch-Commit", "1");
+                    let reply = c
+                        .request_with_headers(subject, headers, frame.into())
+                        .await?;
+                    return Ok(serde_json::from_slice::<Value>(&reply.payload)?);
+                }
+                c.publish_with_headers(subject.clone(), headers, frame.into())
+                    .await?;
+            }
+            Err("missing batch commit".into())
+        })?;
+        if let Some(code) = ack["error"]["err_code"].as_u64() {
+            return Err(Rejected(code).into());
+        }
+        if ack["stream"] != self.name
+            || ack["batch"] != batch
+            || ack["count"] != count
+            || ack["seq"] != expected + count
+        {
+            return Err("invalid atomic checkpoint acknowledgment".into());
+        }
+        Ok(expected + count)
+    }
+
     /// Remove the prefix strictly before a committed checkpoint.
     pub fn compact(&self, before: u64) -> Result<()> {
         self.bus.link(self.kind)?.api(
