@@ -436,7 +436,7 @@ async fn main() -> Result<()> {
         bundle,
         id,
         manifest,
-    }) = download::verified(root, &old).await?
+    }) = download::verified(root, &old, &base, mode).await?
     else {
         return Ok(());
     };

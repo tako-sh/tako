@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -30,6 +30,83 @@ function sha256(data: Uint8Array | string): string {
 }
 
 describe("ReleaseSourceTests", () => {
+  test("only an explicitly classified stable patch qualifies for automatic rollout", () => {
+    const workflow = readFile(join(ROOT, ".github/workflows/release.yml"));
+    const step = workflow.split("      - name: Classify server release\n")[1]
+      .split("      - name: Package, sign, and publish")[0];
+    const script = dedent(step.split("        run: |\n")[1]);
+    const tmp = tempDir();
+    const classify = (kind: string, version: string, event = "workflow_dispatch") =>
+      run("bash", [], {
+        input: script,
+        env: {
+          GITHUB_EVENT_NAME: event,
+          RELEASE_SHA: "a".repeat(40),
+          RUNNER_TEMP: tmp,
+          SERVER_CHANGE: kind,
+          SERVER_VERSION: version,
+        },
+      });
+    const metadata = () => JSON.parse(readFile(join(tmp, "version.json")));
+    try {
+      expectOk(classify("", "", "workflow_run"));
+      expect(metadata()).toEqual({ version: "0.0.0-aaaaaaa", breaking: false, safe_patch: false });
+      for (const kind of ["stable", "safe-patch", "breaking"]) {
+        expectOk(classify(kind, "1.2.3"));
+        expect(metadata()).toEqual({
+          version: "1.2.3",
+          breaking: kind === "breaking",
+          safe_patch: kind === "safe-patch",
+        });
+      }
+      for (const version of ["", "1.2", "1.0.0-dev", "01.1.1", "1.2.3+build", "1.2.4294967296"]) {
+        expectFail(classify("safe-patch", version));
+      }
+      expectFail(classify("safe-patch", "1.2.3", "workflow_run"));
+      expectFail(classify("development", "1.2.3"));
+      expectFail(classify("unclassified", "1.2.3"));
+    } finally {
+      removeTemp(tmp);
+    }
+  });
+
+  test("safe patch downloads survive later development builds", () => {
+    const workflow = readFile(join(ROOT, ".github/workflows/release.yml"));
+    const script = workflow.split("          sh scripts/sign-release.sh dist\n")[1]
+      .split("          assets=(dist/*)")[0];
+    const tmp = tempDir();
+    const dist = join(tmp, "dist");
+    const assets = [
+      "tako-server-linux-aarch64-glibc.tar.zst",
+      "tako-server-linux-x86_64-glibc.tar.zst",
+      "tako-server-sha256s.txt",
+      "tako-server-sha256s.txt.sig",
+      "tako-server-sha256s.txt.ml-dsa-65.sig",
+    ];
+    const publish = (version: string, safe_patch: boolean) => {
+      writeFile(join(tmp, "version.json"), JSON.stringify({ version, safe_patch }));
+      for (const file of assets) writeFile(join(dist, file), version + file);
+      expectOk(run("bash", [], {
+        cwd: tmp,
+        input: "set -euo pipefail\n" + script,
+        env: { RUNNER_TEMP: tmp },
+      }));
+    };
+    try {
+      publish("1.20.3", true);
+      for (const file of assets) {
+        unlinkSync(join(dist, file));
+      }
+      publish("0.0.0-abcdef0", false);
+      for (const file of assets) {
+        expect(readFile(join(dist, `patch-1.20-${file}`))).toBe("1.20.3" + file);
+        expect(existsSync(join(dist, `patch-0.0-${file}`))).toBe(false);
+      }
+    } finally {
+      removeTemp(tmp);
+    }
+  });
+
   test("only successful master push artifacts can be signed", () => {
     const workflow = readFile(join(ROOT, ".github/workflows/release.yml"));
     const step = workflow.split("      - name: Verify CI build\n")[1].split("\n  sign-darwin:")[0];

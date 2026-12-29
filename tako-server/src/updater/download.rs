@@ -1,5 +1,5 @@
 //! Authenticate the complete compressed object before opening any archive entry.
-use super::{FILES, Result, digest, trust};
+use super::{FILES, Mode, Result, Version, digest, numbers, trust};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Write, path::Path, time::Duration};
 
@@ -33,7 +33,21 @@ pub(super) struct Download {
     pub manifest: [u8; 32],
 }
 
-pub(super) async fn verified(root: &Path, installed: &str) -> Result<Option<Download>> {
+fn channel(base: &Version, mode: Mode) -> Result<String> {
+    if mode == Mode::Automatic {
+        let [major, minor, _] = numbers(&base.version)?;
+        Ok(format!("patch-{major}.{minor}-"))
+    } else {
+        Ok(String::new())
+    }
+}
+
+pub(super) async fn verified(
+    root: &Path,
+    installed: &str,
+    base: &Version,
+    mode: Mode,
+) -> Result<Option<Download>> {
     let client = reqwest::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(180))
@@ -41,9 +55,23 @@ pub(super) async fn verified(root: &Path, installed: &str) -> Result<Option<Down
         .user_agent("tako-updater")
         .build()?;
     let name = format!("tako-server-linux-{}-glibc.tar.zst", std::env::consts::ARCH);
-    let checksums = "tako-server-sha256s.txt";
+    // These are download aliases only. The signed manifest names the original
+    // archives. Development builds never overwrite a line's last safe patch.
+    let prefix = channel(base, mode)?;
+    let checksums = format!("{prefix}tako-server-sha256s.txt");
     let (mut manifest, mut rsa, mut pq) = (Vec::new(), Vec::new(), Vec::new());
-    fetch(&client, checksums, 65536, &mut manifest).await?;
+    if let Err(error) = fetch(&client, &checksums, 65536, &mut manifest).await {
+        // No approved patch has been published for this line yet.
+        if mode == Mode::Automatic
+            && error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                == Some(reqwest::StatusCode::NOT_FOUND)
+        {
+            return Ok(None);
+        }
+        return Err(error);
+    }
     fetch(&client, &format!("{checksums}.sig"), 384, &mut rsa).await?;
     fetch(
         &client,
@@ -60,7 +88,7 @@ pub(super) async fn verified(root: &Path, installed: &str) -> Result<Option<Down
         return Ok(None);
     }
     let mut payload = tempfile::NamedTempFile::new_in(root)?;
-    fetch(&client, &name, MAX_BYTES, &mut payload).await?;
+    fetch(&client, &format!("{prefix}{name}"), MAX_BYTES, &mut payload).await?;
     if hex::encode(digest(payload.path())?) != id {
         return Err("release archive checksum mismatch".into());
     }
@@ -96,6 +124,18 @@ fn unpack(input: impl std::io::Read, dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn only_automatic_checks_use_the_installed_release_line() {
+    let base = Version {
+        version: "1.20.3".into(),
+        safe_patch: false,
+        breaking: false,
+    };
+    assert_eq!(channel(&base, Mode::Automatic).unwrap(), "patch-1.20-");
+    assert_eq!(channel(&base, Mode::Manual).unwrap(), "");
+    assert_eq!(channel(&base, Mode::Approved).unwrap(), "");
 }
 
 #[test]

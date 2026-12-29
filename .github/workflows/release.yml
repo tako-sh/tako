@@ -6,6 +6,16 @@ on:
     types: [completed]
     branches: [master]
   workflow_dispatch:
+    inputs:
+      server_change:
+        description: Server update policy for this verified master build
+        type: choice
+        options: [development, stable, safe-patch, breaking]
+        default: development
+      server_version:
+        description: Stable server version (X.Y.Z). Leave empty for development.
+        required: false
+        type: string
 
 concurrency:
   # Untrusted and failed runs must not cancel an active master release.
@@ -137,6 +147,28 @@ jobs:
           name: signed-bin-tako-darwin-aarch64
           path: signed-raw/signed-bin-tako-darwin-aarch64
 
+      - name: Classify server release
+        env:
+          SERVER_CHANGE: ${{ inputs.server_change }}
+          SERVER_VERSION: ${{ inputs.server_version }}
+        run: |
+          set -euo pipefail
+          kind="${SERVER_CHANGE:-development}"
+          if [[ "$kind" == development ]]; then
+            [[ -z "$SERVER_VERSION" ]] || { echo "::error::Development builds have no stable version"; exit 1; }
+            SERVER_VERSION="0.0.0-${RELEASE_SHA:0:7}"
+          else
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 1
+            [[ "$kind" == stable || "$kind" == safe-patch || "$kind" == breaking ]] || exit 1
+            component='(0|[1-9][0-9]{0,8})'
+            [[ "$SERVER_VERSION" =~ ^$component[.]$component[.]$component$ ]] || {
+              echo "::error::A stable server release requires X.Y.Z"
+              exit 1
+            }
+          fi
+          jq -cn --arg version "$SERVER_VERSION" --arg kind "$kind" \
+            '{version:$version,breaking:($kind=="breaking"),safe_patch:($kind=="safe-patch")}' > "$RUNNER_TEMP/version.json"
+
       - name: Package, sign, and publish
         env:
           TAKO_SERVER_RELEASE_SIGNING_KEY_PEM: ${{ secrets.TAKO_SERVER_RELEASE_SIGNING_KEY_PEM }}
@@ -155,7 +187,7 @@ jobs:
             local out="dist/${name}"
             tmpdir="$(mktemp -d)"
             install -m 0755 "$src/tako-agent" "$src/tako-image-worker" "$src/tako-proxy" "$src/tako-runtime" "$src/tako-network" "$src/tako-run" "$src/tako-updater" "$src/tako-provision" "$tmpdir/"
-            printf '{"version":"0.0.0-%.7s","breaking":false,"safe_patch":false}\n' "$RELEASE_SHA" > "$tmpdir/version.json"
+            install -m 0644 "$RUNNER_TEMP/version.json" "$tmpdir/version.json"
             source scripts/server-installer/50-dependencies.sh
             install_umoci "$arch" "$tmpdir/source" "$tmpdir/umoci"
             tar -cf - -C "$tmpdir" tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-run tako-provision tako-updater version.json umoci -C "$GITHUB_WORKSPACE" scripts/install-tako-server.sh | zstd -19 -o "$out"
@@ -193,6 +225,14 @@ jobs:
 
           find dist -maxdepth 1 -name 'tako-server-linux-*.tar.zst.sha256' -print | sort | xargs cat > dist/tako-server-sha256s.txt
           sh scripts/sign-release.sh dist
+
+          # Keep patches available across later master builds and maintenance windows.
+          patch="$(jq -r 'select(.safe_patch) | .version' "$RUNNER_TEMP/version.json")"
+          if [[ -n "$patch" ]]; then
+            for file in dist/tako-server-linux-*.tar.zst dist/tako-server-sha256s.txt{,.sig,.ml-dsa-65.sig}; do
+              ln "$file" "dist/patch-${patch%.*}-${file##*/}"
+            done
+          fi
 
           assets=(dist/*)
           for f in "${assets[@]}"; do test -f "$f"; done
