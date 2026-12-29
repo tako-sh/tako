@@ -122,10 +122,10 @@ impl Cluster {
 fn kv_exhaustion_retains_acknowledged_keys() {
     let root = tempfile::tempdir().unwrap();
     let mut cluster = Cluster::new(root.path(), 5, 1);
-    // Two 8 MiB reservations fit. Even an empty workflow stream must
-    // keep its budget when the KV stream tries to grow to 16 MiB.
+    // Limit just the KV account. Other accounts must
+    // remain writable when KV cannot reserve a second block.
     let conf = &mut cluster.hosts[0].1;
-    *conf = conf.replace("jetstream {", "jetstream {\n    max_file_store: 18MB");
+    *conf = conf.replace("max_file: 6GB", "max_file: 9MB");
     cluster.start();
     let bus = cluster.connect(0);
     let workflow = bus.workflows("orders/production");

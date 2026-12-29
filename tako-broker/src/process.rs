@@ -174,12 +174,17 @@ fn config(name: &str, addr: SocketAddr, token: &str) -> String {
     format!(
         r#"server_name: "{name}"
 listen: "{addr}"
-authorization {{ token: "{token}" }}
+accounts {{
+    KV {{ jetstream: {{ max_file: 6GB, max_memory: 0 }}, users: [{{user: kv, password: "{token}"}}] }}
+    WORKFLOW {{ jetstream: {{ max_file: 8GB, max_memory: 0 }}, users: [{{user: workflow, password: "{token}"}}] }}
+    REPLAY {{ jetstream: {{ max_file: 2GB, max_memory: 0 }}, users: [{{user: replay, password: "{token}"}}] }}
+}}
 max_payload: 8388608
 jetstream {{
     store_dir: "./store"
     key: "@STORAGE_KEY@"
     max_memory_store: 64MB
+    max_file_store: 16GB
     sync_interval: always
 }}
 "#
@@ -382,6 +387,7 @@ impl Executor {
                 cli(
                     addr,
                     &key,
+                    &name,
                     &[
                         "stream",
                         &name,
@@ -390,7 +396,7 @@ impl Executor {
                         "--consumers",
                     ],
                 )?;
-                cli(addr, &key, &["validate", path.to_str().unwrap()])?;
+                cli(addr, &key, &name, &["validate", path.to_str().unwrap()])?;
                 let info = source.inspect(&name)?;
                 streams.push((
                     name,
@@ -412,6 +418,7 @@ impl Executor {
                 cli(
                     SocketAddr::new(self.ip, self.ports.client),
                     &p.token,
+                    name,
                     &[
                         "restore",
                         "stream",
@@ -448,11 +455,13 @@ fn aligned(info: &Value) -> Result<()> {
     }
     Ok(())
 }
-fn cli(addr: SocketAddr, key: &str, args: &[&str]) -> Result<()> {
+fn cli(addr: SocketAddr, key: &str, name: &str, args: &[&str]) -> Result<()> {
     let status = Command::new(program("nats"))
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("NATS_URL", format!("nats://{key}@{addr}"))
+        .env("NATS_URL", format!("nats://{addr}"))
+        .env("NATS_USER", crate::stream::Kind::of(name)?.user())
+        .env("NATS_PASSWORD", key)
         .args(["--timeout", "2m", "backup"])
         .args(args)
         .arg("--no-progress")

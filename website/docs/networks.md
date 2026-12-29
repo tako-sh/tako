@@ -352,3 +352,7 @@ tako network server resume edge-a --network production --json
 ```
 
 Server drain records maintenance intent and rejects new app traffic while retaining management and network control. `status = "draining"` means cleanup is still pending. `completed = true` requires every proxy process on that server to be quiescent. Inspect `timed_out`, remaining work, forced work, and errors; request counts describe the process handling the command and can overlap instance counts. Forced or incomplete cleanup is not graceful completion. Resume restores persisted apps before reopening traffic. Drain does not move local volumes, migrate workflows to another server, or redirect global ingress; plan those operations separately. See [Operations](/operations/) for maintenance guidance.
+
+### Broker storage limits
+
+KV, workflows and channel replay use separate JetStream accounts. Their file storage budgets are 6 GiB, 8 GiB and 2 GiB respectively. Stream reservations count against the relevant account. A full KV account rejects writes and keeps previously acknowledged values. It cannot consume the workflow reservation. All three accounts still share a process, CPU and disk. Monitor free space on each host and leave room for the operating system, backups and stream migration.

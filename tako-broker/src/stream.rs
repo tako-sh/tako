@@ -1,5 +1,5 @@
 //! Synchronous facade for use on KV, workflow and channel blocking executors.
-//! All applications on this server share a connection, including after a
+//! All applications on this server share a pool per account, including after a
 //! broker generation change. Only the server ever gets a credential.
 use crate::Result;
 use async_nats::{Client, HeaderMap};
@@ -13,7 +13,7 @@ use std::{
 };
 
 #[derive(Clone, Default)]
-pub struct Bus(Arc<RwLock<Option<Connection>>>);
+pub struct Bus(Arc<RwLock<Option<[Connection; 3]>>>);
 #[derive(Clone)]
 struct Connection {
     client: Client,
@@ -26,10 +26,29 @@ impl PartialEq for Bus {
 }
 impl Eq for Bus {}
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Kv,
     Workflow,
     Replay,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::Kv, Self::Workflow, Self::Replay];
+    pub(crate) fn of(name: &str) -> Result<Self> {
+        match name.split_once('_') {
+            Some(("KV", _)) => Ok(Self::Kv),
+            Some(("WF", _)) => Ok(Self::Workflow),
+            Some(("CH", _)) => Ok(Self::Replay),
+            _ => Err("unknown broker stream".into()),
+        }
+    }
+    pub(crate) fn user(self) -> &'static str {
+        match self {
+            Self::Kv => "kv",
+            Self::Workflow => "workflow",
+            Self::Replay => "replay",
+        }
+    }
 }
 
 /// A replay stream has a hard budget separate from KV and workflow reservations.
@@ -80,57 +99,82 @@ impl Bus {
         if ![1, 3].contains(&replicas) || servers.is_empty() {
             return Err("invalid JetStream placement".into());
         }
-        let client = wait(async move {
-            let client = async_nats::ConnectOptions::with_token(token)
+        // Build the new generation off to the side. Never expose a mix of
+        // connections from different broker placements.
+        let links = wait(async move {
+            let connect = |kind: Kind| {
+                let opts = async_nats::ConnectOptions::with_user_and_password(
+                    kind.user().into(),
+                    token.clone(),
+                )
                 .request_timeout(Some(Duration::from_secs(4)))
                 .ignore_discovered_servers()
-                .connection_timeout(Duration::from_secs(2))
-                .connect(servers)
-                .await?;
-            Ok(client)
+                .connection_timeout(Duration::from_secs(2));
+                let servers = servers.clone();
+                async move {
+                    opts.connect(servers)
+                        .await
+                        .map(|client| Connection { client, replicas })
+                }
+            };
+            let (kv, workflow, replay) = tokio::try_join!(
+                connect(Kind::Kv),
+                connect(Kind::Workflow),
+                connect(Kind::Replay)
+            )?;
+            Ok([kv, workflow, replay])
         })?;
-        let link = Connection { client, replicas };
-        link.api("INFO", json!({}))?;
-        *self.0.write() = Some(link);
+        for link in &links {
+            link.api("INFO", json!({}))?;
+        }
+        *self.0.write() = Some(links);
         Ok(())
     }
     pub fn pause(&self) {
         *self.0.write() = None;
     }
     pub fn online(&self) -> bool {
-        self.0.read().as_ref().is_some_and(|c| {
-            c.client.connection_state() == async_nats::connection::State::Connected
+        self.0.read().as_ref().is_some_and(|links| {
+            links
+                .iter()
+                .all(|c| c.client.connection_state() == async_nats::connection::State::Connected)
         })
     }
-    fn link(&self) -> Result<Connection> {
+    fn link(&self, kind: Kind) -> Result<Connection> {
         self.0
             .read()
-            .clone()
+            .as_ref()
+            .map(|links| links[kind as usize].clone())
             .ok_or_else(|| "network broker unavailable".into())
     }
     pub fn stream_names(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();
-        loop {
-            let r = self
-                .link()?
-                .api("STREAM.NAMES", json!({"offset":names.len()}))?;
-            let total = r["total"].as_u64().ok_or("missing stream count")?;
-            let before = names.len();
-            if let Some(list) = r["streams"].as_array() {
-                for name in list {
-                    names.push(name.as_str().ok_or("invalid stream name")?.to_string());
+        for kind in Kind::ALL {
+            let link = self.link(kind)?;
+            let mut offset = 0;
+            loop {
+                let r = link.api("STREAM.NAMES", json!({"offset":offset}))?;
+                let total = r["total"].as_u64().ok_or("missing stream count")?;
+                let before = names.len();
+                if let Some(list) = r["streams"].as_array() {
+                    for name in list {
+                        names.push(name.as_str().ok_or("invalid stream name")?.to_string());
+                    }
+                }
+                offset += names.len() - before;
+                if offset as u64 >= total {
+                    break;
+                }
+                if before == names.len() {
+                    return Err("incomplete stream list".into());
                 }
             }
-            if names.len() as u64 >= total {
-                return Ok(names);
-            }
-            if before == names.len() {
-                return Err("incomplete stream list".into());
-            }
         }
+        Ok(names)
     }
     pub fn inspect(&self, name: &str) -> Result<Value> {
-        self.link()?.api(&format!("STREAM.INFO.{name}"), json!({}))
+        self.link(Kind::of(name)?)?
+            .api(&format!("STREAM.INFO.{name}"), json!({}))
     }
     /// Hash names to isolate application and environment subjects, including
     /// names containing dots, wildcards, and non-ASCII characters.
@@ -183,7 +227,7 @@ impl Stream {
         &self.name
     }
     pub fn ensure(&self) -> Result<()> {
-        let c = self.bus.link()?;
+        let c = self.bus.link(self.kind)?;
         let info = match self.bus.inspect(&self.name) {
             Ok(info) => info,
             Err(e) if matches!(e.downcast_ref::<Rejected>(), Some(Rejected(10059))) => {
@@ -230,7 +274,7 @@ impl Stream {
     }
     pub fn delete(&self) -> Result<()> {
         self.bus
-            .link()?
+            .link(self.kind)?
             .api(&format!("STREAM.DELETE.{}", self.name), json!({}))?;
         Ok(())
     }
@@ -251,7 +295,7 @@ impl Stream {
     fn read(&self, q: Value) -> Result<Option<Record>> {
         let r = match self
             .bus
-            .link()?
+            .link(self.kind)?
             .api(&format!("STREAM.MSG.GET.{}", self.name), q)
         {
             Ok(r) => r,
@@ -292,7 +336,7 @@ impl Stream {
         {
             return Err("invalid replay prefix".into());
         }
-        let res = self.bus.link()?.api(
+        let res = self.bus.link(self.kind)?.api(
             &format!("STREAM.PURGE.{}", self.name),
             json!({"filter":format!("{}.{key}",self.subject),"seq":before}),
         )?;
@@ -305,7 +349,7 @@ impl Stream {
         if self.kind != Kind::Replay {
             return Err("not a replay stream".into());
         }
-        let res = self.bus.link()?.api(
+        let res = self.bus.link(self.kind)?.api(
             &format!("STREAM.INFO.{}", self.name),
             json!({"subjects_filter":format!("{}.>",self.subject),"offset":offset}),
         )?;
@@ -333,7 +377,7 @@ impl Stream {
         }
         config["max_bytes"] = json!((current * 2).min(limit));
         self.bus
-            .link()?
+            .link(self.kind)?
             .api(&format!("STREAM.UPDATE.{}", self.name), config)?;
         Ok(())
     }
@@ -362,7 +406,7 @@ impl Stream {
         }
         h.insert("Nats-Expected-Stream", self.name.as_str());
         let subject = format!("{}.{key}", self.subject);
-        let client = self.bus.link()?;
+        let client = self.bus.link(self.kind)?;
         let data = bytes::Bytes::from(data);
         let ack = match client.call(subject.clone(), h.clone(), data.clone()) {
             Err(e) if matches!(e.downcast_ref::<Rejected>(), Some(Rejected(10077))) => {
@@ -378,7 +422,7 @@ impl Stream {
     }
     /// Remove the prefix strictly before a committed checkpoint.
     pub fn compact(&self, before: u64) -> Result<()> {
-        self.bus.link()?.api(
+        self.bus.link(self.kind)?.api(
             &format!("STREAM.PURGE.{}", self.name),
             json!({"seq":before}),
         )?;
