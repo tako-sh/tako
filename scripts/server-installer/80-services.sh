@@ -65,38 +65,6 @@ RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID CAP_AUDIT_WRITE
 RuntimeMaxSec=60
 EOF
-  cat > /etc/systemd/system/tako-images.socket <<EOF
-[Socket]
-ListenStream=/run/tako-images.sock
-Accept=yes
-MaxConnections=8
-SocketGroup=$TAKO_USER
-SocketMode=0660
-RemoveOnStop=yes
-EOF
-  cat > /etc/systemd/system/tako-images@.service <<'EOF'
-[Service]
-ExecStart=/usr/local/bin/tako-proxy --image-worker
-User=tako-images
-Group=tako-images
-StandardInput=socket
-StandardOutput=socket
-StandardError=journal
-Environment=VIPS_CONCURRENCY=2
-LimitNOFILE=128
-LimitAS=2G
-TasksMax=64
-MemoryMax=1G
-CapabilityBoundingSet=
-NoNewPrivileges=yes
-ProtectHome=yes
-ProtectSystem=strict
-PrivateNetwork=yes
-PrivateTmp=yes
-PrivateDevices=yes
-RestrictAddressFamilies=AF_UNIX
-EOF
-
   cat > /etc/systemd/system/tako-agent.service <<EOF
 [Unit]
 Description=Tako Server management agent
@@ -136,9 +104,9 @@ EOF
   cat > /etc/systemd/system/tako-proxy.service <<EOF
 [Unit]
 Description=Tako Server HTTP and TLS proxy
-Requires=tako-proxy.socket tako-images.socket
+Requires=tako-proxy.socket
 Wants=tako-agent.service
-After=tako-proxy.socket tako-images.socket tako-agent.service
+After=tako-proxy.socket tako-agent.service
 
 [Service]
 Type=notify
@@ -154,6 +122,8 @@ ProtectKernelModules=yes
 RestrictSUIDSGID=yes
 PrivateDevices=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+Environment=TAKO_DATA_DIR=$TAKO_HOME
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 ExecStart=/usr/local/bin/tako-proxy --data-dir $TAKO_HOME $TAKO_PUBLIC_PORT_ARGS
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always

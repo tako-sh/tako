@@ -397,7 +397,7 @@ ldd() { if [ "\${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fo
           }).status === 0
         );
       };
-      for (const file of ["tako-provision", "tako-proxy", "tako-updater", "version.json"]) writeFile(join(tmp,file),file);
+      for (const file of ["tako-provision", "tako-image-worker", "tako-proxy", "tako-updater", "version.json"]) writeFile(join(tmp,file),file);
       writeFile(server, "server");
       expect(valid()).toBe(false);
       writeFile(helper, "");

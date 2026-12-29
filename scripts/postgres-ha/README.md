@@ -20,15 +20,15 @@ repo1-s3-key-secret=...
 python3 scripts/postgres-ha/prepare.py /secure/cluster fd00::11 fd00::12 fd00::13 --s3 /secure/s3.conf
 ```
 
-Keep the authority directory offline. Back up the generated bundles, including the repository cipher key, separately from S3. Certificates last one year. Renew them before expiry. Copy only the matching node directory to `/etc/tako/postgres-ha» on each host. Set ownership of the bundle and contents to `tako:tako» with directory mode 0700 and file mode 0600. Keep the parent directory root-owned.
+Keep the authority directory offline. Back up the generated bundles, including the repository cipher key, separately from S3. Certificates last one year. Renew them before expiry. Copy only the matching node directory to `/etc/tako/postgres-ha` on each host. Set ownership of the bundle and contents to `tako:tako` with directory mode 0700 and file mode 0600. Keep the parent directory root-owned.
 
-Run the following from the bundle as the `tako» service user.
+Run the following from the bundle as the `tako` service user.
 
-1. Run `sh manage.sh init» once on each host to start three etcd voters.
-2. Run `sh manage.sh seed» once on **node 1 only**. It creates the database and backup stanza and then restarts without bootstrap authority.
-3. Run `sh manage.sh start» on nodes 2 and 3. Confirm two streaming replicas with `sh manage.sh check» and run `sh manage.sh full» on the writer.
+1. Run `sh manage.sh init` once on each host to start three etcd voters.
+2. Run `sh manage.sh seed` once on **node 1 only**. It creates the database and backup stanza and then restarts without bootstrap authority.
+3. Run `sh manage.sh start` on nodes 2 and 3. Confirm two streaming replicas with `sh manage.sh check` and run `sh manage.sh full` on the writer.
 
-On each host, run `sh scripts/postgres-ha/install-units.sh» as root from a trusted checkout. It installs a boot service, an agent drop-in for the local writer URL, and systemd backup timers. Install PostgreSQL 19 client tools for logical backups. Restart `tako-agent» before creating databases and test a fresh connection.
+On each host, run `sh scripts/postgres-ha/install-units.sh` as root from a trusted checkout. It installs a boot service, an agent drop-in for the local writer URL, and systemd backup timers. Install PostgreSQL 19 client tools for logical backups. Restart `tako-agent` before creating databases and test a fresh connection.
 
 The writer backs up at 02:05 UTC, full on Sundays and incremental otherwise. WAL archiving runs continuously. Three full backups and dependent increments are retained. Monitor timer failures, backup age, replication lag and WAL disk space. Run a missed backup on the current writer. The runtime reports health and resource usage for each component.
 
@@ -43,6 +43,6 @@ id=$(sh manage.sh recover 20261201-020500F '2026-12-01 04:00:00+00')
 tako-runtime runtime-ctl exec "$id" psql -XAtqc 'select pg_is_in_recovery()'
 ```
 
-Wait for recovery to finish and check application data before exporting it. Never seed a replacement into an existing DCS. For a patch upgrade, replace one standby at a time. Use `tako-runtime runtime-ctl list» to identify the task, `stop ID» and `remove ID» to retire that task while keeping its volume, then `sh manage.sh start» to apply the pinned version. Verify streaming catch-up before continuing. Switch the leader with `patronictl switchover» before replacing the former primary. Plan major upgrades separately. Never delete a volume to fix a startup failure.
+Wait for recovery to finish and check application data before exporting it. Never seed a replacement into an existing DCS. For a patch upgrade, replace one standby at a time. Use `tako-runtime runtime-ctl list` to identify the task, `stop ID` and `remove ID` to retire that task while keeping its volume, then `sh manage.sh start` to apply the pinned version. Verify streaming catch-up before continuing. Switch the leader with `patronictl switchover` before replacing the former primary. Plan major upgrades separately. Never delete a volume to fix a startup failure.
 
 Run `python3 scripts/postgres-ha/drill.py` on a disposable Linux Docker host with Bun to test the generated bundles, backups, replica replacement, full writer-host loss and routed writes. The drill uses loopback addresses on one machine. The [image integration suite](https://github.com/tako-sh/postgres/blob/master/integration.py) also exercises recovery across a promotion.

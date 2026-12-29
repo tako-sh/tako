@@ -127,6 +127,16 @@ fn helper(name: &str) -> Result<PathBuf, String> {
 }
 
 fn netavark(root: &Path, action: &str, lease: &Lease) -> Result<(), String> {
+    if lease.request.is_null() {
+        // Use the same short-lived namespace creator as a connected task.
+        // Never attach a veth or register an isolated worker with DNS.
+        if action == "setup" {
+            let mut child = Command::new("/usr/bin/true");
+            namespaces::attach_new_net(&mut child, &lease.state.namespace).map_err(err)?;
+            command(&mut child)?;
+        }
+        return Ok(());
+    }
     // Keep the same serialized request for setup and teardown, even after
     // recovery. No image settings, container environment or secrets enter it.
     let dir = lease

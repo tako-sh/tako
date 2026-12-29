@@ -128,6 +128,8 @@ pub struct Service {
     pub name: Option<String>,
     pub program: Program,
     pub labels: Vec<(String, String)>,
+    /// Isolate the task in an empty network namespace with no bridge or resolver.
+    pub network_disabled: bool,
     pub networks: Vec<Network>,
     pub dns: Vec<String>,
     pub dns_options: Vec<String>,

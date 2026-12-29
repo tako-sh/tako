@@ -184,6 +184,31 @@ pub(super) fn build(
     namespace: PathBuf,
     leases: &HashMap<String, Lease>,
 ) -> Result<Lease, String> {
+    if spec.disabled {
+        if !spec.networks.is_empty()
+            || !spec.ports.is_empty()
+            || !spec.dns.is_empty()
+            || !spec.dns_options.is_empty()
+            || !spec.dns_search.is_empty()
+            || !spec.extra_hosts.is_empty()
+        {
+            return Err(
+                "An isolated task cannot attach networks, publish ports or configure DNS".into(),
+            );
+        }
+        return Ok(Lease {
+            state: NetworkState {
+                namespace,
+                ports: Vec::new(),
+                resolv_conf: String::new(),
+                hosts: "127.0.0.1 localhost\n::1 localhost\n".into(),
+                ip: Ipv4Addr::UNSPECIFIED,
+            },
+            request: Value::Null,
+            native: None,
+            links: vec![],
+        });
+    }
     let mut links = Vec::new();
     let mut networks = json!({});
     let mut info = json!({});
@@ -345,6 +370,23 @@ mod tests {
 
     fn plan(id: u64, spec: &NetworkSpec, leases: &HashMap<String, Lease>) -> Result<Lease, String> {
         build(&format!("{id:064x}"), spec, PathBuf::from("/netns"), leases)
+    }
+
+    #[test]
+    fn isolated_tasks_never_fall_back_to_a_bridge() {
+        let mut spec = NetworkSpec {
+            disabled: true,
+            ..Default::default()
+        };
+        let lease = plan(1, &spec, &HashMap::new()).unwrap();
+        assert!(lease.request.is_null() && lease.links.is_empty());
+        assert!(lease.native.is_none() && lease.state.ports.is_empty());
+        assert!(lease.state.resolv_conf.is_empty());
+        spec.dns.push("1.1.1.1".into());
+        assert!(plan(1, &spec, &HashMap::new()).is_err());
+        spec.dns.clear();
+        spec.networks.push(project("test"));
+        assert!(plan(1, &spec, &HashMap::new()).is_err());
     }
 
     #[test]

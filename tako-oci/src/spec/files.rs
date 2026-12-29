@@ -229,6 +229,11 @@ pub(super) fn managed(root: &Path, mount: &Mount) -> Result<PathBuf, String> {
     match parts.as_slice() {
         ["apps", app, env, "data", "app"] if identifier(app) && identifier(env) => (),
         ["shared", "data", "app"] if mount.target == "/tako/shared-data" => (),
+        ["runtime", "images", worker]
+            if worker.starts_with("worker-")
+                && identifier(worker)
+                && mount.target == "/run/tako-images"
+                && mount.read_only => {}
         ["runtime", "compose", project]
             if identifier(project) && mount.target == "/run/tako" && mount.read_only => {}
         _ => return Err("Unapproved host bind source".into()),

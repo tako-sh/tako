@@ -160,11 +160,12 @@ if [[ "$E2E_USE_PREBUILT" != 1 ]] && { [[ ! -f "$E2E_BIN_DIR/glibc/tako" ]] || [
     "$GLIBC_BUILDER_IMAGE" \
     sh -ec 'sh scripts/build-tako-run.sh && exec cargo build "$@"' sh \
       -p tako-server -p tako-network-helper -p tako-cli \
-      --bin tako --bin tako-dev-server --bin tako-agent --bin tako-proxy --bin tako-runtime --bin tako-network --bin tako-provision --bin tako-updater \
+      --bin tako --bin tako-dev-server --bin tako-agent --bin tako-proxy --bin tako-image-worker --bin tako-runtime --bin tako-network --bin tako-provision --bin tako-updater \
       --locked --release
   cp "$E2E_CARGO_TARGET_DIR/release/tako" \
      "$E2E_CARGO_TARGET_DIR/release/tako-dev-server" \
      "$E2E_CARGO_TARGET_DIR/release/tako-agent" \
+     "$E2E_CARGO_TARGET_DIR/release/tako-image-worker" \
      "$E2E_CARGO_TARGET_DIR/release/tako-proxy" \
      "$E2E_CARGO_TARGET_DIR/release/tako-updater" \
      "$E2E_CARGO_TARGET_DIR/release/tako-provision" \
@@ -179,7 +180,7 @@ fi
 
 remove_fixture
 if [[ "$E2E_USE_PREBUILT" == 1 ]]; then
-  for binary in tako tako-dev-server tako-agent tako-proxy tako-runtime tako-network tako-run tako-provision tako-updater; do
+  for binary in tako tako-dev-server tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-run tako-provision tako-updater; do
     test -x "$E2E_BIN_DIR/glibc/$binary"
   done
   for service in server-ubuntu server-alma runner; do

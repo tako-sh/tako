@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NetworkSpec {
+    pub disabled: bool,
     pub networks: Vec<Network>,
     pub ports: Vec<PublishedPort>,
     pub dns: Vec<String>,

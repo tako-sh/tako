@@ -124,7 +124,7 @@ case "$download_url" in
     tar -xzf "$tmp_payload" -C "$tmp_extract"
     ;;
 esac
-for binary in tako-agent tako-proxy tako-runtime tako-network tako-run tako-provision tako-updater; do
+for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-run tako-provision tako-updater; do
   [ -f "$tmp_extract/$binary" ] && [ ! -L "$tmp_extract/$binary" ] && [ -s "$tmp_extract/$binary" ] || {
     echo "error: archive must contain a regular, nonempty $binary binary" >&2
     exit 1
@@ -148,10 +148,6 @@ fi
 getent group tako-app >/dev/null 2>&1 || groupadd --system tako-app
 usermod -a -G tako-app "$TAKO_USER"
 verify_oci_subids
-if ! id -u tako-images >/dev/null 2>&1; then
-  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
-fi
-
 if ! id -u tako-updater >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir /var/lib/tako-updater --shell /usr/sbin/nologin tako-updater
 fi
@@ -170,11 +166,11 @@ done
 # Drop privileges before touching anything in the updater's state directory.
 install -d -o tako-updater -g tako-updater -m 0755 /var/lib/tako-updater
 chmod 0711 "$tmp_extract"
-for binary in tako-agent tako-proxy tako-runtime tako-run version.json; do
+for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-run version.json; do
   chmod 0644 "$tmp_extract/$binary"
 done
 runuser -u tako-updater -- /usr/local/libexec/tako/tako-updater seed "$tmp_extract" "$release_id"
-for binary in tako-agent tako-proxy tako-runtime tako-run; do
+for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-run; do
   ln -sfnT "/var/lib/tako-updater/current/$binary" "/usr/local/bin/$binary"
 done
 echo "OK installed Tako Server"

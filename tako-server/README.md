@@ -10,8 +10,8 @@ starts draining only after the new process reports ready.
 
 `tako-network` handles privileged WireGuard operations on demand. A
 separate unprivileged network agent maintains time-limited access grants
-independently of deployments. The root-owned `tako-provision` helper and
-the image worker are socket activated. Install or replace host helpers
+independently of deployments. The root-owned `tako-provision` helper is
+socket activated. Install or replace host helpers
 explicitly with the administrator installer.
 
 ## Updates
@@ -76,7 +76,7 @@ On a server handoff, reuse a healthy container with the expected image, configur
 
 The optional [three-host PostgreSQL profile](../scripts/postgres-ha/README.md) runs PostgreSQL with Patroni, etcd and HAProxy in separate containers per host. The rootless runtime manages all three and reports health and usage. Tako connects through the local writer router.
 
-Image transforms currently use an on-demand pool of isolated host processes. The server owns URL verification, source access and caching. Workers receive framed image data, transform options and limits over stdio. The pool reclaims workers that have been idle for at least five minutes.
+The proxy verifies URLs, reads sources and caches responses. The first transform pulls the pinned base in `tako-images/worker.image` if necessary. The runtime launches the signed `tako-image-worker` from the release as a non-root OCI task with a read-only filesystem and no network. A private Unix socket carries only framed bytes, options and limits. Up to two workers handle requests. They exit when the proxy disconnects or the pool reaps them after five idle minutes. Replacing the executable retires old workers at the next checkout.
 
 ## Routing policy
 

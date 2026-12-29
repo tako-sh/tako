@@ -199,6 +199,7 @@ pub enum SystemService {
     Etcd,
     Broker,
     PostgresRouter,
+    Images,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

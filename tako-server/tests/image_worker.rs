@@ -1,6 +1,8 @@
 use std::io::Cursor;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 use image::{ImageBuffer, ImageFormat, Rgb};
 
@@ -8,8 +10,47 @@ const PNG_1X1_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
 const GIF_32X16_TWO_FRAMES_BASE64: &str = "R0lGODlhIAAQAPAAAP8AAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAAAAACwAAAAAIAAQAAACFISPqcvtD6OctNqLs968+w+G4kgVACH5BAAAAAAALAAAAAAgABAAgAAA/wAAAAIUhI+py+0Po5y02ouz3rz7D4biSBUAOw==";
 
+fn connect() -> (Child, UnixStream) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-image-worker"))
+        .arg(&path)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok((mut socket, _)) = listener.accept() {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let mut ready = [0];
+            socket.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"R");
+            return (child, socket);
+        }
+        assert!(child.try_wait().unwrap().is_none());
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("worker never connected");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn request_once(request: serde_json::Value) -> serde_json::Value {
+    let (mut child, mut socket) = connect();
+    write_worker_frame(&mut socket, request.to_string().as_bytes());
+    let result = read_worker_frame(&mut socket);
+    drop(socket);
+    assert!(child.wait().unwrap().success());
+    result
+}
+
 #[test]
-fn hidden_image_worker_mode_returns_protocol_errors_on_stdout() {
+fn image_worker_returns_protocol_errors() {
     let request = serde_json::json!({
         "source_base64": "bm90LWltYWdl",
         "source_content_type": "image/png",
@@ -27,23 +68,10 @@ fn hidden_image_worker_mode_returns_protocol_errors_on_stdout() {
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
-        .arg("--image-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn image worker");
-    write_worker_frame(
-        child.stdin.as_mut().expect("worker stdin"),
-        request.to_string().as_bytes(),
-    );
-    drop(child.stdin.take());
+    let response = request_once(request);
 
-    let output = child.wait_with_output().expect("wait for image worker");
-
-    assert!(output.status.success());
     assert_eq!(
-        read_worker_frame(output.stdout.as_slice()),
+        response,
         serde_json::json!({
             "status": "error",
             "error": "unsupported_format"
@@ -52,7 +80,7 @@ fn hidden_image_worker_mode_returns_protocol_errors_on_stdout() {
 }
 
 #[test]
-fn hidden_image_worker_mode_transforms_valid_sources() {
+fn image_worker_transforms_valid_sources() {
     let request = serde_json::json!({
         "source_base64": PNG_1X1_BASE64,
         "source_content_type": "image/png",
@@ -70,22 +98,8 @@ fn hidden_image_worker_mode_transforms_valid_sources() {
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
-        .arg("--image-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn image worker");
-    write_worker_frame(
-        child.stdin.as_mut().expect("worker stdin"),
-        request.to_string().as_bytes(),
-    );
-    drop(child.stdin.take());
+    let response = request_once(request);
 
-    let output = child.wait_with_output().expect("wait for image worker");
-    let response = read_worker_frame(output.stdout.as_slice());
-
-    assert!(output.status.success());
     assert_eq!(response["status"], "ok");
     assert_eq!(response["format"], "webp");
     assert_eq!(response["width"], 1);
@@ -98,7 +112,7 @@ fn hidden_image_worker_mode_transforms_valid_sources() {
 }
 
 #[test]
-fn hidden_image_worker_mode_transforms_large_jpeg_sources() {
+fn image_worker_transforms_large_jpeg_sources() {
     let mut source = Cursor::new(Vec::new());
     let img = ImageBuffer::from_fn(1672, 941, |x, y| {
         Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
@@ -123,27 +137,8 @@ fn hidden_image_worker_mode_transforms_large_jpeg_sources() {
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
-        .arg("--image-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn image worker");
-    write_worker_frame(
-        child.stdin.as_mut().expect("worker stdin"),
-        request.to_string().as_bytes(),
-    );
-    drop(child.stdin.take());
+    let response = request_once(request);
 
-    let output = child.wait_with_output().expect("wait for image worker");
-    let response = read_worker_frame(output.stdout.as_slice());
-
-    assert!(
-        output.status.success(),
-        "worker exited with {}\nstderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
     assert_eq!(response["status"], "ok");
     assert_eq!(response["format"], "webp");
     assert_eq!(response["width"], 1200);
@@ -156,7 +151,7 @@ fn hidden_image_worker_mode_transforms_large_jpeg_sources() {
 }
 
 #[test]
-fn hidden_image_worker_mode_transforms_animated_gif_sources() {
+fn image_worker_transforms_animated_gif_sources() {
     let request = serde_json::json!({
         "source_base64": GIF_32X16_TWO_FRAMES_BASE64,
         "source_content_type": "image/gif",
@@ -174,27 +169,8 @@ fn hidden_image_worker_mode_transforms_animated_gif_sources() {
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
-        .arg("--image-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn image worker");
-    write_worker_frame(
-        child.stdin.as_mut().expect("worker stdin"),
-        request.to_string().as_bytes(),
-    );
-    drop(child.stdin.take());
+    let response = request_once(request);
 
-    let output = child.wait_with_output().expect("wait for image worker");
-    let response = read_worker_frame(output.stdout.as_slice());
-
-    assert!(
-        output.status.success(),
-        "worker exited with {}\nstderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
     assert_eq!(response["status"], "ok");
     assert_eq!(response["format"], "webp");
     assert_eq!(response["width"], 16);
@@ -207,7 +183,7 @@ fn hidden_image_worker_mode_transforms_animated_gif_sources() {
 }
 
 #[test]
-fn hidden_image_worker_mode_falls_back_to_webp_for_animated_gif_avif_requests() {
+fn image_worker_falls_back_to_webp_for_animated_gif_avif_requests() {
     let request = serde_json::json!({
         "source_base64": GIF_32X16_TWO_FRAMES_BASE64,
         "source_content_type": "image/gif",
@@ -225,27 +201,8 @@ fn hidden_image_worker_mode_falls_back_to_webp_for_animated_gif_avif_requests() 
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
-        .arg("--image-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn image worker");
-    write_worker_frame(
-        child.stdin.as_mut().expect("worker stdin"),
-        request.to_string().as_bytes(),
-    );
-    drop(child.stdin.take());
+    let response = request_once(request);
 
-    let output = child.wait_with_output().expect("wait for image worker");
-    let response = read_worker_frame(output.stdout.as_slice());
-
-    assert!(
-        output.status.success(),
-        "worker exited with {}\nstderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
     assert_eq!(response["status"], "ok");
     assert_eq!(response["format"], "webp");
     assert_eq!(response["width"], 16);
@@ -258,7 +215,7 @@ fn hidden_image_worker_mode_falls_back_to_webp_for_animated_gif_avif_requests() 
 }
 
 #[test]
-fn hidden_image_worker_mode_handles_multiple_framed_requests_in_one_process() {
+fn image_worker_handles_multiple_framed_requests_in_one_process() {
     let invalid_request = serde_json::json!({
         "source_base64": "bm90LWltYWdl",
         "source_content_type": "image/png",
@@ -292,20 +249,12 @@ fn hidden_image_worker_mode_handles_multiple_framed_requests_in_one_process() {
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
-        .arg("--image-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn image worker");
-    let mut stdin = child.stdin.take().expect("worker stdin");
-    let mut stdout = child.stdout.take().expect("worker stdout");
-
-    write_worker_frame(&mut stdin, invalid_request.to_string().as_bytes());
-    let first_response = read_worker_frame(&mut stdout);
-    write_worker_frame(&mut stdin, valid_request.to_string().as_bytes());
-    let second_response = read_worker_frame(&mut stdout);
-    drop(stdin);
+    let (mut child, mut socket) = connect();
+    write_worker_frame(&mut socket, invalid_request.to_string().as_bytes());
+    let first_response = read_worker_frame(&mut socket);
+    write_worker_frame(&mut socket, valid_request.to_string().as_bytes());
+    let second_response = read_worker_frame(&mut socket);
+    drop(socket);
     let status = child.wait().expect("wait for image worker");
 
     assert!(status.success());

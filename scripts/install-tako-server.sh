@@ -657,7 +657,7 @@ case "$action" in
           /etc/systemd/system/tako-agent.service.d/postgres.conf
       fi
       systemctl stop tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service
-      systemctl stop tako-provision.socket tako-images.socket
+      systemctl stop tako-provision.socket
       systemctl disable tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service 2>/dev/null || true
       if [ -f /etc/systemd/user/tako-runtime.service ]; then
         systemctl stop tako-runtime-ready.service
@@ -707,7 +707,6 @@ case "$action" in
         /etc/systemd/system/tako-proxy.service /etc/systemd/system/tako-proxy.socket \
         /etc/systemd/system/tako-dns.socket /etc/systemd/system/tako-pairing.socket \
         /etc/systemd/system/tako-provision.socket /etc/systemd/system/tako-provision@.service \
-        /etc/systemd/system/tako-images.socket /etc/systemd/system/tako-images@.service \
         /etc/systemd/system/tako-updater*.service /etc/systemd/system/tako-updater.timer \
         /etc/systemd/system/tako-runtime-restart.service /etc/polkit-1/rules.d/50-tako.rules \
         /etc/systemd/system/tako-network-agent.service \
@@ -722,7 +721,7 @@ case "$action" in
     rm -f -- "$tako_socket"
     rmdir -- "$(dirname "$tako_socket")" 2>/dev/null || true
     [ "$action" = implode ] || exit 0
-    rm -f /usr/local/bin/tako-agent /usr/local/bin/tako-proxy /usr/local/bin/tako-runtime /usr/local/bin/tako-run /usr/local/bin/tako-server-service
+    rm -f /usr/local/bin/tako-agent /usr/local/bin/tako-proxy /usr/local/bin/tako-image-worker /usr/local/bin/tako-runtime /usr/local/bin/tako-run /usr/local/bin/tako-server-service
     rm -f /etc/tako/isolation.conf
     rm -rf /usr/local/libexec/tako /var/lib/tako-updater
     exit 0
@@ -1566,7 +1565,7 @@ case "$download_url" in
     tar -xzf "$tmp_payload" -C "$tmp_extract"
     ;;
 esac
-for binary in tako-agent tako-proxy tako-runtime tako-network tako-run tako-provision tako-updater; do
+for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-run tako-provision tako-updater; do
   [ -f "$tmp_extract/$binary" ] && [ ! -L "$tmp_extract/$binary" ] && [ -s "$tmp_extract/$binary" ] || {
     echo "error: archive must contain a regular, nonempty $binary binary" >&2
     exit 1
@@ -1590,10 +1589,6 @@ fi
 getent group tako-app >/dev/null 2>&1 || groupadd --system tako-app
 usermod -a -G tako-app "$TAKO_USER"
 verify_oci_subids
-if ! id -u tako-images >/dev/null 2>&1; then
-  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
-fi
-
 if ! id -u tako-updater >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir /var/lib/tako-updater --shell /usr/sbin/nologin tako-updater
 fi
@@ -1612,11 +1607,11 @@ done
 # Drop privileges before touching anything in the updater's state directory.
 install -d -o tako-updater -g tako-updater -m 0755 /var/lib/tako-updater
 chmod 0711 "$tmp_extract"
-for binary in tako-agent tako-proxy tako-runtime tako-run version.json; do
+for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-run version.json; do
   chmod 0644 "$tmp_extract/$binary"
 done
 runuser -u tako-updater -- /usr/local/libexec/tako/tako-updater seed "$tmp_extract" "$release_id"
-for binary in tako-agent tako-proxy tako-runtime tako-run; do
+for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-run; do
   ln -sfnT "/var/lib/tako-updater/current/$binary" "/usr/local/bin/$binary"
 done
 echo "OK installed Tako Server"
@@ -1941,38 +1936,6 @@ RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID CAP_AUDIT_WRITE
 RuntimeMaxSec=60
 EOF
-  cat > /etc/systemd/system/tako-images.socket <<EOF
-[Socket]
-ListenStream=/run/tako-images.sock
-Accept=yes
-MaxConnections=8
-SocketGroup=$TAKO_USER
-SocketMode=0660
-RemoveOnStop=yes
-EOF
-  cat > /etc/systemd/system/tako-images@.service <<'EOF'
-[Service]
-ExecStart=/usr/local/bin/tako-proxy --image-worker
-User=tako-images
-Group=tako-images
-StandardInput=socket
-StandardOutput=socket
-StandardError=journal
-Environment=VIPS_CONCURRENCY=2
-LimitNOFILE=128
-LimitAS=2G
-TasksMax=64
-MemoryMax=1G
-CapabilityBoundingSet=
-NoNewPrivileges=yes
-ProtectHome=yes
-ProtectSystem=strict
-PrivateNetwork=yes
-PrivateTmp=yes
-PrivateDevices=yes
-RestrictAddressFamilies=AF_UNIX
-EOF
-
   cat > /etc/systemd/system/tako-agent.service <<EOF
 [Unit]
 Description=Tako Server management agent
@@ -2012,9 +1975,9 @@ EOF
   cat > /etc/systemd/system/tako-proxy.service <<EOF
 [Unit]
 Description=Tako Server HTTP and TLS proxy
-Requires=tako-proxy.socket tako-images.socket
+Requires=tako-proxy.socket
 Wants=tako-agent.service
-After=tako-proxy.socket tako-images.socket tako-agent.service
+After=tako-proxy.socket tako-agent.service
 
 [Service]
 Type=notify
@@ -2030,6 +1993,8 @@ ProtectKernelModules=yes
 RestrictSUIDSGID=yes
 PrivateDevices=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+Environment=TAKO_DATA_DIR=$TAKO_HOME
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 ExecStart=/usr/local/bin/tako-proxy --data-dir $TAKO_HOME $TAKO_PUBLIC_PORT_ARGS
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always

@@ -47,13 +47,13 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
     && mkdir -p /run/sshd \
     && printf '#!/bin/sh\nexit 0\n' > /tmp/tako-server \
     && chmod +x /tmp/tako-server \
-    && cp /tmp/tako-server /tmp/tako-agent && cp /tmp/tako-server /tmp/tako-proxy && cp /tmp/tako-server /tmp/tako-runtime && cp /tmp/tako-server /tmp/tako-provision \
+    && cp /tmp/tako-server /tmp/tako-agent && cp /tmp/tako-server /tmp/tako-image-worker && cp /tmp/tako-server /tmp/tako-proxy && cp /tmp/tako-server /tmp/tako-runtime && cp /tmp/tako-server /tmp/tako-provision \
     && printf '%s\n' '{"version":"0.0.0-local","breaking":false,"safe_patch":false}' > /tmp/version.json \
-    && tar -cf - -C /tmp tako-agent tako-proxy tako-runtime tako-network tako-run tako-provision tako-updater version.json | zstd -o /tmp/tako-server.tar.zst \
+    && tar -cf - -C /tmp tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-run tako-provision tako-updater version.json | zstd -o /tmp/tako-server.tar.zst \
     && sha256sum /tmp/tako-server.tar.zst | awk '{print $1}' > /tmp/tako-server.tar.zst.sha256 \
     && TAKO_SERVER_URL="file:///tmp/tako-server.tar.zst" TAKO_RESTART_SERVICE=0 TAKO_SERVER_NAME=e2e sh /tmp/install-tako-server.sh \
     && rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
-    && rm -f /tmp/install-tako-server.sh /tmp/tako-server /tmp/tako-server.tar.zst /tmp/tako-server.tar.zst.sha256 /tmp/tako-network /tmp/tako-run /tmp/tako-updater /tmp/tako-agent /tmp/tako-runtime /tmp/tako-provision /tmp/tako-proxy /tmp/version.json
+    && rm -f /tmp/install-tako-server.sh /tmp/tako-server /tmp/tako-server.tar.zst /tmp/tako-server.tar.zst.sha256 /tmp/tako-network /tmp/tako-run /tmp/tako-updater /tmp/tako-agent /tmp/tako-runtime /tmp/tako-provision /tmp/tako-proxy /tmp/tako-image-worker /tmp/version.json
 
 COPY e2e/docker/server/entrypoint.sh /usr/local/bin/tako-e2e-entrypoint.sh
 RUN --mount=type=secret,id=proxy_ca,mode=0444 \

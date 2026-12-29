@@ -17,7 +17,8 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const ROOT: &str = "/var/lib/tako-updater";
-const FILES: [&str; 5] = [
+const FILES: [&str; 6] = [
+    "tako-image-worker",
     "tako-agent",
     "tako-proxy",
     "tako-runtime",

@@ -8,7 +8,7 @@ printf '%s\n' '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
 
 server="${TAKO_TEST_SERVER_BIN:-/workspace/.e2e-bin/glibc/tako-agent}"
 printf '%s\n' '{"version":"0.0.0-local","breaking":false,"safe_patch":false}' > /tmp/version.json
-tar -cf - -C "$(dirname "$server")" tako-agent tako-proxy tako-runtime tako-network tako-run tako-provision tako-updater -C /tmp version.json | zstd -f -o /tmp/tako-isolation.tar.zst
+tar -cf - -C "$(dirname "$server")" tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-run tako-provision tako-updater -C /tmp version.json | zstd -f -o /tmp/tako-isolation.tar.zst
 sha256sum /tmp/tako-isolation.tar.zst | awk '{print $1}' > /tmp/tako-isolation.tar.zst.sha256
 TAKO_SERVER_URL=file:///tmp/tako-isolation.tar.zst TAKO_RESTART_SERVICE=0 TAKO_SERVER_NAME=isolation-test sh /workspace/scripts/install-tako-server.sh
 
@@ -65,8 +65,5 @@ setpriv --reuid="$second_group" --regid="$second_group" --groups=tako-app --no-n
   sh -eu -c 'test "$(cat "$1")" = first; printf "%s\n" second >> "$1"' sh "$shared_file"
 test "$(cat "$shared_file")" = "$(printf 'first\nsecond')"
 
-# Re-exec the installed image worker after dropping identity with NNP.
-# EOF exits cleanly before parsing input, checking the kernel exec boundary.
-setpriv --reuid=tako-images --regid=tako-images --clear-groups --inh-caps=-all --ambient-caps=-all --no-new-privs \
-  /usr/bin/env -i PATH=/usr/bin:/bin VIPS_CONCURRENCY=2 /usr/local/bin/tako-agent --image-worker </dev/null
+su -s /bin/sh tako -c 'test -x /usr/local/bin/tako-image-worker && test ! -w /usr/local/bin/tako-image-worker' </dev/null
 echo 'PASS: installed helper, service bounding set, per-app identities, manifest protection, tenant directories, cgroup limits, release ownership'

@@ -302,6 +302,7 @@ impl TryFrom<service::Service> for Spec {
         {
             return Err("Invalid network settings".into());
         }
+        spec.network.disabled = service.network_disabled;
         spec.network.hostname = service.hostname;
         spec.network.dns = service.dns;
         spec.network.dns_search = service.dns_search;

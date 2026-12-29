@@ -17,6 +17,7 @@ mod drain_observer;
 mod host_stats;
 mod identity;
 mod image_worker;
+pub use image_worker::serve as serve_image_worker;
 mod instances;
 mod isolation;
 mod lb;
@@ -292,9 +293,6 @@ pub struct Args {
     #[arg(long, default_value_t = 9898)]
     pub metrics_port: u16,
 
-    /// Run the isolated image transform worker protocol on stdin/stdout.
-    #[arg(long, hide = true)]
-    pub image_worker: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -338,10 +336,6 @@ pub fn agent_main() -> Result<(), Box<dyn std::error::Error>> {
     if args.network_bootstrap {
         let data_dir = args.data_dir.as_deref().unwrap_or("/opt/tako");
         return network_bootstrap::run(Path::new(data_dir));
-    }
-    if args.image_worker {
-        image_worker::run_stdio().map_err(std::io::Error::other)?;
-        return Ok(());
     }
 
     init_tracing_and_run(args)
@@ -414,16 +408,11 @@ struct ProxyArgs {
     metrics_port: u16,
     #[arg(long, default_value = "/opt/tako")]
     data_dir: std::path::PathBuf,
-    #[arg(long, hide = true)]
-    image_worker: bool,
 }
 
 pub fn proxy_main() -> Result<(), Box<dyn std::error::Error>> {
     let args = ProxyArgs::parse();
     install_rustls_crypto_provider();
-    if args.image_worker {
-        return image_worker::run_stdio().map_err(|error| std::io::Error::other(error).into());
-    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()

@@ -213,7 +213,8 @@ jobs:
           set -euo pipefail
           sudo sh scripts/ci-apt.sh libseccomp-dev
           cargo build --manifest-path tako-run/Cargo.toml --locked --release
-          cargo build --locked -p tako-server --bin tako-runtime
+          cargo build --locked -p tako-server --bin tako-runtime --bin tako-image-worker
+          sudo install -m 0755 target/debug/tako-image-worker /usr/local/bin/tako-image-worker
           cargo build --locked -p tako-builder --bin tako-builder
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
           export TAKO_DATA_DIR="$TAKO_TEST_RUNTIME_DATA"
@@ -224,6 +225,7 @@ jobs:
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           trap 'tako-runtime runtime-ctl reset; systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service' EXIT
           tako-runtime runtime-ctl check
+          cargo test -p tako-server --locked --lib installed_image_worker_reuses_then_reaps_the_task -- --ignored
           cargo test -p tako-cli --locked --bin tako dockerfile_archives_use_each_target_image -- --ignored
           cargo test -p tako-compose --locked --lib --test runtime --test detached -- --ignored --test-threads=1
           cargo test -p tako-server --locked --lib compose_runtime::tests -- --ignored --test-threads=1
@@ -564,6 +566,7 @@ jobs:
           path: |
             target/release/tako-agent
             target/release/tako-proxy
+            target/release/tako-image-worker
             target/release/tako-runtime
             target/release/tako-updater
             target/release/tako-provision
@@ -620,6 +623,7 @@ jobs:
           path: |
             target/release/tako-agent
             target/release/tako-proxy
+            target/release/tako-image-worker
             target/release/tako-runtime
             target/release/tako-updater
             target/release/tako-provision

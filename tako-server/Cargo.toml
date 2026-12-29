@@ -13,6 +13,10 @@ name = "tako-proxy"
 path = "src/frontend.rs"
 
 [[bin]]
+name = "tako-image-worker"
+path = "src/image.rs"
+
+[[bin]]
 name = "tako-runtime"
 path = "src/runtime.rs"
 

@@ -61,8 +61,8 @@ pub(super) async fn run_worker_pool_request(
 
 async fn checkout_worker(app_name: &str) -> Result<ImageWorkerProcess, ImageError> {
     let mut workers = worker_pool().lock().await;
-    while let Some(mut worker) = workers.pop() {
-        if worker.is_running(app_name) {
+    while let Some(worker) = workers.pop() {
+        if worker.is_running() {
             return Ok(worker);
         }
     }
@@ -169,6 +169,46 @@ fn worker_queue_depth() -> &'static AtomicUsize {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    #[ignore = "requires a disposable installed rootless runtime and worker"]
+    async fn installed_image_worker_reuses_then_reaps_the_task() {
+        let tasks = || async {
+            tako_oci::client::list(&[
+                "sh.tako.kind=system".into(),
+                "sh.tako.service=images".into(),
+            ])
+            .await
+            .unwrap()
+        };
+        assert!(tasks().await.is_empty());
+        let invalid = run_worker_pool_request("example", b"{}".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&invalid).unwrap()["status"],
+            "error"
+        );
+        let first = tasks().await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["running"], true);
+        let input = serde_json::json!({
+            "source_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+            "source_content_type":"image/png","format":"webp","width":16,"height":null,"fit":null,"crop":null,"quality":75,
+            "limits":{"max_source_bytes":8388608,"max_image_width":8000,"max_image_height":8000,"max_decoded_pixels":32000000}
+        });
+        let result = run_worker_pool_request("example", serde_json::to_vec(&input).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&result).unwrap()["format"],
+            "webp"
+        );
+        assert_eq!(tasks().await[0]["id"], first[0]["id"]);
+        worker_pool().lock().await[0].idle_since = Instant::now() - IMAGE_WORKER_IDLE_TIMEOUT;
+        prune_idle_workers().await;
+        assert!(tasks().await.is_empty());
+    }
 
     #[test]
     fn worker_concurrency_scales_with_host_without_exceeding_limit() {

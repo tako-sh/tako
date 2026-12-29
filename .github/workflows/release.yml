@@ -154,11 +154,11 @@ jobs:
             local name="tako-server-linux-${arch}-${libc}.tar.zst"
             local out="dist/${name}"
             tmpdir="$(mktemp -d)"
-            install -m 0755 "$src/tako-agent" "$src/tako-proxy" "$src/tako-runtime" "$src/tako-network" "$src/tako-run" "$src/tako-updater" "$src/tako-provision" "$tmpdir/"
+            install -m 0755 "$src/tako-agent" "$src/tako-image-worker" "$src/tako-proxy" "$src/tako-runtime" "$src/tako-network" "$src/tako-run" "$src/tako-updater" "$src/tako-provision" "$tmpdir/"
             printf '{"version":"0.0.0-%.7s","breaking":false,"safe_patch":false}\n' "$RELEASE_SHA" > "$tmpdir/version.json"
             source scripts/server-installer/50-dependencies.sh
             install_umoci "$arch" "$tmpdir/source" "$tmpdir/umoci"
-            tar -cf - -C "$tmpdir" tako-agent tako-proxy tako-runtime tako-network tako-run tako-provision tako-updater version.json umoci -C "$GITHUB_WORKSPACE" scripts/install-tako-server.sh | zstd -19 -o "$out"
+            tar -cf - -C "$tmpdir" tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-run tako-provision tako-updater version.json umoci -C "$GITHUB_WORKSPACE" scripts/install-tako-server.sh | zstd -19 -o "$out"
             (cd dist && sha256sum "$name") > "${out}.sha256"
             rm -rf "$tmpdir"
           }

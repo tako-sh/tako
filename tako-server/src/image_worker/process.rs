@@ -1,106 +1,189 @@
-use super::IMAGE_LOG_SOURCE;
-#[cfg(any(test, not(target_os = "linux")))]
-use super::IMAGE_WORKER_STDERR_LIMIT;
 use super::framing::{read_worker_frame_async, write_worker_frame_async};
-#[cfg(not(target_os = "linux"))]
-use std::process::Stdio;
-use std::time::Instant;
+use std::{
+    fs, io,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 use tako_images::ImageError;
-#[cfg(not(target_os = "linux"))]
-use tokio::io::AsyncReadExt;
-use tokio::process::Child;
-#[cfg(not(target_os = "linux"))]
-use tokio::process::{ChildStderr, Command};
+use tako_oci::{
+    client,
+    service::{Mount, Service},
+};
+use tokio::{
+    io::AsyncReadExt,
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+
+const IMAGE: &str = include_str!("../../../tako-images/worker.image");
+const WORKER: &str = "/usr/local/bin/tako-image-worker";
+const MOUNT: &str = "/run/tako-images";
+
+fn service(dir: &Path) -> Result<Service, String> {
+    let name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid worker name")?;
+    let mut task = Service::new(IMAGE.trim(), Some(&format!("tako-images-{name}")));
+    task.labels.extend([
+        ("sh.tako.kind".into(), "system".into()),
+        ("sh.tako.service".into(), "images".into()),
+        ("sh.tako.version".into(), IMAGE.trim().into()),
+    ]);
+    task.mounts.push(Mount::bind(
+        dir.to_str().ok_or("Invalid worker path")?,
+        MOUNT,
+        true,
+    )?);
+    task.program.entrypoint = Some(vec![format!("{MOUNT}/worker")]);
+    task.program.command = vec![format!("{MOUNT}/worker.sock")];
+    task.user = Some("65534:65534".into());
+    task.cap_drop.push("ALL".into());
+    task.network_disabled = true;
+    task.read_only = true;
+    task.disable_logs = true;
+    task.limits.memory = Some("1g".into());
+    task.limits.cpus = Some("1".into());
+    task.limits.pids = Some("64".into());
+    task.limits.nofile = Some(128);
+    task.env.push(("RAYON_NUM_THREADS".into(), "2".into()));
+    task.stop_timeout = Some(2);
+    Ok(task)
+}
+
+type Generation = (u64, u64);
+
+fn generation(meta: fs::Metadata) -> Generation {
+    (meta.dev(), meta.ino())
+}
+
+fn prepare(root: &Path, worker: &Path) -> io::Result<(tempfile::TempDir, Generation)> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root)?;
+    let meta = root.symlink_metadata()?;
+    if !meta.is_dir() || meta.mode() & 0o777 != 0o700 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other("Image pool directory must be private"));
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("worker-")
+        .tempdir_in(root)?;
+    let mut source = fs::File::open(worker)?;
+    let mut dest = fs::File::create_new(dir.path().join("worker"))?;
+    // Only the worker and a one-use socket enter the mount. In particular
+    // there is no path back to the release tree, source cache or secrets.
+    io::copy(&mut source, &mut dest)?;
+    dest.set_permissions(fs::Permissions::from_mode(0o555))?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o711))?;
+    Ok((dir, generation(source.metadata()?)))
+}
+
+struct Task(Option<String>);
+
+impl Task {
+    async fn remove(id: String) {
+        let _ = client::stop(&id, 2).await;
+        if let Err(error) = client::remove(&id).await {
+            tracing::warn!(%error, "Failed to remove image task");
+        }
+    }
+}
+
+// Covers cancellation during startup, request cancellation, and losing the
+// client mid-frame. On proxy process death the socket independently hits EOF.
+impl Drop for Task {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(Self::remove(id));
+        }
+    }
+}
 
 pub(super) struct ImageWorkerProcess {
-    child: Option<Child>,
-    stdin: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
-    stdout: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    socket: UnixStream,
+    task: Task,
+    generation: Generation,
     pub(super) idle_since: Instant,
 }
 
 impl ImageWorkerProcess {
-    pub(super) async fn spawn(app_name: &str) -> Result<Self, ImageError> {
-        #[cfg(target_os = "linux")]
+    async fn start() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        static PULL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         {
-            let socket = tokio::net::UnixStream::connect("/run/tako-images.sock")
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, app=%app_name, "Image worker unavailable");
-                    ImageError::TransformFailed
-                })?;
-            let (stdout, stdin) = socket.into_split();
-            Ok(Self {
-                child: None,
-                stdin: Box::new(stdin),
-                stdout: Box::new(stdout),
-                idle_since: Instant::now(),
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let exe = worker_executable_path()?;
-            let mut command = Command::new(exe);
-            command
-                .arg("--image-worker")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            isolate_worker_command(&mut command).map_err(|error| {
-                tracing::warn!(%error, "Failed to isolate image worker");
-                ImageError::TransformFailed
-            })?;
-            let mut child = command.spawn().map_err(|error| {
-                tracing::warn!(
-                    app = %app_name,
-                    source = IMAGE_LOG_SOURCE,
-                    error = %error,
-                    "Failed to start image worker process"
-                );
-                ImageError::TransformFailed
-            })?;
-
-            if let Some(stderr) = child.stderr.take() {
-                drain_worker_stderr(app_name, stderr);
+            let _lock = PULL.lock().await;
+            let image = IMAGE.trim();
+            if client::inspect_image(image).await.is_err() {
+                let id = client::pull(image, None).await?;
+                client::image_tag(&id, image).await?;
             }
-
-            let stdin = child.stdin.take().ok_or(ImageError::TransformFailed)?;
-            let stdout = child.stdout.take().ok_or(ImageError::TransformFailed)?;
-            Ok(Self {
-                child: Some(child),
-                stdin: Box::new(stdin),
-                stdout: Box::new(stdout),
-                idle_since: Instant::now(),
-            })
         }
+        // A SIGKILLed proxy cannot remove its stopped workers. Never touch
+        // running workers owned by a draining or replacement proxy.
+        for old in client::list(&[
+            "sh.tako.kind=system".into(),
+            "sh.tako.service=images".into(),
+        ])
+        .await?
+        {
+            if old["state"] == "exited"
+                && let Some(id) = old["id"].as_str()
+            {
+                let _ = client::remove(id).await;
+            }
+        }
+        let root = std::env::var_os("TAKO_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "/opt/tako".into())
+            .join("runtime/images");
+        let (dir, generation) =
+            tokio::task::spawn_blocking(move || prepare(&root, Path::new(WORKER))).await??;
+        let path = dir.path().join("worker.sock");
+        let listener = UnixListener::bind(&path)?;
+        // The outer 0700 directory protects this socket on the host. Only
+        // the remapped container UID has access through the private bind.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
+        let id = client::create(service(dir.path())?).await?;
+        let task = Task(Some(id.clone()));
+        client::start(&id).await?;
+        let socket = timeout(Duration::from_secs(5), async {
+            let (mut socket, _) = listener.accept().await?;
+            if socket.read_u8().await? != b'R' {
+                return Err(io::Error::other("Unexpected worker handshake"));
+            }
+            Ok(socket)
+        })
+        .await??;
+        // Both directory entries can disappear once exec and connect finish.
+        drop(dir);
+        Ok(Self {
+            socket,
+            task,
+            generation,
+            idle_since: Instant::now(),
+        })
     }
 
-    pub(super) fn is_running(&mut self, app_name: &str) -> bool {
-        let Some(child) = self.child.as_mut() else {
-            return true;
-        };
-        match child.try_wait() {
-            Ok(None) => true,
-            Ok(Some(status)) => {
-                tracing::warn!(
-                    app = %app_name,
-                    source = IMAGE_LOG_SOURCE,
-                    status = %status,
-                    "Image worker process exited"
-                );
-                false
-            }
-            Err(error) => {
-                tracing::warn!(
-                    app = %app_name,
-                    source = IMAGE_LOG_SOURCE,
-                    error = %error,
-                    "Failed to inspect image worker process"
-                );
-                false
-            }
-        }
+    pub(super) async fn spawn(app_name: &str) -> Result<Self, ImageError> {
+        timeout(Duration::from_secs(90), Self::start())
+            .await
+            .map_err(|_| {
+                tracing::warn!(app=%app_name, "Image worker startup timed out");
+                ImageError::TransformFailed
+            })?
+            .map_err(|error| {
+                tracing::warn!(%error, app=%app_name, "Image worker startup failed");
+                ImageError::TransformFailed
+            })
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        self.idle_since.elapsed() < super::IMAGE_WORKER_IDLE_TIMEOUT
+            && fs::metadata(WORKER).is_ok_and(|meta| generation(meta) == self.generation)
+            && matches!(self.socket.try_read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
     }
 
     pub(super) async fn request(
@@ -108,133 +191,20 @@ impl ImageWorkerProcess {
         app_name: &str,
         input: &[u8],
     ) -> Result<Vec<u8>, ImageError> {
-        write_worker_frame_async(&mut self.stdin, input)
+        write_worker_frame_async(&mut self.socket, input).await?;
+        read_worker_frame_async(&mut self.socket)
             .await
-            .map_err(|error| {
-                tracing::warn!(
-                    app = %app_name,
-                    source = IMAGE_LOG_SOURCE,
-                    error = %error,
-                    "Failed to write image worker request"
-                );
-                error
-            })?;
-
-        read_worker_frame_async(&mut self.stdout)
-            .await
-            .map_err(|error| {
-                tracing::warn!(
-                    app = %app_name,
-                    source = IMAGE_LOG_SOURCE,
-                    error = %error,
-                    "Failed to read image worker response"
-                );
-                error
+            .inspect_err(|error| {
+                tracing::warn!(%error, app=%app_name, "Image worker response failed");
             })
     }
 
     pub(super) async fn stop(mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        drop(self.socket);
+        if let Some(id) = self.task.0.take() {
+            Task::remove(id).await;
         }
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn isolate_worker_command(command: &mut Command) -> Result<(), String> {
-    let isolation = worker_isolation()?;
-    command
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("VIPS_CONCURRENCY", "2")
-        .current_dir("/");
-    // SAFETY: the hook only applies the shared fork-safe process policy.
-    unsafe {
-        command.pre_exec(move || tako_spawn::install_process_isolation(&isolation));
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn worker_isolation() -> Result<tako_spawn::ProcessIsolation, String> {
-    let policy = tako_spawn::ProcessIsolation {
-        resource_limits: tako_spawn::ResourceLimits {
-            open_files: Some(128),
-            processes: Some(64),
-            address_space_bytes: if cfg!(target_os = "linux") {
-                Some(2 * 1024 * 1024 * 1024)
-            } else {
-                None
-            },
-        },
-        ..Default::default()
-    };
-    Ok(policy)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn drain_worker_stderr(app_name: &str, mut stderr: ChildStderr) {
-    let app_name = app_name.to_string();
-    tokio::spawn(async move {
-        let mut buffer = Vec::new();
-        let mut chunk = [0_u8; 1024];
-        let mut stderr_truncated = false;
-        loop {
-            match stderr.read(&mut chunk).await {
-                Ok(0) => break,
-                Ok(read) => {
-                    let remaining =
-                        (IMAGE_WORKER_STDERR_LIMIT as usize).saturating_sub(buffer.len());
-                    if remaining == 0 {
-                        stderr_truncated = true;
-                        continue;
-                    }
-                    let retained = read.min(remaining);
-                    buffer.extend_from_slice(&chunk[..retained]);
-                    stderr_truncated |= retained < read;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        app = %app_name,
-                        source = IMAGE_LOG_SOURCE,
-                        error = %error,
-                        "Failed to read image worker stderr"
-                    );
-                    return;
-                }
-            }
-        }
-
-        if !buffer.is_empty() {
-            let stderr = worker_stderr_snippet(&buffer);
-            tracing::warn!(
-                app = %app_name,
-                source = IMAGE_LOG_SOURCE,
-                stderr = %stderr,
-                stderr_truncated,
-                "Image worker wrote to stderr"
-            );
-        }
-    });
-}
-
-#[cfg(any(test, not(target_os = "linux")))]
-fn worker_stderr_snippet(bytes: &[u8]) -> String {
-    let snippet = String::from_utf8_lossy(bytes)
-        .replace('\r', "\\r")
-        .replace('\n', "\\n");
-    let snippet = snippet.trim();
-    if snippet.is_empty() {
-        "<empty>".to_string()
-    } else {
-        snippet.to_string()
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn worker_executable_path() -> Result<std::path::PathBuf, ImageError> {
-    std::env::current_exe().map_err(|_| ImageError::TransformFailed)
 }
 
 #[cfg(test)]
@@ -242,20 +212,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_stderr_snippet_is_single_line() {
-        assert_eq!(worker_stderr_snippet(b""), "<empty>");
-        assert_eq!(
-            worker_stderr_snippet(b"first line\nsecond line\r\n"),
-            "first line\\nsecond line\\r\\n"
+    fn worker_receives_only_one_read_only_mount_and_no_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("images");
+        let exe = dir.path().join("binary");
+        fs::write(&exe, b"release").unwrap();
+        let (bundle, initial) = prepare(&root, &exe).unwrap();
+        assert_eq!(initial, generation(exe.metadata().unwrap()));
+        assert_eq!(fs::read(bundle.path().join("worker")).unwrap(), b"release");
+        let task = service(bundle.path()).unwrap();
+        assert!(task.network_disabled && task.read_only && task.ports.is_empty());
+        assert!(task.image.contains("@sha256:") && task.restart.is_none());
+        assert!(
+            matches!(&task.mounts[..], [Mount::Bind { read_only: true, target, .. }] if target == MOUNT)
         );
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn worker_executable_path_uses_current_exe_off_linux() {
-        assert_eq!(
-            worker_executable_path().expect("worker executable path"),
-            std::env::current_exe().expect("current exe")
-        );
+        assert_eq!(task.cap_drop, ["ALL"]);
+        assert_eq!(task.user.as_deref(), Some("65534:65534"));
+        #[cfg(target_os = "linux")]
+        tako_oci::spec::Spec::try_from(task).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare(&root, &exe).is_err());
     }
 }

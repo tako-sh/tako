@@ -104,7 +104,7 @@ case "$action" in
           /etc/systemd/system/tako-agent.service.d/postgres.conf
       fi
       systemctl stop tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service
-      systemctl stop tako-provision.socket tako-images.socket
+      systemctl stop tako-provision.socket
       systemctl disable tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service 2>/dev/null || true
       if [ -f /etc/systemd/user/tako-runtime.service ]; then
         systemctl stop tako-runtime-ready.service
@@ -154,7 +154,6 @@ case "$action" in
         /etc/systemd/system/tako-proxy.service /etc/systemd/system/tako-proxy.socket \
         /etc/systemd/system/tako-dns.socket /etc/systemd/system/tako-pairing.socket \
         /etc/systemd/system/tako-provision.socket /etc/systemd/system/tako-provision@.service \
-        /etc/systemd/system/tako-images.socket /etc/systemd/system/tako-images@.service \
         /etc/systemd/system/tako-updater*.service /etc/systemd/system/tako-updater.timer \
         /etc/systemd/system/tako-runtime-restart.service /etc/polkit-1/rules.d/50-tako.rules \
         /etc/systemd/system/tako-network-agent.service \
@@ -169,7 +168,7 @@ case "$action" in
     rm -f -- "$tako_socket"
     rmdir -- "$(dirname "$tako_socket")" 2>/dev/null || true
     [ "$action" = implode ] || exit 0
-    rm -f /usr/local/bin/tako-agent /usr/local/bin/tako-proxy /usr/local/bin/tako-runtime /usr/local/bin/tako-run /usr/local/bin/tako-server-service
+    rm -f /usr/local/bin/tako-agent /usr/local/bin/tako-proxy /usr/local/bin/tako-image-worker /usr/local/bin/tako-runtime /usr/local/bin/tako-run /usr/local/bin/tako-server-service
     rm -f /etc/tako/isolation.conf
     rm -rf /usr/local/libexec/tako /var/lib/tako-updater
     exit 0

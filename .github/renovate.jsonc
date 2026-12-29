@@ -23,7 +23,7 @@
   "customManagers": [
     {
       "customType": "regex",
-      "managerFilePatterns": ["/^tako-db/(etcd|haproxy)[.]image$/"],
+      "managerFilePatterns": ["/^tako-db/(etcd|haproxy)[.]image$/", "/^tako-images/worker[.]image$/"],
       "matchStrings": ["^(?<depName>[^:@]+):(?<currentValue>[^@]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
       "datasourceTemplate": "docker",
     },
@@ -56,6 +56,11 @@
     {
       "matchFileNames": ["tako-broker/nats.image"],
       "groupName": "Tako NATS image",
+      "automerge": false,
+    },
+    {
+      "matchFileNames": ["tako-images/worker.image"],
+      "groupName": "Tako image worker base",
       "automerge": false,
     },
     // refresh in-range Cargo updates with the full dependency graph

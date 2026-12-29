@@ -55,6 +55,7 @@ impl Inventory {
                     "etcd" => SystemService::Etcd,
                     "postgres_router" => SystemService::PostgresRouter,
                     "broker" => SystemService::Broker,
+                    "images" => SystemService::Images,
                     _ => return None,
                 };
                 let group = self.system.entry(service).or_default();
@@ -350,6 +351,7 @@ mod tests {
             "broker-source",
             "postgres_router",
             "postgres_recovery",
+            "images",
         ] {
             inventory.observe(
                 &json!({"running":true,"labels":{"sh.tako.kind":"system","sh.tako.service":role}}),
@@ -358,11 +360,12 @@ mod tests {
         let report = inventory.sample();
         assert!(report.projects.is_empty());
         let services = report.system.unwrap();
-        assert_eq!(services.len(), 4);
+        assert_eq!(services.len(), 5);
         assert_eq!(services[0].name, SystemService::Postgres);
         assert_eq!(services[1].name, SystemService::Etcd);
         assert_eq!(services[2].name, SystemService::Broker);
         assert_eq!(services[3].name, SystemService::PostgresRouter);
+        assert_eq!(services[4].name, SystemService::Images);
         assert!(
             services
                 .iter()

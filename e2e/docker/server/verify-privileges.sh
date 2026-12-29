@@ -8,7 +8,7 @@ test ! -e /etc/sudoers.d/tako
 exec setpriv --reuid=tako --regid=tako --init-groups --reset-env \
   --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs sh -eu -c '
   test "$(id -un)" = tako
-  for binary in tako-agent tako-proxy tako-runtime tako-run; do
+  for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-run; do
     test -x "/usr/local/bin/$binary"
     test ! -w "/usr/local/bin/$binary"
   done
