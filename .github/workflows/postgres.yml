@@ -41,7 +41,7 @@ jobs:
           docker compose -f example/compose.yml --profile tools config --quiet
           version=dev
           if [[ "$GITHUB_EVENT_NAME" = push ]]; then version=${GITHUB_REF_NAME#postgres-}; fi
-          docker build --pull --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+          docker build --pull --provenance=false --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.version=$version" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE" .
           test "$(docker image inspect -f '{{.Architecture}}' "$IMAGE")" = "${{ matrix.arch }}"
@@ -57,6 +57,10 @@ jobs:
           TRIVY: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
         run: |
           docker save -o image.tar "$IMAGE"
+          # Exercise the publisher's single-platform archive check on PRs too.
+          docker image rm "$IMAGE"
+          docker load -i image.tar
+          test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/${{ matrix.arch }}"
           docker run --rm -v "$PWD/image.tar:/image.tar:ro" "$TRIVY" image --input /image.tar \
             --scanners vuln --list-all-pkgs --format json > results/scan.json
           docker run --rm -v "$PWD/results:/results:ro" "$TRIVY" convert \
@@ -138,9 +142,9 @@ jobs:
           refs=()
           for arch in amd64 arm64; do
             docker load -i "postgres-image-$arch/image.tar"
-            test "$(docker image inspect --platform "linux/$arch" -f '{{.Architecture}}' "$IMAGE")" = "$arch"
+            test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/$arch"
             docker tag "$IMAGE" "$candidate-$arch"
-            docker push --platform "linux/$arch" "$candidate-$arch"
+            docker push "$candidate-$arch"
             digest=$(docker buildx imagetools inspect "$candidate-$arch" | awk '/^Digest:/ {print $2}')
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
             refs+=("$PACKAGE@$digest")
