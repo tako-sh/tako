@@ -71,6 +71,7 @@ pub struct RollingUpdateResult {
 pub struct RollingUpdater {
     config: RollingUpdateConfig,
     spawner: Arc<Spawner>,
+    progress: crate::proxy_feed::Progress,
 }
 
 /// Determine how many instances the incoming build should start during rollout.
@@ -86,7 +87,16 @@ pub(crate) fn target_new_instances_for_build(
 
 impl RollingUpdater {
     pub fn new(spawner: Arc<Spawner>, config: RollingUpdateConfig) -> Self {
-        Self { config, spawner }
+        Self {
+            config,
+            spawner,
+            progress: Default::default(),
+        }
+    }
+
+    pub(crate) fn with_proxy(mut self, progress: &crate::proxy_feed::Progress) -> Self {
+        self.progress = progress.clone();
+        self
     }
 
     /// Perform a rolling update
@@ -211,6 +221,9 @@ impl RollingUpdater {
             });
         }
 
+        if !old_instances.is_empty() {
+            self.progress.before_retirement().await;
+        }
         for old_instance in &old_instances {
             self.drain_and_stop(app, old_instance).await?;
             stopped_count += 1;

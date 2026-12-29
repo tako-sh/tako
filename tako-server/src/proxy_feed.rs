@@ -36,8 +36,10 @@ const SOCKET: &str = "proxy.sock";
 
 /// A refresh on the same connection acknowledges the previous snapshot.
 /// Only the agent's monotonic clock is involved, including after a restart.
+type Readers = HashMap<i32, Option<Instant>>;
+
 #[derive(Clone)]
-pub(crate) struct Progress(tokio::sync::watch::Sender<Option<Instant>>);
+pub(crate) struct Progress(tokio::sync::watch::Sender<Option<Readers>>);
 
 impl Default for Progress {
     fn default() -> Self {
@@ -46,18 +48,55 @@ impl Default for Progress {
 }
 
 impl Progress {
-    /// Wait for a snapshot captured after the caller's changes to reach the
-    /// proxy. A successful write to a socket alone cannot prove publication.
-    pub(crate) async fn wait_for_proxy(&self) -> io::Result<()> {
-        let after = Instant::now();
+    fn refresh(&self, pid: i32, captured: Option<Instant>) {
+        self.0.send_modify(|state| {
+            let readers = state.get_or_insert_with(HashMap::new);
+            // A disconnected proxy keeps serving. Only forget its routes
+            // after process exit, or replace its cursor when it reconnects.
+            readers.retain(|&other, _| {
+                if other == pid {
+                    return true;
+                }
+                // SAFETY: signal zero checks process existence without signalling.
+                unsafe {
+                    libc::kill(other, 0) == 0
+                        || Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                }
+            });
+            readers.insert(pid, captured);
+        });
+    }
+
+    async fn acknowledged(&self, after: Instant) -> io::Result<()> {
         let mut progress = self.0.subscribe();
-        timeout(
-            DEADLINE,
-            progress.wait_for(|at| at.is_some_and(|t| t > after)),
-        )
-        .await?
-        .map(|_| ())
-        .map_err(|_| Error::other("proxy feed stopped"))
+        progress
+            .wait_for(|state| {
+                state.as_ref().is_some_and(|readers| {
+                    !readers.is_empty() && readers.values().all(|at| at.is_some_and(|t| t > after))
+                })
+            })
+            .await
+            .map(|_| ())
+            .map_err(|_| Error::other("proxy feed stopped"))
+    }
+
+    pub(crate) async fn wait_for_proxy(&self) -> io::Result<()> {
+        timeout(DEADLINE, self.acknowledged(Instant::now())).await?
+    }
+
+    /// A committed rollout cannot safely roll back or reap predecessors
+    /// during disconnection. Resume cleanup on the first confirmed refresh.
+    pub(crate) async fn before_retirement(&self) {
+        if self.0.borrow().is_none() {
+            return;
+        } // no external proxy in this process
+        let after = Instant::now();
+        let ack = self.acknowledged(after);
+        tokio::pin!(ack);
+        if timeout(DEADLINE, &mut ack).await.is_err() {
+            tracing::warn!("Keeping previous replicas until all proxies confirm cutover");
+            let _ = ack.await;
+        }
     }
 }
 
@@ -366,6 +405,10 @@ fn check_peer(socket: &UnixStream) -> io::Result<()> {
 
 async fn handle(mut socket: UnixStream, state: Arc<ServerState>) -> io::Result<()> {
     check_peer(&socket)?;
+    let pid = socket
+        .peer_cred()?
+        .pid()
+        .unwrap_or_else(|| std::process::id() as i32);
     let mut session = Session::default();
     let mut previous = None;
     let mut sent_at = None;
@@ -373,9 +416,7 @@ async fn handle(mut socket: UnixStream, state: Arc<ServerState>) -> io::Result<(
         match serde_json::from_slice(&timeout(DEADLINE, read(&mut socket)).await??)? {
             Request::Refresh(activity) => {
                 session.account(&state.project_manager(), activity)?;
-                if let Some(captured) = sent_at {
-                    state.proxy_progress.0.send_replace(Some(captured));
-                }
+                state.proxy_progress.refresh(pid, sent_at);
                 sent_at = Some(Instant::now());
                 let next = Snapshot::capture(&state);
                 if previous.as_ref() == Some(&next) {
@@ -412,6 +453,7 @@ pub(crate) async fn listen(state: Arc<ServerState>) -> io::Result<()> {
     }
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    state.proxy_progress.0.send_replace(Some(HashMap::new()));
     let permits = Arc::new(tokio::sync::Semaphore::new(256));
     tokio::spawn(async move {
         loop {
@@ -656,6 +698,23 @@ mod tests {
         assert_eq!(instance.in_flight(), 2);
         drop(second);
         assert_eq!(instance.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn retirement_requires_every_live_reader_even_after_disconnect() {
+        let progress = Progress::default();
+        let pid = std::process::id() as i32;
+        // SAFETY: getppid has no preconditions.
+        let other = unsafe { libc::getppid() };
+        progress.refresh(pid, Some(Instant::now()));
+        progress.refresh(other, None);
+        let wait = progress.before_retirement();
+        tokio::pin!(wait);
+        assert!(timeout(TICK / 10, &mut wait).await.is_err());
+        progress.refresh(pid, Some(Instant::now()));
+        assert!(timeout(TICK / 10, &mut wait).await.is_err());
+        progress.refresh(other, Some(Instant::now()));
+        timeout(TICK, wait).await.unwrap();
     }
 
     #[tokio::test]

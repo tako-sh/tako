@@ -288,6 +288,11 @@ impl crate::ServerState {
             // Stop admitting traffic to every predecessor before waiting for
             // any one request or Docker stop grace period to finish.
             app.set_instance_state(old, InstanceState::Draining);
+        }
+        if !old_instances.is_empty() {
+            self.proxy_progress.before_retirement().await;
+        }
+        for old in &old_instances {
             let app = app.clone();
             let old = old.clone();
             let updater = updater.clone();

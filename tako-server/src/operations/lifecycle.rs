@@ -273,6 +273,7 @@ impl crate::ServerState {
         instance: &Arc<crate::instances::Instance>,
     ) -> Result<(), String> {
         app.set_instance_state(instance, InstanceState::Draining);
+        self.proxy_progress.before_retirement().await;
         if !crate::instances::wait_for_short_requests(
             instance,
             RollingUpdateConfig::default().drain_timeout,

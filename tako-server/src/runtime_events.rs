@@ -164,6 +164,15 @@ pub(crate) async fn handle_idle_event(state: &ServerState, event: IdleEvent) {
                 // for this instance, without blocking healthy peers for the
                 // entire process termination grace period.
                 let _lifecycle = tokio::sync::RwLockWriteGuard::downgrade(lifecycle);
+                state.proxy_progress.before_retirement().await;
+                if !crate::instances::wait_for_short_requests(
+                    &instance,
+                    crate::instances::RollingUpdateConfig::default().drain_timeout,
+                )
+                .await
+                {
+                    tracing::warn!(app = %app, instance = %instance_id, "Idle drain deadline reached");
+                }
                 if let Err(e) = instance.kill().await {
                     tracing::warn!(app = %app, instance = %instance_id, "Failed to kill idle instance: {}", e);
                 }

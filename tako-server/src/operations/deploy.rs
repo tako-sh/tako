@@ -392,7 +392,8 @@ impl crate::ServerState {
         let updater = RollingUpdater::new(
             self.project_manager.spawner(),
             RollingUpdateConfig::default(),
-        );
+        )
+        .with_proxy(&self.proxy_progress);
         // Old instances can fail to drain after the commit; the committed
         // bindings must then stay served.
         let committed = std::sync::atomic::AtomicBool::new(false);
