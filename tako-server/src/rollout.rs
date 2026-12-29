@@ -1,0 +1,320 @@
+//! The agent votes on readiness and reports the local updater's outcome.
+//! Only the updater owns installed files and chooses a signed candidate.
+//! No release URL, path or command crosses this interface.
+use crate::ServerState;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::unix::{fs::PermissionsExt, net::UnixStream as Client},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tako_broker::rollout::{Action, Attempt, Outcome, Rollouts, Turn, View};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+
+const SOCKET: &str = "/var/lib/tako-rollout/agent.sock";
+pub const ROOT: &str = "/var/lib/tako-updater";
+
+#[derive(Serialize, Deserialize)]
+pub enum Query {
+    Request(Attempt),
+    Verify(Attempt),
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Reply {
+    Wait,
+    Granted,
+    Retry,
+    Blocked,
+    Healthy,
+}
+
+fn uid(name: &str) -> io::Result<u32> {
+    crate::unix::lookup_user_ids(name)?
+        .map(|pair| pair.0)
+        .ok_or_else(|| io::Error::other(format!("missing {name} account")))
+}
+
+/// Only the oneshot calls this blocking client. Reconnect after each request
+/// since the update itself may replace the agent.
+pub fn consult(query: Query) -> io::Result<Reply> {
+    consult_at(Path::new(SOCKET), uid("tako")?, query)
+}
+
+fn consult_at(path: &Path, _agent: u32, query: Query) -> io::Result<Reply> {
+    let mut socket = Client::connect(path)?;
+    #[cfg(target_os = "linux")]
+    if rustix::net::sockopt::socket_peercred(&socket)?.uid.as_raw() != _agent {
+        return Err(io::Error::other("unexpected rollout agent"));
+    }
+    let deadline = Some(Duration::from_secs(8));
+    socket.set_read_timeout(deadline)?;
+    socket.set_write_timeout(deadline)?;
+    socket.write_all(&serde_json::to_vec(&query)?)?;
+    socket.shutdown(std::net::Shutdown::Write)?;
+    let mut response = Vec::new();
+    socket.take(64).read_to_end(&mut response)?;
+    Ok(serde_json::from_slice(&response)?)
+}
+
+/// The updater holds an exclusive flock from before requesting a turn until
+/// activation or rollback finishes. Neither a disconnected socket, a lost
+/// leader nor the age of a request is proof that a writer has stopped.
+fn outcome(root: &Path, turn: Turn) -> io::Result<Option<Outcome>> {
+    let mut lock = File::open(root.join("lock"))?;
+    match lock.try_lock_shared() {
+        Ok(()) => (),
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
+    if root.join("pending.json").try_exists()? {
+        return Ok(None);
+    }
+    let mut marker = Vec::new();
+    (&mut lock).take(17).read_to_end(&mut marker)?;
+    if !turn.granted || marker != turn.attempt.nonce {
+        return Ok(Some(Outcome::Cancelled));
+    }
+    let installed = fs::read_link(root.join("current"))?;
+    Ok(Some(
+        if installed == Path::new(&hex::encode(turn.attempt.archive)) {
+            Outcome::Installed
+        } else {
+            Outcome::Failed
+        },
+    ))
+}
+
+async fn healthy(state: &ServerState) -> bool {
+    if state.is_draining() || *state.server_mode.read().await != tako_core::UpgradeMode::Normal {
+        return false;
+    }
+    let probe = async {
+        let status = tokio::process::Command::new("/usr/bin/systemctl")
+            .args([
+                "is-active",
+                "tako-agent.service",
+                "tako-proxy.service",
+                "tako-network-agent.service",
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()?;
+        if !status.status.success() || status.stdout != b"active\nactive\nactive\n" {
+            return None;
+        }
+        tako_oci::client::check_runtime().await.ok()?;
+        let tasks = tako_oci::client::list(&["sh.tako.kind=system".into()])
+            .await
+            .ok()?;
+        if tasks.iter().any(|t| {
+            t["labels"]["sh.tako.service"] != "images"
+                && (t["running"] != true
+                    || matches!(t["health"].as_str(), Some("unhealthy" | "starting")))
+        }) {
+            return None;
+        }
+        let broker = state.databases.brokers.primary().report().await;
+        match broker.phase {
+            tako_broker::Phase::Absent if broker.error.is_none() => Some(()),
+            tako_broker::Phase::Serving
+                if broker.online
+                    && broker.error.is_none()
+                    && broker.probe_replicas == Some(broker.hosts.len()) =>
+            {
+                Some(())
+            }
+            _ => None,
+        }
+    };
+    matches!(timeout(Duration::from_secs(3), probe).await, Ok(Some(())))
+}
+
+// The durable turn never expires. The right to *start* an activation
+// does. Measure from the first local vote, so polling a stale reservation
+// throughout a partition cannot make a delayed grant usable.
+const START_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+struct Preflight {
+    reservation: View,
+    started: Instant,
+}
+
+fn decision(view: &View, query: &Query, preflight: Option<Preflight>) -> Reply {
+    let attempt = match query {
+        Query::Request(a) | Query::Verify(a) => a,
+    };
+    if !view.permits(attempt.release) {
+        return Reply::Blocked;
+    }
+    let Some(turn) = view.turn() else {
+        return Reply::Wait;
+    };
+    if turn.owner != view.local || turn.attempt != *attempt {
+        return Reply::Wait;
+    }
+    match query {
+        Query::Request(_) => {
+            let vote = preflight.filter(|p| p.reservation.same_reservation(view));
+            if vote.is_some_and(|p| p.started.elapsed() >= START_WINDOW) {
+                Reply::Retry
+            } else if !turn.granted {
+                Reply::Wait
+            } else if vote.is_some() && view.matches_membership(turn) {
+                Reply::Granted
+            } else {
+                Reply::Retry
+            }
+        }
+        Query::Verify(_) if turn.granted && view.stable => Reply::Healthy,
+        Query::Verify(_) => Reply::Wait,
+    }
+}
+
+struct Coordinator {
+    rolls: Rollouts,
+    management: Arc<tokio::sync::Mutex<()>>,
+    updater: u32,
+}
+
+impl Coordinator {
+    async fn answer(
+        &self,
+        mut socket: UnixStream,
+        guarded: bool,
+        preflight: &mut Option<Preflight>,
+        healthy: &impl AsyncFn() -> bool,
+    ) -> io::Result<()> {
+        let mut data = Vec::new();
+        (&mut socket).take(2049).read_to_end(&mut data).await?;
+        if data.len() > 2048 {
+            return Err(io::Error::other("oversized rollout request"));
+        }
+        let query: Query = serde_json::from_slice(&data)?;
+        let rolls = &self.rolls;
+        let view = *rolls.subscribe().borrow();
+        let mut reply = Reply::Wait;
+        if let Some(view) = view {
+            reply = decision(&view, &query, *preflight);
+            if let Query::Request(attempt) = query
+                && reply == Reply::Wait
+                && view.stable
+            {
+                if let Some(turn) = view.turn() {
+                    if !turn.granted
+                        && turn.owner == view.local
+                        && turn.attempt == attempt
+                        && view.matches_membership(turn)
+                        && healthy().await
+                    {
+                        if preflight.is_none_or(|p| !p.reservation.same_reservation(&view)) {
+                            *preflight = Some(Preflight {
+                                reservation: view,
+                                started: Instant::now(),
+                            });
+                        }
+                        rolls.report(&view, Action::Healthy);
+                    }
+                } else {
+                    rolls.report(&view, Action::Request(attempt));
+                }
+            }
+            if matches!(reply, Reply::Granted | Reply::Healthy) {
+                reply = if guarded && healthy().await && *rolls.subscribe().borrow() == Some(view) {
+                    decision(&view, &query, *preflight)
+                } else {
+                    Reply::Wait
+                };
+            }
+        }
+        socket.write_all(&serde_json::to_vec(&reply)?).await
+    }
+
+    async fn run(self, root: PathBuf, listener: UnixListener, healthy: impl AsyncFn() -> bool) {
+        let rolls = &self.rolls;
+        let mut view = rolls.subscribe();
+        let mut guard = None;
+        let mut preflight = None;
+        loop {
+            let current = *view.borrow_and_update();
+            let turn = current.and_then(|v| v.turn().map(|t| (v, t)));
+            if let Some((v, t)) = turn
+                && t.owner == v.local
+            {
+                match outcome(&root, t) {
+                    Ok(Some(outcome)) => {
+                        guard = None;
+                        rolls.report(&v, Action::Finish(outcome));
+                    }
+                    Ok(None) => {
+                        // Wait for in-flight management work to finish. Never
+                        // block deploys just because another voter is offline.
+                        if t.granted && guard.is_none() {
+                            guard = self.management.clone().try_lock_owned().ok();
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error,"Cannot confirm local update outcome"),
+                }
+            } else {
+                guard = None;
+                if let Some((v, t)) = turn
+                    && !t.granted
+                    && v.matches_membership(t)
+                    && healthy().await
+                {
+                    rolls.report(&v, Action::Healthy);
+                }
+            }
+            tokio::select! {
+                changed = view.changed() => if changed.is_err() { break },
+                _ = tokio::time::sleep(Duration::from_secs(1)), if turn.is_some() => {},
+                accepted = listener.accept() => {
+                    let Ok((socket, _)) = accepted else {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    };
+                    if !socket.peer_cred().is_ok_and(|cred| cred.uid() == self.updater) {
+                        continue;
+                    }
+                    let _ = timeout(Duration::from_secs(6), self.answer(socket, guard.is_some(), &mut preflight, &healthy)).await;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn start(state: Arc<ServerState>) -> io::Result<()> {
+    let updater = uid("tako-updater")?;
+    if let Err(error) = fs::remove_file(SOCKET)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    let listener = UnixListener::bind(SOCKET)?;
+    // The private management socket stays inaccessible to the updater.
+    // Authenticate both endpoints by their kernel-supplied credentials.
+    fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o666))?;
+    let coordinator = Coordinator {
+        rolls: state.databases.brokers.rollouts.clone(),
+        management: state.management_lock.clone(),
+        updater,
+    };
+    tokio::spawn(
+        coordinator.run(PathBuf::from(ROOT), listener, async move || {
+            healthy(&state).await
+        }),
+    );
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

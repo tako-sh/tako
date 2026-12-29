@@ -13,10 +13,12 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
+use tako_broker::rollout::{Attempt, Release};
+use tako_server::rollout::{self, Query, ROOT, Reply};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const ROOT: &str = "/var/lib/tako-updater";
 const FILES: [&str; 6] = [
     "tako-image-worker",
     "tako-agent",
@@ -245,7 +247,17 @@ fn recover(root: &Path, mut activate: impl FnMut(Component) -> Result<()>) -> Re
     Ok(true)
 }
 
-fn apply(root: &Path, id: &str, mut activate: impl FnMut(Component) -> Result<()>) -> Result<()> {
+#[cfg(test)]
+fn apply(root: &Path, id: &str, activate: impl FnMut(Component) -> Result<()>) -> Result<()> {
+    apply_checked(root, id, activate, || Ok(()))
+}
+
+fn apply_checked(
+    root: &Path,
+    id: &str,
+    mut activate: impl FnMut(Component) -> Result<()>,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let old = current(root)?;
     if id == old {
         return Ok(());
@@ -287,6 +299,9 @@ fn apply(root: &Path, id: &str, mut activate: impl FnMut(Component) -> Result<()
         for &component in &record.changed {
             activate(component)?;
         }
+        // Keep the rollback journal until the new agent has rejoined the
+        // control log and checked the proxy, runtime and system workloads.
+        verify()?;
         link(root, "previous", &record.previous)?;
         Ok(())
     })();
@@ -309,6 +324,62 @@ fn apply(root: &Path, id: &str, mut activate: impl FnMut(Component) -> Result<()
     Ok(())
 }
 
+fn policy() -> Result<Policy> {
+    match File::open("/etc/tako/updates.json") {
+        Ok(file) => Ok(serde_json::from_reader(file)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Policy::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// A timeout can abandon this attempt, never grant it. Agents retry their
+// current observations on the control transport until the log advances.
+fn authorize(attempt: Attempt) -> Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while Instant::now() < deadline {
+        match rollout::consult(Query::Request(attempt))? {
+            Reply::Granted => return Ok(Instant::now() < deadline),
+            Reply::Retry => {
+                eprintln!("Network readiness changed. Retrying at the next scheduled check.");
+                return Ok(false);
+            }
+            Reply::Blocked => {
+                eprintln!("Automatic rollout suspended or superseded. Check the updater journal.");
+                return Ok(false);
+            }
+            Reply::Wait => std::thread::sleep(Duration::from_secs(1)),
+            Reply::Healthy => return Err("unexpected rollout response".into()),
+        }
+    }
+    eprintln!("No committed update turn. Retrying at the next scheduled check.");
+    Ok(false)
+}
+
+fn verify_rollout(attempt: Attempt) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut healthy = false;
+    while Instant::now() < deadline {
+        // Agent replacement closes the local connection and may require
+        // another leader election. Require two consecutive healthy samples.
+        let ready = matches!(rollout::consult(Query::Verify(attempt)), Ok(Reply::Healthy));
+        if healthy && ready {
+            return Ok(());
+        }
+        healthy = ready;
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    Err("server failed post-update health checks".into())
+}
+
+fn mark_attempt(mut lock: &File, attempt: Attempt) -> Result<()> {
+    // After a crash, the agent can distinguish a cancelled wait from an
+    // attempted activation. The same inode stays locked through rollback.
+    lock.set_len(0)?;
+    lock.write_all(&attempt.nonce)?;
+    lock.sync_all()?;
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let root = Path::new(ROOT);
@@ -319,6 +390,8 @@ async fn main() -> Result<()> {
         .open(root.join("lock"))?;
     lock.try_lock()
         .map_err(|_| "another update is in progress")?;
+    // Agents can observe flock and the nonce, but cannot change either file.
+    lock.set_permissions(fs::Permissions::from_mode(0o644))?;
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args == ["recover"] {
         // Ordered before every component at boot. No controller is running yet.
@@ -346,44 +419,71 @@ async fn main() -> Result<()> {
         Some("manual") => Mode::Manual,
         _ => return Err("expected automatic, manual, approved or recover".into()),
     };
-    let policy: Policy = match File::open("/etc/tako/updates.json") {
-        Ok(file) => serde_json::from_reader(file)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Policy::default(),
-        Err(e) => return Err(e.into()),
-    };
+    let settings = policy()?;
     let automatic = mode == Mode::Automatic;
     if automatic
-        && (!policy.automatic || !policy.in_window(time::OffsetDateTime::now_utc().hour())?)
+        && (!settings.automatic || !settings.in_window(time::OffsetDateTime::now_utc().hour())?)
     {
-        return Ok(());
-    }
-    if automatic && !systemd::single_node()? {
-        eprintln!("Use a coordinated CLI rollout for a network");
         return Ok(());
     }
     let old = current(root)?;
     let base = version(&root.join(&old))?;
-    if !policy.should_poll(&base, mode) {
+    if !settings.should_poll(&base, mode) {
         println!("Keeping installed version {}", base.version);
         return Ok(());
     }
-    let Some((bundle, id)) = download::verified(root, &old).await? else {
+    let Some(download::Download {
+        bundle,
+        id,
+        manifest,
+    }) = download::verified(root, &old).await?
+    else {
         return Ok(());
     };
     let candidate = version(bundle.path())?;
-    if !policy.permits(&base, &candidate, mode)? {
+    if !settings.permits(&base, &candidate, mode)? {
         if automatic {
             return Ok(());
         }
         return Err("release blocked by the local version pin".into());
     }
     stage(root, bundle.path(), &id)?;
-    if automatic
-        && (!policy.in_window(time::OffsetDateTime::now_utc().hour())? || !systemd::single_node()?)
-    {
-        return Ok(());
+    drop(bundle);
+    if automatic {
+        // The CLI holds this directory lock on every host during an attended
+        // rollout. It is independent of the agent and the release symlink.
+        let maintenance = File::open("/etc/tako")?;
+        match maintenance.try_lock() {
+            Ok(()) => (),
+            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+        let attempt = Attempt {
+            release: Release {
+                version: numbers(&candidate.version)?,
+                manifest,
+            },
+            archive: hex::decode(&id)?
+                .try_into()
+                .map_err(|_| "invalid archive digest")?,
+            nonce,
+        };
+        if !authorize(attempt)? {
+            return Ok(());
+        }
+        let latest = policy()?;
+        if !latest.in_window(time::OffsetDateTime::now_utc().hour())?
+            || !latest.permits(&base, &candidate, mode)?
+        {
+            return Ok(());
+        }
+        mark_attempt(&lock, attempt)?;
+        apply_checked(root, &id, systemd::activate, || verify_rollout(attempt))?;
+    } else {
+        apply_checked(root, &id, systemd::activate, || Ok(()))?;
     }
-    apply(root, &id, systemd::activate)?;
     println!("Tako Server {} installed", candidate.version);
     Ok(())
 }
@@ -497,6 +597,48 @@ mod tests {
         );
         assert!(!recover(root, |_| unreachable!()).unwrap());
     }
+    #[test]
+    fn post_update_failure_rolls_back_before_releasing_the_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base = release(root, 'a', "");
+        let target = release(root, 'b', "tako-agent");
+        link(root, "current", &base).unwrap();
+        let mut activations = vec![];
+        let lock = File::create(root.join("lock")).unwrap();
+        lock.try_lock().unwrap();
+        let attempt = Attempt {
+            nonce: [4; 16],
+            archive: [0xbb; 32],
+            release: Release {
+                version: [1, 0, 1],
+                manifest: [7; 32],
+            },
+        };
+        mark_attempt(&lock, attempt).unwrap();
+        assert_eq!(fs::read(root.join("lock")).unwrap(), attempt.nonce);
+        let result = apply_checked(
+            root,
+            &target,
+            |c| {
+                activations.push((c, current(root)?));
+                Ok(())
+            },
+            || {
+                assert!(root.join("pending.json").exists());
+                assert!(File::open(root.join("lock"))?.try_lock_shared().is_err());
+                Err("unhealthy after restart".into())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(current(root).unwrap(), base);
+        assert_eq!(
+            activations,
+            [(Component::Agent, target), (Component::Agent, base)]
+        );
+        assert!(!root.join("pending.json").exists());
+    }
+
     #[test]
     fn automation_accepts_only_opted_in_forward_stable_patches() {
         let version = |v: &str| Version {

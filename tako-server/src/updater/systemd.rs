@@ -24,20 +24,6 @@ fn main_pid(unit: &str) -> Result<u32> {
     Ok(ctl(&["show", "--property=MainPID", "--value", unit])?.parse()?)
 }
 
-pub(super) fn single_node() -> Result<bool> {
-    let status = ctl(&[
-        "show",
-        "--property=StatusText",
-        "--value",
-        "tako-agent.service",
-    ])?;
-    let Some(timestamp) = status.strip_prefix("servers=1 observed=") else {
-        return Ok(false);
-    };
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    Ok((0..=6).contains(&now.saturating_sub(timestamp.parse::<i64>()?)))
-}
-
 pub(super) fn activate(component: Component) -> Result<()> {
     let (unit, verb) = match component {
         Component::Agent => ("tako-agent.service", "restart"),

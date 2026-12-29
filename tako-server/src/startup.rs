@@ -265,6 +265,12 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let mut term = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
         crate::proxy_feed::listen(state.clone()).await?;
+        if native_config.is_some()
+            && std::env::var_os("TAKO_SYSTEM_SERVICES").is_some()
+            && let Err(error) = crate::rollout::start(state.clone())
+        {
+            tracing::warn!(%error,"Automatic updates unavailable");
+        }
         crate::supervision::watchdog();
         crate::supervision::notify("READY=1")?;
         tokio::select! {

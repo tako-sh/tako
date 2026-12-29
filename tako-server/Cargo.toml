@@ -82,7 +82,7 @@ brotli = "9.0"
 rustls = "0.23"
 tokio-rustls = "0.26"
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "process", "net"] }
 tempfile.workspace = true
 tar.workspace = true
 flate2.workspace = true

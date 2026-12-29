@@ -49,6 +49,7 @@ mod proxy_feed;
 mod release;
 mod release_command;
 mod request_drain;
+pub mod rollout;
 mod routing;
 mod runtime_events;
 mod scaling;

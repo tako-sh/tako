@@ -1,0 +1,216 @@
+use super::*;
+use std::{
+    os::unix::fs::symlink,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tako_broker::{Brokers, PeerMap, rollout::Release};
+
+fn uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+struct Host {
+    root: PathBuf,
+    node: Brokers,
+    agent: tokio::task::JoinHandle<()>,
+    ready: Arc<AtomicBool>,
+    management: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Host {
+    fn launch(dir: &Path, id: u64) -> Self {
+        let root = dir.join(id.to_string());
+        let node = Brokers::default();
+        let members: PeerMap = (1..=3)
+            .map(|i| (i, format!("127.73.35.{i}").parse().unwrap()))
+            .collect();
+        node.start(
+            root.join("state"),
+            "network".into(),
+            id,
+            members[&id],
+            id == 1,
+            Arc::new(move || members.clone()),
+        )
+        .unwrap();
+        let management = Arc::new(tokio::sync::Mutex::new(()));
+        let owner = Coordinator {
+            rolls: node.rollouts.clone(),
+            management: management.clone(),
+            updater: uid(),
+        };
+        let ready = Arc::new(AtomicBool::new(true));
+        let listener = UnixListener::bind(root.join("agent.sock")).unwrap();
+        let path = root.clone();
+        let flag = ready.clone();
+        let agent = tokio::spawn(async move {
+            owner
+                .run(path, listener, async move || flag.load(Ordering::Relaxed))
+                .await;
+        });
+        Self {
+            root,
+            node,
+            agent,
+            ready,
+            management,
+        }
+    }
+
+    fn updater(&self) -> File {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join("lock"))
+            .unwrap();
+        file.try_lock().unwrap();
+        file
+    }
+
+    async fn query(&self, query: Query) -> Reply {
+        let path = self.root.join("agent.sock");
+        tokio::task::spawn_blocking(move || consult_at(&path, uid(), query))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn view(&self) -> Option<View> {
+        *self.node.rollouts.subscribe().borrow()
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.agent.abort();
+        self.node.stop();
+    }
+}
+
+fn attempt(id: u8) -> Attempt {
+    Attempt {
+        nonce: [id; 16],
+        archive: [id; 32],
+        release: Release {
+            manifest: [5; 32],
+            version: [1, 0, 1],
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_updaters_wait_for_health_and_a_durable_outcome() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = [
+        Host::launch(tmp.path(), 1),
+        Host::launch(tmp.path(), 2),
+        Host::launch(tmp.path(), 3),
+    ];
+    let mut locks = [Some(hosts[0].updater()), Some(hosts[1].updater())];
+    let attempts = [attempt(1), attempt(2)];
+    hosts[2].ready.store(false, Ordering::Relaxed);
+    let poll = async |i: usize| hosts[i].query(Query::Request(attempts[i])).await;
+    timeout(Duration::from_secs(25), async {
+        loop {
+            assert_eq!(poll(0).await, Reply::Wait);
+            assert_eq!(poll(1).await, Reply::Wait);
+            if hosts
+                .iter()
+                .all(|h| h.view().is_some_and(|v| v.turn().is_some()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let reservation = hosts[0].view().unwrap().turn().unwrap();
+    let winner = reservation.owner as usize - 1;
+    let other = 1 - winner;
+    assert_eq!(reservation.attempt, attempts[winner]);
+    assert!(!reservation.granted);
+    let host = &hosts[winner];
+    let reservation_view = host.view().unwrap();
+    let deploy = host.management.lock().await;
+    for _ in 0..7 {
+        assert_eq!(poll(winner).await, Reply::Wait);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!host.view().unwrap().turn().unwrap().granted);
+    hosts[2].ready.store(true, Ordering::Relaxed);
+    timeout(Duration::from_secs(15), async {
+        while !host.view().unwrap().turn().unwrap().granted {
+            assert_eq!(poll(winner).await, Reply::Wait);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(poll(other).await, Reply::Wait);
+    let granted = host.view().unwrap();
+    let request = Query::Request(attempts[winner]);
+    let stale = Preflight {
+        reservation: reservation_view,
+        started: Instant::now() - START_WINDOW,
+    };
+    assert_eq!(decision(&granted, &request, Some(stale)), Reply::Retry);
+    assert_eq!(decision(&granted, &request, None), Reply::Retry);
+    // Finishing an activation must still work after the agent restarts.
+    assert_eq!(
+        decision(&granted, &Query::Verify(attempts[winner]), None),
+        Reply::Healthy
+    );
+    drop(deploy);
+    timeout(Duration::from_secs(5), async {
+        while poll(winner).await != Reply::Granted {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(host.management.try_lock().is_err());
+    assert_eq!(host.query(Query::Verify(attempt(9))).await, Reply::Wait);
+    let marker = attempts[winner];
+    locks[winner]
+        .as_mut()
+        .unwrap()
+        .write_all(&marker.nonce)
+        .unwrap();
+    symlink(hex::encode(marker.archive), host.root.join("current")).unwrap();
+    assert_eq!(host.query(Query::Verify(marker)).await, Reply::Healthy);
+    fs::write(host.root.join("pending.json"), b"interrupted").unwrap();
+    drop(locks[winner].take());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(poll(other).await, Reply::Wait);
+    assert!(host.view().unwrap().turn().unwrap().granted);
+    fs::remove_file(host.root.join("pending.json")).unwrap();
+    timeout(Duration::from_secs(20), async {
+        loop {
+            if poll(other).await == Reply::Granted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let failed = &hosts[other];
+    locks[other]
+        .as_mut()
+        .unwrap()
+        .write_all(&attempts[other].nonce)
+        .unwrap();
+    symlink("previous", failed.root.join("current")).unwrap();
+    drop(locks[other].take());
+    timeout(Duration::from_secs(10), async {
+        while poll(winner).await != Reply::Blocked {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

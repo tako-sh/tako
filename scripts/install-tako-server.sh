@@ -718,7 +718,7 @@ case "$action" in
     [ "$action" = implode ] || exit 0
     rm -f /usr/local/bin/tako-agent /usr/local/bin/tako-proxy /usr/local/bin/tako-image-worker /usr/local/bin/tako-runtime /usr/local/bin/tako-run /usr/local/bin/tako-server-service
     rm -f /etc/tako/isolation.conf
-    rm -rf /usr/local/libexec/tako /var/lib/tako-updater
+    rm -rf /usr/local/libexec/tako /var/lib/tako-updater /var/lib/tako-rollout
     exit 0
     ;;
 esac
@@ -1964,6 +1964,8 @@ TimeoutStartSec=180
 TimeoutStopSec=120
 RuntimeDirectory=tako
 RuntimeDirectoryMode=0700
+StateDirectory=tako-rollout
+StateDirectoryMode=0711
 [Install]
 WantedBy=multi-user.target
 EOF

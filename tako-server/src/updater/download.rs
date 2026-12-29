@@ -1,5 +1,6 @@
 //! Authenticate the complete compressed object before opening any archive entry.
 use super::{FILES, Result, digest, trust};
+use sha2::{Digest, Sha256};
 use std::{fs::File, io::Write, path::Path, time::Duration};
 
 const BASE: &str = "https://github.com/tako-sh/tako/releases/download/latest";
@@ -26,10 +27,13 @@ async fn fetch(
     Ok(())
 }
 
-pub(super) async fn verified(
-    root: &Path,
-    installed: &str,
-) -> Result<Option<(tempfile::TempDir, String)>> {
+pub(super) struct Download {
+    pub bundle: tempfile::TempDir,
+    pub id: String,
+    pub manifest: [u8; 32],
+}
+
+pub(super) async fn verified(root: &Path, installed: &str) -> Result<Option<Download>> {
     let client = reqwest::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(180))
@@ -63,7 +67,11 @@ pub(super) async fn verified(
     let bundle = tempfile::tempdir_in(root)?;
     let decoder = zstd::Decoder::new(File::open(payload.path())?)?;
     unpack(decoder, bundle.path())?;
-    Ok(Some((bundle, id)))
+    Ok(Some(Download {
+        bundle,
+        id,
+        manifest: Sha256::digest(&manifest).into(),
+    }))
 }
 
 fn unpack(input: impl std::io::Read, dir: &Path) -> Result<()> {

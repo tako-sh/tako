@@ -98,6 +98,8 @@ TimeoutStartSec=180
 TimeoutStopSec=120
 RuntimeDirectory=tako
 RuntimeDirectoryMode=0700
+StateDirectory=tako-rollout
+StateDirectoryMode=0711
 [Install]
 WantedBy=multi-user.target
 EOF
