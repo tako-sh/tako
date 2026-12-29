@@ -172,6 +172,14 @@ fn resolves_symlinks_in_image_and_rejects_alias_writes() -> Result<()> {
         ("etc/os-release", "../usr/lib/os-release"),
         ("etc/mtab", "../proc/mounts"),
         ("etc/mtab", "/proc/mounts"),
+        ("etc/mtab", "../proc/self/mounts"),
+        ("etc/mtab", "/proc/self/mounts"),
+        ("usr/lib/systemd/system/hwclock.service", "/dev/null"),
+        (
+            "etc/systemd/system-generators/systemd-gpt-auto-generator",
+            "/dev/null",
+        ),
+        ("run/shm", "/dev/shm"),
         ("var/log/nginx/access.log", "/dev/stdout"),
         ("var/log/nginx/error.log", "/dev/stderr"),
     ] {
@@ -181,6 +189,14 @@ fn resolves_symlinks_in_image_and_rejects_alias_writes() -> Result<()> {
         Path::new("etc/mtab"),
         Path::new("../proc/self/fd/3")
     ));
+    assert!(!symlink_target(
+        Path::new("run/shm"),
+        Path::new("/dev/shm/x")
+    ));
+    assert!(!symlink_target(
+        Path::new("usr/lib/systemd/system/hwclock.service"),
+        Path::new("/dev/fd/3")
+    ));
     for target in [
         "../../host",
         "/../host",
@@ -189,7 +205,10 @@ fn resolves_symlinks_in_image_and_rejects_alias_writes() -> Result<()> {
         "/dev/stdout/child",
         "/dev/stderr/../fd/3",
         "/dev/stdin",
+        "/dev/null",
+        "/dev/shm",
         "../proc/mounts",
+        "../proc/self/mounts",
     ] {
         assert!(
             inspect_bytes(

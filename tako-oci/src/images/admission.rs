@@ -131,9 +131,26 @@ fn symlink_target(link: &Path, target: &Path) -> bool {
     if matches!(target.to_str(), Some("/dev/stdout" | "/dev/stderr")) {
         return true;
     }
-    // Alpine's standard mtab points at the container's read-only mount table.
+    // Debian masks systemd units and generators and supplies a historical
+    // name for the container's shared memory mount. Only admit the literal
+    // targets in their standard locations. Neither link may be written through.
+    if target.to_str() == Some("/dev/null")
+        && matches!(
+            link.parent().and_then(Path::to_str),
+            Some("usr/lib/systemd/system" | "etc/systemd/system-generators")
+        )
+    {
+        return true;
+    }
+    if link == Path::new("run/shm") && target.to_str() == Some("/dev/shm") {
+        return true;
+    }
+    // Alpine and Debian link mtab to the container's read-only mount table.
     if link == Path::new("etc/mtab")
-        && matches!(target.to_str(), Some("../proc/mounts" | "/proc/mounts"))
+        && matches!(
+            target.to_str(),
+            Some("../proc/mounts" | "/proc/mounts" | "../proc/self/mounts" | "/proc/self/mounts")
+        )
     {
         return true;
     }
