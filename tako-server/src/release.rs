@@ -149,42 +149,10 @@ fn prepare_app_runtime_data_permissions(paths: &AppRuntimeDataPaths) -> std::io:
         &paths.tako,
         std::fs::Permissions::from_mode(TAKO_DATA_DIR_MODE),
     )?;
-    repair_app_data_tree_permissions(&paths.app)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn repair_app_data_tree_permissions(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let metadata = std::fs::symlink_metadata(path)?;
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() {
-        return Ok(());
-    }
-
-    if file_type.is_dir() {
-        set_permissions_if_allowed(path, 0o2770)?;
-        for entry in std::fs::read_dir(path)? {
-            repair_app_data_tree_permissions(&entry?.path())?;
-        }
-        return Ok(());
-    }
-
-    let current_mode = metadata.permissions().mode();
-    set_permissions_if_allowed(path, current_mode | 0o060)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn set_permissions_if_allowed(path: &Path, mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    // App-created files may be owned by `tako-app`; the service user cannot
-    // chmod those, and they are already writable by their owner.
-    match std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
-        Err(error) => Err(error),
-    }
+    std::fs::set_permissions(
+        &paths.shared,
+        std::fs::Permissions::from_mode(APP_DATA_DIR_MODE),
+    )
 }
 
 #[cfg(not(unix))]

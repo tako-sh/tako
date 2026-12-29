@@ -206,8 +206,7 @@ fn prepare_filesystem(
     let shared_gid = ids.supplementary_gids.first().copied().unwrap_or(ids.gid);
     set_owner_mode(&shared_root, service_uid, shared_gid, 0o750).map_err(|e| e.to_string())?;
     set_owner_mode(&shared_data, service_uid, shared_gid, 0o750).map_err(|e| e.to_string())?;
-    secure_data_tree(&shared, service_uid, shared_gid, DataAccess::Group)
-        .map_err(|e| e.to_string())?;
+    set_owner_mode(&shared, service_uid, shared_gid, 0o2770).map_err(|e| e.to_string())?;
     let apps = open_child(&root, "apps", true).map_err(|e| e.to_string())?;
     let name = open_child(&apps, name, true).map_err(|e| e.to_string())?;
     let app = open_child(&name, environment, true).map_err(|e| e.to_string())?;
@@ -221,13 +220,10 @@ fn prepare_filesystem(
     // A rootless image USER retains the service's tako-app group through
     // the runtime's keep-groups. The app-specific parent still blocks traversal
     // by other deployments, which never receive this bind mount.
-    secure_data_tree(
-        &writable,
-        service_uid,
-        shared_gid,
-        DataAccess::AppRoot { app_uid: ids.uid },
-    )
-    .map_err(|e| e.to_string())?;
+    // Only manage the mount point. Its contents belong to the workload.
+    // Walking a live bind can change permissions, race with writers, or
+    // turn an unrelated deployment into an unbounded recursive chown.
+    set_owner_mode(&writable, service_uid, shared_gid, 0o2770).map_err(|e| e.to_string())?;
     let private = ensure_directory(&data, "tako").map_err(|e| e.to_string())?;
     secure_data_tree(&private, service_uid, ids.gid, DataAccess::Private)
         .map_err(|e| e.to_string())?;
@@ -258,8 +254,6 @@ fn ensure_directory(parent: &File, name: &str) -> io::Result<File> {
 enum DataAccess {
     Private,
     Group,
-    AppRoot { app_uid: u32 },
-    AppEntry { app_uid: u32, migrate_service: bool },
 }
 
 fn entry_kind(parent: &File, name: &str) -> io::Result<Option<libc::mode_t>> {
@@ -303,15 +297,6 @@ fn secure_data_tree(file: &File, uid: u32, gid: u32, access: DataAccess) -> io::
         0o660
     };
     if metadata.is_dir() {
-        let child_access = match access {
-            // Before the first provision the host service may own legacy
-            // files. Later, container UID 0 maps to that same service UID.
-            DataAccess::AppRoot { app_uid } => DataAccess::AppEntry {
-                app_uid,
-                migrate_service: metadata.uid() != uid || metadata.gid() != gid,
-            },
-            other => other,
-        };
         for entry in std::fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()))? {
             let name = entry?.file_name();
             let name = name
@@ -328,7 +313,7 @@ fn secure_data_tree(file: &File, uid: u32, gid: u32, access: DataAccess) -> io::
                             // A concurrent replacement may have changed the
                             // entry type between fstatat and openat.
                             if metadata.is_dir() || metadata.is_file() {
-                                secure_data_tree(&child, uid, gid, child_access)?;
+                                secure_data_tree(&child, uid, gid, access)?;
                             }
                         }
                         Err(e)
@@ -349,19 +334,6 @@ fn secure_data_tree(file: &File, uid: u32, gid: u32, access: DataAccess) -> io::
             }
         }
     }
-    // The image chooses its own UID, GID and permissions, including in
-    // nested directories. Only migrate files owned by host identities.
-    if let DataAccess::AppEntry {
-        app_uid,
-        migrate_service,
-    } = access
-        && metadata.uid() != 0
-        && metadata.uid() != app_uid
-        && !(migrate_service && metadata.uid() == uid)
-    {
-        return Ok(());
-    }
-    // Mark the bind source provisioned only after migration succeeds.
     set_owner_mode(file, uid, gid, mode)
 }
 
@@ -548,9 +520,7 @@ mod tests {
             &File::open(&app).unwrap(),
             unsafe { libc::geteuid() },
             unsafe { libc::getegid() },
-            DataAccess::AppRoot {
-                app_uid: unsafe { libc::geteuid() },
-            },
+            DataAccess::Group,
         )
         .unwrap();
         assert_eq!(
@@ -591,6 +561,9 @@ mod tests {
             supplementary_gids: vec![],
         };
         let provision = || prepare_filesystem(root, "web/production", None, user.uid, &user);
+        // Even a hard link into an app-owned directory must not be opened
+        // or chmodded by a privileged traversal of the payload.
+        std::fs::hard_link(&layer, data.join("file")).unwrap();
         symlink(&store, data.join("link")).unwrap();
         provision().unwrap();
         // A redirected bind source itself must fail before OCI runtime sees it.
@@ -601,7 +574,7 @@ mod tests {
             assert_eq!(dir.metadata().unwrap().mode() & 0o7777, 0o700);
             let object = dir.join(&digest).metadata().unwrap();
             assert_eq!(object.mode() & 0o7777, 0o600);
-            assert_eq!(object.nlink(), 2);
+            assert_eq!(object.nlink(), 3);
         }
     }
 
@@ -638,15 +611,16 @@ mod tests {
         std::fs::write(&image_root, b"private").unwrap();
         chown(&image_root, Some(65533), Some(65533)).unwrap();
         std::fs::set_permissions(&image_root, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let legacy = nested.join("legacy");
-        std::fs::write(&legacy, b"legacy").unwrap();
-        chown(&legacy, Some(user.uid), Some(user.gid)).unwrap();
+        let app_private = nested.join("private");
+        std::fs::write(&app_private, b"private").unwrap();
+        chown(&app_private, Some(user.uid), Some(user.gid)).unwrap();
+        std::fs::set_permissions(&app_private, std::fs::Permissions::from_mode(0o600)).unwrap();
         prepare_filesystem(temp.path(), "web/production", None, 65533, &user).unwrap();
         assert_eq!(ownership(&nested), (101000, 201000, 0o700));
         assert_eq!(ownership(&marker), (101000, 201000, 0o600));
         assert_eq!(ownership(&image_root), (65533, 65533, 0o600));
         assert_eq!(std::fs::read(marker).unwrap(), b"before");
-        assert_eq!(ownership(&legacy), (65533, 65532, 0o660));
+        assert_eq!(ownership(&app_private), (user.uid, user.gid, 0o600));
         assert_eq!(ownership(&app.join("data")), (65533, 65534, 0o750));
         assert_eq!(ownership(&app.join("data/app")), (65533, 65532, 0o2770));
         assert_eq!(ownership(&app.join("data/tako")), (65533, 65534, 0o700));

@@ -15,10 +15,6 @@ TAKO_SERVER_URL=file:///tmp/tako-isolation.tar.zst TAKO_RESTART_SERVICE=0 TAKO_S
 for app in first second; do
   mkdir -p "/opt/tako/apps/$app/production/releases/v1" "/opt/tako/apps/$app/production/data/app" "/opt/tako/apps/$app/production/data/tako" "/opt/tako/apps/$app/production/shared/logs"
   printf '%s\n' '{"protocol_version":0,"release_kind":"container","container_image_id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","idle_timeout":300}' > "/opt/tako/apps/$app/production/releases/v1/app.json"
-  mkdir -p "/opt/tako/apps/$app/production/data/app/legacy"
-  printf 'old-data' > "/opt/tako/apps/$app/production/data/app/legacy/database"
-  chmod 0700 "/opt/tako/apps/$app/production/data/app/legacy"
-  chmod 0600 "/opt/tako/apps/$app/production/data/app/legacy/database"
   chown -R tako:tako "/opt/tako/apps/$app"
   printf '["%s/production","v1"]' "$app" | /usr/local/libexec/tako/tako-provision
 done
@@ -35,7 +31,6 @@ test "$(cat "/sys/fs/cgroup/tako-apps/$first_group/cpu.max")" = '200000 100000'
 setpriv --reuid="$first_group" --regid="$first_group" --groups=tako-app --no-new-privs sh -c '
   set -eu
   cd /opt/tako/apps/first/production/releases/v1
-  test "$(cat ../../data/app/legacy/database)" = old-data
   mkdir -m 0700 ../../data/app/nested
   printf nested-data > ../../data/app/nested/file
   # Runtime dependencies live in the image. Only app data is writable.
@@ -51,7 +46,10 @@ setpriv --reuid="$first_group" --regid="$first_group" --groups=tako-app --no-new
 '
 printf '["first/production"]' | /usr/local/libexec/tako/tako-provision
 su -s /bin/sh tako -c 'test ! -w /usr/local/bin/tako-agent && test ! -w /var/lib/tako-updater && test ! -w /usr/local/libexec/tako'
-su -s /bin/sh tako -c 'test "$(cat /opt/tako/apps/first/production/data/app/nested/file)" = nested-data'
+nested=/opt/tako/apps/first/production/data/app/nested
+test "$(stat -c %U:%a "$nested")" = "$first_group:700"
+setpriv --reuid="$first_group" --regid="$first_group" --groups=tako-app --no-new-privs \
+  sh -eu -c 'test "$(cat "$1/file")" = nested-data' sh "$nested"
 if su -s /bin/sh tako -c 'sudo -n sh -c true' 2>/dev/null; then
   echo 'unexpected arbitrary root shell' >&2
   exit 1

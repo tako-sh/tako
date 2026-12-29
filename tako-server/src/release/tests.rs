@@ -48,12 +48,13 @@ fn ensure_app_runtime_data_dirs_makes_app_data_group_writable() {
         }
     );
     assert_eq!(mode(&paths.app), 0o2770);
+    assert_eq!(mode(&paths.shared), 0o2770);
     assert_eq!(mode(&paths.tako), 0o700);
 }
 
 #[test]
 #[cfg(unix)]
-fn ensure_app_runtime_data_dirs_repairs_existing_app_data_files() {
+fn ensure_app_runtime_data_dirs_preserves_workload_file_modes() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = TempDir::new().unwrap();
@@ -69,8 +70,8 @@ fn ensure_app_runtime_data_dirs_repairs_existing_app_data_files() {
 
     ensure_app_runtime_data_dirs(temp.path(), "my-app/production").unwrap();
 
-    assert_eq!(mode(&report) & 0o660, 0o660);
-    assert_eq!(mode(&draft) & 0o660, 0o660);
+    assert_eq!(mode(&report), 0o644);
+    assert_eq!(mode(&draft), 0o600);
 }
 
 #[test]
