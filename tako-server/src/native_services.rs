@@ -61,6 +61,7 @@ pub struct ServiceSnapshot {
 struct View {
     address: Ipv6Addr,
     peers: BTreeSet<IpAddr>,
+    revoked: BTreeSet<DeviceId>,
     servers: BTreeMap<DeviceId, (IpAddr, tako_network::EnrollmentRequest)>,
     #[cfg(any(target_os = "linux", test))]
     server_names: BTreeMap<String, Ipv6Addr>,
@@ -275,6 +276,12 @@ impl ServiceDirectory {
             hosts: Default::default(),
             address,
             peers,
+            revoked: registry
+                .revocations
+                .iter()
+                .map(|r| r.target.clone())
+                .filter(|id| !effective.contains_key(id))
+                .collect(),
             servers,
             #[cfg(any(target_os = "linux", test))]
             server_names,
@@ -591,6 +598,10 @@ impl ServiceDirectory {
     }
 
     /// Every effective server's private address, by device ID.
+    pub(crate) fn revoked_servers(&self, now: u64) -> impl Iterator<Item = &DeviceId> {
+        self.current(now).into_iter().flat_map(|v| &v.revoked)
+    }
+
     pub(crate) fn server_addresses(&self, now: u64) -> Vec<(String, IpAddr)> {
         self.current(now).map_or_else(Vec::new, |view| {
             view.servers

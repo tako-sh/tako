@@ -31,7 +31,7 @@ impl Host {
             id,
             members[&id],
             id == 1,
-            Arc::new(move || members.clone()),
+            Arc::new(move || members.clone().into()),
         )
         .unwrap();
         let management = Arc::new(tokio::sync::Mutex::new(()));

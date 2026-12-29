@@ -27,7 +27,21 @@ use tokio::{
 };
 
 pub type PeerMap = BTreeMap<u64, IpAddr>;
-pub type Members = Arc<dyn Fn() -> PeerMap + Send + Sync>;
+#[derive(Default, Clone)]
+pub struct Membership {
+    pub peers: PeerMap,
+    /// Only explicit revocations in the verified registry permit removal.
+    pub revoked: std::collections::BTreeSet<u64>,
+}
+impl From<PeerMap> for Membership {
+    fn from(peers: PeerMap) -> Self {
+        Self {
+            peers,
+            ..Default::default()
+        }
+    }
+}
+pub type Members = Arc<dyn Fn() -> Membership + Send + Sync>;
 const CONTROL: u16 = 9851;
 // A compacted catalog can be larger than an individual entry. Reserve
 // enough room for base64, the control membership and placement credentials.
@@ -518,7 +532,7 @@ impl Agent {
                     None=>break
                 }
             }
-            let mut peers = (self.members)();
+            let Membership { mut peers, revoked } = (self.members)();
             let admitted = peers.get(&self.id) == Some(&self.ip);
             if !admitted {
                 peers.clear();
@@ -526,7 +540,7 @@ impl Agent {
             let mut outbound = vec![];
             if reconcile && admitted {
                 if c.is_leader() {
-                    c.reconcile(&peers.keys().copied().collect::<Vec<_>>())?;
+                    c.reconcile(&peers.keys().copied().collect::<Vec<_>>(), &revoked)?;
                 }
                 for (&id, broker) in service.admitted.iter() {
                     let confirmed = broker.observed.read().generation;
@@ -686,6 +700,7 @@ async fn listen(ip: IpAddr, members: Members, tx: mpsc::Sender<Event>) -> Result
     loop {
         let (mut stream, peer) = listener.accept().await?;
         let Some((&from, _)) = (members)()
+            .peers
             .iter()
             .find(|(_, addr)| **addr == peer.ip() && peer.ip() != ip)
         else {
@@ -776,7 +791,7 @@ mod tests {
                     1,
                     ip,
                     true,
-                    Arc::new(move || [(1, ip)].into()),
+                    Arc::new(move || PeerMap::from([(1, ip)]).into()),
                 )
                 .unwrap();
             brokers

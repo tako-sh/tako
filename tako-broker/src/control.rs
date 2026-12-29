@@ -53,6 +53,7 @@ pub struct Placement {
     pub hosts: Vec<u64>,
     pub generation: u64,
     pub phase: Phase,
+    pub retiring: Option<u64>,
     // Never return these through the management API.
     pub(crate) token: String,
     pub(crate) route_key: String,
@@ -216,11 +217,11 @@ impl Controller {
                 .iter()
                 .chain(&conf.learners)
                 .all(|id| peers.contains_key(id))
-            && self
-                .state
-                .placements
-                .values()
-                .all(|p| p.phase == Phase::Serving);
+            && self.state.placements.values().all(|p| {
+                p.phase == Phase::Serving
+                    && p.retiring.is_none()
+                    && p.hosts.iter().all(|id| peers.contains_key(id))
+            });
         Ok(self
             .state
             .rollout
@@ -280,7 +281,11 @@ impl Controller {
     }
     /// A new server catches up as a learner first. Promote a pair together
     /// through Raft joint consensus. Adding a second voter alone reduces availability.
-    pub fn reconcile(&mut self, servers: &[u64]) -> Result<()> {
+    pub fn reconcile(
+        &mut self,
+        servers: &[u64],
+        revoked: &std::collections::BTreeSet<u64>,
+    ) -> Result<()> {
         if !self.idle() {
             return Ok(());
         }
@@ -300,34 +305,54 @@ impl Controller {
                 return Ok(());
             }
         }
-        if conf.voters.len() == 1 {
-            let mut eligible: Vec<_> = conf
-                .learners
-                .iter()
-                .copied()
-                .filter(|id| {
-                    servers.contains(id)
-                        && self
-                            .node
-                            .raft
-                            .prs()
-                            .get(*id)
-                            .is_some_and(|p| p.matched >= self.applied && p.recent_active)
-                })
-                .collect();
-            eligible.sort_unstable();
-            if eligible.len() >= 2 {
-                let mut change = ConfChangeV2::default();
-                for &id in &eligible[..2] {
-                    change.mut_changes().push(ConfChangeSingle {
-                        node_id: id,
-                        change_type: ConfChangeType::AddNode,
-                        ..Default::default()
-                    });
-                }
-                self.node.propose_conf_change(vec![], change)?;
+        let mut eligible: Vec<_> = conf
+            .learners
+            .iter()
+            .copied()
+            .filter(|id| {
+                servers.contains(id)
+                    && !revoked.contains(id)
+                    && self
+                        .node
+                        .raft
+                        .prs()
+                        .get(*id)
+                        .is_some_and(|p| p.matched >= self.applied && p.recent_active)
+            })
+            .collect();
+        eligible.sort_unstable();
+        let retired = |id: &&u64| revoked.contains(id) && !servers.contains(id);
+        let mut change = ConfChangeV2::default();
+        let mut add = |node_id, change_type| {
+            change.mut_changes().push(ConfChangeSingle {
+                node_id,
+                change_type,
+                ..Default::default()
+            })
+        };
+        if let Some(&id) = conf.learners.iter().find(retired) {
+            add(id, ConfChangeType::RemoveNode);
+        } else if conf.voters.len() == 1 && eligible.len() >= 2 {
+            for &id in &eligible[..2] {
+                add(id, ConfChangeType::AddNode);
             }
+        } else if conf.voters.len() == 3
+            && let Some(&old) = conf.voters.iter().find(retired)
+            && let Some(&new) = eligible.first()
+            && self
+                .state
+                .placements
+                .values()
+                .all(|p| p.phase == Phase::Serving && p.retiring.is_none() && p.hosts.len() == 3)
+        {
+            // Joint consensus requires both old and new majorities. Never
+            // shrink a live three-voter group on a reachability observation.
+            add(new, ConfChangeType::AddNode);
+            add(old, ConfChangeType::RemoveNode);
+        } else {
+            return Ok(());
         }
+        self.node.propose_conf_change(vec![], change)?;
         Ok(())
     }
 
@@ -350,6 +375,7 @@ impl Controller {
                 hosts,
                 generation: 1,
                 phase: Phase::Starting,
+                retiring: None,
                 token: hex::encode(&keys[..32]),
                 route_key: hex::encode(&keys[32..]),
             },
@@ -358,14 +384,26 @@ impl Controller {
 
     pub(crate) fn expand(&mut self, broker: BrokerId) -> Result<()> {
         let mut p = self.placement(broker);
-        if p.phase != Phase::Serving || p.hosts.len() != 1 {
+        if p.phase != Phase::Serving || p.retiring.is_some() {
             return Ok(());
         }
         let conf = self.members()?;
-        if conf.voters.len() != 3
-            || !conf.voters_outgoing.is_empty()
-            || !conf.voters.contains(&p.source)
-        {
+        if conf.voters.len() != 3 || !conf.voters_outgoing.is_empty() {
+            return Ok(());
+        }
+        if p.hosts.len() == 3 {
+            if let Some(&old) = p.hosts.iter().find(|h| !conf.voters.contains(h))
+                && let Some(&new) = conf.voters.iter().find(|h| !p.hosts.contains(h))
+            {
+                p.hosts = conf.voters;
+                p.hosts.sort_unstable();
+                p.source = new;
+                p.retiring = Some(old);
+                return self.propose(broker, p);
+            }
+            return Ok(());
+        }
+        if !conf.voters.contains(&p.source) {
             return Ok(());
         }
         p.hosts = conf.voters;
@@ -389,10 +427,11 @@ impl Controller {
         let mut p = self.placement(broker);
         if p.generation != generation
             || p.source != source
-            || !matches!(p.phase, Phase::Starting | Phase::Expanding)
+            || (p.retiring.is_none() && !matches!(p.phase, Phase::Starting | Phase::Expanding))
         {
             return Ok(());
         }
+        p.retiring = None;
         p.phase = Phase::Serving;
         self.propose(broker, p)
     }
@@ -425,9 +464,14 @@ impl Controller {
                         }
                     },
                     EntryType::EntryConfChangeV2 => {
-                        let conf = self
-                            .node
-                            .apply_conf_change(&ConfChangeV2::parse_from_bytes(&e.data)?)?;
+                        let change = ConfChangeV2::parse_from_bytes(&e.data)?;
+                        let conf = self.node.apply_conf_change(&change)?;
+                        for member in change.get_changes() {
+                            if member.get_change_type() == ConfChangeType::RemoveNode {
+                                self.state.rollout.removed(member.node_id, e.index);
+                                self.state.releases.remove(&member.node_id);
+                            }
+                        }
                         self.node.store().wl().set_conf_state(conf);
                     }
                     _ => return Err("unexpected control entry".into()),
@@ -550,7 +594,7 @@ mod tests {
         let mut msgs = vec![];
         for n in nodes.values_mut() {
             n.tick();
-            n.reconcile(&ids).unwrap();
+            n.reconcile(&ids, &Default::default()).unwrap();
             msgs.extend(n.ready().unwrap());
         }
         for msg in msgs {

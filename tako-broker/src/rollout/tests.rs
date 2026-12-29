@@ -110,7 +110,7 @@ async fn an_updating_leader_keeps_its_turn_through_quorum_loss_and_restart() {
             id,
             members[&id],
             id == 1,
-            Arc::new(move || members.clone()),
+            Arc::new(move || members.clone().into()),
         )
         .unwrap();
         node

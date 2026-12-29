@@ -40,7 +40,7 @@ async fn grow_while_preserving_data() {
                 index as u64,
                 ip,
                 index == 1,
-                Arc::new(move || view.read().clone()),
+                Arc::new(move || view.read().clone().into()),
             )
             .unwrap();
     };
@@ -182,7 +182,7 @@ async fn grow_while_preserving_data() {
             2,
             "127.73.0.2".parse().unwrap(),
             false,
-            Arc::new(move || peers.read().clone()),
+            Arc::new(move || peers.read().clone().into()),
         )
         .unwrap();
     recovered.primary().ensure().await.unwrap();
@@ -207,7 +207,7 @@ async fn many_small_apps_and_restart() {
             1,
             ip,
             true,
-            Arc::new(move || [(1, ip)].into()),
+            Arc::new(move || PeerMap::from([(1, ip)]).into()),
         )
         .unwrap();
         b
@@ -246,4 +246,71 @@ async fn many_small_apps_and_restart() {
     let wf = broker.primary().bus.workflows("project0/prod");
     assert_eq!(wf.next(10).unwrap().unwrap().bytes, vec![9; 1024 * 1024]);
     broker.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires nats-server in PATH"]
+async fn replace_revoked_voter_and_rebuild_the_third_replica() {
+    use tako_broker::Membership;
+    let root = tempfile::tempdir().unwrap();
+    let members = Arc::new(RwLock::new(Membership::default()));
+    let start = |id: u64| {
+        let node = Brokers::default();
+        let ip = format!("127.74.1.{id}").parse().unwrap();
+        let view = members.clone();
+        view.write().peers.insert(id, ip);
+        node.start(
+            root.path().join(id.to_string()),
+            "repair".into(),
+            id,
+            ip,
+            id == 1,
+            Arc::new(move || view.read().clone()),
+        )
+        .unwrap();
+        node
+    };
+    let one = start(1);
+    let two = start(2);
+    let three = start(3);
+    let ready = |node: Brokers, id: u64| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            let s = node.primary().status();
+            if s.voters.len() == 3
+                && s.voters.contains(&id)
+                && node.rollouts.subscribe().borrow().is_some_and(|v| v.stable)
+            {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "unstable voters {:?} hosts {:?} error {:?}",
+                s.voters,
+                s.hosts,
+                s.error
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    ready(one.clone(), 3).await;
+    one.primary().ensure().await.unwrap();
+    let stream = one.primary().bus.workflows("orders");
+    stream.ensure().unwrap();
+    stream.append("commit", vec![42], Some(0), None).unwrap();
+    three.stop();
+    members.write().peers.remove(&3);
+    let four = start(4);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(one.primary().status().voters.contains(&3));
+    members.write().revoked.insert(3);
+    ready(four.clone(), 4).await;
+    assert_eq!(four.primary().status().hosts, [1, 2, 4]);
+    one.stop();
+    assert_eq!(
+        wait_for_record(&four.primary().bus.workflows("orders"), 1).await,
+        [42]
+    );
+    two.stop();
+    four.stop();
 }

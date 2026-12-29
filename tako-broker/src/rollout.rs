@@ -171,6 +171,21 @@ impl State {
         }
     }
 
+    /// A quorum has committed removal of this explicitly revoked identity.
+    /// Unknown activation outcomes fence the candidate on the surviving hosts.
+    pub(crate) fn removed(&mut self, id: u64, index: u64) {
+        if let Some(turn) = self.active
+            && turn.owner == id
+        {
+            if turn.granted {
+                self.latest = Some(turn.attempt.release);
+                self.suspended = true;
+            }
+            self.active = None;
+            self.revision = index;
+        }
+    }
+
     pub(crate) fn commit(&mut self, mut next: Self, index: u64) {
         if self.revision == next.revision {
             next.revision = index;

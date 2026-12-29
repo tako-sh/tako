@@ -301,7 +301,7 @@ mod tests {
         let mut second = open(2);
         for _ in 0..40 {
             first.tick();
-            first.reconcile(&[1, 2]).unwrap();
+            first.reconcile(&[1, 2], &Default::default()).unwrap();
             for m in first.ready().unwrap() {
                 if m.to == 2 {
                     let snap = m.has_snapshot();
@@ -343,7 +343,7 @@ mod tests {
                 id,
                 members[&id],
                 id == 1,
-                Arc::new(move || (*members).clone()),
+                Arc::new(move || (*members).clone().into()),
             )
             .unwrap();
         }

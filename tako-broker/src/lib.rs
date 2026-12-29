@@ -21,7 +21,7 @@ pub use process::testing;
 #[cfg(feature = "server")]
 mod service;
 #[cfg(feature = "server")]
-pub use service::{Broker, Brokers, PeerMap, Status, node_id};
+pub use service::{Broker, Brokers, Membership, PeerMap, Status, node_id};
 pub use stream::Bus;
 
 // A JSON array of decimal bytes makes a large Raft snapshot several times

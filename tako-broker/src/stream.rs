@@ -202,6 +202,29 @@ impl Bus {
         }
     }
 }
+#[cfg(feature = "server")]
+pub(crate) fn remove_server(addr: String, key: String, name: &str) -> Result<()> {
+    let client = wait(async move {
+        Ok(
+            async_nats::ConnectOptions::with_user_and_password("repair".into(), key)
+                .ignore_discovered_servers()
+                .request_timeout(Some(Duration::from_secs(4)))
+                .connect(addr)
+                .await?,
+        )
+    })?;
+    let admin = Connection {
+        client,
+        replicas: 3,
+    };
+    match admin.api("SERVER.REMOVE", json!({"peer": name})) {
+        Ok(v) if v["success"] == true => Ok(()),
+        Err(e) if matches!(e.downcast_ref::<Rejected>(), Some(Rejected(10044))) => Ok(()),
+        Ok(_) => Err("JetStream server removal was not confirmed".into()),
+        Err(e) => Err(e),
+    }
+}
+
 impl Connection {
     fn api(&self, api: &str, req: Value) -> Result<Value> {
         self.call(

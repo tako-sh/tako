@@ -159,7 +159,9 @@ fn config(name: &str, addr: SocketAddr, token: &str) -> String {
     format!(
         r#"server_name: "{name}"
 listen: "{addr}"
+system_account: SYS
 accounts {{
+    SYS {{ users: [{{user: repair, password: "{repair}", permissions: {{publish: ["$JS.API.SERVER.REMOVE"], subscribe: ["_INBOX.>"]}}}}] }}
     KV {{ jetstream: {{ max_file: 6GB, max_memory: 0 }}, users: [{{user: kv, password: "{token}"}}] }}
     WORKFLOW {{ jetstream: {{ max_file: 8GB, max_memory: 0 }}, users: [{{user: workflow, password: "{token}"}}] }}
     REPLAY {{ jetstream: {{ max_file: 2GB, max_memory: 0 }}, users: [{{user: replay, password: "{token}"}}] }}
@@ -172,8 +174,14 @@ jetstream {{
     max_file_store: 16GB
     sync_interval: always
 }}
-"#
+"#,
+        repair = repair_key(token)
     )
+}
+
+fn repair_key(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(format!("repair/{token}")))
 }
 
 fn cluster_config(
@@ -345,6 +353,53 @@ impl Executor {
             self.bus
                 .connect(endpoints.clone(), p.token.clone(), p.hosts.len())?;
             self.endpoints = endpoints;
+        }
+        if let Some(retired) = p.retiring
+            && self.id == p.source
+        {
+            // The replacement has joined the existing cluster. Ask the
+            // metadata leader to move all stream replicas off the old peer.
+            // Repeat after a crash until every stream has a current quorum.
+            let local = Bus::default();
+            local.connect(vec![url(self.ip, self.ports.client)], p.token.clone(), 3)?;
+            crate::stream::remove_server(
+                url(self.ip, self.ports.client),
+                repair_key(&p.token),
+                &server_name(retired),
+            )?;
+            for name in local.stream_names()? {
+                let info = local.inspect(&name)?;
+                aligned(&info)?;
+                let expected = p
+                    .hosts
+                    .iter()
+                    .copied()
+                    .map(server_name)
+                    .collect::<std::collections::BTreeSet<_>>();
+                let cluster = &info["cluster"];
+                let mut actual = std::collections::BTreeSet::new();
+                actual.insert(
+                    cluster["leader"]
+                        .as_str()
+                        .ok_or("missing stream leader")?
+                        .to_string(),
+                );
+                for follower in cluster["replicas"]
+                    .as_array()
+                    .ok_or("missing stream replicas")?
+                {
+                    actual.insert(
+                        follower["name"]
+                            .as_str()
+                            .ok_or("missing stream peer")?
+                            .to_string(),
+                    );
+                }
+                if actual != expected {
+                    return Err("waiting for replacement replicas".into());
+                }
+            }
+            return Ok(Some(p.generation));
         }
         Ok(None)
     }

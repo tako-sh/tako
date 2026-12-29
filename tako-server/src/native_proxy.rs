@@ -319,17 +319,24 @@ impl NativeProxy {
             && self.invocations.lock().accept(call)
     }
 
-    pub(crate) fn broker_peers(&self) -> tako_broker::PeerMap {
-        let mut peers = tako_broker::PeerMap::new();
-        for (device, ip) in self.directory.read().server_addresses(now()) {
+    pub(crate) fn broker_peers(&self) -> tako_broker::Membership {
+        let mut membership = tako_broker::Membership::default();
+        let directory = self.directory.read();
+        let at = now();
+        for device in directory.revoked_servers(at) {
+            if let Ok(id) = tako_broker::node_id(&device.to_string()) {
+                membership.revoked.insert(id);
+            }
+        }
+        for (device, ip) in directory.server_addresses(at) {
             let Ok(id) = tako_broker::node_id(&device) else {
                 return Default::default();
             };
-            if peers.insert(id, ip).is_some() {
+            if membership.revoked.contains(&id) || membership.peers.insert(id, ip).is_some() {
                 return Default::default();
             }
         }
-        peers
+        membership
     }
 
     /// The private address of another server, for database forwarding.
