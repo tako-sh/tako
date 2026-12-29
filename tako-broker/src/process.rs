@@ -237,14 +237,22 @@ impl Executor {
     pub fn reconcile(&mut self, work: &Work) -> Result<Option<u64>> {
         let p = &work.plan;
         let admitted = work.peers.get(&self.id) == Some(&self.ip);
-        if p.phase == Phase::Absent || !admitted || !p.hosts.contains(&self.id) {
+        // An empty, expired or unreadable projection is not a committed
+        // placement change. Fence clients, leaving the independent OCI task
+        // (and its Raft peers) alone until membership can be verified.
+        if !admitted {
+            self.bus.pause();
+            self.endpoints.clear();
+            return Ok(None);
+        }
+        if p.phase == Phase::Absent || !p.hosts.contains(&self.id) {
             #[cfg(any(test, feature = "testing"))]
             {
                 self.host = None;
             }
             self.unit.withdraw()?;
         }
-        if p.phase == Phase::Absent || !admitted {
+        if p.phase == Phase::Absent {
             self.bus.pause();
             self.endpoints.clear();
             return Ok(None);

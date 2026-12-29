@@ -55,6 +55,22 @@ async fn grow_while_preserving_data() {
     assert_eq!(wf.append("tx", vec![1], Some(0), None).unwrap(), 1);
     let err = wf.append("tx", vec![2], Some(0), None).unwrap_err();
     assert!(tako_broker::stream::conflict(&err));
+    // A transient failure to read the network projection must fence the
+    // agent, without terminating the already serving database process.
+    let saved = std::mem::take(&mut *peers.write());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while nodes[0].primary().bus.online() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::net::TcpStream::connect("127.73.0.1:9852")
+        .await
+        .unwrap();
+    *peers.write() = saved;
+    nodes[0].primary().ensure().await.unwrap();
+    assert_eq!(kv.last("hello").unwrap().unwrap().bytes, b"world");
     start(2);
     nodes[1].primary().ensure().await.unwrap();
     assert_eq!(nodes[1].primary().status().hosts, [1]);
