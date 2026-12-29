@@ -61,7 +61,7 @@ the coordinated CLI rollout. Neither path requires Tako Platform.
 - Reconcile network broker placement through Raft. Run each NATS replica as a private OCI service. KV, workflows and channel replay have separate JetStream accounts and storage budgets.
 - Back up SQL databases and KV stores to private S3-compatible storage as encrypted snapshots and restore the latest confirmed backup.
 - Serve durable channel pub-sub over shared WebSockets at `/_tako/channels/ws`, dedicated WebSockets at `/_tako/channels/ws/<name>`, and SSE at `/_tako/channels/sse/<name>`, with bounded replay history per project environment on JetStream.
-- Serve public optimized WebP image URLs under `/_tako/image`, with optional AVIF when configured, request guardrails, short-lived source caching, queued isolated child-process transforms, same-key in-flight dedupe, and a pruned origin disk cache for successful variants.
+- Serve public optimized WebP image URLs under `/_tako/image`, with optional AVIF when configured, request guardrails, short-lived source caching, queued transforms in isolated OCI workers, same-key in-flight dedupe, and a pruned origin disk cache for successful variants.
 - Persist server upgrade mode in redb and reject mutating commands while upgrading.
 - Use a single-owner durable upgrade lock so only one upgrade controller can enter upgrading mode at a time.
 - Expose `server_info`, `enter_upgrading`, and `exit_upgrading` management commands for upgrade orchestration.
@@ -101,7 +101,7 @@ scope, pool bounds and tests. This does not enable TLS handshake offloading.
 - App data: `/opt/tako/apps/<app>/<env>/data/app/` and `/opt/tako/apps/<app>/<env>/data/tako/`
 - HTTP response cache: `--http-cache-mib` overrides the shared budget (1/64 of RAM, 32–64 MiB, 32 MiB if unknown). Set it to `0` to disable caching.
 - Image source cache: in-memory, scoped to each app release.
-- Image transform cache: system temp directory, usually `/tmp/tako-image-cache`.
+- Image transform cache: system temp directory, usually `/tmp/tako-image-cache-v0-<effective-uid>`.
 
 ## Run and Test
 
@@ -126,7 +126,7 @@ Account switching and cgroup limits are covered by the installed isolation tests
 When running the test executable directly in Docker, use `--init` so its children
 do not mistake a PID 1 test runner for an exited parent.
 
-Example local run:
+For a local management agent, run
 
 ```bash
 cargo run -p tako-server --bin tako-agent -- \
@@ -135,6 +135,13 @@ cargo run -p tako-server --bin tako-agent -- \
   --https-port 8443 \
   --data-dir /tmp/tako-data \
   --no-acme
+```
+
+For local HTTP traffic, run the proxy in a second terminal with the same data directory and ports.
+
+```bash
+cargo run -p tako-server --bin tako-proxy -- \
+  --http-port 8080 --https-port 8443 --data-dir /tmp/tako-data
 ```
 
 ## Related Docs

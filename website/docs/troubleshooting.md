@@ -49,8 +49,8 @@ tako doctor
 The network section reports each server's handshake:
 
 - **no reply**: UDP to the endpoint isn't getting through. Allow inbound UDP on the WireGuard port (default `51820`) in the server firewall and the provider's security group, and check that your current network allows outbound UDP. If those are open, the server may not have applied this device's membership yet; it drops handshakes from unknown devices without answering.
-- **refused**: nothing is listening on that UDP port, or a firewall is rejecting it. Check that `tako-server` is running and that the advertised endpoint is the server's current public address.
-- **reachable** but `tako ssh` still fails: the server's private SSH listener did not answer. Check `tako-server` on that host.
+- **refused**: nothing is listening on that UDP port, or a firewall is rejecting it. Check that `tako-network-agent` is running and that the advertised endpoint is the server's current public address.
+- **reachable** but `tako ssh` still fails: the server's private SSH listener did not answer. Check `tako-network-agent` and the host SSH service.
 
 There is no relay for servers behind NAT or networks that block UDP. Use the provider console or root SSH to recover access.
 

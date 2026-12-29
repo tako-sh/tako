@@ -248,10 +248,6 @@ pub struct Args {
     #[arg(long = "http-port", default_value_t = 80)]
     pub http_port: u16,
 
-    /// Shared HTTP response cache in MiB (default 1/64 of RAM, 32–64 MiB, 0 disables)
-    #[arg(long)]
-    pub http_cache_mib: Option<u16>,
-
     /// HTTPS port
     #[arg(long = "https-port", default_value_t = 443)]
     pub https_port: u16,
@@ -400,6 +396,7 @@ struct ProxyArgs {
     http_port: u16,
     #[arg(long, default_value_t = 443)]
     https_port: u16,
+    /// Shared HTTP response cache in MiB (0 disables it).
     #[arg(long)]
     http_cache_mib: Option<u16>,
     #[arg(long, default_value_t = 9898)]

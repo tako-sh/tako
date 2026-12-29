@@ -13,21 +13,21 @@
       "type": "framework",
       "description": "tako.sh Go SDK: ListenAndServe for http.Handler, Listener for custom servers, typed secrets via tako generate, authenticated presence and live Stores with cached offline reads.",
       "url": "https://tako.sh/.well-known/agent-skills/tako-sdk-go/SKILL.md",
-      "sha256": "60cc223324099654c22a1af8ebd4ee13d21ed55de3b4ad6e310383ebf523c007"
+      "sha256": "5ac66152b8d9f7330a031104ba7448c7f854fdf6514e93a2aa6cb61b4675efb8"
     },
     {
       "name": "tako-sdk-js",
       "type": "framework",
       "description": "tako.sh SDK: fetch handler interface, tako runtime object, generated tako.d.ts type augmentation, defineChannel/definePresence/defineStore/defineWorkflow, replay recovery, live data and offline reads, Vite and Next.js adapters.",
       "url": "https://tako.sh/.well-known/agent-skills/tako-sdk-js/SKILL.md",
-      "sha256": "31aca8db3e270aab9f6715cb40f40889c0517fb730ff7a0c7a435f5ae4854dec"
+      "sha256": "eca08e0f94e6b662cc117b19d392a9f3817da6cb0edf2208dcfb3454c09a7bd0"
     },
     {
       "name": "tako-sdk-rust",
       "type": "framework",
       "description": "tako.sh Rust SDK: runtime secrets, listener binding, Axum entry serving and direct network handlers with Tako internal status handling, authenticated presence, and live Stores with cached offline reads.",
       "url": "https://tako.sh/.well-known/agent-skills/tako-sdk-rust/SKILL.md",
-      "sha256": "f36d87b97ee968f9a40c925b4c081da42f4335275a26edd88bca79ed7c61ae1e"
+      "sha256": "5e012f304a454e950b14a5a397b7128a30e250637f51ec6926a0cbc4a5e6589f"
     }
   ]
 }

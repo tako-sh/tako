@@ -50,7 +50,7 @@ pub fn remove_hosted_directory(directory: &Path, store: &Path) -> io::Result<()>
     match store.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return fs::remove_dir_all(directory),
-        // A failed create, interrupted delete, or legacy store may have no engine.
+        // Creation or deletion may have been interrupted before the engine exists.
         Err(e) if e.kind() == io::ErrorKind::NotFound => return fs::remove_dir_all(directory),
         Err(e) => return Err(e),
     }

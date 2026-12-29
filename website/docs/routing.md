@@ -3,7 +3,7 @@ title: Routing and TLS
 description: "Configure Tako domains and path routes per environment, choose automatic TLS or Cloudflare Origin CA, and control trusted client-IP handling."
 ---
 
-Each deployment environment declares the hostnames and paths that route to its app. `tako-server` terminates TLS and routes requests to deployed assets or healthy app instances. Local `.test` routes use the development proxy instead; see [Local development](/development/#routes).
+Each deployment environment declares the hostnames and paths that route to its app. `tako-proxy` terminates TLS and routes requests to deployed assets or healthy app instances. Local `.test` routes use the development proxy instead; see [Local development](/development/#routes).
 
 ## Declare production routes
 

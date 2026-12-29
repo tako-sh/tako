@@ -557,7 +557,7 @@ On macOS, official CLI upgrades support Apple Silicon and Intel. Intel builds pu
 
 ## Usage stats
 
-Official CLI installs send one anonymous event per command so we can count unique users and see which commands run (`deploy`, `dev`, `init`, and so on). The event includes CLI version, OS, architecture, and the command name. It does not include app names, paths, server hosts, environment names, or command arguments. `tako-server` does not send usage stats.
+Official CLI installs send one anonymous event per command so we can count unique users and see which commands run (`deploy`, `dev`, `init`, and so on). The event includes CLI version, OS, architecture, and the command name. It does not include app names, paths, server hosts, environment names, or command arguments. Tako Server does not send usage stats.
 
 Opt out:
 

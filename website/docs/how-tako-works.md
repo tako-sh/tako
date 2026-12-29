@@ -3,7 +3,7 @@ title: "How Tako Works"
 description: "Learn how Tako handles local development, rolling deploys, TLS, health checks, request routing, scaling, and runtime management."
 ---
 
-Tako is a local CLI plus a server runtime. The CLI manages the [Tako project file](/tako-toml/), local development, builds, deploy orchestration, generated files, secrets, credentials, server inventory, and operational commands. `tako-server` runs on your hosts and owns routing, TLS, app processes, rolling updates, scale-to-zero, logs, backups, durable channels, workflow workers, image optimization, and signed remote management.
+Tako is a local CLI plus a server runtime. The CLI manages the [Tako project file](/tako-toml/), local development, builds, deploy orchestration, generated files, secrets, credentials, server inventory, and operational commands. Tako Server runs on your hosts and owns routing, TLS, app processes, rolling updates, scale-to-zero, logs, backups, durable channels, workflow workers, image optimization, and signed remote management.
 
 ## Open Source and Platform
 
@@ -11,15 +11,19 @@ Tako is a local CLI plus a server runtime. The CLI manages the [Tako project fil
 
 **Tako Platform** gives teams a shared workspace in **Tako Console**. Use Console to manage workspace roles, grant deploy and secret access per environment, and monitor servers. You keep your servers, data and private keys. [Connect a network](/networks/#import-existing-infrastructure-into-console) to review its inventory or [connect a host](/servers/#connect-to-tako-console) to report metrics. Neither grants Console deployment access.
 
+Scaling replicas on existing servers, scale-to-zero, backups, high availability and automatic server updates are part of Tako Open Source. Provider integrations, infrastructure provisioning and capacity optimization belong to Platform.
+
 ## Main Pieces
 
 | Piece         | Role                                                                                                                                    |
 | ------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `tako`        | Local CLI for init, dev, deploy, logs, releases, scale, delete, servers, secrets, credentials, storage, databases, and generated files. |
-| `tako-server` | Remote runtime with a Pingora proxy, TLS, app supervision, state storage, database backups, logs, metrics, and management APIs.         |
+| Tako Server | A Linux installation with independently supervised management, proxy and rootless runtime processes. |
 | SDKs          | Runtime helpers for JavaScript/TypeScript (`tako.sh`), Go (`tako.sh`), and Rust (`tako`).                                               |
 | `tako.toml`   | Tako project file with the project name, runtime, routes, environments, builds, resource bindings, workflows, and deployment targets.   |
 | Presets       | Framework defaults for entrypoints, asset roots, and dev commands. JavaScript presets include Vite, TanStack Start and Next.js.         |
+
+On each host systemd keeps `tako-agent`, `tako-proxy` and `tako-runtime` running. The agent manages deployments and scaling. The proxy owns HTTP, TLS and WebSockets and retains its last routing table across agent restarts. Already running containers continue serving. A request that needs to wake a sleeping service waits briefly for the agent to return. The runtime supervises rootless OCI tasks. The privileged networking helper runs on demand, and `tako-updater` handles [signed releases](/servers/#signed-updates).
 
 ## Local Development
 
@@ -76,7 +80,7 @@ To share a response across visitors, return `Cache-Control: public, max-age=60` 
 
 The production proxy caches complete `200` responses to public `GET` requests with a known body length up to 256 KiB. A `HEAD` request can reuse a cached response. Cookies, authorization, conditional requests, ranges and client cache directives bypass the cache. Responses with `Set-Cookie`, `private`, `no-cache`, `no-store` or a `Vary` field other than `Accept-Encoding` bypass it too. The proxy separates apps, releases, services, hosts, schemes, paths and query strings. It checks the accepted encoding before reusing encoded responses. Successful writes invalidate the matching URL.
 
-Each server shares one memory budget across apps. The default is 1/64 of host RAM, between 32 and 64 MiB. Set `tako-server --http-cache-mib 48` to choose a budget or use `0` to disable it. One eighth is reserved for responses still arriving. When the cache fills, the app using the most bytes gives up its least recently used response first.
+Each server shares one memory budget across apps. The default is 1/64 of host RAM, between 32 and 64 MiB. Set `tako-proxy --http-cache-mib 48` to choose a budget or use `0` to disable it. One eighth is reserved for responses still arriving. When the cache fills, the app using the most bytes gives up its least recently used response first.
 
 Large responses pass through. Optimized image variants use a separate disk cache. The SDK's `tako.cache` uses redb and is independent of the proxy cache.
 
@@ -96,7 +100,9 @@ If an instance exits or fails its health checks, the server replaces it. The fir
 
 During rolling deploys, new instances do not receive public traffic and old instances are not drained until every replacement batch stays healthy for a short stability window. If active health probing marks a new batch unhealthy during that window, deploy rolls back and keeps the previous release serving.
 
-Draining an instance, for a deploy or a scale-down, stops new requests to it and waits up to 30 seconds for its in-flight requests to finish, server-sent event streams included. Connections the app upgraded (it answered `101 Switching Protocols`, as for a WebSocket) do not hold the drain: once the other requests finish, the server sends `SIGTERM` and kills the process if it has not exited after a grace period (15 seconds for native processes). Sockets still open to that instance are closed, and clients should reconnect. On `SIGTERM` the JavaScript SDK lets in-flight requests and streams finish for up to 8 seconds, then closes the rest abruptly so clients see an error rather than a response that looks complete; an app that serves its own WebSockets can close them with code `1012` (service restart). Long-lived subscriptions belong on channels and presence: those connections are served by `tako-server`, not by app instances, and stay open across deploys. Idle scale-down still counts every open connection, so an instance with an open socket is never treated as idle.
+During a deploy or scale-down, the proxy stops sending new requests to the draining instance. It waits up to 30 seconds for in-flight requests, including server-sent events. Upgraded connections such as WebSockets do not extend the drain. After draining, the runtime sends the container's configured stop signal and enforces its shutdown deadline.
+
+The JavaScript SDK gives in-flight requests and streams up to eight seconds to finish on `SIGTERM». Apps serving their own WebSockets can send close code `1012» so clients know to reconnect. The proxy hosts channel and presence connections across application deployments. Idle scale-down still counts every open connection.
 
 Health checks call `/status` with `Host: <app>.tako` and `X-Tako-Internal-Token`. SDK adapters handle this endpoint and echo the token. Browser-facing production 5xx bodies stay generic; detailed startup, proxy, storage, channel, and image diagnostics go to app logs.
 
@@ -116,7 +122,7 @@ These directories hold plain files. Tako does not back them up or discover datab
 
 ### Hosted databases
 
-`tako-server` routes [PostgreSQL](/databases/) connections over a private deployment socket. A home server provisions a restricted role and database on a local container or configured writer endpoint.
+`tako-agent` routes [PostgreSQL](/databases/) connections over a private deployment socket. A home server provisions a restricted role and database on a local container or configured writer endpoint.
 
 A database's name identifies it within the network. Its records live in the encrypted network state: one with its server, readable by every member that may deploy, so deploys resolve bindings by name, and one with its backup encryption key, readable by full clients. Apps on any server of the network can bind it: on other servers than the database's, their own server forwards requests over the private WireGuard network to the database's server on port 9847, identifying the app environment rather than sending its token. An administrator's deploy grants the environment the database on its server, which issues a key for that grant; the deploy hands the key to the app's servers. The database's server accepts a forwarded request only from another network server carrying that key, and the network firewall opens port 9847 to servers only.
 
@@ -134,4 +140,4 @@ Image uploads and log reads use dedicated signed HTTP endpoints. App-scoped comm
 
 ## Observability
 
-`tako logs` reads app stdout/stderr plus app-scoped server diagnostics. Global `--json` emits structured stdout for agents and automation: history mode returns one object with a `logs` array, while `--tail --json` emits JSONL events. `tako-server` also exposes Prometheus metrics on localhost by default at port `9898`, including request counts, latency, active connections, cold starts, TLS handshake failures, and instance health.
+`tako logs` reads app stdout/stderr plus app-scoped server diagnostics. Global `--json` emits structured stdout for agents and automation: history mode returns one object with a `logs` array, while `--tail --json` emits JSONL events. `tako-proxy` also exposes Prometheus metrics on localhost by default at port `9898`, including request counts, latency, active connections, cold starts, TLS handshake failures, and instance health.

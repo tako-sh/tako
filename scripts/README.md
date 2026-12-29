@@ -9,7 +9,7 @@ Repository scripts used by installers, CI checks, and local development workflow
 - `sign-macos-release.sh <arch>`: Signs and packages the macOS CLI and helpers from `raw/bin-tako-darwin-<arch>` into `signed-dist/`. Both Mac architectures use the same release signing secrets.
 - `publish-intel-release.sh <sha>`: Uploads the signed Intel archive and checksum only when `latest` still points to the build's commit. The caller must hold the `release-assets` GitHub Actions concurrency group through the check and upload.
 - `bump-rust-sdk-version.ts`: Bumps the published Rust SDK version in `sdk/rust/Cargo.toml`, `sdk/rust/macros/Cargo.toml`, and `Cargo.lock`. Prefer `mise run sdk-rust patch|minor|major`. The release workflow publishes `tako-macros` before `tako` when this version changes, refuses mismatched crate versions, and moves `sdk-rust-latest` only after a successful crates.io publish.
-- `install-tako-server.sh`: POSIX installer for `tako-server` on Linux hosts.
+- `install-tako-server.sh`: POSIX installer for Tako Server on Linux hosts.
   - Edit its source fragments in `scripts/server-installer/`, then run `sh scripts/build-server-installer.sh`. The generated script remains standalone for downloads and piping to `sh`. CI checks that the generated artifact matches its sources before running the installer regression suite.
   - Both installers download assets from the rolling `latest` release (override with `TAKO_RELEASE_TAG`).
   - GitHub-hosted downloads use `GH_TOKEN` when set, falling back to `GITHUB_TOKEN`.
