@@ -83,9 +83,29 @@ fn prepare(root: &Path, worker: &Path) -> io::Result<(tempfile::TempDir, Generat
 struct Task(Option<String>);
 
 impl Task {
-    async fn remove(id: String) {
-        let _ = client::stop(&id, 2).await;
-        if let Err(error) = client::remove(&id).await {
+    async fn connect(id: &str, listener: UnixListener) -> io::Result<UnixStream> {
+        client::start(id).await.map_err(io::Error::other)?;
+        timeout(Duration::from_secs(5), async {
+            let (mut socket, _) = listener.accept().await?;
+            if socket.read_u8().await? != b'R' {
+                return Err(io::Error::other("Unexpected worker handshake"));
+            }
+            Ok(socket)
+        })
+        .await?
+    }
+
+    async fn stop(mut self) {
+        // Keep the drop guard armed if shutdown itself gets cancelled.
+        if let Some(id) = &self.0 {
+            Self::remove(id).await;
+            self.0 = None;
+        }
+    }
+
+    async fn remove(id: &str) {
+        let _ = client::stop(id, 2).await;
+        if let Err(error) = client::remove(id).await {
             tracing::warn!(%error, "Failed to remove image task");
         }
     }
@@ -98,7 +118,7 @@ impl Drop for Task {
         if let Some(id) = self.0.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
-            rt.spawn(Self::remove(id));
+            rt.spawn(async move { Self::remove(&id).await });
         }
     }
 }
@@ -148,15 +168,13 @@ impl ImageWorkerProcess {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
         let id = client::create(service(dir.path())?).await?;
         let task = Task(Some(id.clone()));
-        client::start(&id).await?;
-        let socket = timeout(Duration::from_secs(5), async {
-            let (mut socket, _) = listener.accept().await?;
-            if socket.read_u8().await? != b'R' {
-                return Err(io::Error::other("Unexpected worker handshake"));
+        let socket = match Task::connect(&id, listener).await {
+            Ok(socket) => socket,
+            Err(error) => {
+                task.stop().await;
+                return Err(error.into());
             }
-            Ok(socket)
-        })
-        .await??;
+        };
         // Both directory entries can disappear once exec and connect finish.
         drop(dir);
         Ok(Self {
@@ -199,11 +217,9 @@ impl ImageWorkerProcess {
             })
     }
 
-    pub(super) async fn stop(mut self) {
+    pub(super) async fn stop(self) {
         drop(self.socket);
-        if let Some(id) = self.task.0.take() {
-            Task::remove(id).await;
-        }
+        self.task.stop().await;
     }
 }
 

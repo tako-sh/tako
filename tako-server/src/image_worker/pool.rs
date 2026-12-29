@@ -118,7 +118,19 @@ fn start_worker_reaper() {
     STARTED.get_or_init(|| {
         tokio::spawn(async {
             loop {
-                tokio::time::sleep(IMAGE_WORKER_IDLE_TIMEOUT).await;
+                // A worker can be returned just after the last sweep. Sleep
+                // until the oldest idle deadline instead of rounding it up
+                // to a second full timeout.
+                let next = worker_pool()
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|worker| {
+                        IMAGE_WORKER_IDLE_TIMEOUT.saturating_sub(worker.idle_since.elapsed())
+                    })
+                    .min()
+                    .unwrap_or(IMAGE_WORKER_IDLE_TIMEOUT);
+                tokio::time::sleep(next).await;
                 prune_idle_workers().await;
             }
         });
@@ -171,8 +183,11 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    #[ignore = "requires a disposable installed rootless runtime and worker"]
+    #[ignore = "restarts a disposable installed rootless runtime with a live image worker"]
     async fn installed_image_worker_reuses_then_reaps_the_task() {
+        // The HTTP error intentionally omits private runtime details. Keep
+        // the underlying OCI diagnostic in the test runner's captured log.
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let tasks = || async {
             tako_oci::client::list(&[
                 "sh.tako.kind=system".into(),
@@ -192,6 +207,20 @@ mod tests {
         let first = tasks().await;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0]["running"], true);
+        // Recovery must also adopt tasks that have no network attachment.
+        // Keep the original socket open and use it again after takeover.
+        assert!(
+            std::process::Command::new("systemctl")
+                .args(["--user", "restart", "tako-runtime.service"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let restored = tasks().await;
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0]["running"], true);
+        assert_eq!(restored[0]["id"], first[0]["id"]);
+        assert_eq!(restored[0]["pid"], first[0]["pid"]);
         let input = serde_json::json!({
             "source_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
             "source_content_type":"image/png","format":"webp","width":16,"height":null,"fit":null,"crop":null,"quality":75,
