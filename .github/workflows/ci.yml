@@ -683,6 +683,38 @@ jobs:
             target/aarch64-apple-darwin/release/Tako.app
           if-no-files-found: error
 
+  postgres-release:
+    name: Verify released PostgreSQL image
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'tako-sh/tako'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify provenance, both SBOMs and the pinned image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image=$(grep -oE 'ghcr.io/tako-sh/postgres@sha256:[0-9a-f]{64}' tako-db/src/postgres/cluster.rs)
+          gh attestation verify "oci://$image" --repo tako-sh/tako --signer-workflow tako-sh/tako/.github/workflows/postgres.yml
+          docker buildx imagetools inspect --raw "$image" > "$RUNNER_TEMP/index.json"
+          jq -e '[.manifests[].platform.architecture] | sort == ["amd64","arm64"]' "$RUNNER_TEMP/index.json"
+          for digest in $(jq -r '.manifests[].digest' "$RUNNER_TEMP/index.json"); do
+            gh attestation verify "oci://ghcr.io/tako-sh/postgres@$digest" --repo tako-sh/tako \
+              --signer-workflow tako-sh/tako/.github/workflows/postgres.yml --predicate-type https://spdx.dev/Document/v2.3
+          done
+          docker run --rm --entrypoint postgres "$image" --version | grep '^postgres (PostgreSQL) 19[.]'
+
   e2e:
     name: E2E
     needs: [build-x86_64-glibc]
@@ -720,6 +752,10 @@ jobs:
         run: |
           set -euo pipefail
           sh e2e/prepare-ci-host.sh
+          # Keep nested rootless runtimes independent of registry credentials.
+          docker build -t localhost/tako-postgres:test docker/postgres
+          docker save -o "$E2E_BIN_DIR/postgres.tar" localhost/tako-postgres:test
+          chmod 0644 "$E2E_BIN_DIR/postgres.tar"
           docker compose -p tako-e2e -f e2e/docker/compose.yml build server-ubuntu server-alma runner
           docker run --rm --privileged --cgroupns=private \
             -e TAKO_TEST_SERVER_BIN=/workspace/.e2e-bin/glibc/tako-server \

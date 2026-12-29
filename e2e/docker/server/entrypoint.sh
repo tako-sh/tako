@@ -173,6 +173,14 @@ StandardOutput=append:/tmp/tako-server.log
 StandardError=append:/tmp/tako-server.log
 UNIT
 
+if [ -f /opt/e2e/bin/postgres.tar ]; then
+  cat > /etc/systemd/system/tako-server.service.d/postgres.conf <<'UNIT'
+[Service]
+Environment=TAKO_POSTGRES_IMAGE=localhost/tako-postgres:test
+ExecStartPre=/bin/sh -ec 'podman image exists localhost/tako-postgres:test || podman load -q -i /opt/e2e/bin/postgres.tar'
+UNIT
+fi
+
 # Fixed fixture commands restart the managed proxy and inspect service-owned Compose inputs.
 install -o root -g root -m 0755 /opt/e2e/start-server.sh /usr/local/bin/tako-e2e-start-server
 install -o root -g root -m 0755 /opt/e2e/verify-compose-inputs.sh /usr/local/bin/tako-e2e-verify-compose-inputs
