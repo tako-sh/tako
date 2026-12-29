@@ -102,51 +102,51 @@ impl Snapshot {
             let Some(app) = manager.get_project(&id) else {
                 continue;
             };
-            let config = app.config.read();
-            let endpoints = app
-                .healthy_instances()
-                .into_iter()
-                .filter_map(|instance| {
-                    Some((
-                        instance.id.clone(),
-                        Endpoint {
-                            port: instance.port()?,
-                            service: instance.compose_service(),
-                            token: instance.internal_token().to_owned(),
-                            version: instance.build_version().to_owned(),
-                        },
-                    ))
-                })
-                .collect();
-            let local_storage = config
-                .storages
-                .iter()
-                .filter(|(_, binding)| binding.provider == tako_core::StorageProvider::Local)
-                .map(|(name, binding)| {
-                    let mut local = binding.clone();
-                    local.access_key_id = None;
-                    local.secret_access_key = None;
-                    (name.clone(), local)
-                })
-                .collect();
-            apps.insert(
-                id.clone(),
-                Deployment {
-                    name: config.name.clone(),
-                    environment: config.environment.clone(),
-                    version: config.version.clone(),
-                    path: config.path.clone(),
-                    state: app.state(),
-                    routes: state.routes.read().routes_for_app(&id),
-                    source_ip: config.source_ip,
-                    compose: config.compose.clone(),
-                    tcp_port: config.container_options.tcp_port,
-                    on_demand: config.min_instances == 0,
-                    images: config.images.clone(),
-                    local_storage,
-                    endpoints,
-                },
-            );
+            app.routing_view(|config, instances| {
+                let endpoints = instances
+                    .into_iter()
+                    .filter_map(|instance| {
+                        Some((
+                            instance.id.clone(),
+                            Endpoint {
+                                port: instance.port()?,
+                                service: instance.compose_service(),
+                                token: instance.internal_token().to_owned(),
+                                version: instance.build_version().to_owned(),
+                            },
+                        ))
+                    })
+                    .collect();
+                let local_storage = config
+                    .storages
+                    .iter()
+                    .filter(|(_, binding)| binding.provider == tako_core::StorageProvider::Local)
+                    .map(|(name, binding)| {
+                        let mut local = binding.clone();
+                        local.access_key_id = None;
+                        local.secret_access_key = None;
+                        (name.clone(), local)
+                    })
+                    .collect();
+                apps.insert(
+                    id.clone(),
+                    Deployment {
+                        name: config.name.clone(),
+                        environment: config.environment.clone(),
+                        version: config.version.clone(),
+                        path: config.path.clone(),
+                        state: app.state(),
+                        routes: state.routes.read().routes_for_app(&id),
+                        source_ip: config.source_ip,
+                        compose: config.compose.clone(),
+                        tcp_port: config.container_options.tcp_port,
+                        on_demand: config.min_instances == 0,
+                        images: config.images.clone(),
+                        local_storage,
+                        endpoints,
+                    },
+                );
+            });
         }
         Self {
             apps,

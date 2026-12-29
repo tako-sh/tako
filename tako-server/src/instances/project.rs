@@ -172,6 +172,17 @@ impl Project {
         self.recovery.lock().status(Instant::now())
     }
 
+    /// Read a single committed routing generation. Take the transition gate
+    /// before either of the locks a cutover mutates.
+    pub(crate) fn routing_view<T>(
+        &self,
+        read: impl FnOnce(&ProjectConfig, Vec<Arc<Instance>>) -> T,
+    ) -> T {
+        let _transition = self.instance_transitions.lock();
+        let instances = self.healthy_instances();
+        read(&self.config.read(), instances)
+    }
+
     pub(crate) fn healthy_instances(&self) -> Vec<Arc<Instance>> {
         self.healthy_instances
             .read()
@@ -281,8 +292,10 @@ impl Project {
                 ));
             }
         }
-        let mut healthy = self.healthy_instances.write();
+        // Keep the old endpoints readable during the durable write. The
+        // commit callback itself needs the config and route table locks.
         commit()?;
+        let mut healthy = self.healthy_instances.write();
         for old in predecessors {
             old.set_state(InstanceState::Draining);
         }
@@ -586,6 +599,28 @@ fn unit_jitter() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollout_commit_does_not_lock_readers_of_the_old_endpoints() {
+        let (tx, _) = mpsc::channel(1);
+        let app = Project::new(
+            ProjectConfig::default(),
+            tx,
+            super::super::logger::noop_log_handle(),
+        );
+        app.enable_rollout_routing(&[], &[], || {
+            assert!(app.healthy_instances.try_read().is_some());
+            assert!(app.instance_transitions.try_lock().is_none());
+            app.config.write().version = "next".into();
+            Ok(())
+        })
+        .unwrap();
+        app.routing_view(|config, endpoints| {
+            assert_eq!(config.version, "next");
+            assert!(endpoints.is_empty());
+            assert!(app.instance_transitions.try_lock().is_none());
+        });
+    }
 
     #[test]
     fn backend_lookup_releases_config_before_waiting_for_cutover() {
