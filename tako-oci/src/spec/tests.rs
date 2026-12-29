@@ -51,10 +51,8 @@ fn service_boundaries_and_limits() {
     let spec = Spec::try_from(app).unwrap();
     assert_eq!(spec.option("group-add"), Some("keep-groups"));
     assert!(!format!("{spec:?}").contains("secret"));
-    let mut record = json!(spec);
-    assert_eq!(record["secrets"][0]["name"], "resource0");
-    // Records written before typed requests counted environment entries too.
-    record["secrets"][0]["name"] = json!("resource42");
+    let record = json!(spec);
+    assert!(record["secrets"][0].get("name").is_none());
     let spec: Spec = serde_json::from_value(record).unwrap();
     assert_eq!(spec.secrets[0].value, "secret-data");
     assert_eq!(spec.env.len(), 1);

@@ -1,4 +1,4 @@
-use super::{Mount, Secret, Spec, limits, managed_bind::identifier};
+use super::{Mount, Spec, limits, managed_bind::identifier};
 use crate::network::{Network, PublishedPort};
 use crate::service;
 use std::{collections::HashSet, path::Path};
@@ -208,7 +208,7 @@ impl TryFrom<service::Service> for Spec {
                 .collect::<Result<_, _>>()?,
             ..Default::default()
         };
-        for (index, secret) in service.secrets.into_iter().enumerate() {
+        for secret in &service.secrets {
             // -1 means "leave unchanged" to fchown.
             if secret.uid == u32::MAX
                 || secret.gid == u32::MAX
@@ -217,17 +217,8 @@ impl TryFrom<service::Service> for Spec {
             {
                 return Err("Invalid secret mount".into());
             }
-            // Existing task records require a name, including on rollback.
-            // The payload travels with the mount, never via an env lookup.
-            spec.secrets.push(Secret {
-                name: format!("resource{index}"),
-                target: secret.target,
-                uid: secret.uid,
-                gid: secret.gid,
-                mode: secret.mode,
-                value: secret.value,
-            });
         }
+        spec.secrets = service.secrets;
         for (key, value) in service.env {
             if key.is_empty()
                 || key.contains(['=', '\0'])

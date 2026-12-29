@@ -31,7 +31,7 @@ pub struct Spec {
     pub options: BTreeMap<String, String>,
     pub mounts: Vec<Mount>,
     pub env: BTreeMap<String, String>,
-    pub secrets: Vec<Secret>,
+    pub secrets: Vec<crate::service::Secret>,
     entrypoint: Option<Vec<String>>,
     command: Vec<String>,
     cap_drop: Vec<String>,
@@ -53,16 +53,6 @@ pub struct Mount {
     pub read_only: bool,
     nocopy: bool,
     tmpfs: Vec<String>,
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct Secret {
-    pub name: String,
-    target: String,
-    value: String,
-    uid: u32,
-    gid: u32,
-    mode: u32,
 }
 
 impl Spec {
