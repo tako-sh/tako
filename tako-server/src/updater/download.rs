@@ -26,7 +26,10 @@ async fn fetch(
     Ok(())
 }
 
-pub(super) async fn verified(root: &Path) -> Result<(tempfile::TempDir, String)> {
+pub(super) async fn verified(
+    root: &Path,
+    installed: &str,
+) -> Result<Option<(tempfile::TempDir, String)>> {
     let client = reqwest::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(180))
@@ -47,6 +50,11 @@ pub(super) async fn verified(root: &Path) -> Result<(tempfile::TempDir, String)>
     .await?;
     trust::verify(&manifest, &rsa, &pq)?;
     let id = trust::checksum(&manifest, &name)?;
+    // The release directory is named by the signed archive digest. A
+    // routine poll needs just the manifest and both signatures.
+    if id == installed {
+        return Ok(None);
+    }
     let mut payload = tempfile::NamedTempFile::new_in(root)?;
     fetch(&client, &name, MAX_BYTES, &mut payload).await?;
     if hex::encode(digest(payload.path())?) != id {
@@ -55,7 +63,7 @@ pub(super) async fn verified(root: &Path) -> Result<(tempfile::TempDir, String)>
     let bundle = tempfile::tempdir_in(root)?;
     let decoder = zstd::Decoder::new(File::open(payload.path())?)?;
     unpack(decoder, bundle.path())?;
-    Ok((bundle, id))
+    Ok(Some((bundle, id)))
 }
 
 fn unpack(input: impl std::io::Read, dir: &Path) -> Result<()> {

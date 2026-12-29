@@ -57,6 +57,11 @@ impl Policy {
         })
     }
 
+    fn should_poll(&self, installed: &Version, mode: Mode) -> bool {
+        self.pin.as_deref() != Some(&installed.version)
+            && (mode != Mode::Automatic || self.automatic && !installed.version.contains('-'))
+    }
+
     fn permits(&self, old: &Version, new: &Version, mode: Mode) -> Result<bool> {
         if self.pin.as_deref().is_some_and(|v| v != new.version) {
             return Ok(false);
@@ -358,14 +363,13 @@ async fn main() -> Result<()> {
     }
     let old = current(root)?;
     let base = version(&root.join(&old))?;
-    if policy.pin.as_deref() == Some(&base.version) {
-        println!("Pinned at {}", base.version);
+    if !policy.should_poll(&base, mode) {
+        println!("Keeping installed version {}", base.version);
         return Ok(());
     }
-    let (bundle, id) = download::verified(root).await?;
-    if old == id {
+    let Some((bundle, id)) = download::verified(root, &old).await? else {
         return Ok(());
-    }
+    };
     let candidate = version(bundle.path())?;
     if !policy.permits(&base, &candidate, mode)? {
         if automatic {
@@ -509,7 +513,11 @@ mod tests {
         let old = version("1.2.3");
         let new = version("1.2.4");
         assert!(!policy.permits(&old, &new, Mode::Automatic).unwrap());
+        assert!(!policy.should_poll(&old, Mode::Automatic));
         policy.automatic = true;
+        assert!(policy.should_poll(&old, Mode::Automatic));
+        assert!(!policy.should_poll(&version("0.0.0-abcdef1"), Mode::Automatic));
+        assert!(policy.should_poll(&version("0.0.0-abcdef1"), Mode::Manual));
         assert!(policy.permits(&old, &new, Mode::Automatic).unwrap());
         for v in ["1.2.3", "1.2.2", "1.3.0", "2.0.0", "1.2.4-test"] {
             assert!(!policy.permits(&old, &version(v), Mode::Automatic).unwrap());
@@ -520,6 +528,8 @@ mod tests {
                 .is_err()
         );
         policy.pin = Some("1.2.3".into());
+        assert!(!policy.should_poll(&old, Mode::Automatic));
+        assert!(!policy.should_poll(&old, Mode::Manual));
         assert!(!policy.permits(&old, &new, Mode::Approved).unwrap());
     }
 }
