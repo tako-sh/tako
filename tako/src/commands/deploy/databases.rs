@@ -345,7 +345,13 @@ async fn grant<'a>(
             Ok(response) => {
                 if let Some(key) = response["peer_key"].as_str() {
                     let gateways = serde_json::from_value(response["sql_gateways"].clone())?;
-                    keys.insert(home.device_id.clone(), PeerGrant { key: key.to_owned(), gateways });
+                    keys.insert(
+                        home.device_id.clone(),
+                        PeerGrant {
+                            key: key.to_owned(),
+                            gateways,
+                        },
+                    );
                 } else if needed {
                     return Err(
                         format!("Grant on {} returned no peer key for {scope}", home.name).into(),
