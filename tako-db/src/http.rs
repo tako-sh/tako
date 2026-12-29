@@ -348,6 +348,7 @@ where
 
     match resolved {
         Resolved::Forward {
+            alternates: _,
             database,
             upstream,
             scope,

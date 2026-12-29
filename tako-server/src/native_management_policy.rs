@@ -41,6 +41,7 @@ impl std::error::Error for Denial {}
 /// provisioned key, and one sent must be that key.
 fn keeps_binding(requested: &DatabaseBinding, provisioned: &DatabaseBinding) -> bool {
     provisioned.same_target(requested)
+        && (requested.sql_gateways.is_empty() || requested.sql_gateways == provisioned.sql_gateways)
         && requested
             .peer_key
             .as_ref()
@@ -631,6 +632,7 @@ mod tests {
         let binding = |name: &str| DatabaseBinding {
             name: name.into(),
             server: "edge".into(),
+            sql_gateways: vec![],
             peer_key: None,
             engine: tako_core::DatabaseEngine::Sql,
         };
@@ -668,6 +670,7 @@ mod tests {
             DatabaseBinding {
                 name: "shop".into(),
                 server: "edge".into(),
+                sql_gateways: vec![],
                 peer_key: None,
                 engine: tako_core::DatabaseEngine::Sql,
             },
@@ -701,6 +704,7 @@ mod tests {
             DatabaseBinding {
                 name: "shop".into(),
                 server: "edge".into(),
+                sql_gateways: vec![],
                 peer_key: Some("issued-by-edge".into()),
                 engine: tako_core::DatabaseEngine::Sql,
             },

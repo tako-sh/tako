@@ -154,6 +154,7 @@ async fn native_postgres() -> anyhow::Result<()> {
     forward.set_bindings(
         "shop/production",
         vec![binding(Home::Remote {
+            alternates: vec![],
             upstream: peer,
             key: key.clone(),
         })],

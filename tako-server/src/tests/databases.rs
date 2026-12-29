@@ -241,6 +241,7 @@ async fn replay_cannot_grant_or_use_application_sql() {
         tako_core::DatabaseBinding {
             name: ID.into(),
             server: "edge".into(),
+            sql_gateways: vec![],
             peer_key: None,
             engine: tako_core::DatabaseEngine::Sql,
         },
@@ -1821,6 +1822,7 @@ async fn only_bindings_to_this_server_count_for_its_copy() {
     let binding = |server: &str| tako_core::DatabaseBinding {
         name: ID.into(),
         server: server.into(),
+        sql_gateways: vec![],
         peer_key: None,
         engine: tako_core::DatabaseEngine::Sql,
     };
@@ -1839,6 +1841,7 @@ async fn bindings_keep_their_token_only_for_the_same_home() {
     let binding = |server: &str| tako_core::DatabaseBinding {
         name: ID.into(),
         server: server.into(),
+        sql_gateways: vec![],
         peer_key: None,
         engine: tako_core::DatabaseEngine::Sql,
     };
@@ -1846,6 +1849,7 @@ async fn bindings_keep_their_token_only_for_the_same_home() {
         "main".to_owned(),
         crate::state_store::AppDatabase {
             binding: tako_core::DatabaseBinding {
+                sql_gateways: vec![],
                 peer_key: Some("old-key".into()),
                 ..binding("edge-a")
             },
@@ -2200,6 +2204,7 @@ async fn a_database_a_draining_release_still_binds_cannot_be_deleted() {
             binding: tako_core::DatabaseBinding {
                 name: ID.into(),
                 server: String::new(),
+                sql_gateways: vec![],
                 peer_key: None,
                 engine: tako_core::DatabaseEngine::Sql,
             },
@@ -2307,6 +2312,7 @@ async fn container_sql_socket_is_pinned_to_the_app_and_checks_each_grant() {
         tako_core::DatabaseBinding {
             name: ID.into(),
             server: "local".into(),
+            sql_gateways: vec![],
             peer_key: None,
             engine: tako_core::DatabaseEngine::Sql,
         },
@@ -2358,6 +2364,7 @@ async fn agent_restart_preserves_sql_transaction_and_new_logins_until_revoked() 
             binding: tako_core::DatabaseBinding {
                 name: ID.into(),
                 server: "local".into(),
+                sql_gateways: vec![],
                 peer_key: None,
                 engine: tako_core::DatabaseEngine::Sql,
             },

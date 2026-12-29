@@ -89,6 +89,7 @@ fn binding(name: &str, engine: DatabaseEngine) -> DatabaseBinding {
     DatabaseBinding {
         name: name.into(),
         server: String::new(),
+        sql_gateways: vec![],
         peer_key: None,
         engine,
     }

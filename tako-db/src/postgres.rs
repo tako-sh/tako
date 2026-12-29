@@ -1,6 +1,7 @@
 //! Application databases are PostgreSQL databases with a private, unprivileged
 //! login each. Directories contain service metadata, never a second SQL copy.
 mod cluster;
+pub mod ha;
 mod system;
 pub(crate) mod wire;
 
@@ -36,7 +37,7 @@ pub fn is_postgres(path: &Path) -> bool {
     path.extension().is_some_and(|s| s == "pg")
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 struct Identity {
     id: String,
     password: String,

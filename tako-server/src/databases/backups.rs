@@ -641,7 +641,10 @@ pub(crate) async fn back_up(state: &ServerState, name: &str) {
 pub(super) async fn has_changes(state: &ServerState, stored: &StoredDatabase) -> bool {
     match stored.engine {
         DatabaseEngine::Sql => {
-            DatabaseId::parse(&stored.name).is_ok_and(|id| state.databases.host.has_changes(&id))
+            // Other HA gateways can accept writes without the home seeing a socket.
+            state.databases.ha.read().is_some()
+                || DatabaseId::parse(&stored.name)
+                    .is_ok_and(|id| state.databases.host.has_changes(&id))
         }
         DatabaseEngine::Kv => {
             let Ok(id) = StoreId::parse(&stored.name) else {
@@ -1022,6 +1025,7 @@ pub(super) async fn replace_postgres(
     })
     .await
     .map_err(|e| e.to_string())??;
+    state.sync_sql_grants().await?;
     Ok((report, vec![]))
 }
 

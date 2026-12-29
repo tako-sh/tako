@@ -17,6 +17,7 @@ fn release_command_payload_pins_the_secret_snapshot() {
             tako_core::DatabaseBinding {
                 name: "orders".into(),
                 server: "s1".into(),
+                sql_gateways: vec![],
                 peer_key: None,
                 engine: tako_core::DatabaseEngine::Sql,
             },

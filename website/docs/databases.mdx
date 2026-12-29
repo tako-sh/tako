@@ -124,6 +124,10 @@ A server update leaves the writer running when the pinned image digest matches. 
 
 For a new HA cluster, use the [three-host setup](https://github.com/tako-sh/tako/tree/next/scripts/postgres-ha). It runs PostgreSQL with Patroni, a separate etcd voter and a local HAProxy writer endpoint on each private host. The setup includes synchronous replication, continuous WAL archiving, scheduled full and incremental backups and an isolated recovery volume. Existing single writers require a planned cutover.
 
+In an HA group, an administrator’s deploy gives each app server the other verified gateways for that database. A new connection can reach the writer through a surviving gateway when the home server is down. The home server still handles database administration, grant changes and logical backups.
+
+Restarting the agent preserves open SQL sessions. Losing a gateway or the PostgreSQL writer can interrupt a transaction. Reconnect through the same app URL and check whether a write committed before retrying it. Tako never replays SQL.
+
 For an external writer, configure `TAKO_POSTGRES_URL` on the server process with a PostgreSQL administrator URL at a loopback IP. The endpoint must support PostgreSQL 19, SCRAM-SHA-256 authentication, database and role creation, and `pg_stat_statements`. Install matching `pg_dump` and `pg_restore` tools on the host for an external endpoint. Secure the upstream leg at the router. Keep administrator credentials out of app configuration.
 
 Provisioning a single container does not set up replication, a standby gateway or continuous WAL archiving. The [PostgreSQL integration suite](https://github.com/tako-sh/postgres/blob/master/integration.py) exercises Patroni, pgBackRest, incremental backups and point-in-time recovery. Use encrypted host storage for data at rest.

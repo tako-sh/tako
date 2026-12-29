@@ -430,6 +430,7 @@ async fn sdk_bootstrap_carries_sql_and_kv_but_no_server_owned_tokens() {
                 binding: DatabaseBinding {
                     name: "example".into(),
                     server: "local".into(),
+                    sql_gateways: vec![],
                     peer_key: None,
                     engine,
                 },

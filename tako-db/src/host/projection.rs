@@ -11,6 +11,18 @@ pub struct SqlRoutes {
 }
 
 impl DatabaseHost {
+    pub fn set_gateway(&self, config: Option<crate::postgres::ha::Gateway>) -> std::io::Result<()> {
+        let mut gateway = self.inner.gateway.write();
+        if config.as_ref() != gateway.as_ref().map(|g| &g.config) {
+            *gateway = config
+                .map(crate::postgres::ha::Reader::new)
+                .transpose()
+                .map_err(std::io::Error::other)?
+                .map(Arc::new);
+        }
+        Ok(())
+    }
+
     pub fn sql_routes(&self, writer: Option<SocketAddr>) -> SqlRoutes {
         SqlRoutes {
             local: self

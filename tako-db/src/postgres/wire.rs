@@ -13,7 +13,11 @@ use postgres_protocol::{
     authentication::sasl::{ChannelBinding, ScramSha256},
     message::frontend,
 };
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -95,7 +99,7 @@ async fn challenge(socket: &mut TcpStream, code: u32) -> Result<Vec<u8>> {
     Ok(frame[4..].to_vec())
 }
 
-async fn writer(address: std::net::SocketAddr, identity: super::Identity) -> Result<TcpStream> {
+async fn writer(address: std::net::SocketAddr, identity: &super::Identity) -> Result<TcpStream> {
     let mut stream = TcpStream::connect(address).await?;
     stream.set_nodelay(true)?;
     let name = identity.name();
@@ -127,21 +131,67 @@ async fn writer(address: std::net::SocketAddr, identity: super::Identity) -> Res
     Ok(stream)
 }
 
+// Retry only before handing the driver a connection. A SQL packet is
+// never sent twice, even if a gateway dies just after a COMMIT.
+async fn forward(peers: impl Iterator<Item = SocketAddr>, frame: &[u8]) -> Result<TcpStream> {
+    for peer in peers {
+        let attempt = async {
+            let mut remote =
+                timeout(Duration::from_millis(900), TcpStream::connect(peer)).await??;
+            remote.set_nodelay(true)?;
+            remote.write_u32((frame.len() + 4) as u32).await?;
+            remote.write_all(frame).await?;
+            ensure!(remote.read_u8().await? == 1, "gateway denied the grant");
+            Ok::<_, anyhow::Error>(remote)
+        };
+        if let Ok(Ok(stream)) = timeout(Duration::from_secs(4), attempt).await {
+            return Ok(stream);
+        }
+    }
+    bail!("no SQL gateway available")
+}
+
+enum Route {
+    Bound(Resolved),
+    Replicated(super::Identity),
+}
+
 struct Session {
     credentials: Credentials,
-    route: Resolved,
+    route: Route,
     stream: TcpStream,
     _guard: Option<(ActiveGuard, OwnedSemaphorePermit)>,
 }
 
 impl Session {
-    fn valid(
-        route: &Resolved,
+    async fn valid(
+        route: &Route,
+        peer: SocketAddr,
         credentials: &Credentials,
         host: &DatabaseHost,
         access: &Access,
         ip: IpAddr,
     ) -> bool {
+        let Route::Bound(route) = route else {
+            let (
+                Route::Replicated(login),
+                Credentials::Peer(scope, name, key),
+                Access::Peers { allow },
+            ) = (route, credentials, access)
+            else {
+                return false;
+            };
+            if !allow(ip) {
+                return false;
+            }
+            let Some(reader) = host.inner.gateway.read().clone() else {
+                return false;
+            };
+            return reader
+                .lookup(scope, name, key)
+                .await
+                .is_ok_and(|(writer, identity)| writer == peer && &identity == login);
+        };
         match (route, credentials.resolve(host, access, ip)) {
             (
                 Resolved::Serve { database, .. },
@@ -152,24 +202,30 @@ impl Session {
             (
                 Resolved::Forward {
                     database,
-                    upstream,
                     scope,
                     key,
+                    ..
                 },
                 Some(Resolved::Forward {
+                    alternates,
                     database: d,
                     upstream: u,
                     scope: s,
                     key: k,
                 }),
-            ) => database == &d && upstream == &u && scope == &s && key == &k,
+            ) => {
+                database == &d
+                    && (peer == u || alternates.contains(&peer))
+                    && scope == &s
+                    && key == &k
+            }
             _ => false,
         }
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Resolved::Serve { database, .. } = &self.route {
+        if let Route::Bound(Resolved::Serve { database, .. }) = &self.route {
             database.mark_changed();
         }
     }
@@ -182,6 +238,18 @@ async fn open(
     socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
 ) -> Result<Session> {
     let credentials = login(socket, access, ip).await?;
+    let gateway = host.inner.gateway.read().clone();
+    if let (Credentials::Peer(scope, name, key), Some(gateway)) = (&credentials, gateway) {
+        ensure!(!crate::host::runtime_scope(scope), "invalid SQL scope");
+        let (addr, identity) = gateway.lookup(scope, name, key).await?;
+        let stream = writer(addr, &identity).await?;
+        return Ok(Session {
+            credentials,
+            route: Route::Replicated(identity),
+            stream,
+            _guard: None,
+        });
+    }
     let route = credentials
         .resolve(host, access, ip)
         .context("invalid grant")?;
@@ -189,15 +257,13 @@ async fn open(
         Resolved::Forward {
             database,
             upstream,
+            alternates,
             scope,
             key,
         } => {
             let frame = serde_json::to_vec(&(scope, database.as_str(), key))?;
-            let mut remote = TcpStream::connect(upstream).await?;
-            remote.set_nodelay(true)?;
-            remote.write_u32((frame.len() + 4) as u32).await?;
-            remote.write_all(&frame).await?;
-            (remote, None)
+            let peers = std::iter::once(*upstream).chain(alternates.iter().copied());
+            (forward(peers, &frame).await?, None)
         }
         Resolved::Serve { database, .. } => {
             ensure!(super::is_postgres(&database.path), "invalid database");
@@ -212,7 +278,7 @@ async fn open(
                 Ok((db.cluster.address, db.identity))
             })
             .await??;
-            let remote = writer(addr, login).await?;
+            let remote = writer(addr, &login).await?;
             database.mark_changed();
             (remote, Some(guard))
         }
@@ -220,7 +286,7 @@ async fn open(
     };
     Ok(Session {
         credentials,
-        route,
+        route: Route::Bound(route),
         stream,
         _guard: guard,
     })
@@ -242,6 +308,12 @@ pub(crate) async fn serve(
         let _ = socket.write_all(error).await;
         return;
     };
+    let Ok(peer) = session.stream.peer_addr() else {
+        return;
+    };
+    if matches!(access, Access::Peers { .. }) && socket.write_u8(1).await.is_err() {
+        return;
+    }
     let mut check = tokio::time::interval(Duration::from_millis(500));
     // Keep one copy future alive so a grant check never loses buffered data.
     let Session {
@@ -256,7 +328,7 @@ pub(crate) async fn serve(
         tokio::select! {
             _ = closed.changed() => break,
             _ = check.tick() => {
-                if !Session::valid(route, credentials, host, access, ip) {
+                if !matches!(timeout(Duration::from_secs(3), Session::valid(route,peer,credentials,host,access,ip)).await, Ok(true)) {
                     break;
                 }
             },

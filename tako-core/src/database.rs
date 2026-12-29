@@ -122,6 +122,10 @@ pub struct DatabaseBinding {
     /// environment. Other servers present it when they forward requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_key: Option<String>,
+    /// Other members of the home server's Patroni group. Addresses are
+    /// resolved from current, verified network membership at connection time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sql_gateways: Vec<String>,
     #[serde(default, skip_serializing_if = "DatabaseEngine::is_sql")]
     pub engine: DatabaseEngine,
 }
@@ -139,6 +143,7 @@ impl std::fmt::Debug for DatabaseBinding {
         f.debug_struct("DatabaseBinding")
             .field("name", &self.name)
             .field("server", &self.server)
+            .field("sql_gateways", &self.sql_gateways)
             .field("peer_key", &self.peer_key.as_ref().map(|_| "[REDACTED]"))
             .field("engine", &self.engine)
             .finish()
@@ -351,6 +356,7 @@ mod tests {
         let binding = DatabaseBinding {
             name: "main".into(),
             server: "s".into(),
+            sql_gateways: vec![],
             peer_key: None,
             engine: DatabaseEngine::Sql,
         };

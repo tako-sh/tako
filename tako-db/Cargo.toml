@@ -11,6 +11,7 @@ client = ["dep:reqwest"]
 testing = ["client"]
 
 [dependencies]
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 rusqlite = { version = "0.44", features = ["bundled", "backup", "hooks", "limits", "column_decltype"] }
 tako-oci = { path = "../tako-oci" }
 base64 = "0.23"

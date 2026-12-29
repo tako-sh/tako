@@ -339,6 +339,25 @@ impl NativeProxy {
         membership
     }
 
+    pub(crate) fn sql_gateways(&self, hosts: &[IpAddr; 3]) -> Result<Vec<String>, String> {
+        let directory = self.directory.read();
+        let servers = directory.server_addresses(now());
+        let mut others = Vec::new();
+        for host in hosts {
+            if *host == IpAddr::V6(self.address) {
+                continue;
+            }
+            let (id, _) = servers.iter().find(|(_, ip)| ip == host).ok_or_else(|| {
+                format!("PostgreSQL gateway {host} is not a verified network member")
+            })?;
+            others.push(id.clone());
+        }
+        if others.len() != 2 || others[0] == others[1] {
+            return Err("expected this server and two distinct PostgreSQL gateways".into());
+        }
+        Ok(others)
+    }
+
     /// The private address of another server, for database forwarding.
     pub(crate) fn server_address(&self, server: &str) -> Option<IpAddr> {
         self.directory.read().server_address_by_id(server, now())

@@ -166,7 +166,11 @@ pub enum Home {
     Local,
     /// On another server of the network, reached at `upstream`. `key` is
     /// the key that server issued with its grant to this app environment.
-    Remote { upstream: SocketAddr, key: String },
+    Remote {
+        upstream: SocketAddr,
+        alternates: Vec<SocketAddr>,
+        key: String,
+    },
     /// On another server whose address is not known right now.
     Unavailable { reason: String },
 }
@@ -443,6 +447,7 @@ pub(crate) struct HostInner {
     /// Databases on this server that apps on other servers may use.
     remote_grants: RwLock<HashMap<String, Grant>>,
     pub(crate) writer: RwLock<Option<SocketAddr>>,
+    pub(crate) gateway: RwLock<Option<Arc<crate::postgres::ha::Reader>>>,
     pub(crate) streams: Mutex<HashMap<[u8; 16], StreamEntry>>,
     pub(crate) stored_sql: Arc<StoredSqlBudget>,
     /// Bytes of request bodies, responses and cursor output buffered; see
@@ -486,6 +491,7 @@ pub(crate) enum Resolved {
     Forward {
         database: DatabaseId,
         upstream: SocketAddr,
+        alternates: Vec<SocketAddr>,
         scope: String,
         key: String,
     },
@@ -520,6 +526,7 @@ impl DatabaseHost {
                 by_token: RwLock::new(HashMap::new()),
                 remote_grants: RwLock::new(HashMap::new()),
                 writer: Default::default(),
+                gateway: Default::default(),
                 streams: Mutex::new(HashMap::new()),
                 stored_sql,
                 buffered,
@@ -1090,7 +1097,12 @@ impl DatabaseHost {
                     "this server is not serving the database right now; retry".into(),
                 ),
             }),
-            Home::Remote { upstream, key } => Some(Resolved::Forward {
+            Home::Remote {
+                upstream,
+                alternates,
+                key,
+            } => Some(Resolved::Forward {
+                alternates,
                 database: binding.database,
                 upstream,
                 scope: grant_scope(&scope).to_owned(),

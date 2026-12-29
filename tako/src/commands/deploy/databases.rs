@@ -109,7 +109,7 @@ pub(super) struct Preparation<'a> {
 pub(super) struct Granted {
     /// Peer keys the databases' servers issued with grants, by server
     /// device ID.
-    pub peer_keys: HashMap<String, String>,
+    pub peer_keys: HashMap<String, PeerGrant>,
     /// The exact grant each database server should end with. Grants are only
     /// widened before the rollout, since the previous release keeps serving
     /// until it succeeds; [`narrow_grants`] applies these afterwards.
@@ -157,20 +157,30 @@ pub(super) async fn narrow_grants(granted: Granted) {
     }
 }
 
+pub(super) struct PeerGrant {
+    key: String,
+    gateways: Vec<String>,
+}
+
 /// Sets each binding's peer key from the grant of its database's server.
 pub(super) fn apply_peer_keys(
     plan: &mut HashMap<String, PlannedBinding>,
-    keys: &HashMap<String, String>,
+    keys: &HashMap<String, PeerGrant>,
 ) {
     for planned in plan.values_mut() {
-        planned.binding.peer_key = keys.get(&planned.home.device_id).cloned();
+        if let Some(grant) = keys.get(&planned.home.device_id) {
+            planned.binding.peer_key = Some(grant.key.clone());
+            if planned.binding.engine == tako_core::DatabaseEngine::Sql {
+                planned.binding.sql_gateways = grant.gateways.clone();
+            }
+        }
     }
 }
 
 #[derive(Default)]
 struct Prepared {
     /// Peer keys of the grants, by server device ID.
-    keys: HashMap<String, String>,
+    keys: HashMap<String, PeerGrant>,
     warnings: Vec<String>,
     /// One line per binding that applied migrations.
     migrated: Vec<String>,
@@ -293,7 +303,7 @@ async fn grant<'a>(
     scope: &str,
     bound: impl Iterator<Item = &'a PlannedBinding>,
     prepared: &mut Prepared,
-) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
+) -> Result<HashMap<String, PeerGrant>, Box<dyn std::error::Error>> {
     let network = crate::commands::db::target::env_network(prep.env)?;
     let mut homes: BTreeMap<String, (Home, BTreeSet<String>)> = BTreeMap::new();
     for record in prep.records {
@@ -334,7 +344,8 @@ async fn grant<'a>(
         match result {
             Ok(response) => {
                 if let Some(key) = response["peer_key"].as_str() {
-                    keys.insert(home.device_id.clone(), key.to_owned());
+                    let gateways = serde_json::from_value(response["sql_gateways"].clone())?;
+                    keys.insert(home.device_id.clone(), PeerGrant { key: key.to_owned(), gateways });
                 } else if needed {
                     return Err(
                         format!("Grant on {} returned no peer key for {scope}", home.name).into(),

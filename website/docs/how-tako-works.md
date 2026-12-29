@@ -23,7 +23,7 @@ Scaling replicas on existing servers, scale-to-zero, backups, high availability 
 | `tako.toml`   | Tako project file with the project name, runtime, routes, environments, builds, resource bindings, workflows, and deployment targets.   |
 | Presets       | Framework defaults for entrypoints, asset roots, and dev commands. JavaScript presets include Vite, TanStack Start and Next.js.         |
 
-On each host systemd keeps `tako-agent`, `tako-proxy` and `tako-runtime` running. The agent manages deployments and scaling. The proxy owns HTTP, TLS and WebSockets and retains its last routing table across agent restarts. Already running containers continue serving. A request that needs to wake a sleeping service waits briefly for the agent to return. The runtime supervises rootless OCI tasks. The privileged networking helper runs on demand, and `tako-updater` handles [signed releases](/servers/#signed-updates).
+On each host systemd keeps `tako-agent`, `tako-proxy` and `tako-runtime` running. The agent manages deployments and scaling. The proxy owns HTTP, TLS, WebSockets and PostgreSQL sessions and retains its last routing table across agent restarts. Already running containers continue serving. A request that needs to wake a sleeping service waits briefly for the agent to return. The runtime supervises rootless OCI tasks. The privileged networking helper runs on demand, and `tako-updater` handles [signed releases](/servers/#signed-updates).
 
 ## Local Development
 
@@ -122,9 +122,11 @@ These directories hold plain files. Tako does not back them up or discover datab
 
 ### Hosted databases
 
-`tako-agent` routes [PostgreSQL](/databases/) connections over a private deployment socket. A home server provisions a restricted role and database on a local container or configured writer endpoint.
+`tako-proxy` routes [PostgreSQL](/databases/) connections over a private deployment socket. A home server provisions a restricted role and database on a local container or configured writer endpoint.
 
-A database's name identifies it within the network. Its records live in the encrypted network state: one with its server, readable by every member that may deploy, so deploys resolve bindings by name, and one with its backup encryption key, readable by full clients. Apps on any server of the network can bind it: on other servers than the database's, their own server forwards requests over the private WireGuard network to the database's server on port 9847, identifying the app environment rather than sending its token. An administrator's deploy grants the environment the database on its server, which issues a key for that grant; the deploy hands the key to the app's servers. The database's server accepts a forwarded request only from another network server carrying that key, and the network firewall opens port 9847 to servers only.
+A database name identifies it within the network. The encrypted network state records the home server and keeps the backup key separate. A deployer can resolve the database name. Only full clients can read the backup key.
+
+An administrator grants an app environment access during deploy. Its servers receive a grant key. Their proxies forward connections over WireGuard on port 9847. The receiving proxy checks both the network membership and the grant. In the three-host HA profile the other gateways can also validate the grant against PostgreSQL. The proxy can retry another gateway during login. It never retries a SQL statement on the app's behalf.
 
 When `[envs.<env>].backup.storage` or `[db.<name>].backup` names a destination, the server uploads encrypted logical dumps to S3. The latest confirmed snapshot can be restored on another home.
 

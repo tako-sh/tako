@@ -63,6 +63,7 @@ def prepare(root, hosts, s3, ports=(15432, 15432, 15432), *, lab=False):
             "-keyout", ca / "ca.key", "-out", ca / "ca.crt")
     scope = secrets.token_hex(12)
     password = secrets.token_hex(24)
+    gateway = secrets.token_hex(32)
     cipher = secrets.token_hex(32)
     endpoints = list(hosts) if lab else [f"[{ip}]" for ip in hosts]
     etcd_port = 2379 if lab else 9854
@@ -89,7 +90,8 @@ def prepare(root, hosts, s3, ports=(15432, 15432, 15432), *, lab=False):
                 "scope": scope, "node": i, "hosts": [str(addr) for addr in hosts]
             }) + "\n")
         (node / "server.env").write_text(
-            f"TAKO_POSTGRES_URL=postgresql://postgres:{password}@127.0.0.1:{port}/postgres\n")
+            f"TAKO_POSTGRES_URL=postgresql://postgres:{password}@127.0.0.1:{port}/postgres\n"
+            f"TAKO_POSTGRES_GATEWAY_PASSWORD={gateway}\n")
         pg = node / "postgres"
         identity(ca, pg, f"pg{i}", ip)
         identity(ca, node / "etcd", f"etcd{i}", ip)

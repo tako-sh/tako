@@ -1565,6 +1565,7 @@ async fn forwards_requests_to_the_server_that_hosts_the_database() {
             token_hash: hash_token(&token),
             database: home.id.clone(),
             home: Home::Remote {
+                alternates: vec![],
                 upstream,
                 key: key.clone(),
             },
@@ -1611,6 +1612,7 @@ async fn forwards_requests_to_the_server_that_hosts_the_database() {
             token_hash: hash_token(&release_token),
             database: home.id.clone(),
             home: Home::Remote {
+                alternates: vec![],
                 upstream,
                 key: key.clone(),
             },
@@ -1666,6 +1668,7 @@ async fn forwards_requests_to_the_server_that_hosts_the_database() {
                 token_hash: hash_token(&token),
                 database: home.id.clone(),
                 home: Home::Remote {
+                    alternates: vec![],
                     upstream,
                     key: peer_key.clone(),
                 },
@@ -1752,6 +1755,7 @@ async fn unreachable_home_servers_return_bad_gateway() {
             token_hash: hash_token(&token),
             database: DatabaseId::generate(),
             home: Home::Remote {
+                alternates: vec![],
                 upstream,
                 key: generate_token(),
             },

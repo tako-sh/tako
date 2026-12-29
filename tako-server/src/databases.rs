@@ -50,6 +50,9 @@ pub(crate) struct Databases {
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     app_sockets: Mutex<HashMap<String, PathBuf>>,
     external_writer: RwLock<Option<SocketAddr>>,
+    ha: RwLock<Option<gateway::Group>>,
+    publish_ha: Mutex<()>,
+    ha_pending: std::sync::atomic::AtomicBool,
     pub(crate) backups: Mutex<HashMap<String, backups::BackupState>>,
     /// Disk space held for restores, resets, and transfers in progress.
     pub(crate) snapshot_space: work::SnapshotSpace,
@@ -132,6 +135,9 @@ impl Databases {
             tasks: Mutex::new(Vec::new()),
             app_sockets: Default::default(),
             external_writer: Default::default(),
+            ha: Default::default(),
+            publish_ha: Default::default(),
+            ha_pending: Default::default(),
             backups: Mutex::new(HashMap::new()),
             snapshot_space: work::SnapshotSpace::default(),
             applied: Mutex::new(HashMap::new()),
@@ -145,6 +151,7 @@ impl Databases {
 
     pub(crate) fn ready(&self) -> bool {
         self.started.load(std::sync::atomic::Ordering::Acquire)
+            && !self.ha_pending.load(std::sync::atomic::Ordering::Acquire)
             && self.tasks.lock().iter().all(|t| !t.is_finished())
     }
 
@@ -292,30 +299,39 @@ impl Databases {
         };
         match server_id {
             Some(own) if own == binding.server => Home::Local,
-            Some(_) => match (
-                self.proxy
-                    .read()
-                    .as_ref()
-                    .and_then(|proxy| proxy.server_address(&binding.server)),
-                &binding.peer_key,
-            ) {
-                (Some(address), Some(key)) => Home::Remote {
-                    upstream: SocketAddr::new(address, peer_port),
-                    key: key.clone(),
-                },
-                (_, None) => Home::Unavailable {
-                    reason: format!(
-                        "the {}'s server has not granted this app access; deploy it again from a full client",
-                        binding.engine.noun()
-                    ),
-                },
-                (None, _) => Home::Unavailable {
-                    reason: format!(
-                        "the server hosting this {} is not reachable right now",
-                        binding.engine.noun()
-                    ),
-                },
-            },
+            Some(own) => {
+                let proxy = self.proxy.read();
+                let mut addresses = std::iter::once(&binding.server)
+                    .chain(
+                        binding
+                            .sql_gateways
+                            .iter()
+                            .filter(|_| binding.engine == DatabaseEngine::Sql)
+                            .take(2),
+                    )
+                    .filter(|id| **id != own)
+                    .filter_map(|id| proxy.as_ref()?.server_address(id))
+                    .map(|ip| SocketAddr::new(ip, peer_port));
+                match (addresses.next(), &binding.peer_key) {
+                    (Some(upstream), Some(key)) => Home::Remote {
+                        upstream,
+                        alternates: addresses.collect(),
+                        key: key.clone(),
+                    },
+                    (_, None) => Home::Unavailable {
+                        reason: format!(
+                            "the {}'s server has not granted this app access; deploy it again from a full client",
+                            binding.engine.noun()
+                        ),
+                    },
+                    (None, _) => Home::Unavailable {
+                        reason: format!(
+                            "the server hosting this {} is not reachable right now",
+                            binding.engine.noun()
+                        ),
+                    },
+                }
+            }
             // Outside a native network every database is local.
             None => Home::Local,
         }
@@ -394,7 +410,7 @@ impl Databases {
                                     }
                                 }
                                 Home::Local => tako_kv::Home::Local,
-                                Home::Remote { upstream, key } => {
+                                Home::Remote { upstream, key, .. } => {
                                     tako_kv::Home::Remote { upstream, key }
                                 }
                                 Home::Unavailable { reason } => {
@@ -435,6 +451,7 @@ impl Databases {
         gateway::Routes {
             sockets: self.app_sockets.lock().clone(),
             sql: self.host.sql_routes(*self.external_writer.read()),
+            gateway: self.ha.read().as_ref().map(|ha| ha.gateway.clone()),
         }
     }
 
@@ -499,7 +516,10 @@ impl Databases {
                 .unwrap_or_else(tako_db::generate_token);
             let mut binding = binding;
             if binding.peer_key.is_none() {
-                binding.peer_key = existing.and_then(|existing| existing.binding.peer_key.clone());
+                if let Some(current) = existing {
+                    binding.peer_key = current.binding.peer_key.clone();
+                    binding.sql_gateways = current.binding.sql_gateways.clone();
+                }
             }
             if tako_core::is_runtime_binding(&name)
                 && !local
@@ -536,6 +556,7 @@ impl Databases {
                     .filter(|current| current.binding.same_target(binding))
             {
                 binding.peer_key = current.binding.peer_key.clone();
+                binding.sql_gateways = current.binding.sql_gateways.clone();
             }
         }
         // The app's committed configuration may not bind these yet (a first
@@ -762,7 +783,25 @@ impl ServerState {
         if let Some((_, proxy)) = native {
             *databases.proxy.write() = Some(proxy);
         }
+        *databases.ha.write() = gateway::Group::load()?;
         self.refresh_database_routes();
+        if databases.ha.read().is_some() {
+            // Losing writer quorum must not block unrelated HTTP recovery.
+            // Retry an interrupted grant change even if no client retries it.
+            databases.ha_pending.store(true, Ordering::Release);
+            let state = self.clone();
+            let retry = tokio::spawn(async move {
+                loop {
+                    if state.databases.ha_pending.load(Ordering::Acquire)
+                        && let Err(error) = state.sync_sql_grants().await
+                    {
+                        tracing::warn!(%error,"PostgreSQL grant reconciliation will retry");
+                    }
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            });
+            databases.tasks.lock().push(retry.abort_handle());
+        }
         match self.state_store.all_database_grants() {
             Ok(grants) => {
                 for (scope, grant) in grants {
@@ -920,7 +959,10 @@ impl ServerState {
                 app,
                 databases,
                 keep_existing,
-            } => self.grant_databases(&app, databases, keep_existing),
+            } => match self.grant_databases(&app, databases, keep_existing) {
+                Ok(data) => self.sync_sql_grants().await.map(|()| data),
+                Err(e) => Err(e),
+            },
             Command::SnapshotDatabase { name, reason, app } => {
                 self.snapshot_database_command(&name, reason, app.as_deref())
                     .await
@@ -1210,6 +1252,7 @@ impl ServerState {
             );
         }
         drop(grants);
+        self.sync_sql_grants().await?;
         // An open import file would otherwise keep its disk space, and take
         // more chunks, after its directory is removed.
         transfer::cancel(self, id);
@@ -1429,6 +1472,18 @@ impl ServerState {
                 .collect::<BTreeSet<_>>()
         };
         let kv_names = kv_only(&granted);
+        let gateways = if granted.len() > kv_names.len()
+            && let Some(ha) = self.databases.ha.read().as_ref()
+        {
+            self.databases
+                .proxy
+                .read()
+                .as_ref()
+                .ok_or("missing network membership")?
+                .sql_gateways(&ha.hosts)?
+        } else {
+            Vec::new()
+        };
         let revokes_kv = self.databases.kv.uses_broker()
             && self
                 .state_store
@@ -1455,7 +1510,9 @@ impl ServerState {
                 .map_err(|e| e.to_string())?;
         }
         // The deploying administrator hands the key to the app's servers.
-        Ok(serde_json::json!({"app": app, "databases": granted, "peer_key": key}))
+        Ok(
+            serde_json::json!({"app": app, "databases": granted, "peer_key": key,"sql_gateways":gateways}),
+        )
     }
 
     /// Only application SQL bindings and grants authorize deploy-time SQL.
@@ -1742,6 +1799,7 @@ mod tests {
         DatabaseBinding {
             name: "shop".into(),
             server: server.into(),
+            sql_gateways: vec![],
             peer_key: key.map(str::to_owned),
             engine: tako_core::DatabaseEngine::Sql,
         }

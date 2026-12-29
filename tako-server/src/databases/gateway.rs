@@ -8,6 +8,7 @@ use tokio::task::AbortHandle;
 pub(crate) struct Routes {
     pub(super) sockets: HashMap<String, PathBuf>,
     pub(super) sql: tako_db::SqlRoutes,
+    pub(super) gateway: Option<tako_db::postgres::ha::Gateway>,
 }
 
 #[cfg(test)]
@@ -15,6 +16,7 @@ impl From<tako_db::SqlRoutes> for Routes {
     fn from(sql: tako_db::SqlRoutes) -> Self {
         Self {
             sql,
+            gateway: None,
             sockets: Default::default(),
         }
     }
@@ -105,6 +107,7 @@ impl Gateway {
                 return Err(io::Error::other("unexpected SQL socket directory"));
             }
         }
+        self.host.set_gateway(routes.gateway)?;
         self.host
             .apply_sql_routes(&self.root.join("databases"), routes.sql)?;
         self.sockets.0.lock().retain(|app, task| {
@@ -135,5 +138,76 @@ impl Drop for Gateway {
         for task in self.listeners.get_mut().drain(..) {
             task.abort();
         }
+    }
+}
+
+pub(super) struct Group {
+    pub(super) gateway: tako_db::postgres::ha::Gateway,
+    pub(super) hosts: [IpAddr; 3],
+}
+
+impl Group {
+    pub(super) fn load() -> Result<Option<Self>, String> {
+        #[derive(serde::Deserialize)]
+        struct Node {
+            hosts: [IpAddr; 3],
+        }
+        let path = Path::new("/etc/tako/postgres-ha/node.json");
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let node: Node = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let gateway = tako_db::postgres::ha::Gateway::configured()
+            .map_err(|e| e.to_string())?
+            .ok_or("HA profile requires the SQL gateway credentials in server.env")?;
+        Ok(Some(Self {
+            gateway,
+            hosts: node.hosts,
+        }))
+    }
+}
+
+impl ServerState {
+    /// Re-read the authoritative set under a single publication lock. Parallel
+    /// grant changes cannot publish an older view after a newer one.
+    pub(super) async fn sync_sql_grants(&self) -> Result<(), String> {
+        let Some(gateway) = self.databases.ha.read().as_ref().map(|g| g.gateway.clone()) else {
+            return Ok(());
+        };
+        let store = self.state_store.clone();
+        let db = self.databases.clone();
+        tokio::task::spawn_blocking(move || {
+            let _publish = db.publish_ha.lock();
+            db.ha_pending
+                .store(true, std::sync::atomic::Ordering::Release);
+            let owner = db.server_id().ok_or("missing HA node ID")?;
+            let mut rows = vec![];
+            for (scope, grant) in store.all_database_grants().map_err(|e| e.to_string())? {
+                for name in grant.databases {
+                    let stored = store
+                        .get_database(&name)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("grant names a missing database")?;
+                    if stored.engine != DatabaseEngine::Sql {
+                        continue;
+                    }
+                    rows.push(tako_db::postgres::ha::Grant {
+                        scope: scope.clone(),
+                        database: DatabaseId::parse(&name)?,
+                        path: db.database_path(&name),
+                        key: grant.key.clone(),
+                    });
+                }
+            }
+            gateway
+                .publish(&owner, rows)
+                .map_err(|e| format!("synchronize HA grants: {e:#}"))?;
+            db.ha_pending
+                .store(false, std::sync::atomic::Ordering::Release);
+            Ok::<_, String>(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 }

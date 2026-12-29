@@ -42,7 +42,8 @@ def assign(root, owner):
 def sql(node, statement):
     # Load the private URL inside Bun. Never put a connection string in argv.
     return run("bun", "-e", """
-        const url = (await Bun.file("server.env").text()).trim().split("=")[1];
+        const url = (await Bun.file("server.env").text()).split("\\n")
+            .find(line => line.startsWith("TAKO_POSTGRES_URL=")).slice("TAKO_POSTGRES_URL=".length);
         const pool = new Bun.SQL(url, {tls:false,connectionTimeout:2,max:1});
         try { const rows=await pool.unsafe(process.argv[1]); console.log(Object.values(rows[0])[0]); }
         catch { process.exitCode = 1; }
@@ -116,11 +117,31 @@ exec rclone serve s3 /data --config /dev/null --addr 127.0.0.1:19444 --cert /tls
     victims = compose(one, "ps", "-q").splitlines()
     assert len(victims) == 3
     docker("update", "--restart=no", *victims)
+    gateway = None
+    if os.environ.get("TAKO_TEST_SQL_GATEWAY") == "1":
+        env = dict(os.environ)
+        env.update(line.split("=", 1) for line in (two / "server.env").read_text().splitlines())
+        marker = root / "gateway.ready"
+        env["TAKO_TEST_FAILOVER_MARKER"] = str(marker)
+        gateway = sp.Popen(["cargo", "test", "-p", "tako-db", "--test", "postgres_ha",
+                            "ha_gateway", "--", "--ignored"], cwd=HERE.parents[1], env=env)
+        stack.callback(lambda: gateway.kill() if gateway.poll() is None else None)
+
+        def gateway_ready():
+            if gateway.poll() is not None:
+                raise RuntimeError("PostgreSQL gateway test exited before failover")
+            return marker.exists()
+
+        wait(gateway_ready, seconds=180)
     start = time.monotonic()
     docker("kill", *victims)
     wait(lambda: sql(two, "insert into proof values(3) on conflict(id) do update set id=3 returning id") == "3", 60)
     elapsed = time.monotonic() - start
     assert elapsed < 60
+    if gateway is not None:
+        if gateway.wait(timeout=65) != 0:
+            raise RuntimeError("PostgreSQL gateway did not recover after promotion")
+        print("App gateway reconnected after promotion and enforced revocation.", flush=True)
     assert sql(two, "select string_agg(id::text, ',' order by id) from proof") == "1,2,3"
     print(f"Routed commits resumed in {elapsed:.1f}s. Both synchronous commits survived.", flush=True)
 

@@ -79,6 +79,7 @@ impl PlannedBinding {
             binding: tako_core::DatabaseBinding {
                 name: name.to_owned(),
                 server: home.device_id.clone(),
+                sql_gateways: vec![],
                 peer_key: None,
                 engine,
             },
