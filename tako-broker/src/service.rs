@@ -57,6 +57,13 @@ pub struct Status {
     pub probe_replicas: Option<usize>,
     pub error: Option<String>,
 }
+
+impl Status {
+    fn provisioning(&self) -> bool {
+        self.error.is_none() && matches!(self.phase, Phase::Starting | Phase::Expanding)
+    }
+}
+
 #[derive(Clone)]
 pub struct Broker {
     status: Arc<RwLock<Status>>,
@@ -242,18 +249,29 @@ impl Broker {
     }
     pub async fn ensure(&self) -> Result<Status> {
         self.request();
-        for _ in 0..150 {
+        // Pulling a cold OCI image may take minutes. Keep the usual 15s
+        // grace for elections, errors and reconnecting after activation,
+        // with a hard cap below the CLI's ten-minute management timeout.
+        let start = tokio::time::Instant::now();
+        let mut progress = start;
+        loop {
             let status = self.status();
             if status.online {
                 return Ok(status);
             }
+            let now = tokio::time::Instant::now();
+            if status.provisioning() {
+                progress = now;
+            }
+            if now - start >= Duration::from_secs(300) || now - progress >= Duration::from_secs(15)
+            {
+                return Err(status
+                    .error
+                    .unwrap_or_else(|| "broker not ready; check tako broker status".into())
+                    .into());
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Err(self
-            .status()
-            .error
-            .unwrap_or_else(|| "broker not ready; check tako broker status".into())
-            .into())
     }
 }
 
@@ -671,6 +689,19 @@ async fn listen(ip: IpAddr, members: Members, tx: mpsc::Sender<Event>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allow_cold_image_pulls_without_hiding_placement_errors() {
+        let mut status = Brokers::default().primary().status();
+        assert!(!status.provisioning());
+        status.phase = Phase::Starting;
+        assert!(status.provisioning());
+        status.error = Some("image rejected".into());
+        assert!(!status.provisioning());
+        status.error = None;
+        status.phase = Phase::Serving;
+        assert!(!status.provisioning());
+    }
 
     #[test]
     fn workspace_admits_only_the_primary_broker() {
