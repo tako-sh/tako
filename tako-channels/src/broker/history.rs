@@ -325,3 +325,42 @@ fn execute(bus: &Bus, req: Request) -> Result<serde_json::Value> {
 pub(super) fn dispatch(bus: &Bus, req: Request) -> Vec<u8> {
     reply(execute(bus, req))
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires nats-server"]
+fn prune_removes_only_the_expired_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cluster = tako_broker::testing::Cluster::new(root.path(), 13, 1);
+    cluster.start();
+    let stream = cluster.connect(0).channels("shop/production");
+    stream.ensure().unwrap();
+    let key = subject("retention");
+    let mut entry = Entry::empty(1_000).unwrap();
+    entry.lifecycle.replay_window_ms = 3_000;
+    entry.event = Some(ChannelPublishPayload {
+        r#type: "message".into(),
+        data: serde_json::json!({}),
+    });
+    let append = |entry: &Entry| {
+        stream
+            .append(
+                &key,
+                serde_json::to_vec(entry).unwrap(),
+                Some(entry.head),
+                None,
+            )
+            .unwrap()
+    };
+    let first = append(&entry);
+    entry.head = first;
+    entry.at = 2_000;
+    let second = append(&entry);
+
+    // Use the same clock input as the broker, including the inclusive boundary.
+    let oldest = || stream.next_for(&key, 1).unwrap().unwrap().seq;
+    prune(&stream, 4_000, 0).unwrap();
+    assert_eq!(oldest(), first);
+    prune(&stream, 4_001, 0).unwrap();
+    assert_eq!(oldest(), second);
+}

@@ -140,29 +140,23 @@ async fn store_replay_is_scoped_and_partial_trims_never_rewind_the_floor() {
     assert!(TrustedPublication::parse(channel, &json!({}), invalid).is_err());
 
     let initial = store.replay_cursor("retention", None).unwrap();
-    let life = ChannelLifecycle {
-        replay_window_ms: 3000,
-        ..Default::default()
-    };
-    let first = store
-        .append_with_lifecycle("retention", &payload(0), Some(&life))
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(2200));
+    let first = store.append("retention", &payload(0)).unwrap();
     let second = store.append("retention", &payload(1)).unwrap();
     let stream = bus.channels(APP);
-    let until = Instant::now() + Duration::from_millis(2700);
-    // Wait for physical deletion too. A cursor lookup then has to derive
-    // the floor from the event that survived the trim.
+    // Trim while both messages are still inside the replay window. The peer
+    // must recover the floor from the surviving record, not from its clock.
     use sha2::Digest;
     let subject = hex::encode(sha2::Sha256::digest(b"retention"));
-    let second_seq: u64 = second.id.rsplit('.').next().unwrap().parse().unwrap();
-    while stream.next_for(&subject, 1).unwrap().unwrap().seq != second_seq {
-        assert!(
-            Instant::now() < until,
-            "cleanup did not trim the expired prefix"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let second_seq = stream.last(&subject).unwrap().unwrap().seq;
+    stream.trim_room(&subject, second_seq).unwrap();
+    assert_eq!(
+        stream.next_for(&subject, 1).unwrap().unwrap().seq,
+        second_seq
+    );
+    assert!(matches!(
+        peer.replay_cursor("retention", initial),
+        Err(ChannelError::StaleCursor)
+    ));
     assert!(matches!(
         peer.read_after("retention", initial, 10),
         Err(ChannelError::StaleCursor)
