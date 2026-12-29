@@ -93,10 +93,19 @@ async fn replay_survives_leader_loss_and_live_events_stay_out_of_storage() {
         .append_with_lifecycle("short", &payload(8), Some(&ChannelLifecycle::default()))
         .unwrap();
     assert_eq!(second.read_after("short", None, 10).unwrap().len(), 1);
-    assert_eq!(
-        other.stream_names().unwrap(),
-        vec![stream.name().to_string()]
-    );
+    // Stream reads and writes can recover before the separate JetStream
+    // metadata group elects a leader. Require both within the same deadline.
+    let names = loop {
+        match other.stream_names() {
+            Ok(names) => break names,
+            Err(err) => {
+                assert!(Instant::now() < until, "metadata did not recover: {err}");
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+    };
+    assert_eq!(names, vec![stream.name().to_string()]);
+    assert!(Instant::now() < until, "broker recovery exceeded 25s");
     other.pause();
     assert!(second.append("b", &payload(9)).is_err());
     assert!(
