@@ -4,6 +4,10 @@ version = "0.0.0"
 edition.workspace = true
 publish = false
 
+[[bin]]
+name = "tako-network"
+path = "src/main.rs"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 base64 = "0.23"
 getrandom = "0.4"

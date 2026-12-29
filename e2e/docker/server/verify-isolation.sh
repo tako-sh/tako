@@ -8,9 +8,10 @@ printf '%s\n' '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
 
 server="${TAKO_TEST_SERVER_BIN:-/workspace/.e2e-bin/glibc/tako-server}"
 install -m 0755 "$server" /tmp/tako-server
-install -m 0755 "$(dirname "$server")/tako-network-helper" /tmp/tako-network-helper
+install -m 0755 "$(dirname "$server")/tako-runtime" /tmp/tako-runtime
+install -m 0755 "$(dirname "$server")/tako-network" /tmp/tako-network
 install -m 0755 "$(dirname "$server")/tako-run" /tmp/tako-run
-tar -cf - -C /tmp tako-server tako-network-helper tako-run | zstd -f -o /tmp/tako-isolation.tar.zst
+tar -cf - -C /tmp tako-server tako-runtime tako-network tako-run | zstd -f -o /tmp/tako-isolation.tar.zst
 sha256sum /tmp/tako-isolation.tar.zst | awk '{print $1}' > /tmp/tako-isolation.tar.zst.sha256
 TAKO_SERVER_URL=file:///tmp/tako-isolation.tar.zst TAKO_RESTART_SERVICE=0 TAKO_SERVER_NAME=isolation-test sh /workspace/scripts/install-tako-server.sh
 

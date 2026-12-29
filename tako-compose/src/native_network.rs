@@ -63,7 +63,7 @@ impl NativeNetwork {
             return Err(std::io::Error::other("Invalid network owner PID"));
         }
         let namespaces = tako_oci::namespaces::NamespaceSet::relay(pid)?;
-        let mut command = tokio::process::Command::new("/usr/local/bin/tako-server");
+        let mut command = tokio::process::Command::new("/usr/local/bin/tako-runtime");
         command.env_clear().kill_on_drop(true).process_group(0).env(
             "PATH",
             std::env::var_os("PATH").unwrap_or_else(|| "/usr/sbin:/usr/bin:/sbin:/bin".into()),

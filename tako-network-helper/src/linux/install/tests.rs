@@ -147,7 +147,7 @@ fn ssh_policy_migrates_generated_files_but_rolls_back_on_invalid_configuration()
         )
         .into(),
         POLICY.replace(
-            "tako-network-helper --authorized-keys",
+            "tako-network --authorized-keys",
             "network-authorized-keys",
         ),
     ] {
@@ -233,7 +233,7 @@ fn real_sshd_preserves_match_specific_key_files() {
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
         let command = if user == "tako" {
-            "/usr/local/libexec/tako/tako-network-helper --authorized-keys %u"
+            "/usr/local/libexec/tako/tako-network --authorized-keys %u"
         } else {
             "none"
         };

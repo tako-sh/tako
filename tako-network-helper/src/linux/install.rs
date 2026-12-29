@@ -143,7 +143,7 @@ fn pending_key(file: &File, key: &[u8]) -> Result<Vec<u8>> {
 
 const POLICY: &str = concat!(
     "Match User tako\n",
-    "    AuthorizedKeysCommand /usr/local/libexec/tako/tako-network-helper --authorized-keys %u\n",
+    "    AuthorizedKeysCommand /usr/local/libexec/tako/tako-network --authorized-keys %u\n",
     "    AuthorizedKeysCommandUser tako\n",
     "Match all\n",
 );
@@ -153,7 +153,7 @@ fn managed(policy: &str) -> bool {
     policy == POLICY
         || policy
             == POLICY.replace(
-                "tako-network-helper --authorized-keys",
+                "tako-network --authorized-keys",
                 "network-authorized-keys",
             )
         || policy

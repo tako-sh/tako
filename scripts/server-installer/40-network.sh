@@ -2,8 +2,8 @@
 install_native_network() {
   # The verified server archive supplies both binaries. Use rename so an
   # active socket service can finish with its current executable.
-  helper=/usr/local/libexec/tako/tako-network-helper
-  install -o root -g root -m 0755 "$tmp_extract/tako-network-helper" "$helper.new"
+  helper=/usr/local/libexec/tako/tako-network
+  install -o root -g root -m 0755 "$tmp_extract/tako-network" "$helper.new"
   mv -f "$helper.new" "$helper"
   mkdir -p /etc/ssh/sshd_config.d /etc/systemd/system /run/sshd
   if is_enabled "$TAKO_RESTART_SERVICE"; then
@@ -20,11 +20,11 @@ install_native_network() {
     if systemctl is-active --quiet sshd; then systemctl reload sshd; fi
   fi
 
-  cat > /etc/systemd/system/tako-network-helper.socket <<'EOF'
+  cat > /etc/systemd/system/tako-network.socket <<'EOF'
 [Unit]
 Description=Tako privileged network request socket
 [Socket]
-ListenStream=/run/tako-network-helper.sock
+ListenStream=/run/tako-network.sock
 SocketUser=root
 SocketGroup=tako
 SocketMode=0660
@@ -32,13 +32,13 @@ RemoveOnStop=yes
 [Install]
 WantedBy=sockets.target
 EOF
-  cat > /etc/systemd/system/tako-network-helper.service <<'EOF'
+  cat > /etc/systemd/system/tako-network.service <<'EOF'
 [Unit]
 Description=Tako privileged network reconciler
-Requires=tako-network-helper.socket
-After=tako-network-helper.socket
+Requires=tako-network.socket
+After=tako-network.socket
 [Service]
-ExecStart=/usr/local/libexec/tako/tako-network-helper --serve
+ExecStart=/usr/local/libexec/tako/tako-network --serve
 User=root
 Group=root
 NoNewPrivileges=true
@@ -56,14 +56,14 @@ EOF
   cat > /etc/systemd/system/tako-network@.service <<'EOF'
 [Unit]
 Description=Tako native network %i
-Requires=tako-network-helper.socket
-After=network-online.target tako-network-helper.socket
+Requires=tako-network.socket
+After=network-online.target tako-network.socket
 Wants=network-online.target
 Before=tako-network.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/libexec/tako/tako-network-helper %i isolate
+ExecStart=/usr/local/libexec/tako/tako-network %i isolate
 [Install]
 RequiredBy=tako-network.target
 EOF
@@ -71,8 +71,8 @@ EOF
   cat > /etc/systemd/system/tako-network-agent.service <<'EOF'
 [Unit]
 Description=Tako native network agent
-Requires=tako-network-helper.socket
-After=network-online.target tako-network.target tako-network-helper.socket
+Requires=tako-network.socket
+After=network-online.target tako-network.target tako-network.socket
 Wants=network-online.target tako-network.target
 Before=tako-server.service tako-server-standby.service
 ConditionPathExists=/opt/tako/native-network.json
@@ -105,9 +105,9 @@ EOF
 After=tako-network.target'
   if [ "$SERVICE_MANAGER" = systemd ]; then
     systemctl daemon-reload
-    systemctl enable --now tako-network-helper.socket
-    if systemctl is-active --quiet tako-network-helper.service; then
-      systemctl restart tako-network-helper.service
+    systemctl enable --now tako-network.socket
+    if systemctl is-active --quiet tako-network.service; then
+      systemctl restart tako-network.service
     fi
     systemctl enable tako-network-agent.service
   fi
@@ -120,7 +120,7 @@ After=tako-network.target'
       [ -e "$desired_file" ] || continue
       native_id="${desired_file%/desired.json}"
       native_id="${native_id##*/}"
-      /usr/local/libexec/tako/tako-network-helper "$native_id" isolate
+      /usr/local/libexec/tako/tako-network "$native_id" isolate
     done
   fi
   if [ "$SERVICE_MANAGER" = systemd ] && is_enabled "$TAKO_RESTART_SERVICE" &&

@@ -108,7 +108,7 @@ On the server, run these checks in the service account's login session. The runt
 
 ```bash
 systemctl --user is-active tako-runtime-anchor.service tako-runtime-network.service tako-runtime.service
-tako-server runtime-ctl check
+tako-runtime runtime-ctl check
 journalctl --user -u tako-runtime-anchor.service -u tako-runtime-network.service -u tako-runtime.service -n 50 --no-pager
 ```
 

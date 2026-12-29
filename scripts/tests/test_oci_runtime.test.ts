@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import {
   expectOk,
@@ -9,7 +8,6 @@ import {
   SCRIPTS,
   sh,
   tempDir,
-  writeExecutable,
   writeFile,
 } from "./helpers.ts";
 
@@ -26,10 +24,6 @@ function unit(manager: string, name: string): string {
   return SOURCE.slice(index + start.length).split("\nEOF\n")[0];
 }
 
-function executable(path: string, script: string): void {
-  writeExecutable(path, `#!/bin/sh\nset -eu\n${script}\n`);
-}
-
 describe("OciRuntimeTests", () => {
   test("independent runtime units", () => {
     const anchor = unit("user", "tako-runtime-anchor");
@@ -43,12 +37,14 @@ describe("OciRuntimeTests", () => {
     expect(network).toContain("Requires=tako-runtime-anchor.service");
     expect(network).toContain("Environment=TAKO_NETWORK_ANCHOR=tako-runtime-anchor.service");
     expect(network).toContain("Type=notify");
-    expect(network).toContain("ExecStart=/usr/local/bin/tako-server runtime-network");
+    expect(network).toContain("ExecStart=/usr/local/bin/tako-runtime runtime-network");
     const runtime = unit("user", "tako-runtime");
     expect(runtime).toContain("Requires=tako-runtime-network.service");
     expect(runtime).toContain("After=tako-runtime-network.service");
-    expect(runtime).toContain("ExecStart=/usr/local/libexec/tako/enter-runtime");
-    expect(runtime).toContain("Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-server");
+    expect(runtime).toContain("WatchdogSec=30s");
+    expect(network).toContain("WatchdogSec=30s");
+    expect(runtime).toContain("ExecStart=/usr/local/bin/tako-runtime runtime-enter");
+    expect(runtime).toContain("Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-runtime");
     expect(runtime).not.toContain("NSENTER");
     expect(runtime).toContain("ExecStartPost=/usr/local/libexec/tako/check-runtime");
     const ready = unit("system", "tako-runtime-ready");
@@ -64,105 +60,6 @@ describe("OciRuntimeTests", () => {
       const service = unit("system", serverName);
       expect(service).toContain("Requires=tako-runtime-ready.service");
       expect(service).toContain("KillMode=mixed");
-    }
-  });
-
-  test("entry and job dispatch across rollback", () => {
-    const installStart = SOURCE.indexOf("  cat > /usr/local/libexec/tako/enter-runtime.new");
-    const installEnd = SOURCE.indexOf("  cat > /usr/local/libexec/tako/check-runtime");
-    if (installStart < 0 || installEnd < 0) throw new Error("missing entry-runtime install block");
-    let install = SOURCE.slice(installStart, installEnd);
-    const tmp = tempDir();
-    try {
-      install = install
-        .replaceAll("/usr/local/libexec/tako", tmp)
-        .replaceAll("/usr/local/bin", tmp)
-        .replaceAll("/usr/bin/nsenter", join(tmp, "nsenter"));
-      const entry = join(tmp, "enter-runtime");
-      const server = join(tmp, "tako-server");
-      const runtime = join(tmp, "tako-oci");
-      writeFile(join(runtime, "owner.pid"), "123\n");
-
-      const invoke = (...args: string[]) =>
-        run(entry, args, {
-          env: {
-            PROBE: "0",
-            RESULT: "0",
-            PATH: `${tmp}:/usr/bin:/bin`,
-            XDG_RUNTIME_DIR: tmp,
-          },
-          timeout: 5000,
-        });
-      const invokeWith = (options: { probe?: number; result?: number }, ...args: string[]) =>
-        run(entry, args, {
-          env: {
-            PROBE: String(options.probe ?? 0),
-            RESULT: String(options.result ?? 0),
-            PATH: `${tmp}:/usr/bin:/bin`,
-            XDG_RUNTIME_DIR: tmp,
-          },
-          timeout: 5000,
-        });
-      const lines = (result: ReturnType<typeof run>) =>
-        result.stdout === "" ? [] : result.stdout.replace(/\n+$/, "").split("\n");
-      const expectInvoke = (
-        options: { probe?: number; result?: number },
-        args: string[],
-        expected: string[],
-      ) => {
-        const result = invokeWith(options, ...args);
-        expect(result.status, result.stderr).toBe(options.result ?? 0);
-        expect(lines(result)).toEqual(expected);
-      };
-
-      executable(
-        server,
-        `if [ "\${2:-}" = --probe ]; then exit "$PROBE"; fi
-if [ "$1" = runtime-enter ]; then echo "\${TAKO_RUNTIME_LAUNCHER:-direct}"; fi
-printf '%s\\n' "$@"
-exit "$RESULT"`,
-      );
-      executable(join(tmp, "nsenter"), `printf '%s\\n' nsenter "$@" ""`);
-      expectOk(sh(install));
-      expectInvoke({}, [], ["direct", "runtime-enter"]);
-
-      writeFile(join(tmp, "tako-server.prev"), "");
-      expectInvoke({}, [], [entry, "runtime-enter"]);
-      expectInvoke({ result: 1 }, [], [entry, "runtime-enter"]);
-      expectInvoke({ probe: 127, result: 127 }, [], []);
-      const command = ["/bin/sh", "-ec", 'exec "$@"', "tako-job", "a b", "$variable"];
-      const job = ["runtime-exec", "123", ...command];
-      expectInvoke({ result: 2 }, job, job);
-
-      executable(server, "exit 2");
-      executable(join(tmp, "id"), 'case "$1" in -u) echo 990 ;; -Gn) echo tako ;; esac');
-      executable(join(tmp, "stat"), "echo 990");
-      executable(join(tmp, "readlink"), 'echo "$1"');
-      const flags = [
-        "--target",
-        "123",
-        "--user",
-        "--net",
-        "--mount",
-        "--preserve-credentials",
-        "--",
-      ];
-      expectInvoke({}, [], ["nsenter", ...flags, server, "runtime"]);
-      expectInvoke({}, job, ["nsenter", ...flags, ...command]);
-      writeFile(
-        join(tmp, "userns/nsenter"),
-        '#!/bin/sh\nset -eu\nprintf \'%s\\n\' confined "$@" ""\n',
-      );
-      chmodSync(join(tmp, "userns/nsenter"), 0o755);
-      expectInvoke({}, job, ["confined", ...flags, ...command]);
-
-      expectInvoke({ result: 1 }, ["runtime-exec", "124", ...command], []);
-      writeFile(join(tmp, "install-settings"), "");
-      expectInvoke({ result: 1 }, [], []);
-      expectInvoke({ result: 1 }, job, []);
-      void invoke;
-    } finally {
-      removeTemp(tmp);
     }
   });
 

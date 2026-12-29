@@ -447,9 +447,9 @@ fn install_server_script_uses_bundled_helper_without_an_interpreter() {
         r#"runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server --data-dir "$TAKO_HOME""#
     ));
     assert!(script.contains(r#"run_tako_server --server-name="$TAKO_SERVER_NAME""#));
-    assert!(!script.contains("tako-network-helper --server-name"));
-    assert!(script.contains("tako-network-helper --enroll"));
-    assert!(script.contains("tako-network-helper --serve"));
+    assert!(!script.contains("tako-network --server-name"));
+    assert!(script.contains("tako-network --enroll"));
+    assert!(script.contains("tako-network --serve"));
     assert!(!script.contains("python"));
 }
 

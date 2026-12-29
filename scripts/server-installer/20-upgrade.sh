@@ -138,7 +138,7 @@ sync_runtime() {
   }
   as_tako systemctl --user daemon-reload || return 1
   if as_tako systemctl --user is-active --quiet tako-runtime.service; then
-    if as_tako /usr/local/bin/tako-server runtime-ctl check >/dev/null 2>&1; then return 0; fi
+    if as_tako /usr/local/bin/tako-runtime runtime-ctl check >/dev/null 2>&1; then return 0; fi
     # A failed restart can leave the unit inactive or start-limited. Remember
     # that it was running so rollback can recover it without starting idle units.
     if [ -f "$backup" ]; then echo tako-runtime >> "$backup.active" || return 1; fi
@@ -148,7 +148,7 @@ sync_runtime() {
     return 0
   fi
   as_tako systemctl --user restart tako-runtime.service || return 1
-  as_tako /usr/local/bin/tako-server runtime-ctl check
+  as_tako /usr/local/bin/tako-runtime runtime-ctl check
 }
 
 case "$action" in
@@ -178,11 +178,11 @@ case "$action" in
       # Its individual failures must propagate while other services recover.
       failed=0
       sync_runtime || failed=1
-      for unit in tako-network-helper tako-network-agent tako-server-standby; do
+      for unit in tako-network tako-network-agent tako-server-standby; do
         if was_active "$unit" && ! systemctl is-active --quiet "$unit.service"; then
           systemctl reset-failed "$unit.service" || failed=1
           systemctl start "$unit.service" || failed=1
-        elif [ "$unit" = tako-network-helper ] || [ "$failed" = 1 ]; then
+        elif [ "$unit" = tako-network ] || [ "$failed" = 1 ]; then
           # The CLI refreshes active companions only after a successful rollback.
           systemctl try-restart "$unit.service" || failed=1
         fi
@@ -246,7 +246,7 @@ case "$action" in
         # The proxy does not own workload lifetimes. Fail closed on partial
         # cleanup before stopping the namespace owner or deleting any data.
         runtime_as_user systemctl --user start tako-runtime.service
-        runtime_as_user /usr/local/bin/tako-server runtime-ctl reset
+        runtime_as_user /usr/local/bin/tako-runtime runtime-ctl reset
         runtime_as_user systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
         if [ "$action" = implode ]; then
           rm -f "/etc/systemd/system/user@$tako_uid.service.d/60-tako-runtime.conf" \
@@ -270,8 +270,8 @@ case "$action" in
     fi
     # An isolated link still owns its UDP port after the agent stops. Remove
     # only networks recorded by the root helper, even if node data is missing.
-    if [ -e /var/lib/tako-network-helper/state.json ]; then
-      /usr/local/libexec/tako/tako-network-helper --reset || {
+    if [ -e /var/lib/tako-network/state.json ]; then
+      /usr/local/libexec/tako/tako-network --reset || {
         echo 'error: unable to remove Tako-owned host networking. Correct the host state and retry reset.' >&2
         exit 1
       }

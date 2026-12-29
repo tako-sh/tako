@@ -14,7 +14,7 @@ mod policy;
 mod routes;
 
 const MAX_BYTES: usize = 1024 * 1024;
-const STATE: &str = "/var/lib/tako-network-helper";
+const STATE: &str = "/var/lib/tako-network";
 const SSH: &str = "/etc/ssh/tako-network";
 const WIREGUARD: &str = "/etc/wireguard/tako";
 

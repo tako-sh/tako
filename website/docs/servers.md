@@ -19,7 +19,7 @@ The installer checks cgroup v2 and requires at least 65,536 subordinate UIDs and
 
 The signed server archive includes the `tako-run` launcher. It needs delegated cgroup v2 controllers, `cgroup.kill`, rootless OverlayFS and Linux support for `clone3` into a cgroup, pidfds and `mount_setattr`. The service checks delegation and its compiled policy before startup.
 
-Run `tako-server runtime-ctl check` as the service account to verify the `tako-run` runtime is ready for new tasks.
+Run `tako-runtime runtime-ctl check` as the service account to verify the `tako-run` runtime is ready for new tasks.
 
 Run the installer on the server.
 
@@ -137,9 +137,9 @@ To check a handover, run the following as the service account before and after a
 
 ```bash
 systemctl --user is-active tako-runtime-anchor.service tako-runtime-network.service tako-runtime.service
-tako-server runtime-ctl check
-tako-server runtime-ctl backend
-tako-server runtime-ctl list | jq '.[] | select(.running) | {name, id, runtime, pid, started_at}'
+tako-runtime runtime-ctl check
+tako-runtime runtime-ctl backend
+tako-runtime runtime-ctl list | jq '.[] | select(.running) | {name, id, runtime, pid, started_at}'
 ```
 
 ### Remove a server

@@ -102,9 +102,9 @@ runtime fallback takes place. Application environment variables cannot select
 the runtime. Run these commands as the service account.
 
 ```bash
-tako-server runtime-ctl check
-tako-server runtime-ctl backend
-tako-server runtime-ctl list
+tako-runtime runtime-ctl check
+tako-runtime runtime-ctl backend
+tako-runtime runtime-ctl list
 systemctl --user show tako-runtime-anchor.service -p Delegate -p ControlGroup
 ```
 

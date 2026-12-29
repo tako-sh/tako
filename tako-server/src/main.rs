@@ -299,55 +299,6 @@ pub struct Args {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
-    if let Some(mode) = std::env::args().nth(1)
-        && matches!(
-            mode.as_str(),
-            "runtime"
-                | "runtime-enter"
-                | "runtime-exec"
-                | "runtime-relay"
-                | "runtime-network"
-                | "runtime-record"
-                | "runtime-ctl"
-        )
-    {
-        let args = std::env::args().skip(2).collect::<Vec<_>>();
-        // Enter the owner namespaces before starting any runtime threads.
-        match mode.as_str() {
-            "runtime-record" => {
-                return tako_oci::task::record(&args).map_err(|e| std::io::Error::other(e).into());
-            }
-            "runtime-exec" => {
-                return tako_oci::namespaces::exec_in_owner(&args)
-                    .map_err(|e| std::io::Error::other(e).into());
-            }
-            "runtime-enter" if args == ["--probe"] => return Ok(()),
-            "runtime-enter" => {
-                tako_oci::namespaces::enter_runtime().map_err(std::io::Error::other)?
-            }
-            _ => {}
-        }
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .init();
-        let executor = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        executor
-            .block_on(async {
-                match mode.as_str() {
-                    "runtime-relay" => tako_compose::native_relay::run(&args)
-                        .await
-                        .map_err(|e| e.to_string()),
-                    "runtime-network" => tako_oci::network::serve_owner(&tako_oci::run_dir()).await,
-                    "runtime" | "runtime-enter" => tako_oci::serve().await,
-                    _ => tako_oci::control::run(&args).await,
-                }
-            })
-            .map_err(std::io::Error::other)?;
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("--provision-app") {
         return isolation::run_helper(&std::env::args().skip(2).collect::<Vec<_>>())
             .map_err(|error| std::io::Error::other(error).into());

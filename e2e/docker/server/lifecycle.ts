@@ -74,7 +74,7 @@ async function primary(): Promise<number> {
 }
 
 async function inside(cid: string, ...args: string[]): Promise<string> {
-  return await run(["/usr/local/bin/tako-server", "runtime-ctl", "exec", cid, ...args]);
+  return await run(["/usr/local/bin/tako-runtime", "runtime-ctl", "exec", cid, ...args]);
 }
 
 async function writerState(cid: string): Promise<{ owner: string; starts: string[] }> {
@@ -95,7 +95,7 @@ async function writerState(cid: string): Promise<{ owner: string; starts: string
 async function checkIsolation(): Promise<void> {
   const projects = new Map<string, Record<string, any>>();
   for (const record of JSON.parse(
-    await run(["/usr/local/bin/tako-server", "runtime-ctl", "list"]),
+    await run(["/usr/local/bin/tako-runtime", "runtime-ctl", "list"]),
   )) {
     const labels = record.labels ?? {};
     const role = labels["sh.tako.compose.service"];
@@ -164,7 +164,7 @@ async function workload(kind: string): Promise<Record<string, any>> {
   );
   const rows: Record<string, any> = {};
   for (const record of JSON.parse(
-    await run(["/usr/local/bin/tako-server", "runtime-ctl", "list"]),
+    await run(["/usr/local/bin/tako-runtime", "runtime-ctl", "list"]),
   )) {
     const role = (record.labels ?? {})[label];
     // The cold-start drill stops only project containers. System service
@@ -295,7 +295,7 @@ async function restartRuntime(service: string, crash: boolean): Promise<void> {
         "running"
     ) {
       try {
-        await run(["/usr/local/bin/tako-server", "runtime-ctl", "check"]);
+        await run(["/usr/local/bin/tako-runtime", "runtime-ctl", "check"]);
         console.log(`Recovered ${service} ${old} -> ${current}`);
         return;
       } catch {
@@ -370,9 +370,9 @@ async function main(action: string, ...args: string[]): Promise<void> {
     }
     const ids = Object.values(await workload(args[0]!)).map((row: any) => row.id);
     for (const id of ids) {
-      await run(["/usr/local/bin/tako-server", "runtime-ctl", "stop", id]);
+      await run(["/usr/local/bin/tako-runtime", "runtime-ctl", "stop", id]);
     }
-    const records = JSON.parse(await run(["/usr/local/bin/tako-server", "runtime-ctl", "list"]));
+    const records = JSON.parse(await run(["/usr/local/bin/tako-runtime", "runtime-ctl", "list"]));
     if (records.some((record: any) => record.running && ids.includes(record.id))) {
       throw new Error("Expected all fixture containers stopped");
     }

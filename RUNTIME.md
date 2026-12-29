@@ -19,8 +19,8 @@ for host requirements and live upgrades.
 | Process                       | Responsibility                                                                     |
 | ----------------------------- | ---------------------------------------------------------------------------------- |
 | `tako-server`                 | Authorization, rollout, routing, readiness, scale decisions and SDK listeners      |
-| `tako-server runtime`         | Task records, launch, pidfds, health checks, restart policy, logs and image leases |
-| `tako-server runtime-network` | Rootless uplink and host loopback port reservations                                |
+| `tako-runtime runtime`         | Task records, launch, pidfds, health checks, restart policy, logs and image leases |
+| `tako-runtime runtime-network` | Rootless uplink and host loopback port reservations                                |
 | `tako-runtime-anchor.service` | Holds the mapped user, mount and network namespaces open                           |
 | Per-task user scope           | Application process and delegated CPU, memory and PID limits                       |
 | Transient job unit            | Foreground launch and exit recording for one-shot commands                         |
@@ -98,9 +98,9 @@ and provisions the namespace helpers. Run the following as the service user
 with its systemd session environment.
 
 ```sh
-tako-server runtime-ctl check
-tako-server runtime-ctl list
-tako-server runtime-ctl backend
+tako-runtime runtime-ctl check
+tako-runtime runtime-ctl list
+tako-runtime runtime-ctl backend
 systemctl --user status tako-runtime-anchor tako-runtime-network tako-runtime
 journalctl --user -u tako-runtime -u tako-runtime-network
 ```

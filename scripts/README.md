@@ -14,7 +14,7 @@ Repository scripts used by installers, CI checks, and local development workflow
   - Both installers download assets from the rolling `latest` release (override with `TAKO_RELEASE_TAG`).
   - GitHub-hosted downloads use `GH_TOKEN` when set, falling back to `GITHUB_TOKEN`.
   - Hosted installers require HTTPS download overrides by default; set `TAKO_ALLOW_INSECURE_DOWNLOAD_BASE=1` only for local test mirrors.
-  - Requires glibc and systemd on Linux servers. Hosted downloads require OpenSSL 3.5+ with ML-DSA-65. The verified archive includes `tako-server` and `tako-network-helper`. Neither needs Python on the server.
+  - Requires glibc and systemd on Linux servers. Hosted downloads require OpenSSL 3.5+ with ML-DSA-65. The verified archive includes `tako-server`, `tako-runtime`, `tako-run` and `tako-network`. None require Python on the server.
   - On an unpaired live host, enables a restricted pairing listener and prints a 10-minute, single-use token to the terminal. Set `TAKO_PAIRING_TOKEN_FILE` for a protected unattended handoff. Pair from the workstation with `tako network server add --network <alias>`. See [Server setup](../website/docs/servers.md) for endpoints, ports, image provisioning, and recovery.
   - Restarts an already enrolled host with its existing membership. `TAKO_RESTART_SERVICE=0` installs without starting the server or issuing a token.
   - Detects host architecture (`x86_64`/`aarch64`) and verifies glibc before downloading the matching server artifact.

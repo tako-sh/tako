@@ -9,5 +9,5 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    panic!("tako-network-helper requires Linux");
+    panic!("tako-network requires Linux");
 }

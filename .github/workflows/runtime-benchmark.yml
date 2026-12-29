@@ -61,9 +61,9 @@ jobs:
           cargo test --manifest-path tako-run/Cargo.toml --release --locked --all-features
           sh scripts/build-tako-run.sh --message-format=json | bun tako-run/filter_equivalence.ts
           if [[ '${{ matrix.profile }}' == release ]]; then
-            cargo build --locked --release -p tako-server --bin tako-server
+            cargo build --locked --release -p tako-server --bin tako-runtime
           else
-            cargo build --locked -p tako-server --bin tako-server
+            cargo build --locked -p tako-server --bin tako-runtime
             # Compose tests re-exec this helper through the installed unshare wrapper.
             cargo build --locked -p tako-builder --bin tako-builder
           fi
@@ -73,7 +73,7 @@ jobs:
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
           export TAKO_DATA_DIR="$TAKO_TEST_RUNTIME_DATA"
           mkdir -m 700 "$TAKO_DATA_DIR"
-          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/${{ matrix.profile }}/tako-server" "$TAKO_DATA_DIR" "$PWD/tako-run/target/release/tako-run"
+          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/${{ matrix.profile }}/tako-runtime" "$TAKO_DATA_DIR" "$PWD/tako-run/target/release/tako-run"
           export PATH="/usr/local/libexec/tako/userns:$PATH"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
@@ -81,15 +81,15 @@ jobs:
           for name in TAKO_TEST_RUNTIME_DATA TAKO_DATA_DIR XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
             echo "$name=${!name}" >> "$GITHUB_ENV"
           done
-          tako-server runtime-ctl check
-          test "$(tako-server runtime-ctl backend)" = tako-run
+          tako-runtime runtime-ctl check
+          test "$(tako-runtime runtime-ctl backend)" = tako-run
       - name: Compare installed launch and authenticated SDK readiness
         if: matrix.profile == 'release'
         run: |
           set -euo pipefail
           uname -a
           go version
-          sha256sum /usr/local/bin/tako-server /usr/local/bin/tako-run
+          sha256sum /usr/local/bin/tako-runtime /usr/local/bin/tako-run
           ulimit -Sn 16384
           benchmarks/runtime/launcher/installed.sh
       - name: Exercise startup failure, process limits, cancellation and fast exits
@@ -110,7 +110,7 @@ jobs:
         if: always()
         run: |
           if [[ -n "${TAKO_TEST_RUNTIME_DATA:-}" ]]; then
-            tako-server runtime-ctl reset
+            tako-runtime runtime-ctl reset
             systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
           fi
       - name: Keep installed service measurements

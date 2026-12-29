@@ -73,7 +73,7 @@ assert(!which("podman"), "unexpected podman");
 
 const ident = "ab".repeat(16);
 const dev = "tako" + ident.slice(0, 10);
-const helper = "/usr/local/libexec/tako/tako-network-helper";
+const helper = "/usr/local/libexec/tako/tako-network";
 const configDir = "/etc/wireguard/tako";
 const configStat = statSync(configDir);
 assert(
@@ -99,7 +99,7 @@ while (!(existsSync("/run/systemd/private") && statSync("/run/systemd/private").
   assert(performance.now() < deadline, "systemd did not become ready");
   await Bun.sleep(100);
 }
-await run(["systemctl", "start", "tako-network-helper.socket"]);
+await run(["systemctl", "start", "tako-network.socket"]);
 
 try {
   for (const action of ["apply", "apply", "isolate"]) {
@@ -263,7 +263,7 @@ setTimeout(() => finish(false), 1000);
     assert(!(await reaches()), "rotation preserved the old WireGuard session");
     await setPeer(peer.preshared_key);
     assert(await reaches(), "rotated peer could not exchange encrypted data");
-    await run(["systemctl", "stop", "tako-network-helper.socket", "tako-network-helper.service"]);
+    await run(["systemctl", "stop", "tako-network.socket", "tako-network.service"]);
     while (Date.now() / 1000 <= peer.key_expires_at + 0.2) {
       await Bun.sleep(100);
     }
@@ -275,7 +275,7 @@ setTimeout(() => finish(false), 1000);
   } finally {
     echo.close();
     await run(["ip", "netns", "delete", "pq-peer"]);
-    await run(["systemctl", "start", "tako-network-helper.socket"]);
+    await run(["systemctl", "start", "tako-network.socket"]);
   }
   assert(JSON.parse(await run([helper, ident, "remove"])).ok, "native helper removal failed");
   assert(

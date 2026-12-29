@@ -229,14 +229,14 @@ function install(options: {
     "usr/local/libexec/tako",
     "etc/ssh/tako-network",
     "etc/systemd/system",
-    "var/lib/tako-network-helper",
+    "var/lib/tako-network",
     "opt/tako/networks",
     "extract/scripts",
   ]) {
     writeFile(join(root, directory, ".keep"), "");
   }
   writeFile(join(root, "etc/ssh/sshd_config"), "Include /etc/ssh/sshd_config.d/*.conf\n");
-  writeFile(join(root, "extract/tako-network-helper"), '#!/bin/sh\n[ "$1" = --setup ]\n');
+  writeFile(join(root, "extract/tako-network"), '#!/bin/sh\n[ "$1" = --setup ]\n');
   if (options.prepared) writeFile(join(root, "opt/tako/native-network.json"), "{}\n");
   let script = NATIVE;
   for (const prefix of ["/usr/local/", "/etc/", "/var/lib/", "/opt/tako/", "/run/sshd"]) {
@@ -275,14 +275,14 @@ describe("NativeInstallerTests", () => {
   test("bootstrap installs verified helper and independent boot unit", () => {
     const { root, result } = install({});
     expectOk(result, result.stderr);
-    expect(existsSync(join(root, "usr/local/libexec/tako/tako-network-helper"))).toBe(true);
+    expect(existsSync(join(root, "usr/local/libexec/tako/tako-network"))).toBe(true);
     expect(SOURCE).not.toContain("python");
     const unit = readFile(join(root, "etc/systemd/system/tako-network@.service"));
     expect(unit).toContain("%i isolate");
     expect(unit).not.toContain("ExecStop");
     expect(unit).not.toContain("PartOf=tako-server");
-    const service = readFile(join(root, "etc/systemd/system/tako-network-helper.service"));
-    expect(service).toContain("tako-network-helper --serve");
+    const service = readFile(join(root, "etc/systemd/system/tako-network.service"));
+    expect(service).toContain("tako-network --serve");
     removeTemp(root);
   });
 
@@ -306,7 +306,7 @@ describe("NativeInstallerTests", () => {
       "Type=exec",
       `ConditionPathExists=${root}/opt/tako/native-network.json`,
       `ExecStart=${root}/usr/local/bin/tako-server --network-agent --data-dir /opt/tako`,
-      "Requires=tako-network-helper.socket",
+      "Requires=tako-network.socket",
     ]) {
       expect(unit.split("\n")).toContain(line);
     }
@@ -342,7 +342,7 @@ describe("NativeInstallerTests", () => {
         );
         const expected = prepared && restart === "1" ? ["restart tako-network-agent.service"] : [];
         expect(activation).toEqual(expected);
-        expect(calls.indexOf("enable --now tako-network-helper.socket")).toBeLessThan(
+        expect(calls.indexOf("enable --now tako-network.socket")).toBeLessThan(
           calls.indexOf("enable tako-network-agent.service"),
         );
         if (expected.length) {
@@ -410,7 +410,7 @@ describe("NativeInstallerTests", () => {
     const tmp = tempDir();
     try {
       const server = join(tmp, "tako-server");
-      const helper = join(tmp, "tako-network-helper");
+      const helper = join(tmp, "tako-network");
       const valid = (missing = "") => {
         const probe = `
 need_cmd() { return 0; }
@@ -438,10 +438,13 @@ ldd() { if [ "\${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fo
       expect(valid()).toBe(false);
       removeTemp(runtime);
       writeFile(runtime, "launcher");
+      expect(valid()).toBe(false);
+      writeFile(join(tmp, "tako-runtime"), "controller");
+      expect(valid("tako-runtime")).toBe(false);
       expect(valid()).toBe(true);
       expect(valid("tako-run")).toBe(false);
       expect(valid("tako-server")).toBe(false);
-      expect(valid("tako-network-helper")).toBe(false);
+      expect(valid("tako-network")).toBe(false);
     } finally {
       removeTemp(tmp);
     }
@@ -533,19 +536,19 @@ ldd() { if [ "\${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fo
     }
     for (const line of SOURCE.split("\n")) {
       if (line.includes("NOPASSWD:")) {
-        expect(line).not.toContain("tako-network-helper");
+        expect(line).not.toContain("tako-network");
       }
     }
     const { root, result } = install({});
     expectOk(result, result.stderr);
-    const unit = readFile(join(root, "etc/systemd/system/tako-network-helper.service"));
+    const unit = readFile(join(root, "etc/systemd/system/tako-network.service"));
     expect(unit).toContain("User=root");
     expect(unit).toContain("CAP_NET_ADMIN");
     expect(unit).toContain(" --serve");
-    const socket = readFile(join(root, "etc/systemd/system/tako-network-helper.socket"));
+    const socket = readFile(join(root, "etc/systemd/system/tako-network.socket"));
     expect(socket).toContain("SocketMode=0660");
     expect(socket).toContain("SocketGroup=tako");
-    expect(socket).toContain("ListenStream=/run/tako-network-helper.sock");
+    expect(socket).toContain("ListenStream=/run/tako-network.sock");
     removeTemp(root);
   });
 });

@@ -99,7 +99,7 @@ systemctl enable --now tako-network-agent.service
 # Give the listener time to finish its response and the agent time to apply
 # the signed network membership. The helper verifies the assigned address.
 count=0
-while systemctl is-active --quiet tako-pairing.service || ! /usr/local/libexec/tako/tako-network-helper --native-address "" >/dev/null; do
+while systemctl is-active --quiet tako-pairing.service || ! /usr/local/libexec/tako/tako-network --native-address "" >/dev/null; do
   count=$((count + 1))
   if [ "$count" -ge 30 ]; then
     echo 'error: enrollment is saved. Check tako-pairing and tako-network-agent service status.' >&2
@@ -133,7 +133,7 @@ issue_pairing_token() {
   if [ -n "${TAKO_PAIRING_TOKEN_FILE:-}" ]; then
     # Drop privileges for the issuer. Only this root process opens the
     # destination, with exclusive creation relative to a verified directory.
-    /usr/local/libexec/tako/tako-network-helper --pairing-file "$TAKO_PAIRING_TOKEN_FILE" "$@"
+    /usr/local/libexec/tako/tako-network --pairing-file "$TAKO_PAIRING_TOKEN_FILE" "$@"
     echo 'OK wrote the one-time pairing token to the protected handoff file'
   else
     runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server pairing issue "$@" > /dev/tty
@@ -156,7 +156,7 @@ can_rotate_installed_token() {
     systemctl is-active --quiet tako-pairing.service &&
     systemctl is-active --quiet tako-pairing-complete.path &&
     systemctl is-enabled --quiet tako-pairing-complete.path &&
-    grep -q "  /usr/local/libexec/tako/tako-network-helper$" /usr/local/libexec/tako/installed-pairing.sha256 2>/dev/null &&
+    grep -q "  /usr/local/libexec/tako/tako-network$" /usr/local/libexec/tako/installed-pairing.sha256 2>/dev/null &&
     sha256sum --check --status /usr/local/libexec/tako/installed-pairing.sha256 2>/dev/null
 }
 

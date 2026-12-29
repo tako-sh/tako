@@ -44,7 +44,7 @@ jobs:
           cargo build --locked --manifest-path tako-run/Cargo.toml
           cargo build --locked -p tako-network-helper
           mkdir -p .fixture-bin
-          cp target/debug/tako-network-helper tako-run/target/debug/tako-run .fixture-bin/
+          cp target/debug/tako-network tako-run/target/debug/tako-run .fixture-bin/
 
       - name: Verify fixture sudo account
         run: |
@@ -75,7 +75,7 @@ jobs:
             -v "$PWD/e2e/docker/server/verify-native-helper.ts:/opt/e2e/verify-native-helper.ts:ro" \
             tako-host-fixture /sbin/init)
           cleanup() {
-            docker exec "$fixture" journalctl --no-pager --lines=50 -u tako-network-helper.service || true
+            docker exec "$fixture" journalctl --no-pager --lines=50 -u tako-network.service || true
             docker rm --force --volumes "$fixture" >/dev/null
           }
           trap cleanup EXIT
@@ -222,17 +222,17 @@ jobs:
           set -euo pipefail
           sudo sh scripts/ci-apt.sh libseccomp-dev
           cargo build --manifest-path tako-run/Cargo.toml --locked --release
-          cargo build --locked -p tako-server --bin tako-server
+          cargo build --locked -p tako-server --bin tako-runtime
           cargo build --locked -p tako-builder --bin tako-builder
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
           export TAKO_DATA_DIR="$TAKO_TEST_RUNTIME_DATA"
           mkdir -m 700 "$TAKO_DATA_DIR"
-          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/debug/tako-server" "$TAKO_DATA_DIR" "$PWD/tako-run/target/release/tako-run"
+          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/debug/tako-runtime" "$TAKO_DATA_DIR" "$PWD/tako-run/target/release/tako-run"
           export PATH="/usr/local/libexec/tako/userns:$PATH"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          trap 'tako-server runtime-ctl reset; systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service' EXIT
-          tako-server runtime-ctl check
+          trap 'tako-runtime runtime-ctl reset; systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service' EXIT
+          tako-runtime runtime-ctl check
           cargo test -p tako-cli --locked --bin tako dockerfile_archives_use_each_target_image -- --ignored
           cargo test -p tako-compose --locked --lib --test runtime --test detached -- --ignored --test-threads=1
           cargo test -p tako-server --locked --bin tako-server compose_runtime::tests -- --ignored --test-threads=1
@@ -572,7 +572,8 @@ jobs:
           name: bin-tako-server-linux-x86_64-glibc
           path: |
             target/release/tako-server
-            target/release/tako-network-helper
+            target/release/tako-runtime
+            target/release/tako-network
             target/release/tako-run
           if-no-files-found: error
 
@@ -624,7 +625,8 @@ jobs:
           name: bin-tako-server-linux-aarch64-glibc
           path: |
             target/release/tako-server
-            target/release/tako-network-helper
+            target/release/tako-runtime
+            target/release/tako-network
             target/release/tako-run
           if-no-files-found: error
 

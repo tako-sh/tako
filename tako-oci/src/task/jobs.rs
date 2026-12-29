@@ -105,13 +105,6 @@ pub(super) async fn launch(bundle: &Path, id: &str, logs: bool) -> Result<String
         None => env::current_exe()?,
     };
     let exe = literal(&exe)?;
-    // The installed entry script also dispatches jobs after a rollback.
-    // Direct invocations without the installer use the server itself.
-    let launcher = env::var_os("TAKO_RUNTIME_LAUNCHER");
-    let launcher = match &launcher {
-        Some(path) => literal(Path::new(path))?,
-        None => exe,
-    };
     let work = literal(bundle)?;
     let owner = fs::read_to_string(crate::run_dir().join("owner.pid"))?
         .trim()
@@ -155,7 +148,7 @@ pub(super) async fn launch(bundle: &Path, id: &str, logs: bool) -> Result<String
         ));
     }
     command
-        .arg(launcher)
+        .arg(exe)
         .arg("runtime-exec")
         .arg(owner.to_string())
         .arg(super::runtime::binary()?)

@@ -8,7 +8,7 @@ use std::{
 };
 use tako_network::NodeConfig;
 
-const HELPER: &str = "/usr/local/libexec/tako/tako-network-helper";
+const HELPER: &str = "/usr/local/libexec/tako/tako-network";
 const POLL: Duration = Duration::from_millis(25);
 pub(super) struct OwnedChild {
     child: Option<Child>,

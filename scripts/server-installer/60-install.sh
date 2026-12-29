@@ -123,7 +123,7 @@ case "$download_url" in
     tar -xzf "$tmp_payload" -C "$tmp_extract"
     ;;
 esac
-for binary in tako-server tako-network-helper tako-run; do
+for binary in tako-server tako-runtime tako-network tako-run; do
   [ -f "$tmp_extract/$binary" ] && [ ! -L "$tmp_extract/$binary" ] && [ -s "$tmp_extract/$binary" ] || {
     echo "error: archive must contain a regular, nonempty $binary binary" >&2
     exit 1
@@ -163,7 +163,7 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
     umask 077
     cd /
     set --
-    for path in usr/local/bin/tako-run usr/local/libexec/tako/tako-network-helper \
+    for path in usr/local/bin/tako-run usr/local/libexec/tako/tako-network \
         usr/local/libexec/tako/nats \
         usr/local/libexec/tako/umoci \
         usr/local/libexec/tako/enter-runtime \
@@ -180,18 +180,18 @@ if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; t
         etc/systemd/system/tako-server-standby.service \
         etc/systemd/system/tako-runtime-ready.service \
         etc/systemd/system/tako-network-agent.service \
-        etc/systemd/system/tako-network-helper.service \
+        etc/systemd/system/tako-network.service \
         etc/systemd/system/tako-network@.service \
         etc/systemd/system/tako-pairing.service \
         etc/systemd/system/tako-pairing-complete.service etc/systemd/system/tako-pairing-complete.path \
-        etc/systemd/system/tako-network-helper.socket etc/systemd/system/tako-network.target; do
+        etc/systemd/system/tako-network.socket etc/systemd/system/tako-network.target; do
       if [ -f "$path" ]; then set -- "$@" "$path"; fi
     done
     backup=usr/local/libexec/tako/upgrade.prev.tar
     tar -cf "$backup.new" "$@"
     # try-restart alone cannot recover a unit left inactive by a failed restart.
     : > "$backup.active"
-    for unit in tako-network-helper tako-network-agent tako-server-standby; do
+    for unit in tako-network tako-network-agent tako-server-standby; do
       if systemctl is-active --quiet "$unit.service"; then printf '%s\n' "$unit" >> "$backup.active"; fi
     done
     mv -f "$backup.new" "$backup"
@@ -201,6 +201,8 @@ fi
 install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
 install_broker_tools "$arch" "$tmp_extract" /usr/local/libexec/tako
 
+install -m 0755 "$tmp_extract/tako-runtime" /usr/local/bin/tako-runtime.new
+mv -f /usr/local/bin/tako-runtime.new /usr/local/bin/tako-runtime
 # Publish a complete helper before the supervisor can select it.
 if ! need_cmd cmp || ! cmp -s "$tmp_extract/tako-run" /usr/local/bin/tako-run; then
   install -m 0755 "$tmp_extract/tako-run" /usr/local/bin/tako-run.new
@@ -226,7 +228,7 @@ validate_ssh_pubkey
 
 # Install authorized_keys for SSH and remote management (optional).
 if [ -n "${TAKO_SSH_PUBKEY:-}" ]; then
-  printf '%s' "$TAKO_SSH_PUBKEY" | /usr/local/libexec/tako/tako-network-helper --enroll
+  printf '%s' "$TAKO_SSH_PUBKEY" | /usr/local/libexec/tako/tako-network --enroll
   echo 'OK enrolled SSH key; existing keys retained'
 else
   echo 'No new SSH key supplied; existing SSH and management keys retained'

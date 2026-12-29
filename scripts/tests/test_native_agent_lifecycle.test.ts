@@ -109,10 +109,10 @@ describe("NativeAgentLifecycleTests", () => {
     }
     let script = MAINTENANCE;
     if (options.resetState !== undefined) {
-      const state = join(root, "var/lib/tako-network-helper");
+      const state = join(root, "var/lib/tako-network");
       writeFile(join(state, "state.json"), options.resetState);
       writeExecutable(
-        join(root, "usr/local/libexec/tako/tako-network-helper"),
+        join(root, "usr/local/libexec/tako/tako-network"),
         `#!/bin/sh
 [ "$1" = --reset ] || exit 1
 echo 'withdraw network'
@@ -298,7 +298,7 @@ id() { echo 990; }
 systemctl() {
   echo "$*" >> calls
   case "$1" in
-    is-active) [ "$3" = tako-network-helper.service ];;
+    is-active) [ "$3" = tako-network.service ];;
   esac
 }
 runuser() {
@@ -314,7 +314,7 @@ runuser() {
         const active = `${backup}.active`;
         writeFile(
           active,
-          "tako-runtime\ntako-network-helper\ntako-network-agent\ntako-server-standby\n",
+          "tako-runtime\ntako-network\ntako-network-agent\ntako-server-standby\n",
         );
         writeFile(join(root, "calls"), "");
         const result = run("sh", ["-s", "--", "rollback"], {
@@ -325,7 +325,7 @@ runuser() {
         });
         expect(result.status).not.toBe(0);
         const calls = readFile(join(root, "calls")).split("\n").filter(Boolean);
-        expect(calls).toContain("try-restart tako-network-helper.service");
+        expect(calls).toContain("try-restart tako-network.service");
         expect(calls).toContain("start tako-network-agent.service");
         expect(calls).toContain("start tako-server-standby.service");
         expect(existsSync(backup)).toBe(true);
@@ -344,7 +344,7 @@ runuser() {
       writeFile(`${binary}.prev`, "old");
       const paths = [
         "usr/local/bin/tako-run",
-        "usr/local/libexec/tako/tako-network-helper",
+        "usr/local/libexec/tako/tako-network",
         "usr/local/libexec/tako/enter-runtime",
         "usr/local/libexec/tako/umoci",
         "usr/local/libexec/tako/nats",

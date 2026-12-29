@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-const SOCKET: &str = "/run/tako-network-helper.sock";
+const SOCKET: &str = "/run/tako-network.sock";
 
 fn parse<'a>(args: &[&'a str]) -> Result<(&'a str, &'a str)> {
     match args {

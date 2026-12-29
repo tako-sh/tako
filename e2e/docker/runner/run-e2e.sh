@@ -667,7 +667,7 @@ system_service_snapshot() {
   local entry host
   for entry in "${SERVERS[@]}"; do
     host=${entry%%:*}
-    ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl list" |
+    ssh_exec "$host" "/usr/local/bin/tako-runtime runtime-ctl list" |
       jq -c --arg host "$host" '
         .[] | select(.running and .labels["sh.tako.kind"] == "system") |
         {host: $host, role: .labels["sh.tako.service"], version: .labels["sh.tako.version"],
@@ -885,7 +885,7 @@ TYPESCRIPT
     test ! -e '$release_root/bin' &&
     test ! -e '$release_root/package.json' &&
     test ! -e '$release_root/node_modules' &&
-    /usr/local/bin/tako-server runtime-ctl image '$image' >/dev/null
+    /usr/local/bin/tako-runtime runtime-ctl image '$image' >/dev/null
   " || return
   if jq -e '.public_dir != null' <<< "$manifest" >/dev/null; then
     release_root="$release_root/.static-${image#sha256:}"
@@ -904,12 +904,12 @@ run_pruned_container_cold_start_check() {
   install=$(ssh_exec "$host" "cat '$release_dir/.tako-install'")
   [[ "$install" =~ ^[0-9a-f]{64}$ ]]
   # Remove exactly the inactive fixture image and check it really is absent.
-  ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl image-remove '$image' && ! /usr/local/bin/tako-server runtime-ctl image '$image' >/dev/null 2>&1 && /usr/local/bin/tako-server runtime-ctl check"
+  ssh_exec "$host" "/usr/local/bin/tako-runtime runtime-ctl image-remove '$image' && ! /usr/local/bin/tako-runtime runtime-ctl image '$image' >/dev/null 2>&1 && /usr/local/bin/tako-runtime runtime-ctl check"
   for _ in $(seq 1 10); do
     status=$(fetch_route_path "$host" "$route" / "$TMP_ROOT/pruned-container-headers" "$TMP_ROOT/pruned-container-body" || true)
     if [[ "$status" == 200 ]]; then
       require_file_contains "$TMP_ROOT/pruned-container-body" '<h1>Tako app</h1>' 'cold-started container response'
-      ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl image '$image' >/dev/null"
+      ssh_exec "$host" "/usr/local/bin/tako-runtime runtime-ctl image '$image' >/dev/null"
       [[ "$(ssh_exec "$host" "cat '$release_dir/.tako-install'")" == "$install" ]]
       return
     fi
@@ -954,10 +954,10 @@ run_bun_image_lifecycle_checks() {
   local image container
   image=$(ssh_exec "$host" "cat '$(resolve_current_release_link "$host")/app.json'" | jq -er '.container_image_id')
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
-  container=$(ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl list" | jq -er --arg image "${image#sha256:}" \
+  container=$(ssh_exec "$host" "/usr/local/bin/tako-runtime runtime-ctl list" | jq -er --arg image "${image#sha256:}" \
     'first(.[] | select(.running and .labels["sh.tako.kind"] == "http" and (.image | ltrimstr("sha256:")) == $image) | .id)')
   [[ "$container" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]
-  ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl exec --stdin '$container' sh -eu" <<'SH'
+  ssh_exec "$host" "/usr/local/bin/tako-runtime runtime-ctl exec --stdin '$container' sh -eu" <<'SH'
     . /etc/os-release
     test "$ID" = debian
     test "$(bun --version)" = 1.5.0
@@ -1062,7 +1062,7 @@ run_compose_lifecycle_checks() {
     fi
   }
   compose_container_id() {
-    ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl list" | jq -r --arg service "$1" \
+    ssh_exec "$server_host" "/usr/local/bin/tako-runtime runtime-ctl list" | jq -r --arg service "$1" \
       '.[] | select(.running and .labels["sh.tako.compose.service"] == $service) | .id' | sort
   }
   compose_assert_web_count() {
@@ -1110,7 +1110,7 @@ run_compose_lifecycle_checks() {
   [[ -n "$redis_id" && -n "$web_id" ]]
   local first_web_image
   [[ "$web_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]
-  first_web_image=$(ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl inspect '$web_id'" | jq -er '.image')
+  first_web_image=$(ssh_exec "$server_host" "/usr/local/bin/tako-runtime runtime-ctl inspect '$web_id'" | jq -er '.image')
   [[ "$first_web_image" =~ ^(sha256:)?[0-9a-f]{64}$ ]]
   compose_assert_response 'Hello from Bun!'
   compose_probe_start
@@ -1141,7 +1141,7 @@ run_compose_lifecycle_checks() {
   while IFS= read -r replica_id; do
     [[ "$replica_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]
     # Keep SSH from reading the remaining replica IDs on stdin.
-    if [[ $(ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl exec '$replica_id' printenv ROTATION_TOKEN" </dev/null) != 'rotated$VALUE' ]]; then
+    if [[ $(ssh_exec "$server_host" "/usr/local/bin/tako-runtime runtime-ctl exec '$replica_id' printenv ROTATION_TOKEN" </dev/null) != 'rotated$VALUE' ]]; then
       echo "Compose replica $replica_id did not receive the rotated secret" >&2
       return 1
     fi
@@ -1160,12 +1160,12 @@ run_compose_lifecycle_checks() {
   [[ $(compose_container_id web) == "$web_id" ]]
   # Simulate prepared image pruning after the old release was compacted.
   # The web service must be recoverable from its retained archive while Redis stays live.
-  if ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl list" | jq -e --arg image "$first_web_image" \
+  if ssh_exec "$server_host" "/usr/local/bin/tako-runtime runtime-ctl list" | jq -e --arg image "$first_web_image" \
     'any(.[]; .running and .image == $image)' >/dev/null; then
     echo "The previous Compose web image still has a running container" >&2
     return 1
   fi
-  ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl image-remove '$first_web_image' >/dev/null && ! /usr/local/bin/tako-server runtime-ctl image '$first_web_image' >/dev/null 2>&1 && /usr/local/bin/tako-server runtime-ctl check"
+  ssh_exec "$server_host" "/usr/local/bin/tako-runtime runtime-ctl image-remove '$first_web_image' >/dev/null && ! /usr/local/bin/tako-runtime runtime-ctl image '$first_web_image' >/dev/null 2>&1 && /usr/local/bin/tako-runtime runtime-ctl check"
   compose_probe_start
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" release rollback "$first_release" --env production --yes
   compose_probe_finish
@@ -1271,7 +1271,7 @@ run_compose_sdk_checks() {
   local web_id worker_id redis_id nginx_id marker status data volume
   echo "Checking Compose SDK services on $server_host"
   sdk_container_ids() {
-    ssh_exec "$server_host" "/usr/local/bin/tako-server runtime-ctl list" | jq -r --arg service "$1" \
+    ssh_exec "$server_host" "/usr/local/bin/tako-runtime runtime-ctl list" | jq -r --arg service "$1" \
       '.[] | select(.running and .labels["sh.tako.compose.service"] == $service) | .id' | sort
   }
   sdk_get() {

@@ -19,13 +19,13 @@ install_oci_runtime iproute2 nftables
 verify_oci_subids
 install -d -m 0755 /usr/local/libexec/tako
 install -m 0755 "$4" /usr/local/bin/tako-run
-install -m 0755 "$2" /usr/local/bin/tako-server
+install -m 0755 "$2" /usr/local/bin/tako-runtime
 install_umoci "$(uname -m)" /dev/null /usr/local/libexec/tako/umoci
 install_runtime_userns_helpers
 install_systemd_runtime_units
 systemctl daemon-reload
 backend() {
-  runuser -u "$TAKO_USER" -- env XDG_RUNTIME_DIR="/run/user/$tako_uid" /usr/local/bin/tako-server runtime-ctl backend
+  runuser -u "$TAKO_USER" -- env XDG_RUNTIME_DIR="/run/user/$tako_uid" /usr/local/bin/tako-runtime runtime-ctl backend
 }
 systemctl start tako-runtime-ready.service
 test "$(backend)" = tako-run
