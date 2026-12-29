@@ -29,7 +29,7 @@ type Reservations = HashMap<[u8; 32], HashMap<u16, TcpListener>>;
 fn listener_ip(peer: Option<Ipv6Addr>, port: u16) -> io::Result<IpAddr> {
     match peer {
         None => Ok(Ipv4Addr::LOCALHOST.into()),
-        Some(ip) if ip.is_unique_local() && matches!(port, 9852 | 9853) => Ok(ip.into()),
+        Some(ip) if ip.is_unique_local() && (9852..=9857).contains(&port) => Ok(ip.into()),
         _ => Err(io::Error::other("Invalid private system listener")),
     }
 }
@@ -341,7 +341,10 @@ fn private_listeners_are_never_wildcard_or_public() {
     }
     let private = Some("fd00::1".parse().unwrap());
     assert!(listener_ip(private, 9852).is_ok());
-    assert!(listener_ip(private, 9853).is_ok());
+    for port in 9853..=9857 {
+        assert!(listener_ip(private, port).is_ok());
+    }
+    assert!(listener_ip(private, 9858).is_err());
     assert!(listener_ip(private, 0).is_err());
     assert!(listener_ip(private, 5432).is_err());
 }

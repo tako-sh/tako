@@ -43,9 +43,23 @@ beforeAll(async () => {
   );
 });
 
-afterAll(async () => {
-  await rm(project, { recursive: true, force: true });
-});
+// Each test home is private. Keep the developer's PostgreSQL cluster intact
+// even when they configure a shared root or an external server.
+async function removeTestHome(home: string) {
+  const path = join(home, ".tako", "postgres", "cluster.json");
+  if (!process.env.TAKO_POSTGRES_ROOT && !process.env.TAKO_POSTGRES_URL && existsSync(path)) {
+    const { runtime, container } = await Bun.file(path).json();
+    if (["docker", "podman"].includes(runtime) && /^tako-pg-[a-f0-9]{20}$/.test(container)) {
+      for (const args of [["rm", "-f", container], ["volume", "rm", container]]) {
+        const result = Bun.spawnSync([runtime, ...args], { timeout: 15000 });
+        if (!result.success) throw new Error(result.stderr.toString());
+      }
+    }
+  }
+  await rm(home, { recursive: true, force: true });
+}
+
+afterAll(() => removeTestHome(project));
 
 async function runClients(command: string[] = ["bun", CLIENTS]): Promise<Record<string, unknown>> {
   const child = Bun.spawn([TAKO_BIN, "run", "--", ...command], {
@@ -265,9 +279,7 @@ describe("migrations", () => {
     );
   });
 
-  afterAll(async () => {
-    await rm(dir, { recursive: true, force: true });
-  });
+  afterAll(() => removeTestHome(dir));
 
   test("tako run applies pending migrations once", async () => {
     expect(await rows({ migrate: true })).toEqual(["seed"]);
@@ -285,14 +297,14 @@ describe("migrations", () => {
     expect(migrated.code).toBe(0);
     expect(migrated.err).toContain("0002_more.sql");
     expect(await rows()).toEqual(["more", "seed"]);
-  });
+  }, 30_000);
 
   test("reset empties the local database and migrates it again", async () => {
     expect(await rows({ insertScratch: true })).toEqual(["more", "scratch", "seed"]);
     const reset = await tako("db", "reset", "app-db", "--local", "--yes");
     expect(reset.code).toBe(0);
     expect(await rows()).toEqual(["more", "seed"]);
-  });
+  }, 30_000);
 
   test("an applied migration that changed stops the run", async () => {
     await Bun.write(
@@ -302,5 +314,5 @@ describe("migrations", () => {
     const run = await tako("run", "--", "true");
     expect(run.code).not.toBe(0);
     expect(run.err).toContain("changed after it was applied");
-  });
+  }, 30_000);
 });

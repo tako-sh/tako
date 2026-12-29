@@ -17,7 +17,14 @@ struct Inventory {
     projects: BTreeMap<String, String>,
     standalone: BTreeMap<String, String>,
     services: BTreeMap<String, BTreeMap<String, Workload>>,
-    system: BTreeMap<SystemService, Vec<Option<PathBuf>>>,
+    system: BTreeMap<SystemService, SystemTasks>,
+}
+
+#[derive(Default)]
+struct SystemTasks {
+    tasks: Vec<Option<PathBuf>>,
+    healthy: u32,
+    unhealthy: u32,
 }
 
 struct Workload {
@@ -46,12 +53,18 @@ impl Inventory {
                 let service = match labels["sh.tako.service"].as_str()? {
                     "postgres" => SystemService::Postgres,
                     "etcd" => SystemService::Etcd,
+                    "postgres_router" => SystemService::PostgresRouter,
                     "broker" => SystemService::Broker,
                     _ => return None,
                 };
-                let tasks = self.system.entry(service).or_default();
+                let group = self.system.entry(service).or_default();
                 if task["running"] == true {
-                    tasks.push(task_scope(task));
+                    group.tasks.push(task_scope(task));
+                    match task["health"].as_str() {
+                        Some("healthy") => group.healthy += 1,
+                        Some("unhealthy") => group.unhealthy += 1,
+                        _ => (),
+                    }
                 }
                 return Some(());
             }
@@ -83,61 +96,6 @@ impl Inventory {
         Some(())
     }
 
-    // The external HA profile runs on the host's Docker engine. Never give
-    // tako-server access to the privileged Docker socket. Its root-owned
-    // timer exports only the three known role / container / PID triples.
-    fn observe_database_cluster(&mut self) {
-        if std::env::var_os("TAKO_POSTGRES_URL").is_none() {
-            return;
-        }
-        let file = Path::new("/run/tako-postgres/containers");
-        let Ok(meta) = fs::symlink_metadata(file) else {
-            return;
-        };
-        use std::os::unix::fs::MetadataExt;
-        if !meta.is_file()
-            || meta.uid() != 0
-            || meta.mode() & 0o022 != 0
-            || meta.len() > 1024
-            || !meta
-                .modified()
-                .ok()
-                .and_then(|stamp| stamp.elapsed().ok())
-                .is_some_and(|age| age < Duration::from_secs(150))
-        {
-            return;
-        }
-        let Ok(snapshot) = fs::read_to_string(file) else {
-            return;
-        };
-        for row in snapshot.lines() {
-            let mut parts = row.split_whitespace();
-            let role = match parts.next() {
-                Some("postgres") => SystemService::Postgres,
-                Some("etcd") => SystemService::Etcd,
-                Some("router") => SystemService::PostgresRouter,
-                _ => continue,
-            };
-            let Some(id) = parts.next() else { continue };
-            let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
-            };
-            if id.len() != 64
-                || !id.bytes().all(|b| b.is_ascii_hexdigit())
-                || parts.next().is_some()
-            {
-                continue;
-            }
-            let tasks = self.system.entry(role).or_default();
-            if pid != 0
-                && let Ok(membership) = fs::read_to_string(format!("/proc/{pid}/cgroup"))
-                && let Some(path) = docker_scope(&membership, id)
-            {
-                tasks.push(Some(path));
-            }
-        }
-    }
-
     fn sample(self) -> ServiceInventory {
         // All services share a sampling window, independent of replica count.
         let starts: BTreeMap<_, _> = self
@@ -145,7 +103,7 @@ impl Inventory {
             .values()
             .flat_map(|group| group.values())
             .map(|workload| &workload.tasks)
-            .chain(self.system.values())
+            .chain(self.system.values().map(|group| &group.tasks))
             .flat_map(|tasks| tasks.iter().flatten())
             .filter_map(|path| Some((path.clone(), (usage(path)?, Instant::now()))))
             .collect();
@@ -169,11 +127,13 @@ impl Inventory {
         let system = Some({
             self.system
                 .into_iter()
-                .map(|(name, tasks)| {
-                    let (instances, cpu_millis, memory_bytes) = measure(&tasks);
+                .map(|(name, group)| {
+                    let (instances, cpu_millis, memory_bytes) = measure(&group.tasks);
                     SystemSample {
                         name,
                         instances,
+                        healthy: group.healthy,
+                        unhealthy: group.unhealthy,
                         cpu_millis,
                         memory_bytes,
                     }
@@ -245,10 +205,6 @@ fn task_scope(task: &Value) -> Option<PathBuf> {
     )
 }
 
-fn docker_scope(membership: &str, id: &str) -> Option<PathBuf> {
-    match_scope(membership, &[format!("docker-{id}.scope"), id.to_owned()])
-}
-
 fn scope(membership: &str, id: &str) -> Option<PathBuf> {
     match_scope(membership, &[format!("tako-{id}.scope")])
 }
@@ -310,7 +266,6 @@ impl crate::ServerState {
             for task in tasks {
                 inventory.observe(&task);
             }
-            inventory.observe_database_cluster();
             inventory.sample()
         })
         .await
@@ -333,12 +288,6 @@ mod tests {
             Some("/sys/fs/cgroup/user.slice/tako-a.scope".into())
         );
         assert!(scope("0::/tako-ab.scope", "a").is_none());
-        assert_eq!(
-            docker_scope("0::/system.slice/docker-abc.scope", "abc"),
-            Some("/sys/fs/cgroup/system.slice/docker-abc.scope".into())
-        );
-        assert!(docker_scope("0::/docker/abc", "ab").is_none());
-        assert!(docker_scope("0::/docker/abc", "abc").is_some());
         assert!(scope("0::/../tako-a.scope", "a").is_none());
         assert_eq!(
             millicores(500, 750500, Duration::from_millis(500)),
@@ -372,6 +321,24 @@ mod tests {
     }
 
     #[test]
+    fn system_probes_distinguish_running_from_healthy() {
+        let mut inventory = Inventory::default();
+        for (running, health) in [
+            (true, "healthy"),
+            (true, "unhealthy"),
+            (true, "starting"),
+            (false, "healthy"),
+        ] {
+            inventory.observe(&json!({"running":running,"health":health,"labels":{"sh.tako.kind":"system","sh.tako.service":"postgres"}}));
+        }
+        let report = inventory.sample().system.unwrap();
+        assert_eq!(
+            (report[0].instances, report[0].healthy, report[0].unhealthy),
+            (3, 1, 1)
+        );
+    }
+
+    #[test]
     fn system_only_hosts_report_local_writers_and_skip_jobs() {
         let mut inventory = Inventory::default();
         for role in [
@@ -381,6 +348,8 @@ mod tests {
             "etcd",
             "broker",
             "broker-source",
+            "postgres_router",
+            "postgres_recovery",
         ] {
             inventory.observe(
                 &json!({"running":true,"labels":{"sh.tako.kind":"system","sh.tako.service":role}}),
@@ -389,10 +358,11 @@ mod tests {
         let report = inventory.sample();
         assert!(report.projects.is_empty());
         let services = report.system.unwrap();
-        assert_eq!(services.len(), 3);
+        assert_eq!(services.len(), 4);
         assert_eq!(services[0].name, SystemService::Postgres);
         assert_eq!(services[1].name, SystemService::Etcd);
         assert_eq!(services[2].name, SystemService::Broker);
+        assert_eq!(services[3].name, SystemService::PostgresRouter);
         assert!(
             services
                 .iter()

@@ -73,6 +73,16 @@ fn writer(instance: &str) -> Service {
     task.stop_signal = Some("SIGINT".into());
     task.stop_timeout = Some(GRACE);
     task.limits.shm_size = Some("256m".into());
+    task.limits.memory = Some("1536m".into());
+    task.limits.pids = Some("256".into());
+    task.health.command = Some(vec![
+        "pg_isready".into(),
+        "-q".into(),
+        "-U".into(),
+        "postgres".into(),
+    ]);
+    task.health.interval = Some("10s".into());
+    task.health.timeout = Some("4s".into());
     task
 }
 

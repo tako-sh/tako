@@ -2,7 +2,7 @@
 
 This opt-in profile creates a fresh PostgreSQL 19 cluster across three Linux hosts. Each host runs separate PostgreSQL/Patroni, etcd and HAProxy containers. Patroni requires a synchronous standby. With only one surviving database node, writes wait. The local router sends new connections to the primary using verified TLS. Clients must reconnect after failover.
 
-Use three private IPv4 addresses on a trusted, firewalled network. Allow TCP 2379, 2380, 5432 and 8008 only between these hosts. Keep the local TCP 15432 listener private. Use encrypted persistent storage, synchronized clocks, Docker Compose v2 and cron. Reserve space for WAL during S3 outages. This profile uses host networking and pinned images.
+Use three Tako hosts with distinct WireGuard IPv6 addresses, synchronized clocks and encrypted persistent storage. The runtime publishes peer ports 9854–9857 on WireGuard and the local writer router on loopback port 15432. Reserve space for WAL during S3 outages. This profile uses the rootless Tako runtime and pinned upstream images.
 
 ## Start a new cluster
 
@@ -17,20 +17,20 @@ repo1-s3-key-secret=...
 ```
 
 ```sh
-python3 scripts/postgres-ha/prepare.py /secure/cluster 10.1.0.11 10.1.0.12 10.1.0.13 --s3 /secure/s3.conf
+python3 scripts/postgres-ha/prepare.py /secure/cluster fd00::11 fd00::12 fd00::13 --s3 /secure/s3.conf
 ```
 
-Keep the authority directory offline. Back up the generated bundles, including the repository cipher key, separately from S3. Certificates last one year. Renew them before expiry. Copy only the matching node directory to each host, including its hidden `.env`. Keep the bundle root-owned, mode 0700, outside the repository. Use a simple path such as `/etc/tako/postgres-ha`.
+Keep the authority directory offline. Back up the generated bundles, including the repository cipher key, separately from S3. Certificates last one year. Renew them before expiry. Copy only the matching node directory to `/etc/tako/postgres-ha» on each host. Set ownership of the bundle and contents to `tako:tako» with directory mode 0700 and file mode 0600. Keep the parent directory root-owned.
 
-From that directory as root, run these steps in order.
+Run the following from the bundle as the `tako» service user.
 
-1. Run `sh manage.sh init` once on **each** host. This prepares private keys for container UID 999 and starts three etcd voters.
-2. Run `sh manage.sh seed` on **node 1 only**. It creates the database and backup stanza, then restarts without bootstrap authority.
-3. Run `sh manage.sh start` on nodes 2 and 3. Run `sh manage.sh check` to confirm two streaming replicas and a working archive. Issue `sh manage.sh full` on the current primary.
-4. Run `sh manage.sh schedule` on all three hosts. This writes `/etc/cron.d/tako-postgres`. The current primary backs up at 02:05 local time, full on Sundays and incremental otherwise. WAL archiving runs continuously. Three full backups and their dependent increments are retained. Monitor cron errors, backup age, replication lag and WAL disk space.
-5. On a co-located Tako host, add `EnvironmentFile=/etc/tako/postgres-ha/server.env` under `[Service]` in systemd drop-ins for both Tako server units. Install PostgreSQL 19 client tools for logical backups. Reload systemd and restart Tako before creating databases. Test a fresh connection. Keep `server.env` private.
+1. Run `sh manage.sh init» once on each host to start three etcd voters.
+2. Run `sh manage.sh seed» once on **node 1 only**. It creates the database and backup stanza and then restarts without bootstrap authority.
+3. Run `sh manage.sh start» on nodes 2 and 3. Confirm two streaming replicas with `sh manage.sh check» and run `sh manage.sh full» on the writer.
 
-The scheduled inventory refresh shares service names, container IDs and PIDs locally through `/run/tako-postgres/containers`. Tako checks cgroup membership before reading counters. No Docker socket is mounted in the database or exposed to Tako.
+On each host, run `sh scripts/postgres-ha/install-units.sh» as root from a trusted checkout. It installs a boot service, an agent drop-in for the local writer URL, and systemd backup timers. Install PostgreSQL 19 client tools for logical backups. Restart `tako-agent» before creating databases and test a fresh connection.
+
+The writer backs up at 02:05 UTC, full on Sundays and incremental otherwise. WAL archiving runs continuously. Three full backups and dependent increments are retained. Monitor timer failures, backup age, replication lag and WAL disk space. Run a missed backup on the current writer. The runtime reports health and resource usage for each component.
 
 An existing single writer requires a separate cutover. Rehearse restoration into a new cluster, fence writes, capture the final databases and roles, verify grants and data, then switch the administrator URL. Keep the old writer fenced until verification completes.
 
@@ -39,10 +39,10 @@ An existing single writer requires a separate cutover. Rehearse restoration into
 For a time-based restore, use a separate host with a fresh copy of the matching bundle and an empty recovery volume. Use the backup label from `pgbackrest --stanza=tako info` and a timestamp with an explicit zone. The restored instance accepts local sockets only and cannot archive into the live repository.
 
 ```sh
-BACKUP=20261201-020500F TARGET="2026-12-01 04:00:00+00" docker compose up -d recovery
-docker compose exec -T recovery psql -XAtqc 'select pg_is_in_recovery()'
+id=$(sh manage.sh recover 20261201-020500F '2026-12-01 04:00:00+00')
+tako-runtime runtime-ctl exec "$id" psql -XAtqc 'select pg_is_in_recovery()'
 ```
 
-Wait for recovery to finish and check application data before exporting it. Never seed a replacement into an existing DCS. For a patch upgrade, update the pinned image in each bundle, replace one standby at a time with `sh manage.sh start`, and verify streaming catch-up before continuing. Switch the leader with `patronictl switchover` before replacing the former primary. Plan major upgrades separately. Never delete a volume to fix a startup failure.
+Wait for recovery to finish and check application data before exporting it. Never seed a replacement into an existing DCS. For a patch upgrade, replace one standby at a time. Use `tako-runtime runtime-ctl list» to identify the task, `stop ID» and `remove ID» to retire that task while keeping its volume, then `sh manage.sh start» to apply the pinned version. Verify streaming catch-up before continuing. Switch the leader with `patronictl switchover» before replacing the former primary. Plan major upgrades separately. Never delete a volume to fix a startup failure.
 
 Run `python3 scripts/postgres-ha/drill.py` on a disposable Linux Docker host with Bun to test the generated bundles, backups, replica replacement, full writer-host loss and routed writes. The drill uses loopback addresses on one machine. The [image integration suite](https://github.com/tako-sh/postgres/blob/master/integration.py) also exercises recovery across a promotion.

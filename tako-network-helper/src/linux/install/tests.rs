@@ -139,31 +139,17 @@ fn ssh_policy_migrates_generated_files_but_rolls_back_on_invalid_configuration()
     fs::write(&policy, "admin policy").unwrap();
     assert!(install(true).is_err());
     assert_eq!(fs::read_to_string(&policy).unwrap(), "admin policy");
-    for old in [
-        concat!(
-            "Match User tako\n",
-            "    AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/tako-network/authorized_keys\n",
-            "Match all\n",
-        )
-        .into(),
-        POLICY.replace(
-            "tako-network --authorized-keys",
-            "network-authorized-keys",
-        ),
-    ] {
-        fs::write(&config, original).unwrap();
-        fs::write(&policy, &old).unwrap();
-        assert!(install(false).is_err());
-        assert_eq!(fs::read_to_string(&config).unwrap(), original);
-        assert_eq!(fs::read_to_string(&policy).unwrap(), old);
-        install(true).unwrap();
-        install(true).unwrap();
-        assert_eq!(
-            fs::read_to_string(&config).unwrap(),
-            format!("Include {}\n{original}", policy.display())
-        );
-        assert_eq!(fs::read_to_string(&policy).unwrap(), POLICY);
-    }
+    fs::write(&policy, POLICY).unwrap();
+    assert!(install(false).is_err());
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    assert_eq!(fs::read_to_string(&policy).unwrap(), POLICY);
+    install(true).unwrap();
+    install(true).unwrap();
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        format!("Include {}\n{original}", policy.display())
+    );
+    assert_eq!(fs::read_to_string(&policy).unwrap(), POLICY);
     let linked = tmp.path().join("linked");
     fs::hard_link(&config, &linked).unwrap();
     assert!(install(true).is_err());

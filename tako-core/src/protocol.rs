@@ -206,6 +206,10 @@ pub enum SystemService {
 pub struct SystemSample {
     pub name: SystemService,
     pub instances: u32,
+    /// Running tasks with a completed, passing or failing OCI health probe.
+    /// A task without a verdict contributes to neither counter.
+    pub healthy: u32,
+    pub unhealthy: u32,
     pub cpu_millis: Option<u64>,
     pub memory_bytes: Option<u64>,
 }

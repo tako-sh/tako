@@ -102,7 +102,7 @@ fn firewall(state: &State) -> Result<String> {
         let lo = format!("iifname \"lo\" ip6 saddr {local} ip6 daddr {local}");
         rules.extend([
             format!("{lo} tcp dport {{ 53, 80, 443 }} accept"),
-            format!("{lo} tcp dport 9852 accept"),
+            format!("{lo} tcp dport {{ 9852, 9854, 9855, 9856, 9857 }} accept"),
             format!("{lo} udp dport 53 accept"),
             format!("{lo} ct state established ct direction reply accept"),
             format!("ip6 daddr {local} iifname != \"{dev}\" drop"),
@@ -121,7 +121,7 @@ fn firewall(state: &State) -> Result<String> {
             ));
             if p.kind == Kind::Server {
                 rules.push(format!(
-                    "{from} tcp dport {{ 9847, 9848, 9849, 9850, 9851, 9852, 9853 }} accept"
+                    "{from} tcp dport {{ 9847, 9848, 9849, 9850, 9851, 9852, 9853, 9854, 9855, 9856, 9857 }} accept"
                 ));
             }
             if p.ssh_public_key.is_some() {
@@ -140,7 +140,8 @@ fn firewall(state: &State) -> Result<String> {
         forward.push(format!("oifname \"{dev}\" drop"));
     }
     rules.extend([
-        "tcp dport { 9847, 9848, 9849, 9850, 9851, 9852, 9853 } drop".into(),
+        "tcp dport { 9847, 9848, 9849, 9850, 9851, 9852, 9853, 9854, 9855, 9856, 9857 } drop"
+            .into(),
         "}".into(),
     ]);
     rules.extend(forward);

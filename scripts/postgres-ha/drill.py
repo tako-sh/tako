@@ -75,7 +75,7 @@ repo1-s3-uri-style=path
 repo1-s3-region=us-east-1
 repo1-s3-bucket=tako
 repo1-s3-key=tako
-repo1-s3-key-secret={auth}""", PORTS)
+repo1-s3-key-secret={auth}""", PORTS, lab=True)
     store = root / "store"
     identity(root / "authority", store, "store", "127.93.1.8")
     (store / "auth").write_text("tako," + auth)

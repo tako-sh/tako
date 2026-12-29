@@ -149,19 +149,6 @@ const POLICY: &str = concat!(
 );
 const POLICY_FILE: &str = "00-tako-network.conf";
 
-fn managed(policy: &str) -> bool {
-    policy == POLICY
-        || policy
-            == POLICY.replace(
-                "tako-network --authorized-keys",
-                "network-authorized-keys",
-            )
-        || policy
-            .strip_prefix("Match User tako\n    AuthorizedKeysFile ")
-            .and_then(|s| s.strip_suffix(" /etc/ssh/tako-network/authorized_keys\nMatch all\n"))
-            .is_some_and(|s| !s.contains('\n'))
-}
-
 fn read_config(path: &Path, included: bool) -> Result<Option<(String, u32)>> {
     let uid = Uid::effective().as_raw();
     let meta = match fs::symlink_metadata(path) {
@@ -243,7 +230,7 @@ fn ssh_policy(
     let existing = read_config(&policy, false)?;
     let mode = if let Some((old, mode)) = &existing {
         require(
-            managed(old),
+            old == POLICY,
             "refusing to replace an administrator-owned network SSH policy",
         )?;
         *mode

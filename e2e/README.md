@@ -67,9 +67,9 @@ The Bun + Redis example checks first deployment, service status, logs, code upda
 
 The `javascript/channels-workflows` and `compose/sdk` fixtures exercise the installed rootless `tako-run` backend on Ubuntu and AlmaLinux. Each records live container IDs, PIDs, start timestamps and loopback ports for the HTTP and workflow processes. The Compose check also covers nginx and Redis. Each transition must preserve those values, complete a new SDK workflow, and deliver events to a new channel subscription.
 
-- **Graceful upgrade** uses the server upgrade lock, the real installer with `TAKO_RESTART_SERVICE=0`, the reload marker, the installed reload helper and the companion refresh. The test uses the same verified local build for both processes. It checks that systemd keeps the same service invocation while the primary PID changes and the predecessor exits. Every fresh HTTP connection must return the expected response during the installer refresh and handover.
-- **Failed upgrade** forces the network agent to fail during a restart on each disposable systemd host. Rollback must restore the agent unit, start the agent again and preserve the standby state. The test checks container IDs, HTTP forwarding, channels and workflow delivery after recovery.
-- **Service restart** runs the installed restart helper. The proxy may be briefly unavailable while systemd starts its replacement.
+- **Graceful upgrade** checks that the proxy changes its primary PID inside the same systemd invocation, drains the predecessor and continues to serve fresh HTTP connections.
+- **Interrupted upgrade** checks recovery of an unfinished release switch on a disposable systemd host.
+- **Service restart** restarts the management agent while the proxy continues serving.
 - **Proxy crash** sends SIGKILL to the primary PID alone and waits for systemd to recover it. The runner never manually starts a replacement during this check.
 - **Runtime recovery** restarts the supervisor, then crashes the supervisor and network broker separately. The Bun + Redis example also interrupts a pending rollout by killing the proxy and restarting the supervisor. Only the committed generation should remain, with the original Redis process and increasing counter.
 

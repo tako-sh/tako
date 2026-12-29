@@ -132,6 +132,20 @@ fn replica(name: &str, root: &Path, addr: SocketAddr, conf: &str, source: bool) 
     task.program.entrypoint = Some(vec!["/usr/local/bin/nats-server".into()]);
     task.program.command = vec!["-c".into(), "/run/broker.conf".into()];
     task.env.push(("GOMAXPROCS".into(), "2".into()));
+    task.limits.memory = Some("768m".into());
+    task.limits.pids = Some("128".into());
+    task.env.push(("GOMEMLIMIT".into(), "512MiB".into()));
+    if !source {
+        // The pinned official Alpine image includes BusyBox. Probe the
+        // protocol directly, without enabling an unauthenticated HTTP port.
+        task.health.command = Some(vec![
+            "/bin/sh".into(),
+            "-ec".into(),
+            "printf 'QUIT\\r\\n' | nc -w 2 127.0.0.1 9852 | grep -q '^INFO '".into(),
+        ]);
+        task.health.interval = Some("10s".into());
+        task.health.timeout = Some("4s".into());
+    }
     task.stop_signal = Some("SIGTERM".into());
     task.stop_timeout = Some(GRACE);
     Ok(task)

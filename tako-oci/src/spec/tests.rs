@@ -509,6 +509,21 @@ fn projects_cannot_request_peer_listeners() {
         ("sh.tako.service".into(), "broker".into()),
     ]);
     assert!(Spec::try_from(service.clone()).is_ok());
-    service.ports[0].target = 8080;
-    assert!(Spec::try_from(service).is_err());
+    for (role, host, target) in [
+        ("etcd", 9854, 2379),
+        ("etcd", 9855, 2380),
+        ("postgres", 9856, 5432),
+        ("postgres", 9857, 8008),
+    ] {
+        service.ports[0] = service::PublishedPort {
+            host: Some(host),
+            target,
+        };
+        service.labels.last_mut().unwrap().1 = "broker".into();
+        assert!(Spec::try_from(service.clone()).is_err());
+        service.labels.last_mut().unwrap().1 = role.into();
+        assert!(Spec::try_from(service.clone()).is_ok());
+        service.ports[0].target = 8080;
+        assert!(Spec::try_from(service.clone()).is_err());
+    }
 }

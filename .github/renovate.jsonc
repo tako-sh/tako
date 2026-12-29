@@ -23,6 +23,12 @@
   "customManagers": [
     {
       "customType": "regex",
+      "managerFilePatterns": ["/^tako-db/(etcd|haproxy)[.]image$/"],
+      "matchStrings": ["^(?<depName>[^:@]+):(?<currentValue>[^@]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "datasourceTemplate": "docker",
+    },
+    {
+      "customType": "regex",
       "managerFilePatterns": ["/^tako-broker/nats[.]image$/"],
       "matchStrings": ["^(?<depName>docker[.]io/library/nats):(?<currentValue>[^@]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
       "datasourceTemplate": "docker",
@@ -43,7 +49,7 @@
       "automerge": true,
     },
     {
-      "matchFileNames": ["tako-db/postgres.image"],
+      "matchFileNames": ["tako-db/postgres.image", "tako-db/etcd.image", "tako-db/haproxy.image"],
       "groupName": "Tako PostgreSQL image",
       "automerge": false,
     },

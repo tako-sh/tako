@@ -96,6 +96,13 @@ case "$action" in
           activating|active) echo 'error: wait for the in-progress update to finish' >&2; exit 1 ;;
         esac
       done
+      if [ -f /etc/systemd/system/tako-postgres-ha.service ]; then
+        systemctl disable --now tako-postgres-full.timer tako-postgres-incr.timer
+        systemctl stop tako-postgres-backup@full.service tako-postgres-backup@incr.service tako-postgres-ha.service
+        rm -f /etc/systemd/system/tako-postgres-full.timer /etc/systemd/system/tako-postgres-incr.timer \
+          /etc/systemd/system/tako-postgres-ha.service /etc/systemd/system/tako-postgres-backup@.service \
+          /etc/systemd/system/tako-agent.service.d/postgres.conf
+      fi
       systemctl stop tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service
       systemctl stop tako-provision.socket tako-images.socket
       systemctl disable tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service 2>/dev/null || true

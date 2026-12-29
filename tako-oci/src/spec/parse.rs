@@ -258,11 +258,22 @@ impl TryFrom<service::Service> for Spec {
         if let Some(ip) = service.peer_address
             && (!ip.is_unique_local()
                 || spec.labels.get("sh.tako.kind").map(String::as_str) != Some("system")
-                || spec.labels.get("sh.tako.service").map(String::as_str) != Some("broker")
-                || !service
-                    .ports
-                    .iter()
-                    .all(|p| matches!(p.target, 9852 | 9853) && p.host == Some(p.target)))
+                || service.ports.is_empty()
+                || !service.ports.iter().all(|p| {
+                    matches!(
+                        (
+                            spec.labels.get("sh.tako.service").map(String::as_str),
+                            p.host,
+                            p.target
+                        ),
+                        (Some("broker"), Some(9852), 9852)
+                            | (Some("broker"), Some(9853), 9853)
+                            | (Some("etcd"), Some(9854), 2379)
+                            | (Some("etcd"), Some(9855), 2380)
+                            | (Some("postgres"), Some(9856), 5432)
+                            | (Some("postgres"), Some(9857), 8008)
+                    )
+                }))
         {
             return Err("Invalid private system listener".into());
         }

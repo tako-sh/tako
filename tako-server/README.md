@@ -66,7 +66,7 @@ the coordinated CLI rollout. Neither path requires Tako Platform.
 - Use a single-owner durable upgrade lock so only one upgrade controller can enter upgrading mode at a time.
 - Expose `server_info`, `enter_upgrading`, and `exit_upgrading` management commands for upgrade orchestration.
 - Serve signed remote management through native pinned HTTPS and the private native-network listener.
-- Enable zero-downtime reload handoff with SIGHUP child spawn, `SO_REUSEPORT` listener overlap, and pid-specific management sockets (`tako-{pid}.sock`) behind stable symlink `tako.sock`.
+- Hand off activated listening sockets to a ready proxy on SIGHUP and drain existing connections.
 
 ## System services
 
@@ -74,7 +74,7 @@ Use the rootless OCI runtime for long-running infrastructure. The host owns star
 
 On a server handoff, reuse a healthy container with the expected image, configuration and volume. Pull the new image before replacing a running service. Allow up to 90 seconds for PostgreSQL fast shutdown (`SIGINT`) or NATS shutdown (`SIGTERM`). A missing broker peer alone must never trigger replacement of the remaining voters.
 
-The optional [three-host PostgreSQL profile](../scripts/postgres-ha/README.md) runs PostgreSQL with Patroni, etcd and HAProxy in separate containers per host. Docker Compose owns their lifecycle. Tako connects through the local router and reports usage without access to the Docker socket.
+The optional [three-host PostgreSQL profile](../scripts/postgres-ha/README.md) runs PostgreSQL with Patroni, etcd and HAProxy in separate containers per host. The rootless runtime manages all three and reports health and usage. Tako connects through the local writer router.
 
 Image transforms currently use an on-demand pool of isolated host processes. The server owns URL verification, source access and caching. Workers receive framed image data, transform options and limits over stdio. The pool reclaims workers that have been idle for at least five minutes.
 
