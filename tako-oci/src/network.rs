@@ -58,3 +58,5 @@ pub use manager::NetworkManager;
 pub use owner::serve_owner;
 #[cfg(target_os = "linux")]
 pub use plan::NetworkState;
+#[cfg(target_os = "linux")]
+pub use ports::check_owner;

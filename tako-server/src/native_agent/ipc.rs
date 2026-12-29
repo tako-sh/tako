@@ -270,6 +270,10 @@ pub async fn run(data_dir: &Path) -> Result<()> {
     let service_config = config.clone();
     let service_membership = membership.clone();
     let service_shutdown = broker_shutdown.clone();
+    let progress = control.progressed.clone();
+    crate::supervision::watchdog(move || {
+        std::future::ready(progress.swap(false, std::sync::atomic::Ordering::AcqRel))
+    });
     let worker_control = control.clone();
     let broker_config = config.clone();
     let broker_data_dir = data_dir.to_owned();

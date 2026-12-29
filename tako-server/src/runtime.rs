@@ -34,11 +34,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     executor
         .block_on(async {
-            if matches!(
-                mode.as_str(),
-                "runtime" | "runtime-enter" | "runtime-network"
-            ) {
-                supervision::watchdog();
+            match mode.as_str() {
+                "runtime" | "runtime-enter" => supervision::watchdog(|| async {
+                    tako_oci::client::check_runtime().await.is_ok()
+                }),
+                "runtime-network" => supervision::watchdog(|| async {
+                    tako_oci::network::check_owner(&tako_oci::run_dir())
+                        .await
+                        .is_ok()
+                }),
+                _ => {}
             }
             match mode.as_str() {
                 "runtime-relay" => tako_compose::native_relay::run(&args)

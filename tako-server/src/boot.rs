@@ -139,6 +139,19 @@ pub(crate) fn server_name(
         .to_owned())
 }
 
+static LISTENER: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+
+pub(crate) async fn listener_progress() -> bool {
+    let Some(worker) = LISTENER.get() else {
+        return false;
+    };
+    worker
+        .spawn(async { tokio::task::yield_now().await })
+        .await
+        .is_ok()
+}
+
 pub(crate) fn sd_notify_ready() {
+    let _ = LISTENER.set(tokio::runtime::Handle::current());
     crate::activation::ready();
 }

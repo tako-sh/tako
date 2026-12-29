@@ -271,7 +271,11 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         {
             tracing::warn!(%error,"Automatic updates unavailable");
         }
-        crate::supervision::watchdog();
+        let dir = state.runtime_config().data_dir.clone();
+        crate::supervision::watchdog(move || {
+            let dir = dir.clone();
+            async move { crate::proxy_feed::probe(&dir).await.unwrap_or(false) }
+        });
         crate::supervision::notify("READY=1")?;
         tokio::select! {
             _ = term.recv() => (),
@@ -379,6 +383,8 @@ pub(super) fn proxy(args: crate::ProxyArgs) -> Result<(), Box<dyn std::error::Er
         }
     });
     let replay = data_dir.join("replay.sock");
+    let watchdog_routes = view.routes.clone();
+    let direct = !proxy_config.trusted_proxy.proxy_protocol;
     let server = proxy::build_server_with_acme(proxy::ServerBuildConfig {
         draining: view.draining,
         spawn_gate: Default::default(),
@@ -404,10 +410,33 @@ pub(super) fn proxy(args: crate::ProxyArgs) -> Result<(), Box<dyn std::error::Er
         channel_registry: Arc::new(crate::channels::registry::ChannelRegistry::new()),
     })?;
     rt.block_on(async {
-        crate::supervision::watchdog();
+        crate::supervision::watchdog(move || {
+            let routes = watchdog_routes.clone();
+            async move {
+                if !crate::boot::listener_progress().await || routes.try_read().is_none() {
+                    return false;
+                }
+                // A mandatory PROXY protocol listener may deliberately refuse
+                // loopback. Probe its Pingora executor and route table above.
+                !direct || probe_http(args.http_port).await.is_ok()
+            }
+        });
         crate::activation::reload_handler()
     })?;
     server.run(RunArgs::default());
+    Ok(())
+}
+
+async fn probe_http(port: u16) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut conn = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    conn.write_all(b"OPTIONS * HTTP/1.1\r\nHost: watchdog.invalid\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut header = [0; 8];
+    conn.read_exact(&mut header).await?;
+    if &header != b"HTTP/1.1" {
+        return Err(std::io::Error::other("invalid local HTTP response"));
+    }
     Ok(())
 }
 

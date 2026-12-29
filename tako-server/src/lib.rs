@@ -377,10 +377,8 @@ fn init_tracing_and_run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(target_os = "linux")]
         {
             let data_dir = args.data_dir.as_deref().unwrap_or("/opt/tako");
-            tokio::runtime::Runtime::new()?.block_on(async {
-                supervision::watchdog();
-                native_agent::run(Path::new(data_dir)).await
-            })?;
+            tokio::runtime::Runtime::new()?
+                .block_on(async { native_agent::run(Path::new(data_dir)).await })?;
             return Ok(());
         }
     }

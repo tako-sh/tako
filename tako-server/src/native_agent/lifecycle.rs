@@ -13,6 +13,7 @@ pub(super) const DRAIN_DEADLINE: Duration = Duration::from_secs(120);
 #[derive(Clone)]
 pub(super) struct Control {
     pub stop: Arc<AtomicBool>,
+    pub progressed: Arc<AtomicBool>,
     pub broker_drained: Arc<AtomicBool>,
     pub services_drained: Arc<AtomicBool>,
     services: Option<Arc<super::services::Shared>>,
@@ -30,6 +31,7 @@ impl Control {
         (
             Self {
                 stop: Arc::new(AtomicBool::new(false)),
+                progressed: Arc::new(AtomicBool::new(false)),
                 broker_drained: Arc::new(AtomicBool::new(false)),
                 services_drained: Arc::new(AtomicBool::new(true)),
                 services: None,

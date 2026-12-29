@@ -306,6 +306,7 @@ struct Activity {
 
 #[derive(Serialize, Deserialize)]
 enum Request {
+    Probe,
     Refresh(Vec<Activity>),
     Wake(String),
 }
@@ -414,6 +415,12 @@ async fn handle(mut socket: UnixStream, state: Arc<ServerState>) -> io::Result<(
     let mut sent_at = None;
     loop {
         match serde_json::from_slice(&timeout(DEADLINE, read(&mut socket)).await??)? {
+            Request::Probe => {
+                // Exercise the same project, endpoint and routing locks as a
+                // real refresh without registering a new proxy reader.
+                let _ = Snapshot::capture(&state);
+                return socket.write_u8(1).await;
+            }
             Request::Refresh(activity) => {
                 session.account(&state.project_manager(), activity)?;
                 state.proxy_progress.refresh(pid, sent_at);
@@ -440,6 +447,13 @@ async fn handle(mut socket: UnixStream, state: Arc<ServerState>) -> io::Result<(
             }
         }
     }
+}
+
+pub(crate) async fn probe(dir: &Path) -> io::Result<bool> {
+    let mut socket = UnixStream::connect(dir.join(SOCKET)).await?;
+    check_peer(&socket)?;
+    send(&mut socket, &serde_json::to_vec(&Request::Probe)?).await?;
+    Ok(socket.read_u8().await? == 1)
 }
 
 pub(crate) async fn listen(state: Arc<ServerState>) -> io::Result<()> {

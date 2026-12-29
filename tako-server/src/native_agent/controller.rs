@@ -64,6 +64,7 @@ pub(super) fn worker(
         };
     let mut next = Instant::now();
     while !stop.load(Ordering::Acquire) {
+        control.progressed.store(true, Ordering::Release);
         if Instant::now() >= next {
             controller.reconcile_or_isolate();
             controller.refresh_services();

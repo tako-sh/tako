@@ -84,6 +84,17 @@ fn send(
 // v0, operation, task digest, slot and requested port, optional ULA.
 const FRAME: usize = 54;
 
+pub async fn check_owner(path: &Path) -> io::Result<()> {
+    let mut stream = tokio::net::UnixStream::connect(path.join(SOCKET)).await?;
+    let mut frame = [0; FRAME];
+    frame[1] = b'?';
+    stream.write_all(&frame).await?;
+    if stream.read_u8().await? != b'!' {
+        return Err(io::Error::other("invalid network owner response"));
+    }
+    Ok(())
+}
+
 pub(super) async fn broker(listener: tokio::net::UnixListener) -> io::Result<()> {
     let uid = rustix::process::geteuid().as_raw();
     // Retain the original file descriptions across a supervisor crash. The
@@ -104,6 +115,9 @@ pub(super) async fn broker(listener: tokio::net::UnixListener) -> io::Result<()>
         let mut id = [0; 32];
         id.copy_from_slice(&frame[2..34]);
         match frame[1] {
+            b'?' => {
+                let _ = request.write_all(b"!").await;
+            }
             b'B' | b'P' => {
                 let peer = (frame[1] == b'P')
                     .then(|| Ipv6Addr::from(<[u8; 16]>::try_from(&frame[38..]).unwrap()));

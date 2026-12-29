@@ -38,7 +38,16 @@ fn interval(pid: Option<&str>, micros: &str) -> Option<Duration> {
     (micros >= 2).then(|| Duration::from_micros(micros / 2))
 }
 
-pub(crate) fn watchdog() {
+async fn responsive(period: Duration, probe: impl Future<Output = bool>) -> bool {
+    matches!(tokio::time::timeout(period / 2, probe).await, Ok(true))
+}
+
+/// A timer cannot prove the supervised component is processing work.
+/// Only a successful round trip through its own execution path may renew it.
+pub(crate) fn watchdog<F>(probe: impl Fn() -> F + Send + 'static)
+where
+    F: Future<Output = bool> + Send + 'static,
+{
     let Some(period) = env::var("WATCHDOG_USEC")
         .ok()
         .and_then(|v| interval(env::var("WATCHDOG_PID").ok().as_deref(), &v))
@@ -48,6 +57,12 @@ pub(crate) fn watchdog() {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(period).await;
+            if !responsive(period, probe()).await {
+                tracing::error!(
+                    "Component progress check failed, withholding watchdog notification"
+                );
+                continue;
+            }
             if let Err(error) = notify("WATCHDOG=1") {
                 tracing::warn!(%error, "systemd watchdog notification failed");
             }
@@ -58,6 +73,14 @@ pub(crate) fn watchdog() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_running_timer_cannot_hide_a_hung_worker() {
+        let period = Duration::from_millis(20);
+        assert!(responsive(period, async { true }).await);
+        assert!(!responsive(period, async { false }).await);
+        assert!(!responsive(period, std::future::pending()).await);
+    }
+
     #[test]
     fn watchdog_obeys_the_supervised_pid_and_deadline() {
         assert_eq!(interval(None, "0"), None);
