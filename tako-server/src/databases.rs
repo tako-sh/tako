@@ -678,6 +678,12 @@ impl ServerState {
                 return Err(error);
             }
         };
+        let data = self.runtime.data_dir.clone();
+        match tokio::task::spawn_blocking(move || tako_db::postgres::reconcile(&data)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(%error, "PostgreSQL service reconciliation failed"),
+            Err(error) => tracing::error!(%error, "PostgreSQL service task failed"),
+        }
         for database in stored {
             let state = self.clone();
             let registered = tokio::task::spawn_blocking(move || {

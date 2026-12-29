@@ -11,9 +11,9 @@ Install the server on a Linux host with glibc and systemd, using x86_64 or ARM64
 
 Tako can be installed and run without Python on the server. For hosted downloads, the installer uses OpenSSL 3.5 or newer to verify both the RSA and ML-DSA-65 signatures. Check support with `openssl list -signature-algorithms | grep -i ML-DSA-65`.
 
-Tako's rootless OCI service uses tako-run to launch containers. The deploy machine handles builds. The server uses Skopeo to fetch registry images and Netavark, Aardvark DNS and slirp4netns for rootless networking. App containers run without Docker Engine, a Compose provider or Podman. For a [PostgreSQL database](/databases/#choose-a-postgresql-server), configure a local writer or install a container runtime for the database on its home server.
+Tako's rootless OCI service uses tako-run to launch containers. The deploy machine handles builds. The server uses Skopeo to fetch registry images and Netavark, Aardvark DNS and slirp4netns for rootless networking. Project containers and the [PostgreSQL service](/databases/#choose-a-postgresql-server) share this runtime. The broker runs as an independent systemd user service.
 
-On a fresh server that will only run uploaded images, set `TAKO_REGISTRY_PULLS=0` in the installer's environment to skip installing Skopeo. Refreshes preserve this choice. Registry references, including Compose services that pull images, require an executable at `/usr/bin/skopeo`. To enable automatic installation again, rerun the installer with `TAKO_REGISTRY_PULLS=1`. The installer leaves existing packages in place.
+On a fresh server that will only run uploaded images, set `TAKO_REGISTRY_PULLS=0` in the installer's environment to skip installing Skopeo. Refreshes preserve this choice. Registry references, including the built-in PostgreSQL image and Compose services that pull images, require an executable at `/usr/bin/skopeo`. To enable automatic installation again, rerun the installer with `TAKO_REGISTRY_PULLS=1`. The installer leaves existing packages in place.
 
 The installer checks cgroup v2 and requires at least 65,536 subordinate UIDs and 65,536 subordinate GIDs for the service account. It enables lingering and delegates CPU, memory and process limits to the account's systemd user manager. Keep the user manager running when nobody is logged in.
 

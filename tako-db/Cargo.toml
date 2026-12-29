@@ -11,6 +11,7 @@ client = ["dep:reqwest"]
 testing = ["client"]
 
 [dependencies]
+tako-oci = { path = "../tako-oci" }
 base64 = "0.23"
 bytes = "1"
 futures-util = "0.3"

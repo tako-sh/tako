@@ -422,10 +422,20 @@ impl TryFrom<service::Service> for Spec {
             }
         }
         for volume in spec.mounts.iter().filter(|m| m.kind == "volume") {
-            let project = spec
+            let project = if spec
                 .labels
-                .get("sh.tako.compose.project")
-                .ok_or("Missing volume project")?;
+                .get("sh.tako.kind")
+                .is_some_and(|kind| kind == "system")
+            {
+                spec.labels
+                    .get("sh.tako.system.instance")
+                    .filter(|name| name.starts_with("tako-pg-"))
+            } else {
+                spec.labels
+                    .get("sh.tako.compose.project")
+                    .filter(|name| !name.starts_with("tako-pg-"))
+            }
+            .ok_or("Missing or reserved volume project")?;
             if !identifier(project)
                 || !volume
                     .source

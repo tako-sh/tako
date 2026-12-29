@@ -1,6 +1,7 @@
 //! Application databases are PostgreSQL databases with a private, unprivileged
 //! login each. Directories contain service metadata, never a second SQL copy.
 mod cluster;
+mod system;
 pub(crate) mod wire;
 
 use crate::{AdminQuery, Migration, MigrationReport, Value, engine::block_on, migrate::order};
@@ -17,7 +18,7 @@ use std::{
 };
 use tokio_postgres::{Client, SimpleQueryMessage, types::Type};
 
-pub use cluster::IMAGE;
+pub use cluster::{IMAGE, reconcile};
 const INFO: &str = "postgres.json";
 
 pub fn local_path(directory: &Path, name: &str) -> PathBuf {
@@ -308,7 +309,39 @@ impl Database {
         Ok(report)
     }
 
-    fn tool(&self, tool: &str) -> Command {
+    fn transfer(&self, restore: bool, file: fs::File) -> Result<()> {
+        let (tool, flags) = if restore {
+            (
+                "pg_restore",
+                [
+                    "--exit-on-error",
+                    "--single-transaction",
+                    "--no-owner",
+                    "--no-privileges",
+                ],
+            )
+        } else {
+            (
+                "pg_dump",
+                [
+                    "--format=custom",
+                    "--no-owner",
+                    "--no-privileges",
+                    "--exclude-extension=pg_stat_statements",
+                ],
+            )
+        };
+        if let Some((runtime, instance)) = &self.cluster.container
+            && runtime == "tako-oci"
+        {
+            return block_on(system::transfer(
+                instance,
+                &self.identity,
+                restore,
+                file,
+                &flags,
+            ));
+        }
         let mut cmd = if let Some((runtime, container)) = &self.cluster.container {
             let mut cmd = Command::new(runtime);
             cmd.args([
@@ -340,7 +373,14 @@ impl Database {
         let name = self.identity.name();
         cmd.env("PGPASSWORD", &self.identity.password)
             .args(["-w", "-U", &name, "-d", &name]);
-        cmd
+        cmd.args(flags);
+        if restore {
+            cmd.stdin(file).stdout(Stdio::null());
+        } else {
+            cmd.stdin(Stdio::null()).stdout(file);
+        }
+        ensure!(cmd.status()?.success(), "{tool} failed");
+        Ok(())
     }
     pub fn export(&self, dest: &Path) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -349,38 +389,13 @@ impl Database {
             .create_new(true)
             .mode(0o600)
             .open(dest)?;
-        let status = self
-            .tool("pg_dump")
-            .args([
-                "--format=custom",
-                "--no-owner",
-                "--no-privileges",
-                "--exclude-extension=pg_stat_statements",
-            ])
-            .stdin(Stdio::null())
-            .stdout(file.try_clone()?)
-            .status()?;
-        ensure!(status.success(), "pg_dump failed");
+        self.transfer(false, file.try_clone()?)?;
         file.sync_all()?;
         Ok(())
     }
     fn import(&self, path: &Path) -> Result<()> {
-        let status = self
-            .tool("pg_restore")
-            .args([
-                "--exit-on-error",
-                "--single-transaction",
-                "--no-owner",
-                "--no-privileges",
-            ])
-            .stdin(fs::File::open(path)?)
-            .stdout(Stdio::null())
-            .status()?;
-        ensure!(
-            status.success(),
-            "pg_restore failed, expected a PostgreSQL custom format dump"
-        );
-        Ok(())
+        self.transfer(true, fs::File::open(path)?)
+            .context("expected a PostgreSQL custom format dump")
     }
 }
 

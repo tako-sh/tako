@@ -22,7 +22,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         ("reset", []) => {
             for task in client::list(&["sh.tako.managed=true".into()]).await? {
                 let id = task["id"].as_str().ok_or("Invalid task ID")?;
-                client::stop(id, 10).await?;
+                client::stop(id, task["stop_timeout"].as_u64().unwrap_or(10)).await?;
                 client::remove(id).await?;
             }
         }

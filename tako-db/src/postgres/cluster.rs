@@ -14,10 +14,10 @@ use tokio_postgres::{Client, Config, NoTls, config::Host};
 pub const IMAGE: &str = include_str!("../../postgres.image").trim_ascii();
 
 #[derive(Serialize, Deserialize)]
-struct Managed {
-    container: String,
+pub(super) struct Managed {
+    pub(super) container: String,
     pub(super) password: String,
-    runtime: String,
+    pub(super) runtime: String,
 }
 
 #[derive(Clone)]
@@ -61,17 +61,50 @@ fn cli(program: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(result.stdout)?.trim().to_owned())
 }
 
+/// Only the incoming primary may change the installed writer version. A client
+/// opening a connection during the handoff must never roll it back.
+pub fn reconcile(data: &Path) -> Result<()> {
+    if std::env::var_os("TAKO_POSTGRES_URL").is_some() {
+        return Ok(());
+    }
+    let root = Cluster::root_override()?.unwrap_or_else(|| data.join("postgres"));
+    let path = root.join("cluster.json");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let lock = fs::File::options()
+        .write(true)
+        .open(root.join("cluster.lock"))?;
+    lock.lock()?;
+    let saved: Managed = serde_json::from_slice(&fs::read(path)?)?;
+    saved.validate()?;
+    if saved.runtime == "tako-oci" {
+        crate::engine::block_on(super::system::start(&saved, None, true))?;
+    }
+    Ok(())
+}
+
 impl Managed {
-    fn start(&self, initialize: Option<&Path>) -> Result<Cluster> {
+    fn validate(&self) -> Result<()> {
         let runtime = &self.runtime;
         let name = &self.container;
         ensure!(
-            matches!(runtime.as_str(), "docker" | "podman")
+            matches!(runtime.as_str(), "docker" | "podman" | "tako-oci")
                 && name
                     .strip_prefix("tako-pg-")
                     .is_some_and(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_hexdigit())),
             "invalid PostgreSQL container metadata"
         );
+        Ok(())
+    }
+
+    fn start(&self, initialize: Option<&Path>) -> Result<Cluster> {
+        self.validate()?;
+        let runtime = &self.runtime;
+        let name = &self.container;
+        if runtime == "tako-oci" {
+            return crate::engine::block_on(super::system::start(self, initialize, false));
+        }
         let volume = format!("{name}:/var/lib/postgresql");
         let image = std::env::var("TAKO_POSTGRES_IMAGE").unwrap_or_else(|_| IMAGE.into());
         let state = if let Some(metadata) = initialize {
@@ -140,6 +173,8 @@ impl Managed {
                         name,
                         "--restart",
                         "unless-stopped",
+                        "--stop-signal",
+                        "SIGINT",
                         "--stop-timeout",
                         "90",
                         "--security-opt",
@@ -186,13 +221,19 @@ impl Managed {
 }
 
 impl Cluster {
-    pub(super) fn root(path: &Path) -> Result<PathBuf> {
+    fn root_override() -> Result<Option<PathBuf>> {
         if let Some(dir) = std::env::var_os("TAKO_POSTGRES_ROOT") {
             let dir = PathBuf::from(dir);
             ensure!(
                 dir.is_absolute(),
                 "TAKO_POSTGRES_ROOT must be an absolute path"
             );
+            return Ok(Some(dir));
+        }
+        Ok(None)
+    }
+    pub(super) fn root(path: &Path) -> Result<PathBuf> {
+        if let Some(dir) = Self::root_override()? {
             return Ok(dir);
         }
         // Hosted databases live at databases/<name>/database.pg. Development
@@ -283,7 +324,9 @@ impl Cluster {
             create,
             "missing PostgreSQL cluster metadata. Restore the original cluster before reconnecting"
         );
-        let runtime = if Command::new("docker")
+        let runtime = if std::env::var("TAKO_SYSTEM_SERVICES").as_deref() == Ok("1") {
+            "tako-oci"
+        } else if Command::new("docker")
             .arg("info")
             .output()
             .is_ok_and(|o| o.status.success())
