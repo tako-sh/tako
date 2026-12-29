@@ -35,7 +35,8 @@ async fn listen(host: &DatabaseHost, access: Access) -> std::net::SocketAddr {
 #[ignore = "starts a disposable PostgreSQL 19 container and uses Bun"]
 async fn native_postgres() -> anyhow::Result<()> {
     assert!(
-        std::env::var_os("TAKO_POSTGRES_URL").is_none(),
+        std::env::var_os("TAKO_POSTGRES_URL").is_none()
+            && std::env::var_os("TAKO_POSTGRES_ROOT").is_none(),
         "test uses a disposable container"
     );
     let root = tempfile::tempdir()?;

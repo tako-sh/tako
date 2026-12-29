@@ -187,6 +187,12 @@ jobs:
           sh scripts/build-server-installer.sh --check
           bun test scripts/tests
 
+      - name: Start PostgreSQL for server tests
+        run: |
+          docker build -t tako-postgres:test docker/postgres
+          echo "TAKO_POSTGRES_IMAGE=tako-postgres:test" >> "$GITHUB_ENV"
+          echo "TAKO_POSTGRES_ROOT=$RUNNER_TEMP/tako-postgres" >> "$GITHUB_ENV"
+
       - name: Run workspace tests
         run: |
           cargo test --workspace --locked --lib --bins
@@ -195,6 +201,7 @@ jobs:
           cargo test -p tako-network --locked --test '*'
           cargo test -p tako-compose --locked --test runtime --test detached
           cargo test -p tako-db --locked
+          env -u TAKO_POSTGRES_ROOT cargo test -p tako-db --locked --test postgres -- --ignored
 
       - name: Test broker expansion, quorum loss and workflow recovery
         run: ./mise-tasks/test/broker
@@ -373,6 +380,12 @@ jobs:
       - name: Add E2E bin to PATH
         run: echo "${{ github.workspace }}/.e2e-bin" >> "$GITHUB_PATH"
 
+      - name: Build the PostgreSQL test image
+        run: |
+          docker build -t tako-postgres:test docker/postgres
+          echo "TAKO_POSTGRES_IMAGE=tako-postgres:test" >> "$GITHUB_ENV"
+          echo "TAKO_POSTGRES_ROOT=$RUNNER_TEMP/tako-postgres" >> "$GITHUB_ENV"
+
       - name: Run CLI tests
         env:
           TAKO_BIN: ${{ github.workspace }}/.e2e-bin/tako
@@ -387,7 +400,7 @@ jobs:
           cd e2e/cli
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          sudo --preserve-env=GITHUB_TOKEN env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
+          sudo --preserve-env=GITHUB_TOKEN,TAKO_POSTGRES_IMAGE,TAKO_POSTGRES_ROOT env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
 
   cli-macos:
     name: CLI Tests (macOS)
@@ -430,6 +443,17 @@ jobs:
       - name: Add E2E bin to PATH
         run: echo "${{ github.workspace }}/.e2e-bin" >> "$GITHUB_PATH"
 
+      - name: Start a loopback PostgreSQL 19 writer
+        run: |
+          brew install postgresql@19
+          pg_bin="$(brew --prefix postgresql@19)/bin"
+          echo "$pg_bin" >> "$GITHUB_PATH"
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          printf '%s\n' "$password" | "$pg_bin/initdb" -D "$RUNNER_TEMP/pg" -U postgres --pwfile=- --auth-local=peer --auth-host=scram-sha-256
+          "$pg_bin/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-h 127.0.0.1 -p 15432 -c shared_preload_libraries=pg_stat_statements" -l "$RUNNER_TEMP/pg.log" -w start
+          echo "TAKO_POSTGRES_URL=postgresql://postgres:$password@127.0.0.1:15432/postgres" >> "$GITHUB_ENV"
+
       - name: Run CLI tests
         env:
           TAKO_BIN: ${{ github.workspace }}/.e2e-bin/tako
@@ -444,7 +468,7 @@ jobs:
           cd e2e/cli
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          sudo --preserve-env=GITHUB_TOKEN env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
+          sudo --preserve-env=GITHUB_TOKEN,TAKO_POSTGRES_URL env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
 
   links:
     name: Links

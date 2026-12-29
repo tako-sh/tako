@@ -159,6 +159,14 @@ impl Managed {
 
 impl Cluster {
     pub(super) fn root(path: &Path) -> Result<PathBuf> {
+        if let Some(dir) = std::env::var_os("TAKO_POSTGRES_ROOT") {
+            let dir = PathBuf::from(dir);
+            ensure!(
+                dir.is_absolute(),
+                "TAKO_POSTGRES_ROOT must be an absolute path"
+            );
+            return Ok(dir);
+        }
         // Hosted databases live at databases/<name>/database.pg. Development
         // bindings share one server across the CLI, dev daemon and projects.
         if path.file_name().is_some_and(|s| s == "database.pg")
@@ -247,14 +255,22 @@ impl Cluster {
             create,
             "missing PostgreSQL cluster metadata. Restore the original cluster before reconnecting"
         );
-        let runtime = if Command::new("podman")
-            .arg("--version")
+        let runtime = if Command::new("docker")
+            .arg("info")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            "docker"
+        } else if Command::new("podman")
+            .arg("info")
             .output()
             .is_ok_and(|o| o.status.success())
         {
             "podman"
         } else {
-            "docker"
+            bail!(
+                "Start Docker or rootless Podman, or set TAKO_POSTGRES_URL to a local PostgreSQL 19 writer"
+            )
         };
         let saved = Managed {
             container: format!("tako-pg-{}", &crate::generate_token()[..20]),

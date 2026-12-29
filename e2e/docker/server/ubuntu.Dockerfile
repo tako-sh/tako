@@ -32,7 +32,7 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
         iptables \
         sudo \
         systemd systemd-sysv systemd-resolved libpam-systemd dbus iproute2 wireguard-tools nftables dbus-user-session \
-        slirp4netns uidmap netavark aardvark-dns bubblewrap skopeo util-linux \
+        slirp4netns uidmap netavark aardvark-dns bubblewrap skopeo podman util-linux \
         xz-utils \
         zstd; then \
       rm -rf /var/lib/apt/lists/*; rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub; \
