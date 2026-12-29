@@ -214,9 +214,11 @@ mod tests {
             .set([(APP.into(), vec![release("v1")])].into())
             .unwrap();
         let first = local.pending(None).unwrap();
-        let mut peer_request = raft::eraftpb::Message::default();
-        peer_request.from = 2;
-        peer_request.to = 1;
+        let mut peer_request = raft::eraftpb::Message {
+            from: 2,
+            to: 1,
+            ..Default::default()
+        };
         peer_request.set_msg_type(raft::eraftpb::MessageType::MsgPropose);
         assert!(c.receive(peer_request).is_err());
         c.report(2, first.clone()).unwrap();
@@ -368,11 +370,11 @@ mod tests {
                 .publish_releases([(APP.into(), vec![release(version)])].into())
                 .unwrap();
         }
-        for i in 0..3 {
+        for (i, node) in nodes.iter().enumerate() {
             wait(i, 1, Some("v1")).await;
             wait(i, 2, Some("v2")).await;
             wait(i, 3, Some("v1")).await;
-            assert!(nodes[i].dns_placements().is_empty());
+            assert!(node.dns_placements().is_empty());
         }
         nodes[1]
             .publish_releases([(APP.into(), vec![release("v1")])].into())

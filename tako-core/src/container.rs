@@ -121,11 +121,13 @@ impl Default for ContainerOptions {
 
 impl ContainerOptions {
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(port) = self.tcp_port {
-            if port == 0 || self.sdk || self.health_host.is_some() || self.health_path != "/status"
-            {
-                return Err("container_options.tcp_port requires a nonzero port, sdk = false and no HTTP health options".into());
-            }
+        if let Some(port) = self.tcp_port
+            && (port == 0
+                || self.sdk
+                || self.health_host.is_some()
+                || self.health_path != "/status")
+        {
+            return Err("container_options.tcp_port requires a nonzero port, sdk = false and no HTTP health options".into());
         }
         validate_health_host(self.health_host.as_deref())?;
         if self.sdk && self.health_host.is_some() {

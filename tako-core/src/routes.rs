@@ -184,12 +184,12 @@ fn validate_path_pattern(path: &str) -> Result<(), RouteError> {
     if !path.starts_with('/') {
         return Err(RouteError::InvalidPath("path must start with '/'".into()));
     }
-    if let Some(index) = path.find('*') {
-        if index + 1 != path.len() || path[..index].contains('*') {
-            return Err(RouteError::InvalidWildcard(
-                "wildcard in path must be a trailing '*' (e.g., /api/* or /api*)".into(),
-            ));
-        }
+    if let Some(index) = path.find('*')
+        && index + 1 != path.len()
+    {
+        return Err(RouteError::InvalidWildcard(
+            "wildcard in path must be a trailing '*' (e.g., /api/* or /api*)".into(),
+        ));
     }
     if path.bytes().any(|byte| {
         byte <= b' ' || byte >= 0x7f || matches!(byte, b'?' | b'#' | b'\\' | b'"' | b'<' | b'>')
