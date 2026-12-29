@@ -661,6 +661,29 @@ run_store_checks() {
   cleanup_store_sse
 }
 
+# Placement can choose either host for the broker. Compare process identity
+# as well as container IDs so an in-place restart also fails the drill.
+system_service_snapshot() {
+  local entry host
+  for entry in "${SERVERS[@]}"; do
+    host=${entry%%:*}
+    ssh_exec "$host" "/usr/local/bin/tako-server runtime-ctl list" |
+      jq -c --arg host "$host" '
+        .[] | select(.running and .labels["sh.tako.kind"] == "system") |
+        {host: $host, role: .labels["sh.tako.service"], version: .labels["sh.tako.version"],
+         id, runtime, pid, started_at}
+      ' || return 1
+  done | jq -ces --arg home "$DATABASE_SERVER" \
+    --arg postgres "$(cat "$WORKSPACE/tako-db/postgres.image")" \
+    --arg broker "$(cat "$WORKSPACE/tako-broker/nats.image")" '
+    sort_by(.role) |
+    if map(.role) == ["broker", "postgres"] and
+       .[0].version == $broker and .[1].version == $postgres and .[1].host == $home and
+       all(.[]; .runtime == "tako-run" and .id and .pid > 1 and .started_at)
+    then . else error("Expected a running OCI broker and PostgreSQL writer with pinned images") end
+  '
+}
+
 # Use the full network client to create the fixture's databases once. The
 # second server reaches the same generation over the private network.
 create_fixture_databases() {
@@ -678,6 +701,7 @@ create_fixture_databases() {
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
     "${tako[@]}" --json broker create | jq -e '.hostname == "broker.tako" and .online and (.hosts | length == 1)' >/dev/null
     "${tako[@]}" --json broker status | jq -e '.hostname == "broker.tako" and .phase == "serving"' >/dev/null
+    system_service_snapshot > "$TMP_ROOT/system-services.before"
     "${tako[@]}" --json db list | jq -e --arg home "$server_host" '
       (.databases | any(.name == "messages" and .server == $home and .in_project)) and
       (.databases | length == 1)
@@ -1865,6 +1889,11 @@ if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
   cp "$WORKSPACE/e2e/broker-channel-replay.ts" "$PROJECT_DIR/check-broker-replay.ts"
   (cd "$PROJECT_DIR" && HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" \
     bun check-broker-replay.ts "$TAKO_BIN" "$ROUTE_HOST" "$DATABASE_SERVER" "${SERVERS[1]%%:*}")
+  system_service_snapshot > "$TMP_ROOT/system-services.after"
+  if ! cmp -s "$TMP_ROOT/system-services.before" "$TMP_ROOT/system-services.after"; then
+    echo "A system service restarted during application or server recovery" >&2
+    exit 1
+  fi
 fi
 
 if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/tanstack-start" ]]; then

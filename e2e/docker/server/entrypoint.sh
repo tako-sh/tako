@@ -173,26 +173,6 @@ StandardOutput=append:/tmp/tako-server.log
 StandardError=append:/tmp/tako-server.log
 UNIT
 
-# The first host owns the fixture database. Run the image's PGDG packages
-# on loopback so the deployment suite needs no nested container engine.
-if [ "${E2E_POSTGRES:-0}" = 1 ]; then
-  password=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
-  pwfile=$(mktemp /var/lib/postgresql/e2e.XXXXXX)
-  printf '%s\n' "$password" > "$pwfile"
-  chown postgres:postgres "$pwfile"
-  pg_createcluster 19 e2e -p 5432 -o shared_preload_libraries=pg_stat_statements -- --auth-host=scram-sha-256 --auth-local=peer --pwfile="$pwfile"
-  rm -f "$pwfile"
-  (umask 077; printf 'TAKO_POSTGRES_URL=postgresql://postgres:%s@127.0.0.1:5432/postgres\n' "$password" > /etc/e2e-pg.env)
-  unset password
-  cat > /etc/systemd/system/tako-server.service.d/postgres.conf <<'UNIT'
-[Unit]
-Requires=postgresql@19-e2e.service
-After=postgresql@19-e2e.service
-[Service]
-EnvironmentFile=/etc/e2e-pg.env
-UNIT
-fi
-
 # Fixed fixture commands restart the managed proxy and inspect service-owned Compose inputs.
 install -o root -g root -m 0755 /opt/e2e/start-server.sh /usr/local/bin/tako-e2e-start-server
 install -o root -g root -m 0755 /opt/e2e/verify-compose-inputs.sh /usr/local/bin/tako-e2e-verify-compose-inputs

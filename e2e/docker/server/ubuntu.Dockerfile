@@ -1,7 +1,4 @@
-ARG UBUNTU_IMAGE=ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
-FROM ${UBUNTU_IMAGE} AS clean
-USER root
-ENTRYPOINT []
+FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS clean
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -10,7 +7,6 @@ ENV DEBIAN_FRONTEND=noninteractive
 ARG APT_MIRROR=
 
 RUN --mount=type=secret,id=proxy_ca,mode=0444 \
-  rm -f /etc/apt/sources.list.d/pgdg.list; \
   if [ -n "$APT_MIRROR" ]; then \
     sed -i -e "s|http://archive.ubuntu.com/ubuntu|$APT_MIRROR|g" \
       -e "s|http://security.ubuntu.com/ubuntu|$APT_MIRROR|g" \

@@ -149,7 +149,10 @@ After deploy, it runs universal runtime checks:
   checks that a repeated enqueue returns the same run ID. After both servers are
   deployed, it publishes on both, resumes SSE with the other server's cursor,
   and checks concurrent acknowledgements against ordered broker replay on both
-  servers. Only the Store binds the `messages` PostgreSQL database. The Ubuntu fixture uses the PostgreSQL image as its base, starts a loopback writer with a fresh password and supplies `TAKO_POSTGRES_URL` to the server. The harness
+  servers. Only the Store binds the `messages` PostgreSQL database. Both hosts
+  use the installed rootless runtime. The harness checks that the PostgreSQL
+  writer and NATS broker use the pinned images and keep their process identities
+  through server upgrades, runtime restarts and application recovery. It
   exports an unencrypted custom dump, checks its permissions, and verifies that
   importing a SQL script fails without changing any rows. It then adds a row,
   imports the exported file, and checks that the original rows are restored.

@@ -130,10 +130,6 @@ cleanup() {
 trap cleanup EXIT
 
 export E2E_BIN_DIR
-export E2E_POSTGRES=0
-if [[ "${FIXTURE%/}" == e2e/fixtures/javascript/channels-workflows ]]; then
-  export E2E_POSTGRES=1
-fi
 
 cd "$REPO_ROOT"
 
@@ -186,12 +182,7 @@ if [[ "$E2E_USE_PREBUILT" == 1 ]]; then
     docker image inspect "$PROJECT_NAME-$service" >/dev/null
   done
 else
-  host_args=()
-  if [[ "$E2E_POSTGRES" == 1 ]]; then
-    image=$(cat tako-db/postgres.image)
-    host_args+=(--build-arg UBUNTU_IMAGE="$image")
-  fi
-  "${COMPOSE[@]}" build "${host_args[@]}" server-ubuntu server-alma runner
+  "${COMPOSE[@]}" build server-ubuntu server-alma runner
 fi
 "${COMPOSE[@]}" run --rm --no-deps --entrypoint sh runner \
   -c "rm -f /opt/e2e/keys/id_ed25519 /opt/e2e/keys/id_ed25519.pub && ssh-keygen -t ed25519 -N '' -f /opt/e2e/keys/id_ed25519 -q"

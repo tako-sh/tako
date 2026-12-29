@@ -167,7 +167,9 @@ async function workload(kind: string): Promise<Record<string, any>> {
     await run(["/usr/local/bin/tako-server", "runtime-ctl", "list"]),
   )) {
     const role = (record.labels ?? {})[label];
-    if (!record.running || !role) continue;
+    // The cold-start drill stops only project containers. System service
+    // continuity is checked independently across both deployment hosts.
+    if (!record.running || !role || record.labels["sh.tako.kind"] === "system") continue;
     if (record.runtime !== "tako-run") {
       throw new Error(`Expected the installed tako-run backend for ${role}`);
     }

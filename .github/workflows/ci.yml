@@ -750,8 +750,7 @@ jobs:
         run: |
           set -euo pipefail
           sh e2e/prepare-ci-host.sh
-          image=$(cat tako-db/postgres.image)
-          docker compose -p tako-e2e -f e2e/docker/compose.yml build --build-arg UBUNTU_IMAGE="$image" server-ubuntu server-alma runner
+          docker compose -p tako-e2e -f e2e/docker/compose.yml build server-ubuntu server-alma runner
           docker run --rm --privileged --cgroupns=private \
             -e TAKO_TEST_SERVER_BIN=/workspace/.e2e-bin/glibc/tako-server \
             -v "$PWD:/workspace:ro" tako-e2e-server-ubuntu \
