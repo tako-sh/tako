@@ -2,6 +2,10 @@
 //! JetStream so recovery never depends on a running data plane.
 #[cfg(feature = "server")]
 mod catalog;
+#[cfg(any(feature = "server", feature = "local"))]
+mod config;
+#[cfg(feature = "local")]
+mod local;
 #[cfg(feature = "server")]
 pub use catalog::Inventory;
 #[cfg(feature = "server")]

@@ -4,6 +4,7 @@
 //! into a new cluster or publish a partially restored generation.
 use crate::{
     Bus, Result,
+    config::{config, repair_key},
     control::{BrokerId, Phase},
     service::Work,
 };
@@ -153,35 +154,6 @@ fn start(root: &Path, config: &str) -> Result<Server> {
     Ok(Server(
         cmd.spawn().map_err(|e| format!("start nats-server: {e}"))?,
     ))
-}
-
-fn config(name: &str, addr: SocketAddr, token: &str) -> String {
-    format!(
-        r#"server_name: "{name}"
-listen: "{addr}"
-system_account: SYS
-accounts {{
-    SYS {{ users: [{{user: repair, password: "{repair}", permissions: {{publish: ["$JS.API.SERVER.REMOVE"], subscribe: ["_INBOX.>"]}}}}] }}
-    KV {{ jetstream: {{ max_file: 6GB, max_memory: 0 }}, users: [{{user: kv, password: "{token}"}}] }}
-    WORKFLOW {{ jetstream: {{ max_file: 8GB, max_memory: 0 }}, users: [{{user: workflow, password: "{token}"}}] }}
-    REPLAY {{ jetstream: {{ max_file: 2GB, max_memory: 0 }}, users: [{{user: replay, password: "{token}"}}] }}
-}}
-max_payload: 8388608
-jetstream {{
-    store_dir: "./store"
-    key: "@STORAGE_KEY@"
-    max_memory_store: 64MB
-    max_file_store: 16GB
-    sync_interval: always
-}}
-"#,
-        repair = repair_key(token)
-    )
-}
-
-fn repair_key(token: &str) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(format!("repair/{token}")))
 }
 
 fn cluster_config(

@@ -7,7 +7,7 @@ use tako_oci::{
     service::{Mount, Network, PublishedPort, Secret, Service},
 };
 
-const IMAGE: &str = include_str!("../../nats.image").trim_ascii();
+use crate::config::IMAGE;
 const GRACE: u64 = 90;
 
 pub(super) struct Unit {

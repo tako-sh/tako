@@ -13,6 +13,7 @@ server = [
     "dep:serde", "dep:slog", "dep:tako-core", "dep:tako-oci", "dep:tracing",
 ]
 testing = ["server"]
+local = ["dep:getrandom", "dep:serde", "dep:tempfile"]
 
 [[test]]
 name = "expand"
@@ -22,6 +23,7 @@ required-features = ["testing"]
 tako-oci = { path = "../tako-oci", optional = true }
 tako-core = { path = "../tako-core", optional = true }
 bytes = "1"
+tempfile = { workspace = true, optional = true }
 async-nats = "0.53"
 base64 = "0.22"
 hex.workspace = true

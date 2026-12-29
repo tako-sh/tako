@@ -6752,6 +6752,7 @@ dependencies = [
  "smoltcp",
  "ssh-key",
  "sysinfo",
+ "tako-broker",
  "tako-builder",
  "tako-cache",
  "tako-channels",

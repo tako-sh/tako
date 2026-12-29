@@ -13,7 +13,11 @@ use std::{
 };
 
 #[derive(Clone, Default)]
-pub struct Bus(Arc<RwLock<Option<[Connection; 3]>>>);
+pub struct Bus {
+    links: Arc<RwLock<Option<[Connection; 3]>>>,
+    #[cfg(feature = "local")]
+    local: Option<Arc<crate::local::Local>>,
+}
 #[derive(Clone)]
 struct Connection {
     client: Client,
@@ -21,7 +25,7 @@ struct Connection {
 }
 impl PartialEq for Bus {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.links, &other.links)
     }
 }
 impl Eq for Bus {}
@@ -95,6 +99,16 @@ fn wait<T: Send + 'static>(f: impl Future<Output = Result<T>> + Send + 'static) 
 }
 
 impl Bus {
+    /// Constructing a client does no IO. Stateless apps and live delivery
+    /// never need the container runtime.
+    #[cfg(feature = "local")]
+    pub fn local(root: std::path::PathBuf) -> Self {
+        Self {
+            local: Some(Arc::new(crate::local::Local::new(root))),
+            ..Self::default()
+        }
+    }
+
     pub fn connect(&self, servers: Vec<String>, token: String, replicas: usize) -> Result<()> {
         if ![1, 3].contains(&replicas) || servers.is_empty() {
             return Err("invalid JetStream placement".into());
@@ -127,21 +141,27 @@ impl Bus {
         for link in &links {
             link.api("INFO", json!({}))?;
         }
-        *self.0.write() = Some(links);
+        *self.links.write() = Some(links);
         Ok(())
     }
     pub fn pause(&self) {
-        *self.0.write() = None;
+        *self.links.write() = None;
     }
     pub fn online(&self) -> bool {
-        self.0.read().as_ref().is_some_and(|links| {
+        self.links.read().as_ref().is_some_and(|links| {
             links
                 .iter()
                 .all(|c| c.client.connection_state() == async_nats::connection::State::Connected)
         })
     }
     fn link(&self, kind: Kind) -> Result<Connection> {
-        self.0
+        #[cfg(feature = "local")]
+        if let Some(local) = &self.local
+            && !self.online()
+        {
+            local.ensure(self)?;
+        }
+        self.links
             .read()
             .as_ref()
             .map(|links| links[kind as usize].clone())
