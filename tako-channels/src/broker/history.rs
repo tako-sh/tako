@@ -9,6 +9,10 @@ use tako_broker::stream::{Record, Stream};
 #[derive(Serialize, Deserialize)]
 struct Entry {
     epoch: [u8; 16],
+    // Recovery changes the public cursor scope without rewriting the
+    // historical predecessor chain or any stored events.
+    #[serde(skip)]
+    recovery: Option<[u8; 16]>,
     at: i64,
     lifecycle: ChannelLifecycle,
     // A sync can extend activity without allocating a user-visible position.
@@ -37,6 +41,7 @@ impl Entry {
         getrandom::fill(&mut epoch).map_err(invalid)?;
         Ok(Self {
             epoch,
+            recovery: None,
             at,
             lifecycle: ChannelLifecycle::default(),
             head: 0,
@@ -50,10 +55,20 @@ impl Entry {
             .as_ref()
             .is_some_and(|event| event.r#type == CLOSE_MESSAGE_TYPE)
     }
+    fn cursor_epoch(&self) -> [u8; 16] {
+        let Some(recovery) = self.recovery else {
+            return self.epoch;
+        };
+        let hash = Sha256::new()
+            .chain_update(self.epoch)
+            .chain_update(recovery)
+            .finalize();
+        hash[..16].try_into().unwrap()
+    }
     fn message(&self, channel: &str) -> Result<ChannelMessage> {
         let payload = self.event.as_ref().ok_or_else(|| invalid("message"))?;
         Ok(ChannelMessage {
-            id: ReplayCursor::scoped(self.epoch, channel, self.head as i64).to_string(),
+            id: ReplayCursor::scoped(self.cursor_epoch(), channel, self.head as i64).to_string(),
             event_id: None,
             channel: channel.into(),
             r#type: payload.r#type.clone(),
@@ -61,7 +76,7 @@ impl Entry {
         })
     }
     fn cursor(&self, channel: &str, requested: Option<ReplayCursor>) -> Result<ReplayCursor> {
-        let head = ReplayCursor::scoped(self.epoch, channel, self.head as i64);
+        let head = ReplayCursor::scoped(self.cursor_epoch(), channel, self.head as i64);
         if let Some(cursor) = requested {
             if head.scope != cursor.scope
                 || !(self.floor as i64..=self.head as i64).contains(&cursor.position)
@@ -135,7 +150,8 @@ impl Entry {
                 break;
             }
             pos = row.seq;
-            let entry = Entry::decode(row)?;
+            let mut entry = Entry::decode(row)?;
+            entry.recovery = self.recovery;
             if entry.epoch != self.epoch || entry.predecessor != previous {
                 return Err(ChannelError::StaleCursor);
             }
@@ -240,6 +256,11 @@ fn execute(bus: &Bus, req: Request) -> Result<serde_json::Value> {
                 Entry::empty(now)?
             }
         };
+        if let Some(recovery) = info["config"]["metadata"]["tako_recovery_id"].as_str() {
+            let mut bytes = [0; 16];
+            hex::decode_to_slice(recovery, &mut bytes).map_err(invalid)?;
+            state.recovery = Some(bytes);
+        }
         state.advance(&stream, &key, now)?;
         let (payload, settings) = match &req.op {
             Operation::Read(_, after, limit) => {
@@ -363,4 +384,20 @@ fn prune_removes_only_the_expired_prefix() {
     assert_eq!(oldest(), first);
     prune(&stream, 4_001, 0).unwrap();
     assert_eq!(oldest(), second);
+}
+
+#[test]
+fn restore_rejects_old_cursors_even_at_an_identical_sequence() {
+    let mut entry = Entry::empty(0).unwrap();
+    entry.head = 42;
+    let original = entry.cursor("room", None).unwrap();
+    let stored = serde_json::to_vec(&entry).unwrap();
+    entry.recovery = Some([9; 16]);
+    assert!(matches!(
+        entry.cursor("room", Some(original)),
+        Err(ChannelError::StaleCursor)
+    ));
+    let current = entry.cursor("room", None).unwrap();
+    assert!(entry.cursor("room", Some(current)).is_ok());
+    assert_eq!(stored, serde_json::to_vec(&entry).unwrap());
 }

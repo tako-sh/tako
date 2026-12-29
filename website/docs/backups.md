@@ -9,7 +9,7 @@ Choose a backup plan for each kind of data.
 | ------------------------------------------------------ | -------------------------------------------------- | ----------------------------------------------------- |
 | [Hosted databases](/databases/) | Latest confirmed encrypted PostgreSQL dump | `[envs.<env>].backup.storage` or `[db.<name>].backup` |
 | [KV stores](/kv/)                                      | Latest confirmed encrypted snapshot         | `[envs.<env>].backup.storage` or `[kv.<name>].backup` |
-| [Workflow history](/workflows/#storage-and-multiple-servers) | Broker replication only | No off-network backup |
+| [Workflow history](/workflows/#storage-and-multiple-servers) | Replication and optional encrypted snapshots | [Broker recovery](#recover-broker-history) |
 | Files in `TAKO_DATA_DIR` and `TAKO_SHARED_DATA_DIR`    | Copy them yourself or use S3 [storage](/storage/). | —                                                     |
 | Compose named volumes, external databases, S3 contents | Protect separately                                 | —                                                     |
 | Network membership, shared secrets, device keys        | Protect separately                                 | —                                                     |
@@ -79,3 +79,29 @@ Inspect `tako db status --json`, `tako kv status --json`, and app logs, request 
 ## Container data
 
 Standalone container releases mount private app data at `/tako/data` by default and shared data at `/tako/shared-data`. Compose services receive the managed shared mount and `TAKO_SHARED_DATA_DIR`. Neither these mounts nor named volumes are backed up by Tako. Hosted [databases](/databases/) and [KV stores](/kv/) use their own backup settings, including when bound to SDK-enabled containers.
+
+## Recover broker history
+
+Use [scripts/broker-recovery.py](https://github.com/tako-sh/tako/blob/next/scripts/broker-recovery.py) on one broker host. It snapshots each workflow and durable channel stream through the NATS backup API. It validates every archive before publishing one encrypted restic snapshot. KV has its own restoration path. The tool excludes KV grants, Raft membership, device credentials, live presence and ephemeral events.
+
+Run as the service account with Python 3, restic and the installed NATS client. Put the restic password file and repository credentials outside the data directory. Keep a separate copy of the password. Use a private, encrypted temporary filesystem with space for the uncompressed history. Set `config` to the current generation’s private `server.conf` under the network directory, and `network` to its 32-character network ID.
+
+```bash
+export RESTIC_REPOSITORY=s3:s3.amazonaws.com/my-private-bucket/broker
+export RESTIC_PASSWORD_FILE=/run/secrets/restic-password
+export PATH="/usr/local/libexec/tako:$PATH"
+restic init  # only for a new repository
+python3 scripts/broker-recovery.py backup --network "$network" --config "$config"
+restic snapshots --tag "tako-broker-$network"
+```
+
+Schedule backup on one replica. Monitor exits and test a restore before relying on it. Streams have independent snapshot times. A disaster can lose changes after each snapshot. Reconcile external effects with idempotency keys before restarting workers.
+
+For total data loss, first fence the original cluster and stop all writers, workers and channel clients. Recover workspace membership separately. Bring up an empty broker for the same network with fresh credentials. Keep applications offline throughout recovery. Use the **destination** configuration and an explicit snapshot ID.
+
+```bash
+python3 scripts/broker-recovery.py restore --offline --network "$network" \
+  --config "$destination_config" --snapshot "$snapshot_id"
+```
+
+The restore verifies the repository data, checks each stream’s message count and sequence range, and waits for the new replicas. Old channel cursors expire so clients reload authoritative state. A partial restore leaves the destination offline. Retry against a fresh empty broker. Restore databases and KV separately, then verify application state before resuming traffic.

@@ -474,7 +474,7 @@ Each claim receives a distinct ownership identifier. After its lease expires, a 
 
 All servers use the stream leader’s timestamp to renew and check leases. Keep broker and worker clocks synchronized, especially across leader elections, cron boundaries and sleep deadlines.
 
-The broker sets `sync_interval: always` on every replica. This adds disk latency to each write and reduces the risk of losing acknowledged checkpoints during simultaneous host failures. Without a broker quorum, claims and writes fail until the broker recovers. A three-replica stream tolerates one host failure. Workflow history is outside SQL and KV backups. There is currently no recovery from losing all broker disks.
+The broker sets `sync_interval: always` on every replica. This adds disk latency to each write and reduces the risk of losing acknowledged checkpoints during simultaneous host failures. Without a broker quorum, claims and writes fail until the broker recovers. A three-replica stream tolerates one host failure. Workflow history is outside SQL and KV backups. Use [broker snapshots](/backups/#recover-broker-history) to protect against losing all broker disks.
 
 Tako keeps finished runs for at least 184 days by default, covering six calendar months, then removes them and their saved steps in small batches. The age is measured from completion, so long sleeps and waits do not shorten a run's history. Cleanup is best effort while the workflow runtime is active; stopped or retired stores can keep older rows until the runtime starts again. To change the age or keep history indefinitely, set `retention` in `tako.toml`:
 
