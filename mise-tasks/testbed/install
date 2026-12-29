@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-#MISE description="Install tako-server in the temporary Docker testbed server container"
+#MISE description="Install Tako Server in the temporary Docker testbed server container"
 set -euo pipefail
 
 container_name="tako-testbed"
 docker_ssh_port="2222"
 artifacts_dir="dist"
-server_archive="tako-server-linux-aarch64-glibc.tar.zst"
+arch="$(docker exec "$container_name" uname -m)"
+case "$arch" in x86_64|aarch64) ;; *) echo "Unsupported testbed architecture: $arch" >&2; exit 1 ;; esac
+server_archive="tako-server-linux-$arch-glibc.tar.zst"
 docker_ssh_key_file="local-dev/tmp/docker_ssh_key"
 
 if [ ! -f "$docker_ssh_key_file" ]; then
@@ -18,24 +20,38 @@ docker cp "$artifacts_dir/$server_archive.sha256" "$container_name:/root/tako-se
 
 ssh_args=(
     -F /dev/null
-    -o StrictHostKeyChecking=no
-    -o UserKnownHostsFile=/dev/null
+    -o StrictHostKeyChecking=yes
+    -o UserKnownHostsFile=local-dev/tmp/known_hosts
     -o GlobalKnownHostsFile=/dev/null
     -o IdentitiesOnly=yes
     -i "$(cat "$docker_ssh_key_file")"
     -p "$docker_ssh_port"
 )
 
-ssh "${ssh_args[@]}" root@localhost \
+ssh "${ssh_args[@]}" root@127.0.0.1 \
     'TAKO_RESTART_SERVICE=0 TAKO_SERVER_URL=file:///root/tako-server.tar.zst TAKO_SSH_PUBKEY="$(cat /root/.ssh/authorized_keys)" sh -s' \
     < ./scripts/install-tako-server.sh
 
-ssh "${ssh_args[@]}" root@localhost 'sh -eu' <<'REMOTE'
-# Use the production lifecycle. A testbed requires a running systemd manager.
-test -d /run/systemd/system
-if [ -f /opt/tako/native-network.json ]; then
-  /usr/local/bin/tako-server-service configure 80 443
-else
-  systemctl start tako-pairing-complete.path tako-pairing.service
-fi
+ssh "${ssh_args[@]}" root@127.0.0.1 'sh -eu' <<'REMOTE'
+for binary in tako-agent tako-proxy tako-runtime tako-image-worker tako-run; do
+  test -x "/usr/local/bin/$binary"
+  test "$(stat -Lc %U "/usr/local/bin/$binary")" = tako-updater
+  su -s /bin/sh tako -c "test ! -w /usr/local/bin/$binary"
+done
+for binary in tako-provision tako-updater tako-agent tako-network; do
+  test "$(stat -Lc %U "/usr/local/libexec/tako/$binary")" = root
+done
+echo 'Verified the installed release and helper ownership'
+
+# Verify the unattended enrollment path without publishing a listener or token.
+handoff=$(mktemp -d /var/lib/tako-test-pair.XXXXXXXX)
+runuser -u tako -- /usr/local/libexec/tako/tako-agent pairing serve --data-dir /opt/tako --listen-port 18443 &
+issuer=$!
+trap 'kill "$issuer" 2>/dev/null || true; wait "$issuer" || true; rm -f "$handoff/token"; rmdir "$handoff"' EXIT
+/usr/local/libexec/tako/tako-network --pairing-file "$handoff/token" \
+  --data-dir /opt/tako --endpoint 192.0.2.1:18443 --wireguard-endpoint 192.0.2.1:51820 \
+  --https-port 18443 --listen-port 18443 --ssh-port 22
+test -s "$handoff/token"
+test "$(stat -c %u:%a "$handoff/token")" = 0:600
+echo 'Verified the protected pairing handoff'
 REMOTE

@@ -28,7 +28,7 @@ pub fn pairing_file(path: &str, args: &[&str]) -> Result<()> {
                 "-u",
                 "tako",
                 "--",
-                "/usr/local/bin/tako-server",
+                "/usr/local/libexec/tako/tako-agent",
                 "pairing",
                 "issue",
             ])

@@ -5,11 +5,10 @@ set -euo pipefail
 container_name="tako-testbed"
 image_name="tako-testbed:local"
 docker_ssh_port="2222"
-docker_platform="linux/arm64"
+docker_platform="${DOCKER_DEFAULT_PLATFORM:-linux/$(docker version -f '{{.Server.Arch}}')}"
 testbed_tmp_dir="local-dev/tmp"
 docker_ssh_key_file="local-dev/tmp/docker_ssh_key"
 
-docker rm -f "$container_name" 2>/dev/null || true
 docker build --platform "$docker_platform" -f docker/testbed.Dockerfile -t "$image_name" .
 mkdir -p "$testbed_tmp_dir"
 pubkey_file="${SSH_PUBKEY_FILE:-}"
@@ -28,17 +27,23 @@ if [ ! -f "$key_file" ]; then
     exit 1
 fi
 printf "%s\n" "$key_file" > "$docker_ssh_key_file"
+docker rm -f "$container_name" 2>/dev/null || true
 docker run -d \
     --name "$container_name" \
-    -p "$docker_ssh_port":22 \
+    -p "127.0.0.1:$docker_ssh_port:22" \
     -v "$pubkey_file:/run/authorized_keys:ro" \
     --platform "$docker_platform" \
-    "$image_name" sh -lc '/usr/local/bin/install-authorized-key && exec /usr/sbin/sshd -D -e'
-mkdir -p "$HOME/.ssh"
-touch "$HOME/.ssh/known_hosts"
-ssh-keygen -R "[localhost]:$docker_ssh_port" >/dev/null 2>&1 || true
-# Wait for sshd to be ready, then pin the host key for strict SSH verification.
-for _ in 1 2 3 4 5; do
-    ssh-keyscan -p "$docker_ssh_port" localhost >> "$HOME/.ssh/known_hosts" 2>/dev/null && break
+    "$image_name"
+# Trust the host key from the container we just started. Do not mutate the
+# operator's SSH configuration or trust a different port listener.
+for _ in {1..25}; do
+    if docker exec "$container_name" test -s /etc/ssh/ssh_host_ed25519_key.pub && \
+       docker exec "$container_name" test -s /root/.ssh/authorized_keys; then
+        printf '[127.0.0.1]:%s %s\n' "$docker_ssh_port" \
+          "$(docker exec "$container_name" cat /etc/ssh/ssh_host_ed25519_key.pub)" > "$testbed_tmp_dir/known_hosts"
+        exit 0
+    fi
     sleep 1
 done
+echo "The SSH testbed did not start" >&2
+exit 1

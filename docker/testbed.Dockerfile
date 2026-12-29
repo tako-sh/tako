@@ -1,24 +1,17 @@
 # syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
-FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
 
 # Lightweight SSH-accessible debug server image for installer/deploy testing.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    openssh-server \
+    openssh-server systemd dbus libpam-systemd zstd \
     bash \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Keep server dependency installation aligned with the production installer.
-COPY scripts/install-tako-server.sh /tmp/install-tako-server.sh
-RUN chmod +x /tmp/install-tako-server.sh && \
-    printf '#!/bin/sh\nexit 0\n' > /tmp/tako-server && \
-    chmod +x /tmp/tako-server && \
-    TAKO_RESTART_SERVICE=0 TAKO_SERVER_URL="file:///tmp/tako-server" sh /tmp/install-tako-server.sh && \
-    rm -f /tmp/install-tako-server.sh /tmp/tako-server
-
-RUN ssh-keygen -A && \
+# Build a clean SSH target. testbed:install stages the actual release bundle.
+RUN rm -f /etc/ssh/ssh_host_* && \
     mkdir -p /var/run/sshd /run/sshd /root/.ssh && \
     chmod 700 /root/.ssh && \
     sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config && \
@@ -30,4 +23,5 @@ COPY docker/install-authorized-key.sh /usr/local/bin/install-authorized-key
 RUN chmod +x /usr/local/bin/install-authorized-key
 
 EXPOSE 22
+ENTRYPOINT ["/usr/local/bin/install-authorized-key"]
 CMD ["/usr/sbin/sshd", "-D", "-e"]

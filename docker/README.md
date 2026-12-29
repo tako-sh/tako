@@ -1,20 +1,7 @@
-# Docker Assets
+# SSH installer testbed
 
-Internal Docker tooling for debugging Tako.
+`mise run testbed:create` starts a clean Ubuntu SSH container on `127.0.0.1:2222`. Set `SSH_PUBKEY_FILE` and `SSH_PRIVATE_KEY_FILE` to choose a local key pair. The task pins the container host key in `local-dev/tmp/known_hosts`.
 
-## Files
+Build the server archive with `mise run build:tako-server x86_64` (or `aarch64` for arm64 Docker hosts). Then run `mise run testbed:install` to install that archive over SSH and verify release ownership, service account permissions and root-only pairing token delivery.
 
-- `testbed.Dockerfile`: internal debug container (Debian Bookworm + sshd) used for deploy/install debugging.
-  - Bootstraps server-side dependencies through `scripts/install-tako-server.sh` so debug image deps stay aligned with installer behavior.
-- `install-authorized-key.sh`: helper script used by debug container boot flow.
-
-`testbed.Dockerfile` is internal-only and not intended as a production application image.
-
-## Common Commands
-
-From repository root:
-
-```bash
-mise run testbed:create
-mise run testbed:install
-```
+The testbed runs sshd as PID 1. Use the [systemd E2E hosts](../e2e/README.md) for enrollment, real traffic, process recovery and upgrades.
