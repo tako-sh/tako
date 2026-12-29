@@ -2,8 +2,9 @@
 //! containing the applied snapshot, election state and uncommitted suffix.
 //! A process must stop on a storage error before delivering any messages.
 use crate::{
-    Result,
+    PeerMap, Result,
     catalog::{Catalog, Update},
+    rollout,
 };
 use protobuf::Message as Proto;
 use raft::eraftpb::{
@@ -28,6 +29,7 @@ type Placements = BTreeMap<BrokerId, Placement>;
 
 #[derive(Serialize, Deserialize)]
 enum Change {
+    Rollout(rollout::State),
     Placement {
         broker: BrokerId,
         placement: Placement,
@@ -42,6 +44,7 @@ enum Change {
 struct State {
     placements: Placements,
     releases: Catalog,
+    rollout: rollout::State,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +198,49 @@ impl Controller {
                 vec![],
                 serde_json::to_vec(&Change::Report { server, update })?,
             )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollout_view(&self, peers: &PeerMap) -> Result<rollout::View> {
+        let conf = self.members()?;
+        let stable = self.leader() != 0
+            && !self.node.raft.has_pending_conf()
+            && conf.voters_outgoing.is_empty()
+            && conf.learners_next.is_empty()
+            && matches!(conf.voters.len(), 1 | 3)
+            && (peers.len() < 3 || conf.voters.len() == 3)
+            && conf.voters.len() + conf.learners.len() == peers.len()
+            && conf
+                .voters
+                .iter()
+                .chain(&conf.learners)
+                .all(|id| peers.contains_key(id))
+            && self
+                .state
+                .placements
+                .values()
+                .all(|p| p.phase == Phase::Serving);
+        Ok(self
+            .state
+            .rollout
+            .view(self.node.raft.id, self.node.raft.term, peers, stable))
+    }
+
+    pub(crate) fn rollout_report(
+        &mut self,
+        votes: &mut rollout::Votes,
+        peers: &PeerMap,
+        from: u64,
+        report: rollout::Report,
+    ) -> Result<()> {
+        if !self.idle() {
+            return Ok(());
+        }
+        let view = self.rollout_view(peers)?;
+        if let Some(next) = votes.transition(view, peers, from, report, std::time::Instant::now()) {
+            self.node
+                .propose(vec![], serde_json::to_vec(&Change::Rollout(next))?)?;
         }
         Ok(())
     }
@@ -370,6 +416,7 @@ impl Controller {
             if !e.data.is_empty() {
                 match e.get_entry_type() {
                     EntryType::EntryNormal => match serde_json::from_slice(&e.data)? {
+                        Change::Rollout(next) => self.state.rollout.commit(next, e.index),
                         Change::Placement { broker, placement } => {
                             self.state.placements.insert(broker, placement);
                         }

@@ -104,6 +104,7 @@ impl Broker {
 #[derive(Clone)]
 pub struct Brokers {
     reports: crate::catalog::Reports,
+    pub rollouts: crate::rollout::Rollouts,
     admitted: Arc<BTreeMap<BrokerId, Broker>>,
     stop: watch::Sender<bool>,
 }
@@ -126,6 +127,7 @@ impl Brokers {
             .collect();
         Self {
             reports: Default::default(),
+            rollouts: Default::default(),
             admitted: Arc::new(admitted),
             stop: watch::channel(false).0,
         }
@@ -177,6 +179,7 @@ impl Brokers {
 enum Frame {
     Raft(#[serde(with = "crate::binary")] Vec<u8>),
     Report(crate::catalog::Update),
+    Rollout(crate::rollout::Report),
     Create(BrokerId),
     Activate(BrokerId, u64),
 }
@@ -279,6 +282,7 @@ impl Brokers {
     pub fn stop(&self) {
         self.stop.send_replace(true);
         self.reports.clear();
+        self.rollouts.publish(None);
         for broker in self.admitted.values() {
             broker.bus.pause();
         }
@@ -473,9 +477,11 @@ impl Agent {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut rounds = 0;
+        let mut votes = crate::rollout::Votes::default();
         loop {
             let mut reconcile = false;
             let mut incoming_report = None;
+            let mut rollout = None;
             let c = &mut self.controller;
             tokio::select! {
                 _=tick.tick()=>{
@@ -498,6 +504,9 @@ impl Agent {
                         if c.is_leader() && service.admitted.contains_key(&broker) {
                             let _ = c.activate(broker, id, generation);
                         }
+                    }
+                    Some(Event::Incoming(id, Frame::Rollout(report), _budget)) => {
+                        rollout = Some((id, report));
                     }
                     Some(Event::Incoming(id, Frame::Report(update), _budget)) => {
                         incoming_report = Some((id, update));
@@ -562,6 +571,23 @@ impl Agent {
                     outbound.push((c.leader(), Frame::Report(update), false));
                 }
             }
+            if reconcile
+                && admitted
+                && c.leader() != 0
+                && let Some(report) = service.rollouts.take()
+            {
+                if c.is_leader() {
+                    rollout = Some((self.id, report));
+                } else {
+                    outbound.push((c.leader(), Frame::Rollout(report), false));
+                }
+            }
+            if let Some((from, report)) = rollout
+                && admitted
+                && c.is_leader()
+            {
+                c.rollout_report(&mut votes, &peers, from, report)?;
+            }
             for msg in c.ready()? {
                 outbound.push((
                     msg.to,
@@ -572,6 +598,13 @@ impl Agent {
             // ready() has durably persisted the committed state before
             // anything becomes visible to management clients.
             service.reports.refresh(c.releases(), &peers);
+            if reconcile {
+                service.rollouts.publish(if admitted {
+                    Some(c.rollout_view(&peers)?)
+                } else {
+                    None
+                });
+            }
             for (to, frame, snap) in outbound {
                 let Some(&destination) = peers.get(&to) else {
                     c.unreachable(to);

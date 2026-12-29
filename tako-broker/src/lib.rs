@@ -8,6 +8,8 @@ pub use catalog::Inventory;
 mod control;
 #[cfg(feature = "server")]
 pub use control::Phase;
+#[cfg(feature = "server")]
+pub mod rollout;
 pub mod stream;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
