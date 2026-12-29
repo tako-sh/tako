@@ -21,15 +21,29 @@ impl SshClient {
     }
 
     pub(super) fn tako_restart_command() -> String {
-        Self::run_as_root(&format!("{TAKO_SERVER_SERVICE_HELPER} restart"))
+        "systemctl --no-ask-password restart tako-agent.service".into()
     }
 
     pub(super) fn tako_reload_command() -> String {
-        Self::run_as_root(&format!("{TAKO_SERVER_SERVICE_HELPER} reload"))
+        r#"set -eu
+pid() { systemctl show --property MainPID --value tako-proxy.service; }
+old=$(pid)
+systemctl --no-ask-password reload tako-proxy.service
+for attempt in $(seq 1 45); do
+  new=$(pid)
+  if [ "$new" != 0 ] && [ "$new" != "$old" ]; then
+    systemctl is-active --quiet tako-proxy.service
+    exit 0
+  fi
+  sleep 1
+done
+echo 'Tako proxy did not take over' >&2
+exit 1"#
+            .into()
     }
 
     pub(super) fn tako_service_status_command() -> &'static str {
-        "if command -v systemctl >/dev/null 2>&1; then tako_service_state=$(systemctl is-active tako-server 2>/dev/null) || true; printf '%s\\n' \"${tako_service_state:-unknown}\"; else echo unknown; fi"
+        "if command -v systemctl >/dev/null 2>&1; then tako_service_state=$(systemctl is-active tako-agent.service 2>/dev/null) || true; printf '%s\\n' \"${tako_service_state:-unknown}\"; else echo unknown; fi"
     }
 
     pub async fn tako_reload(&self) -> SshResult<()> {
@@ -68,7 +82,7 @@ impl SshClient {
     }
 
     pub(super) fn socket_request_command() -> &'static str {
-        "/usr/local/bin/tako-server --socket-request"
+        "/usr/local/bin/tako-agent --socket-request"
     }
 
     pub(super) fn extract_socket_stdout(output: CommandOutput) -> SshResult<String> {

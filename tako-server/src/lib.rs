@@ -268,6 +268,10 @@ pub struct Args {
     #[arg(long, hide = true, num_args = 0..=1, value_name = "NAME")]
     pub server_name: Option<Option<String>>,
 
+    /// Print the exact WireGuard address for socket activation.
+    #[arg(long, hide = true)]
+    pub dns_address: bool,
+
     /// Run the separately supervised native network agent.
     #[arg(long, conflicts_with = "network_bootstrap")]
     pub network_agent: bool,
@@ -293,13 +297,28 @@ pub struct Args {
     pub image_worker: bool,
 }
 
+#[cfg(target_os = "linux")]
+pub fn provision_main() -> std::io::Result<()> {
+    isolation::provision_stdio()
+}
+
 pub fn agent_main() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(target_os = "linux")]
-    if std::env::args().nth(1).as_deref() == Some("--provision-app") {
-        return isolation::run_helper(&std::env::args().skip(2).collect::<Vec<_>>())
-            .map_err(|error| std::io::Error::other(error).into());
-    }
     let args = Args::parse();
+    if args.dns_address {
+        let data_dir = Path::new(args.data_dir.as_deref().unwrap_or("/opt/tako"));
+        let config = tako_network::NodeConfig::load(data_dir)?;
+        let member = config
+            .bootstrap
+            .members
+            .iter()
+            .find(|m| m.device_id == config.server_id)
+            .ok_or("missing native identity")?;
+        println!(
+            "{}",
+            config.network.id.address(&member.request.wg_public_key)
+        );
+        return Ok(());
+    }
     if args.socket_request {
         socket::request(args.socket)?;
         return Ok(());
@@ -369,7 +388,10 @@ fn init_tracing_and_run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(target_os = "linux")]
         {
             let data_dir = args.data_dir.as_deref().unwrap_or("/opt/tako");
-            tokio::runtime::Runtime::new()?.block_on(native_agent::run(Path::new(data_dir)))?;
+            tokio::runtime::Runtime::new()?.block_on(async {
+                supervision::watchdog();
+                native_agent::run(Path::new(data_dir)).await
+            })?;
             return Ok(());
         }
     }

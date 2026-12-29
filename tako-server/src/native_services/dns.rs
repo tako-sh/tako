@@ -398,9 +398,27 @@ pub async fn serve_dns(
             "Compose DNS requires an authenticated relay",
         ));
     }
-    let tcp = TcpListener::bind(bind).await?;
+    let (tcp, udp) = if bind.port() == 53 {
+        use std::os::fd::FromRawFd;
+        crate::activation::verify_activation(2)?;
+        // SAFETY: the service's sole activation socket declares TCP then UDP.
+        let tcp = unsafe { std::net::TcpListener::from_raw_fd(3) };
+        let udp = unsafe { std::net::UdpSocket::from_raw_fd(4) };
+        if tcp.local_addr()? != bind || udp.local_addr()? != bind {
+            return Err(io::Error::other(
+                "DNS activation address differs from the WireGuard identity",
+            ));
+        }
+        tcp.set_nonblocking(true)?;
+        udp.set_nonblocking(true)?;
+        (TcpListener::from_std(tcp)?, UdpSocket::from_std(udp)?)
+    } else {
+        let tcp = TcpListener::bind(bind).await?;
+        let udp = UdpSocket::bind(tcp.local_addr()?).await?;
+        (tcp, udp)
+    };
     let bind = tcp.local_addr()?;
-    let udp = Arc::new(UdpSocket::bind(bind).await?);
+    let udp = Arc::new(udp);
     let mut jobs = JoinSet::new();
     let mut buffer = vec![0; MAX_QUERY + 1];
     let mut udp_backoff = AcceptBackoff::new();

@@ -3,7 +3,7 @@ title: Servers
 description: "Enroll Tako network servers, select deployment targets, and maintain the service."
 ---
 
-A server is a Linux host running `tako-server`. [Native networks](/networks/) enroll servers and devices with their own keys, resolve trusted membership, and manage apps over pinned HTTPS. Start there for the create, server-add, and environment-selection workflow.
+A server is a Linux host running Tako Server. [Native networks](/networks/) enroll servers and devices with their own keys, resolve trusted membership, and manage apps over pinned HTTPS. Start there for the create, server-add, and environment-selection workflow.
 
 ## Server Setup
 
@@ -64,7 +64,7 @@ If pairing is interrupted, run `tako network server add --network production --n
 
 ### Re-enroll after using an external VPN
 
-Tako manages its own WireGuard network. A server upgrade cannot convert a Tailscale or NetBird installation. The installer stops if it finds an external provider in `/usr/local/libexec/tako/vpn-provider`. Existing native installations can upgrade normally.
+Tako manages its own WireGuard network. A server upgrade cannot convert a Tailscale or NetBird installation. The installer stops if it finds an external provider in `/usr/local/libexec/tako/vpn-provider`.
 
 1. Keep an independent administrator login open. [Back up](/backups/) your application data and preserve any legacy secret keys.
 2. Remove `TAKO_VPN` and `TAKO_VPN_PROVIDER` from provisioning scripts. [Install Tako](/servers/#server-setup) on a fresh host and [enroll it](/servers/#add-a-server) in the native network.
@@ -105,7 +105,7 @@ To stop reporting, disconnect the server in Console, then run `sudo systemctl di
 
 ## Recover a lost client
 
-Use the provider’s web console or root SSH to run `sudo tako-server client invite` on an active server. Join from the replacement machine with `tako network join`. This creates an independent full client. The server’s state, keys, and network agent must still be available. See [Recover access](/networks/#recover-access) for the full handoff and limits.
+Use the provider’s web console or root SSH to run `sudo /usr/local/libexec/tako/tako-agent client invite` on an active server. Join from the replacement machine with `tako network join`. This creates an independent full client. The server’s state, keys, and network agent must still be available. See [Recover access](/networks/#recover-access) for the full handoff and limits.
 
 ## Server Maintenance
 
@@ -125,13 +125,29 @@ Use the exact selector shown by `tako network server list --json`, or a bare ser
 
 Tako uses fixed TCP ports 9847 for SQL and 9848 for KV on the private WireGuard network. Keep both ports closed to the public internet. If you previously configured custom peer ports, remove `TAKO_DATABASE_PEER_PORT` and `TAKO_KV_PEER_PORT` from service settings on every server and restart the affected services before upgrading. Plan a maintenance window because servers using different peer ports cannot reach each other’s databases.
 
-`reload` is zero-downtime by default. Its `--force` flag performs a restart. `upgrade` installs a candidate `tako-server` binary, enters upgrade mode, and reloads it. It restarts the running network agent and optional running standby on the installed binary before leaving upgrade mode. An intentionally stopped standby stays stopped. Rollback also refreshes these companion processes. Any failure after reload begins restores and restarts the previous binary before upgrade mode ends. `network server revoke <selector>` revokes the server's network membership after confirmation. Enforcement on offline peers remains pending until they reconnect. It does not uninstall the service or delete app data.
+`reload` starts a replacement HTTP proxy with the same listening sockets. The old proxy drains after the replacement is ready. If startup fails, the old process continues to serve. Use `--force` to restart the management agent.
+
+### Signed updates
+
+`tako network server upgrade` requires maintenance SSH access to every member. The CLI locks the network, checks each member and upgrades one server at a time. A missing or unhealthy member stops the rollout. The dedicated `tako-updater` account verifies the official release manifest and archive, switches releases atomically and activates only the changed components. A failed activation restores the previous release. A restart after an interrupted update uses the saved recovery journal.
+
+Use `--allow-breaking` to approve a breaking Tako Server release. Database major upgrades and privileged host helpers require separate administrator action. Routine updates use narrowly scoped Polkit rules and work independently of Tako Platform.
+
+To opt in to automatic updates on a single-server network, create `/etc/tako/updates.json` as root. This example allows stable releases marked as safe patches between 02:00 and 05:00 UTC.
+
+```json
+{"automatic":true,"window_utc":[2,5]}
+```
+
+Set `pin` to an exact version to hold that release. The timer skips development builds and multi-server networks. Use the coordinated CLI rollout for those networks.
+
+`network server revoke <selector>` revokes the server's network membership after confirmation. Enforcement on offline peers remains pending until they reconnect. It does not uninstall the service or delete app data.
 
 ### What happens to running apps
 
-The `tako-runtime-anchor.service` user unit holds the rootless user, mount and network namespaces open. The `tako-runtime-network.service` unit manages networking, and `tako-runtime.service` manages workload lifecycle. They run independently from the `tako-server` proxy. During a graceful upgrade the new proxy takes over traffic and reconnects to healthy HTTP containers, workflow workers, and Compose services. They keep their container IDs, processes, and start times. A forced restart or crash can interrupt the proxy and SDK connections while the server recovers.
+The `tako-runtime-anchor.service` user unit holds the rootless user, mount and network namespaces open. The `tako-runtime-network.service` unit manages networking, and `tako-runtime.service` manages workload lifecycle. The proxy and management agent run as independent system services. During a graceful upgrade the new proxy takes over traffic and reconnects to healthy HTTP containers, workflow workers, and Compose services. They keep their container IDs, processes, and start times. While the agent is down the proxy keeps its last routing table. Management requests and cold starts need the agent back online.
 
-Stopping `tako-server` leaves the workloads running. Use **drain** for planned maintenance that requires applications to stop. After a host reboot the server restores the desired workloads from retained releases. Expect new processes and start times. Keep persistent data on volumes or in storage bindings.
+Stopping `tako-agent` leaves the workloads running. Use **drain** for planned maintenance that requires applications to stop. After a host reboot the server restores the desired workloads from retained releases. Expect new processes and start times. Keep persistent data on volumes or in storage bindings.
 
 To check a handover, run the following as the service account before and after a reload. Compare the IDs, PIDs and start times for the same active replicas and make a request to each public route.
 
@@ -146,7 +162,8 @@ tako-runtime runtime-ctl list | jq '.[] | select(.running) | {name, id, runtime,
 
 `network server remove <selector>` takes a server out of its network and wipes it, to retire it or move it to another network. Using the maintenance SSH connection, it lists the server's apps, publishes a revocation of its membership, then deletes every app with its releases, volumes, databases, and backups, and the server's network identity and state. Stopping the network agent withdraws its peers and network SSH keys. Tako stays installed, so rerunning the installer produces a fresh token for another enrollment. `--uninstall` also removes the service, binaries, and service files. If revocation cannot be confirmed, removal fails and leaves the server intact. Offline peers enforce the revocation when they reconnect. If cleanup fails after revocation, removal reports it as incomplete and names the helper to finish it over SSH. The network's last server cannot be removed or revoked: without a server, the network has nowhere to deploy and no server to [recover client access](/networks/#recover-access) from. Add another server first.
 
-Maintenance runs through restricted, root-owned helpers. Upgrades accept only official releases: the CLI verifies the signed release manifest, and the host verifies the archive against that manifest before installation. Install custom builds as administrator; `network server upgrade` rejects `TAKO_DOWNLOAD_BASE_URL` overrides.
+Final cleanup requires administrator access. If the service account cannot finish removal, run the exact command printed by the CLI from an administrator session. Install custom builds as administrator. The updater uses the official release channel only.
+
 
 ## Map an app to servers
 

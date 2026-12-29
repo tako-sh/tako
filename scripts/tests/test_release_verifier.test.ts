@@ -119,9 +119,9 @@ describe("Release verifier roots", () => {
       expect(source).toContain(mldsa);
       expect(source).not.toContain("python3");
     }
-    const rust = readFile(join(ROOT, "tako/src/release_trust.rs"));
-    expect(rust).toContain('include_bytes!("../../release/rsa.pem")');
-    expect(rust).toContain('include_bytes!("../../release/ml-dsa-65.pem")');
+    const rust = readFile(join(ROOT, "release/trust.rs"));
+    expect(rust).toContain('include_bytes!("rsa.pem")');
+    expect(rust).toContain('include_bytes!("ml-dsa-65.pem")');
   });
 
   test.skipIf(!hasMlDsa)("signing script rejects mismatched keys and malformed manifests", () => {

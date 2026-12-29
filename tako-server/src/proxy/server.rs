@@ -76,9 +76,11 @@ pub(crate) fn build_server_with_acme(build: ServerBuildConfig) -> Result<Server>
         .filter(|_| config.http_port != 80)
         .map(|services| format!("[{}]:80", services.address));
 
+    #[cfg(not(target_os = "linux"))]
+    let private_endpoint: Option<String> = None;
     let mut server = Server::new_with_opt_and_conf(None, proxy_server_conf()?);
     server.bootstrap();
-    crate::activation::install(&server, &config).map_err(|error| {
+    crate::activation::install(&server, &config, private_endpoint.as_deref()).map_err(|error| {
         Error::because(ErrorType::InternalError, "invalid activated sockets", error)
     })?;
 

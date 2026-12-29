@@ -65,38 +65,26 @@ upgrade_under_traffic() {
   echo "Graceful handover served $(wc -l < "$TMP_ROOT/handover.log") consecutive HTTP requests"
 }
 
-# Exercise an actual systemd failure with the packaged release and live workloads.
-# Stay on the same admin SSH connection while the network agent is unavailable.
+# Simulate power loss between the atomic pointer switch and service health checks.
 rollback_failed_upgrade() {
   local host=$1
-  lifecycle_host "$host" enter
   ssh_admin "$host" 'sudo -n timeout 180 sh -eu' <<'ROLLBACK'
 test -f /.dockerenv
 case "$(cat /etc/hostname)" in server-ubuntu|server-alma) ;; *) exit 1;; esac
-agent=tako-network-agent.service
-unit=/etc/systemd/system/$agent
-service=/usr/local/bin/tako-server-service
-systemctl is-active --quiet "$agent"
-standby=$(systemctl show -p ActiveState --value tako-server-standby.service)
-before=$(sha256sum "$unit")
-install -m 0755 /usr/local/bin/tako-server /usr/local/bin/tako-server.prev
-TAKO_RESTART_SERVICE=0 TAKO_SERVER_URL=file:///opt/e2e-tako-server.tar.zst sh /opt/e2e/install-server.sh
-# The saved unit must replace this broken one, and a failed try-restart
-# must not turn a previously running agent into a permanently stopped one.
-printf '\n[Service]\nRestart=no\nExecStartPre=/usr/bin/false\n' >> "$unit"
-systemctl daemon-reload
-if "$service" upgrade-companions; then
-  echo 'Expected the agent restart to fail' >&2
-  exit 1
-fi
-systemctl is-failed --quiet "$agent"
-"$service" rollback
-test "$(sha256sum "$unit")" = "$before"
-systemctl is-active --quiet "$agent"
-test "$(systemctl show -p ActiveState --value tako-server-standby.service)" = "$standby"
-"$service" cleanup-upgrade
+cd /var/lib/tako-updater
+before=$(readlink current)
+proxy=$(systemctl show -p MainPID --value tako-proxy.service)
+test ! -e pending.json
+printf '{"previous":"%s","changed":["agent"]}\n' "$before" > pending.json
+chown tako-updater:tako-updater pending.json
+ln -sfnT broken current
+# A recovered transaction is reported as failed to prevent further rollout.
+if systemctl start tako-updater.service; then exit 1; fi
+test "$(readlink current)" = "$before"
+test ! -e pending.json
+systemctl is-active --quiet tako-agent.service
+test "$(systemctl show -p MainPID --value tako-proxy.service)" = "$proxy"
 ROLLBACK
-  lifecycle_host "$host" exit-upgrade
 }
 
 lifecycle_check_sdk() {
@@ -147,9 +135,9 @@ run_lifecycle_checks() {
   # Simulate loss of all application processes while the proxy is absent.
   if [[ "$host" != server-ubuntu ]]; then return 0; fi
   echo "Checking $kind cold recovery on $host"
-  ssh_admin "$host" sudo -n timeout 90 systemctl stop tako-server.service
+  ssh_admin "$host" sudo -n timeout 90 systemctl stop tako-agent.service
   lifecycle_host "$host" cold "$kind"
-  ssh_admin "$host" sudo -n timeout 90 systemctl start tako-server.service
+  ssh_admin "$host" sudo -n timeout 90 systemctl start tako-agent.service
   lifecycle_check_sdk "$host" "$route" "$kind"
   after=$(lifecycle_host "$host" snapshot "$kind")
   jq -e --argjson before "$before" -f "$WORKSPACE/e2e/verify-recovery.jq" <<<"$after" >/dev/null

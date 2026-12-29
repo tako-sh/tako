@@ -42,28 +42,19 @@ jobs:
         run: |
           sudo sh scripts/ci-apt.sh libseccomp-dev
           cargo build --locked --manifest-path tako-run/Cargo.toml
-          cargo build --locked -p tako-network-helper
+          cargo build --locked -p tako-network-helper -p tako-server --bin tako-network --bin tako-updater
           mkdir -p .fixture-bin
-          cp target/debug/tako-network tako-run/target/debug/tako-run .fixture-bin/
+          cp target/debug/tako-updater target/debug/tako-network tako-run/target/debug/tako-run .fixture-bin/
 
-      - name: Verify fixture sudo account
+      - name: Verify installed service privileges
         run: |
           # The Azure mirror next to GitHub's runners; archive.ubuntu.com
           # can be too slow for the fixture's packages within the timeout.
           docker build --target installed --build-context tako_bin=.fixture-bin --build-arg APT_MIRROR=http://azure.archive.ubuntu.com/ubuntu \
             -f e2e/docker/server/${{ matrix.os }}.Dockerfile -t tako-host-fixture .
-          if ! docker run --rm --privileged tako-host-fixture sh -ec '
-            su -s /bin/sh tako -c "sudo -n -l"
-          '; then
-            sudo dmesg | grep 'profile="unix-chkpwd"' || true
-          fi
-          sh e2e/prepare-ci-host.sh
-          docker run --rm --privileged \
-            -v "$PWD/e2e/docker/server/verify-sudo-context.sh:/opt/e2e/verify-sudo-context.sh:ro" \
-            tako-host-fixture sh -ec '
-            su -s /bin/sh tako -c "sudo -n -l"
-            sh /opt/e2e/verify-sudo-context.sh
-          '
+          docker run --rm \
+            -v "$PWD/e2e/docker/server/verify-privileges.sh:/verify.sh:ro" \
+            tako-host-fixture sh /verify.sh
 
       - name: Verify installed native helper
         run: |
@@ -574,6 +565,8 @@ jobs:
             target/release/tako-agent
             target/release/tako-proxy
             target/release/tako-runtime
+            target/release/tako-updater
+            target/release/tako-provision
             target/release/tako-network
             target/release/tako-run
           if-no-files-found: error
@@ -628,6 +621,8 @@ jobs:
             target/release/tako-agent
             target/release/tako-proxy
             target/release/tako-runtime
+            target/release/tako-updater
+            target/release/tako-provision
             target/release/tako-network
             target/release/tako-run
           if-no-files-found: error

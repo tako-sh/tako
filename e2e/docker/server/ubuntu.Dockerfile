@@ -87,7 +87,9 @@ RUN --mount=type=bind,from=tako_bin,target=/binaries \
   fi; \
   printf '#!/bin/sh\nexit 0\n' > /tmp/tako-server; \
   chmod +x /tmp/tako-server; \
-  cp /tmp/tako-server /tmp/tako-runtime; tar -cf /tmp/release.tar -C /tmp tako-server tako-runtime -C /binaries tako-network tako-run; \
+  cp /tmp/tako-server /tmp/tako-agent; cp /tmp/tako-server /tmp/tako-proxy; cp /tmp/tako-server /tmp/tako-runtime; cp /tmp/tako-server /tmp/tako-provision; \
+  printf '%s\n' '{"version":"0.0.0-local","breaking":false,"safe_patch":false}' > /tmp/version.json; \
+  tar -cf /tmp/release.tar -C /tmp tako-agent tako-proxy tako-runtime tako-provision version.json -C /binaries tako-network tako-run tako-updater; \
   zstd -q /tmp/release.tar -o /tmp/tako-server.tar.zst; \
   sha256sum /tmp/tako-server.tar.zst | cut -d' ' -f1 > /tmp/tako-server.tar.zst.sha256; \
   TAKO_SERVER_URL=file:///tmp/tako-server.tar.zst TAKO_RESTART_SERVICE=0 TAKO_SERVER_NAME=e2e \

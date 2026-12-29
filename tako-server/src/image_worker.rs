@@ -12,6 +12,7 @@ use tako_images::{ImageError, TransformLimits, TransformOptions, TransformedImag
 
 const IMAGE_WORKER_EXECUTION_TIMEOUT: Duration = Duration::from_secs(30);
 const IMAGE_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+#[cfg(any(test, not(target_os = "linux")))]
 const IMAGE_WORKER_STDERR_LIMIT: u64 = 4096;
 const IMAGE_WORKER_FRAME_MAX_BYTES: usize = 64 * 1024 * 1024;
 const IMAGE_WORKER_MIN_CONCURRENCY: usize = 1;

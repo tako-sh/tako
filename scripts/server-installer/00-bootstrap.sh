@@ -8,11 +8,11 @@ set -eu
 #   curl -fsSL https://tako.sh/install | sudo sh -s -- --token 'tako_enroll_...'
 #
 # What it does:
-# - downloads and installs `tako-server`
+# - downloads and installs Tako Server
 # - installs the rootless OCI runtime and network services
 # - creates OS user `tako`
-# - installs systemd units for `tako-server`
-# - installs maintenance helpers and sudoers for the tako service user
+# - installs systemd units for Tako Server
+# - installs root-owned activation units and narrow update permissions
 #
 # Optional env vars:
 #   TAKO_ENROLL_TOKEN       single-use Console command (alternative to --token)
@@ -69,7 +69,6 @@ TAKO_RELEASE_TAG="${TAKO_RELEASE_TAG:-latest}"
 TAKO_RESTART_SERVICE="${TAKO_RESTART_SERVICE:-1}"
 TAKO_NETWORK_UNIT_ARGS=""
 TAKO_PUBLIC_PORT_ARGS=""
-TAKO_SERVER_INSTALL_REFRESH_HELPER="/usr/local/bin/tako-server-install-refresh"
 TAKO_SERVER_SERVICE_HELPER="/usr/local/bin/tako-server-service"
 
 usage() {

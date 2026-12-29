@@ -68,7 +68,7 @@ pub enum ServerCommands {
     #[command(visible_alias = "ls")]
     List,
 
-    /// Reload tako-server on a server without downtime
+    /// Reload the HTTP proxy without interrupting traffic
     Reload {
         /// Server name or network/server selector
         name: String,
@@ -81,8 +81,11 @@ pub enum ServerCommands {
         ssh: MaintenanceSsh,
     },
 
-    /// Upgrade tako-server via graceful reload with rollback to the previous binary on failure
+    /// Roll out a signed Tako Server release one server at a time
     Upgrade {
+        /// Explicitly approve a breaking Tako Server release (excludes database upgrades)
+        #[arg(long)]
+        allow_breaking: bool,
         /// Server name or network/server selector (omit to upgrade every server in the network)
         name: Option<String>,
 
@@ -158,9 +161,19 @@ async fn run_async(ctx: &Ctx, cmd: ServerCommands) -> Result<(), Box<dyn std::er
         ServerCommands::Reload { name, force, ssh } => {
             crud::restart_server(ctx.ui, &name, crate::network::network_flag(), force, &ssh).await
         }
-        ServerCommands::Upgrade { name, ssh } => {
-            upgrade::upgrade_servers(ctx, name.as_deref(), crate::network::network_flag(), &ssh)
-                .await
+        ServerCommands::Upgrade {
+            name,
+            ssh,
+            allow_breaking,
+        } => {
+            upgrade::upgrade_servers(
+                ctx,
+                name.as_deref(),
+                crate::network::network_flag(),
+                &ssh,
+                allow_breaking,
+            )
+            .await
         }
     }
 }

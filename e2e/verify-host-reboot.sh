@@ -47,7 +47,7 @@ while (( SECONDS < deadline )); do
   sleep 3
   current=$(remote cat /proc/sys/kernel/random/boot_id 2>/dev/null) || continue
   if [[ ! "$current" =~ ^[0-9a-f-]{36}$ || "$current" == "$boot" ]]; then continue; fi
-  remote 'systemctl is-active --quiet tako-server.service' || continue
+  remote 'systemctl is-active --quiet tako-agent.service && systemctl is-active --quiet tako-proxy.service' || continue
   check_worker || continue
   after=$(snapshot) || continue
   jq -e --argjson before "$before" -f "$root/verify-recovery.jq" <<<"$after" >/dev/null

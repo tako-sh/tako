@@ -25,7 +25,7 @@ fi
 # Pre-built binaries (mounted from host or CI artifacts)
 BIN_DIR="${E2E_BIN_DIR:-/opt/e2e/bin}"
 TAKO_BIN="$BIN_DIR/glibc/tako"
-TAKO_SERVER_GLIBC="$BIN_DIR/glibc/tako-server"
+TAKO_SERVER_GLIBC="$BIN_DIR/glibc/tako-agent"
 
 if [[ ! -x "$TAKO_BIN" ]]; then
   echo "tako CLI not found at $TAKO_BIN" >&2
@@ -128,7 +128,7 @@ wait_tako_socket() {
   local host=$1
   for _ in $(seq 1 120); do
     if ssh_exec "$host" \
-      "printf '%s\n' '{\"command\":\"server_info\"}' | /usr/local/bin/tako-server --socket-request" \
+      "printf '%s\n' '{\"command\":\"server_info\"}' | /usr/local/bin/tako-agent --socket-request" \
       >/dev/null 2>&1; then
       return 0
     fi
@@ -1549,13 +1549,13 @@ run_admin_recovery_checks() {
     "$TAKO_BIN" --ci --file "$source/tako.toml" secret set RECOVERY_TOKEN --env production
   HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$source/tako.toml" secret sync --env production
   for host in server-ubuntu server-alma; do
-    if ssh_exec "$host" /usr/local/bin/tako-server client invite "recovered-$host" >/dev/null 2>&1; then
+    if ssh_exec "$host" /usr/local/bin/tako-agent client invite "recovered-$host" >/dev/null 2>&1; then
       echo "Service account issued a recovery invitation" >&2
       return 1
     fi
     # Capture the token without logging it, as on a provider's root console.
     invitation=$(HOME="$HOME_DIR" ssh "${SSH_OPTS[@]}" "e2e-admin@$host" \
-      sudo -n /usr/local/bin/tako-server client invite "recovered-$host" --json | jq -er '.invitation')
+      sudo -n /usr/local/libexec/tako/tako-agent client invite "recovered-$host" --json | jq -er '.invitation')
     client_home="$TMP_ROOT/recovered-$host"
     project="$TMP_ROOT/recovered-project-$host"
     mkdir -p "$client_home" "$project"

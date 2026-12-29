@@ -8,11 +8,11 @@ set -eu
 #   curl -fsSL https://tako.sh/install | sudo sh -s -- --token 'tako_enroll_...'
 #
 # What it does:
-# - downloads and installs `tako-server`
+# - downloads and installs Tako Server
 # - installs the rootless OCI runtime and network services
 # - creates OS user `tako`
-# - installs systemd units for `tako-server`
-# - installs maintenance helpers and sudoers for the tako service user
+# - installs systemd units for Tako Server
+# - installs root-owned activation units and narrow update permissions
 #
 # Optional env vars:
 #   TAKO_ENROLL_TOKEN       single-use Console command (alternative to --token)
@@ -69,7 +69,6 @@ TAKO_RELEASE_TAG="${TAKO_RELEASE_TAG:-latest}"
 TAKO_RESTART_SERVICE="${TAKO_RESTART_SERVICE:-1}"
 TAKO_NETWORK_UNIT_ARGS=""
 TAKO_PUBLIC_PORT_ARGS=""
-TAKO_SERVER_INSTALL_REFRESH_HELPER="/usr/local/bin/tako-server-install-refresh"
 TAKO_SERVER_SERVICE_HELPER="/usr/local/bin/tako-server-service"
 
 usage() {
@@ -268,36 +267,6 @@ cmdline_arg_value() {
   '
 }
 
-process_has_public_ports() {
-  pid="$1"
-  http_port="$2"
-  https_port="$3"
-  case "$pid" in
-    ''|0|*[!0-9]*)
-      return 1
-      ;;
-  esac
-  if [ ! -r "/proc/$pid/cmdline" ]; then
-    return 1
-  fi
-
-  cmdline="$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
-  running_http="$(cmdline_arg_value "$cmdline" "--http-port")"
-  if [ -z "$running_http" ]; then
-    running_http="$(cmdline_arg_value "$cmdline" "--port")"
-  fi
-  running_https="$(cmdline_arg_value "$cmdline" "--https-port")"
-  if [ -z "$running_https" ]; then
-    running_https="$(cmdline_arg_value "$cmdline" "--tls-port")"
-  fi
-
-  [ "${running_http:-80}" = "$http_port" ] && [ "${running_https:-443}" = "$https_port" ]
-}
-
-systemd_main_pid() {
-  systemctl show -p MainPID --value tako-server 2>/dev/null || true
-}
-
 require_secure_download_override() {
   value="$1"
   case "$value" in
@@ -343,7 +312,7 @@ SERVICE_MANAGER="$(detect_service_manager)"
 
 existing_service_arg_value() {
   _arg="$1"
-  for _file in /etc/systemd/system/tako-server.service; do
+  for _file in /etc/systemd/system/tako-proxy.service; do
     if [ -r "$_file" ]; then
       _value="$(cmdline_arg_value "$(sed -n 's/.*ExecStart=//p' "$_file" 2>/dev/null)" "$_arg")"
       if [ -n "$_value" ]; then
@@ -356,11 +325,11 @@ existing_service_arg_value() {
 }
 
 existing_http_port() {
-  existing_service_arg_value "--http-port" || existing_service_arg_value "--port" || true
+  existing_service_arg_value "--http-port" || true
 }
 
 existing_https_port() {
-  existing_service_arg_value "--https-port" || existing_service_arg_value "--tls-port" || true
+  existing_service_arg_value "--https-port" || true
 }
 
 validate_port_value() {
@@ -450,9 +419,19 @@ ensure_pairing_host_key() (
 )
 
 install_systemd_pairing_units() {
+  cat > /etc/systemd/system/tako-pairing.socket <<EOF
+[Unit]
+Description=Tako enrollment listener
+ConditionPathExists=!/opt/tako/native-network.json
+[Socket]
+ListenStream=[::]:$TAKO_HTTPS_PORT
+BindIPv6Only=both
+EOF
   cat > /etc/systemd/system/tako-pairing.service <<EOF
 [Unit]
 Description=Tako server pairing
+Requires=tako-pairing.socket
+After=tako-pairing.socket
 After=network.target
 ConditionPathExists=!/opt/tako/native-network.json
 [Service]
@@ -467,9 +446,8 @@ ReadWritePaths=/opt/tako
 PrivateDevices=true
 PrivateTmp=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-ExecStart=/usr/local/bin/tako-server pairing serve --data-dir /opt/tako --listen-port $TAKO_HTTPS_PORT
+CapabilityBoundingSet=
+ExecStart=/usr/local/libexec/tako/tako-agent pairing serve --data-dir /opt/tako --listen-port $TAKO_HTTPS_PORT
 Restart=on-failure
 RestartSec=1
 [Install]
@@ -498,7 +476,7 @@ EOF
   cat > /usr/local/libexec/tako/complete-pairing <<'EOF'
 #!/bin/sh
 set -eu
-systemctl enable --now tako-network-agent.service
+/usr/local/libexec/tako/activate-network "$1" "$2"
 # Give the listener time to finish its response and the agent time to apply
 # the signed network membership. The helper verifies the assigned address.
 count=0
@@ -510,7 +488,8 @@ while systemctl is-active --quiet tako-pairing.service || ! /usr/local/libexec/t
   fi
   sleep 1
 done
-/usr/local/bin/tako-server-service configure "$1" "$2"
+systemctl stop tako-pairing.socket
+systemctl enable --now tako-agent.service tako-proxy.socket tako-proxy.service tako-updater.timer
 systemctl disable tako-pairing.service tako-pairing-complete.path
 EOF
   chmod 0755 /usr/local/libexec/tako/complete-pairing
@@ -539,7 +518,7 @@ issue_pairing_token() {
     /usr/local/libexec/tako/tako-network --pairing-file "$TAKO_PAIRING_TOKEN_FILE" "$@"
     echo 'OK wrote the one-time pairing token to the protected handoff file'
   else
-    runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server pairing issue "$@" > /dev/tty
+    runuser -u "$TAKO_USER" -- /usr/local/libexec/tako/tako-agent pairing issue "$@" > /dev/tty
   fi
 }
 
@@ -573,20 +552,13 @@ elif [ -z "${console_requested:-}" ] && can_rotate_installed_token; then
   exit 0
 fi
 
-install_upgrade_helpers() {
+install_host_helpers() {
   mkdir -p /etc/tako
   # The privileged helper reads only this root-owned configuration.
   printf '%s\n%s\n' "$TAKO_HOME" "$TAKO_USER" > /etc/tako/isolation.conf
   chown root:root /etc/tako /etc/tako/isolation.conf
   chmod 0755 /etc/tako
   chmod 0644 /etc/tako/isolation.conf
-  cat > /usr/local/bin/tako-provision-app <<'EOF'
-#!/bin/sh
-set -eu
-exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/tako-server --provision-app "$@"
-EOF
-  chown root:root /usr/local/bin/tako-provision-app
-  chmod 0755 /usr/local/bin/tako-provision-app
   helper_dir=/usr/local/libexec/tako
   mkdir -p "$helper_dir"
   chown root:root "$helper_dir"
@@ -597,69 +569,6 @@ EOF
   printf '%s\n' "$TAKO_REGISTRY_PULLS" > "$helper_dir/registry-pulls"
   chown root:root "$helper_dir/registry-pulls"
   chmod 0644 "$helper_dir/registry-pulls"
-  cat > "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new" <<'EOF'
-#!/bin/sh
-set -eu
-exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh /usr/local/libexec/tako/refresh "$@"
-EOF
-  # The previous refresh script can still be executing this installer.
-  cat > "$helper_dir/refresh.new" <<'EOF'
-#!/bin/sh
-set -eu
-[ "$#" -eq 2 ] || { echo "error: refresh requires an archive name and SHA-256" >&2; exit 1; }
-archive_name="$1"
-expected_sha="$2"
-case "$archive_name" in
-  tako-server-linux-x86_64-glibc.tar.zst|tako-server-linux-aarch64-glibc.tar.zst) ;;
-  *) echo "error: unsupported release archive" >&2; exit 1 ;;
-esac
-case "$expected_sha" in
-  ''|*[!a-fA-F0-9]*) echo "error: invalid release SHA-256" >&2; exit 1 ;;
-esac
-[ "${#expected_sha}" -eq 64 ] || { echo "error: invalid release SHA-256" >&2; exit 1; }
-
-{
-  IFS= read -r TAKO_USER
-  IFS= read -r TAKO_HOME
-  IFS= read -r TAKO_SOCKET
-} < /usr/local/libexec/tako/install-settings
-export TAKO_USER TAKO_HOME TAKO_SOCKET
-
-temporary_dir="$(mktemp -d)"
-installer="$temporary_dir/install-server.sh"
-archive="$temporary_dir/$archive_name"
-trap 'rm -rf "$temporary_dir"' EXIT
-
-download() {
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$1" -o "$2"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$2" "$1"
-  else
-    echo "error: missing required downloader (curl or wget)" >&2
-    exit 1
-  fi
-}
-download "https://github.com/tako-sh/tako/releases/download/latest/$archive_name" "$archive"
-if command -v sha256sum >/dev/null 2>&1; then
-  actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
-else
-  actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
-fi
-expected_sha="$(printf '%s' "$expected_sha" | tr 'A-F' 'a-f')"
-[ "$actual_sha" = "$expected_sha" ] || { echo "error: release SHA-256 mismatch" >&2; exit 1; }
-printf '%s\n' "$expected_sha" > "$archive.sha256"
-zstd -d "$archive" --stdout | tar -xOf - scripts/install-tako-server.sh > "$installer"
-
-
-rm -f /usr/local/libexec/tako/upgrade.prev.tar /usr/local/libexec/tako/upgrade.prev.tar.active
-install -m 0755 /usr/local/bin/tako-server /usr/local/bin/tako-server.prev
-if ! TAKO_SERVER_URL="file://$archive" TAKO_ALLOW_INSECURE_DOWNLOAD_BASE=1 TAKO_RESTART_SERVICE=0 sh "$installer" </dev/null; then
-  /usr/local/bin/tako-server-service rollback
-  exit 1
-fi
-EOF
-
   cat > "$TAKO_SERVER_SERVICE_HELPER.new" <<'EOF'
 #!/bin/sh
 set -eu
@@ -671,7 +580,7 @@ set -eu
 
 action="${1:-}"
 case "$action" in
-  reload|restart|sync-runtime|upgrade-companions|rollback|cleanup-upgrade|reset|implode)
+  reset|implode|restart|reload)
     [ "$#" -eq 1 ] || { echo "error: expected one maintenance action" >&2; exit 1; }
     ;;
   configure)
@@ -692,93 +601,21 @@ case "$action" in
     ;;
 esac
 
-backup=/usr/local/libexec/tako/upgrade.prev.tar
-was_active() {
-  [ -f "$backup.active" ] && grep -Fxq "$1" "$backup.active"
-}
-
-# Workload scopes, the namespace anchor and networking stay alive. Only
-# replace a running controller if it cannot serve this binary's requests.
-sync_runtime() {
-  uid="$(id -u tako)" || return 1
-  runtime_dir="/run/user/$uid"
-  if ! [ -S "$runtime_dir/bus" ]; then
-    if was_active tako-runtime; then echo 'error: runtime user bus unavailable during rollback' >&2; return 1; fi
-    return 0
-  fi
-  as_tako() {
-    runuser -u tako -- env XDG_RUNTIME_DIR="$runtime_dir" \
-      DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" "$@" </dev/null
-  }
-  as_tako systemctl --user daemon-reload || return 1
-  if as_tako systemctl --user is-active --quiet tako-runtime.service; then
-    if as_tako /usr/local/bin/tako-runtime runtime-ctl check >/dev/null 2>&1; then return 0; fi
-    # A failed restart can leave the unit inactive or start-limited. Remember
-    # that it was running so rollback can recover it without starting idle units.
-    if [ -f "$backup" ]; then echo tako-runtime >> "$backup.active" || return 1; fi
-  elif [ "$action" = rollback ] && was_active tako-runtime; then
-    as_tako systemctl --user reset-failed tako-runtime.service || return 1
-  else
-    return 0
-  fi
-  as_tako systemctl --user restart tako-runtime.service || return 1
-  as_tako /usr/local/bin/tako-runtime runtime-ctl check
-}
-
 case "$action" in
-  sync-runtime)
-    sync_runtime
-    exit 0
-    ;;
-  upgrade-companions)
-    # These processes execute the same binary as the primary. Refresh them
-    # after its successful handoff (and after rollback), while upgrades still
-    # block restores. Keep an intentionally stopped standby stopped.
-    for service in tako-network-agent tako-server-standby; do
-      if [ -f "/etc/systemd/system/$service.service" ]; then
-        systemctl try-restart "$service"
-      fi
-    done
-    exit 0
-    ;;
-  rollback)
-    [ -f /usr/local/bin/tako-server.prev ] || { echo "error: previous tako-server binary not found" >&2; exit 1; }
-    install -m 0755 /usr/local/bin/tako-server.prev /usr/local/bin/tako-server.new
-    mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
-    if [ -f "$backup" ]; then
-      tar -C / --unlink-first -xf "$backup"
-      systemctl daemon-reload
-      # In a conditional the shell disables errexit inside sync_runtime.
-      # Its individual failures must propagate while other services recover.
-      failed=0
-      sync_runtime || failed=1
-      for unit in tako-network tako-network-agent tako-server-standby; do
-        if was_active "$unit" && ! systemctl is-active --quiet "$unit.service"; then
-          systemctl reset-failed "$unit.service" || failed=1
-          systemctl start "$unit.service" || failed=1
-        elif [ "$unit" = tako-network ] || [ "$failed" = 1 ]; then
-          # The CLI refreshes active companions only after a successful rollback.
-          systemctl try-restart "$unit.service" || failed=1
-        fi
-      done
-      if [ "$failed" = 0 ]; then
-        rm -f "$backup" "$backup.active"
-      fi
-      exit "$failed"
-    fi
-    exit 0
-    ;;
-  cleanup-upgrade)
-    rm -f /usr/local/bin/tako-server.prev "$backup" "$backup.active"
-    exit 0
-    ;;
+  restart) exec systemctl restart tako-agent.service ;;
+  reload) exec systemctl reload tako-proxy.service ;;
   configure)
-    for service_file in /etc/systemd/system/tako-server.service /etc/systemd/system/tako-server-standby.service; do
-      [ -f "$service_file" ] || continue
+    # A live listener cannot change port. Release it only for an explicit
+    # change, before regenerating the socket definitions.
+    if ! grep -q -- "--http-port $2 --https-port $3$" /etc/systemd/system/tako-proxy.service; then
+      systemctl stop tako-proxy.service tako-proxy.socket tako-agent.service
+    fi
+    for service_file in /etc/systemd/system/tako-agent.service /etc/systemd/system/tako-proxy.service; do
       sed -i "s/--http-port [0-9][0-9]*/--http-port $2/g; s/--https-port [0-9][0-9]*/--https-port $3/g" "$service_file"
     done
-    if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
-    action=restart
+    /usr/local/libexec/tako/activate-network "$2" "$3"
+    systemctl enable --now tako-agent.service tako-proxy.socket tako-proxy.service tako-updater.timer
+    exit 0
     ;;
   reset|implode)
     # reset leaves the network and deletes every app, its data and the server's
@@ -805,11 +642,18 @@ case "$action" in
     if command -v systemctl >/dev/null 2>&1; then
       if [ -f /etc/systemd/system/tako-pairing.service ]; then
         systemctl disable --now tako-pairing-complete.path tako-pairing.service
-        systemctl stop tako-pairing-complete.service
+        systemctl stop tako-pairing-complete.service tako-pairing.socket
       fi
-      systemctl stop tako-server tako-server-standby
-      systemctl disable tako-server tako-server-standby 2>/dev/null || true
+      for mode in tako-updater tako-updater-approved tako-updater-automatic; do
+        case "$(systemctl show --property=ActiveState --value "$mode.service")" in
+          activating|active) echo 'error: wait for the in-progress update to finish' >&2; exit 1 ;;
+        esac
+      done
+      systemctl stop tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service
+      systemctl stop tako-provision.socket tako-images.socket
+      systemctl disable tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service 2>/dev/null || true
       if [ -f /etc/systemd/user/tako-runtime.service ]; then
+        systemctl stop tako-runtime-ready.service
         tako_uid="$(id -u "$tako_user")"
         runtime_dir="/run/user/$tako_uid"
         systemctl start "user@$tako_uid.service"
@@ -840,6 +684,7 @@ case "$action" in
       fi
       if [ -f /etc/systemd/system/tako-network-agent.service ]; then
         systemctl disable --now tako-network-agent.service
+        systemctl stop tako-dns.socket || true
       fi
     fi
     # An isolated link still owns its UDP port after the agent stops. Remove
@@ -851,57 +696,37 @@ case "$action" in
       }
     fi
     if [ "$action" = implode ]; then
-      rm -f /etc/systemd/system/tako-server.service \
-        /etc/systemd/system/tako-server-standby.service \
+      rm -f /etc/systemd/system/tako-agent.service \
+        /etc/systemd/system/tako-proxy.service /etc/systemd/system/tako-proxy.socket \
+        /etc/systemd/system/tako-dns.socket /etc/systemd/system/tako-pairing.socket \
+        /etc/systemd/system/tako-provision.socket /etc/systemd/system/tako-provision@.service \
+        /etc/systemd/system/tako-images.socket /etc/systemd/system/tako-images@.service \
+        /etc/systemd/system/tako-updater*.service /etc/systemd/system/tako-updater.timer \
+        /etc/systemd/system/tako-runtime-restart.service /etc/polkit-1/rules.d/50-tako.rules \
         /etc/systemd/system/tako-network-agent.service \
         /etc/systemd/system/tako-runtime-ready.service \
         /etc/systemd/system/tako-pairing.service \
         /etc/systemd/system/tako-pairing-complete.path \
         /etc/systemd/system/tako-pairing-complete.service
-      rm -rf /etc/systemd/system/tako-server.service.d
+      rm -f /etc/systemd/system/tako-runtime-ready.service.d/recovery.conf
       if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
     fi
     rm -rf -- "$tako_home"
     rm -f -- "$tako_socket"
     rmdir -- "$(dirname "$tako_socket")" 2>/dev/null || true
     [ "$action" = implode ] || exit 0
-    rm -f /usr/local/bin/tako-server /usr/local/bin/tako-server.prev /usr/local/bin/tako-run /usr/local/bin/tako-provision-app /usr/local/bin/tako-server-service /usr/local/bin/tako-server-install-refresh
-    rm -f /etc/sudoers.d/tako /etc/tako/isolation.conf
-    rm -rf /usr/local/libexec/tako
+    rm -f /usr/local/bin/tako-agent /usr/local/bin/tako-proxy /usr/local/bin/tako-runtime /usr/local/bin/tako-run /usr/local/bin/tako-server-service
+    rm -f /etc/tako/isolation.conf
+    rm -rf /usr/local/libexec/tako /var/lib/tako-updater
     exit 0
     ;;
 esac
-
-if command -v systemctl >/dev/null 2>&1; then
-  # Enrollment and maintenance repair installs that were started without enabling boot startup.
-  systemctl enable tako-server
-  systemctl "$action" tako-server
-else
-  echo "error: systemd is required to manage tako-server" >&2
-  exit 1
-fi
 EOF
-  chmod 0755 "$TAKO_SERVER_SERVICE_HELPER.new" "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new"
-  chown root:root "$TAKO_SERVER_SERVICE_HELPER.new" "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new" "$helper_dir/refresh.new" "$helper_dir/service.new"
-  chmod 0644 "$helper_dir/refresh.new" "$helper_dir/service.new"
+  chown root:root "$TAKO_SERVER_SERVICE_HELPER.new" "$helper_dir/service.new"
+  chmod 0755 "$TAKO_SERVER_SERVICE_HELPER.new"
+  chmod 0644 "$helper_dir/service.new"
   mv -f "$helper_dir/service.new" "$helper_dir/service"
   mv -f "$TAKO_SERVER_SERVICE_HELPER.new" "$TAKO_SERVER_SERVICE_HELPER"
-  mv -f "$helper_dir/refresh.new" "$helper_dir/refresh"
-  mv -f "$TAKO_SERVER_INSTALL_REFRESH_HELPER.new" "$TAKO_SERVER_INSTALL_REFRESH_HELPER"
-
-  cat > /etc/sudoers.d/tako <<EOF
-# Managed by Tako install-server.
-# Fixed root-owned helpers validate their arguments; no arbitrary root shell.
-$TAKO_USER ALL=(root) NOPASSWD: /usr/local/bin/tako-provision-app *, $TAKO_SERVER_INSTALL_REFRESH_HELPER *, $TAKO_SERVER_SERVICE_HELPER reload, $TAKO_SERVER_SERVICE_HELPER restart, $TAKO_SERVER_SERVICE_HELPER upgrade-companions, $TAKO_SERVER_SERVICE_HELPER configure *, $TAKO_SERVER_SERVICE_HELPER rollback, $TAKO_SERVER_SERVICE_HELPER cleanup-upgrade, $TAKO_SERVER_SERVICE_HELPER reset, $TAKO_SERVER_SERVICE_HELPER implode
-EOF
-  chmod 0440 /etc/sudoers.d/tako
-
-  if need_cmd visudo; then
-    if ! visudo -cf /etc/sudoers.d/tako >/dev/null 2>&1; then
-      echo "error: generated sudoers policy is invalid (/etc/sudoers.d/tako)" >&2
-      exit 1
-    fi
-  fi
 }
 
 if is_enabled "$TAKO_RESTART_SERVICE" && [ "$SERVICE_MANAGER" = "none" ]; then
@@ -1017,7 +842,7 @@ EOF
   cat > /etc/systemd/system/tako-network.target <<'EOF'
 [Unit]
 Description=Tako native networks
-Before=tako-server.service tako-server-standby.service
+Before=tako-agent.service tako-proxy.service
 [Install]
 WantedBy=multi-user.target
 EOF
@@ -1038,18 +863,20 @@ EOF
 
   cat > /etc/systemd/system/tako-network-agent.service <<'EOF'
 [Unit]
-Description=Tako native network agent
+Description=Tako peer grant enforcement and private DNS
+Requires=tako-dns.socket
+After=tako-dns.socket
 Requires=tako-network.socket
 After=network-online.target tako-network.target tako-network.socket
 Wants=network-online.target tako-network.target
-Before=tako-server.service tako-server-standby.service
+Before=tako-agent.service tako-proxy.service
 ConditionPathExists=/opt/tako/native-network.json
 [Service]
 Type=exec
 User=tako
 Group=tako
 WorkingDirectory=/opt/tako
-ExecStart=/usr/local/bin/tako-server --network-agent --data-dir /opt/tako
+ExecStart=/usr/local/libexec/tako/tako-agent --network-agent --data-dir /opt/tako
 Restart=on-failure
 RestartSec=1
 KillMode=control-group
@@ -1061,8 +888,8 @@ ReadWritePaths=/opt/tako
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=
+WatchdogSec=30s
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 [Install]
 WantedBy=multi-user.target
@@ -1077,11 +904,7 @@ After=tako-network.target'
     if systemctl is-active --quiet tako-network.service; then
       systemctl restart tako-network.service
     fi
-    systemctl enable tako-network-agent.service
   fi
-  # Retire the old entry points only after SSH and systemd have switched.
-  rm -f "$helper.py" /usr/local/libexec/tako/native-address \
-    /usr/local/libexec/tako/vpn-address /usr/local/libexec/tako/network-authorized-keys
   # The running agent owns peer grants. With the agent stopped, restore only the link.
   if [ "$SERVICE_MANAGER" = systemd ] && ! systemctl is-active --quiet tako-network-agent.service; then
     for desired_file in /opt/tako/networks/*/desired.json; do
@@ -1090,10 +913,6 @@ After=tako-network.target'
       native_id="${native_id##*/}"
       /usr/local/libexec/tako/tako-network "$native_id" isolate
     done
-  fi
-  if [ "$SERVICE_MANAGER" = systemd ] && is_enabled "$TAKO_RESTART_SERVICE" &&
-     [ -f /opt/tako/native-network.json ]; then
-    systemctl restart tako-network-agent.service
   fi
   echo 'OK native WireGuard installed. Allow its UDP listen port in your cloud security group if required.'
   echo 'OK native network agent installed; activation requires native-network.json and service-start mode.'
@@ -1193,7 +1012,7 @@ install_server_dependencies() {
   set --
   if ! need_cmd curl && { [ -n "${console_requested:-}" ] || ! need_cmd wget; }; then set -- curl; fi
   if ! need_cmd sha256sum; then set -- "$@" coreutils; fi
-  for tool in tar sudo unzip zstd; do
+  for tool in tar unzip zstd; do
     if ! need_cmd "$tool"; then set -- "$@" "$tool"; fi
   done
   # Hosted archives and signed Console reporting both require OpenSSL.
@@ -1201,6 +1020,11 @@ install_server_dependencies() {
     :file://*) ;;
     *) if ! need_cmd openssl; then set -- "$@" openssl; fi ;;
   esac
+  if ! need_cmd pkcheck; then
+    if need_cmd apt-get; then set -- "$@" polkitd
+    else set -- "$@" polkit
+    fi
+  fi
   if ! need_cmd wg; then set -- "$@" wireguard-tools; fi
   if ! need_cmd nft; then set -- "$@" nftables; fi
   if ! need_cmd ip; then
@@ -1214,7 +1038,7 @@ install_server_dependencies() {
     fi
   fi
   install_oci_runtime "$@"
-  for tool in tar sudo unzip zstd sha256sum useradd groupadd usermod wg ip nft /usr/sbin/sshd ssh-keygen; do
+  for tool in tar unzip zstd sha256sum useradd groupadd usermod wg ip nft /usr/sbin/sshd ssh-keygen; do
     need_cmd "$tool" || { echo "error: missing server dependency: $tool" >&2; exit 1; }
   done
 }
@@ -1723,6 +1547,7 @@ else
   echo "error: could not fetch SHA256 ($sha_url); aborting install" >&2
   exit 1
 fi
+release_id="$actual"
 echo "OK verified tako-server checksum"
 
 echo "Extracting tako-server"
@@ -1734,14 +1559,14 @@ case "$download_url" in
     tar -xzf "$tmp_payload" -C "$tmp_extract"
     ;;
 esac
-for binary in tako-server tako-runtime tako-network tako-run; do
+for binary in tako-agent tako-proxy tako-runtime tako-network tako-run tako-provision tako-updater; do
   [ -f "$tmp_extract/$binary" ] && [ ! -L "$tmp_extract/$binary" ] && [ -s "$tmp_extract/$binary" ] || {
     echo "error: archive must contain a regular, nonempty $binary binary" >&2
     exit 1
   }
   verify_runtime_libraries "$tmp_extract/$binary"
 done
-tmp_bin="$tmp_extract/tako-server"
+test -s "$tmp_extract/version.json" && test ! -L "$tmp_extract/version.json" || { echo "error: missing release metadata" >&2; exit 1; }
 
 # Create `tako` user.
 if ! id -u "$TAKO_USER" >/dev/null 2>&1; then
@@ -1762,68 +1587,32 @@ if ! id -u tako-images >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
 fi
 
-# An older refresh wrapper calls the installed service on any error.
-# Publish rollback support before replacing even the first companion.
-install_upgrade_helpers
-
-# The previous refresh helper already saved the server executable. Save the
-# matching root-owned companions before changing any of them, including when
-# upgrading from a release that did not know about this archive.
-if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; then
-  (
-    umask 077
-    cd /
-    set --
-    for path in usr/local/bin/tako-run usr/local/libexec/tako/tako-network \
-        usr/local/libexec/tako/nats \
-        usr/local/libexec/tako/umoci \
-        usr/local/libexec/tako/enter-runtime \
-        usr/local/libexec/tako/check-runtime \
-        usr/local/libexec/tako/complete-pairing \
-        usr/local/libexec/tako/installed-pairing.sha256 \
-        usr/local/libexec/tako/userns/unshare \
-        usr/local/libexec/tako/userns/nsenter \
-        usr/local/libexec/tako/userns/bwrap \
-        etc/systemd/user/tako-runtime.service \
-        etc/systemd/user/tako-runtime-anchor.service \
-        etc/systemd/user/tako-runtime-network.service \
-        etc/systemd/system/tako-server.service \
-        etc/systemd/system/tako-server-standby.service \
-        etc/systemd/system/tako-runtime-ready.service \
-        etc/systemd/system/tako-network-agent.service \
-        etc/systemd/system/tako-network.service \
-        etc/systemd/system/tako-network@.service \
-        etc/systemd/system/tako-pairing.service \
-        etc/systemd/system/tako-pairing-complete.service etc/systemd/system/tako-pairing-complete.path \
-        etc/systemd/system/tako-network.socket etc/systemd/system/tako-network.target; do
-      if [ -f "$path" ]; then set -- "$@" "$path"; fi
-    done
-    backup=usr/local/libexec/tako/upgrade.prev.tar
-    tar -cf "$backup.new" "$@"
-    # try-restart alone cannot recover a unit left inactive by a failed restart.
-    : > "$backup.active"
-    for unit in tako-network tako-network-agent tako-server-standby; do
-      if systemctl is-active --quiet "$unit.service"; then printf '%s\n' "$unit" >> "$backup.active"; fi
-    done
-    mv -f "$backup.new" "$backup"
-  )
+if ! id -u tako-updater >/dev/null 2>&1; then
+  useradd --system --user-group --no-create-home --home-dir /var/lib/tako-updater --shell /usr/sbin/nologin tako-updater
 fi
-
+[ "$(id -u tako-updater)" != 0 ] && [ "$(id -u tako-updater)" != "$(id -u "$TAKO_USER")" ] || exit 1
+install_host_helpers
 install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
 install_broker_tools "$arch" "$tmp_extract" /usr/local/libexec/tako
 
-install -m 0755 "$tmp_extract/tako-runtime" /usr/local/bin/tako-runtime.new
-mv -f /usr/local/bin/tako-runtime.new /usr/local/bin/tako-runtime
-# Publish a complete helper before the supervisor can select it.
-if ! need_cmd cmp || ! cmp -s "$tmp_extract/tako-run" /usr/local/bin/tako-run; then
-  install -m 0755 "$tmp_extract/tako-run" /usr/local/bin/tako-run.new
-  mv -f /usr/local/bin/tako-run.new /usr/local/bin/tako-run
-fi
-if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
-  install -m 0755 "$tmp_bin" /usr/local/bin/tako-server.new
-  mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
-fi
-echo "OK installed tako-server binary"
+# Only this explicit administrator installation can change the trust roots,
+# provisioning, host networking and network enforcement executables.
+for binary in tako-provision tako-updater tako-agent; do
+  install -o root -g root -m 0755 "$tmp_extract/$binary" "/usr/local/libexec/tako/$binary.new"
+  mv -f "/usr/local/libexec/tako/$binary.new" "/usr/local/libexec/tako/$binary"
+done
+
+# Drop privileges before touching anything in the updater's state directory.
+install -d -o tako-updater -g tako-updater -m 0755 /var/lib/tako-updater
+chmod 0711 "$tmp_extract"
+for binary in tako-agent tako-proxy tako-runtime tako-run version.json; do
+  chmod 0644 "$tmp_extract/$binary"
+done
+runuser -u tako-updater -- /usr/local/libexec/tako/tako-updater seed "$tmp_extract" "$release_id"
+for binary in tako-agent tako-proxy tako-runtime tako-run; do
+  ln -sfnT "/var/lib/tako-updater/current/$binary" "/usr/local/bin/$binary"
+done
+echo "OK installed Tako Server"
 
 mkdir -p "$TAKO_HOME" "$socket_dir"
 chown "$TAKO_USER":tako-app "$TAKO_HOME"
@@ -1846,7 +1635,7 @@ else
 fi
 
 run_tako_server() {
-  runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server --data-dir "$TAKO_HOME" "$@"
+  runuser -u "$TAKO_USER" -- /usr/local/bin/tako-agent --data-dir "$TAKO_HOME" "$@"
 }
 
 configure_server_name() {
@@ -1978,77 +1767,270 @@ TimeoutStartSec=150s
 EOF
   chmod 0644 /etc/systemd/user/tako-runtime-anchor.service /etc/systemd/user/tako-runtime.service /etc/systemd/user/tako-runtime-network.service /etc/systemd/system/tako-runtime-ready.service
 }
+# A service identity can only request a fixed installed update. The updater and
+# service user have separate allowlists for component activation.
+install_updater_units() {
+  mkdir -p /etc/polkit-1/rules.d
+  cat > /etc/polkit-1/rules.d/50-tako.rules <<EOF
+polkit.addRule(function(action, subject) {
+  if (action.id !== "org.freedesktop.systemd1.manage-units") return;
+  var unit = action.lookup("unit");
+  var verb = action.lookup("verb");
+  if (subject.user === "$TAKO_USER" &&
+      ((verb === "start" && (unit === "tako-updater.service" || unit === "tako-updater-approved.service")) ||
+       (verb === "restart" && unit === "tako-agent.service") ||
+       (verb === "reload" && unit === "tako-proxy.service"))) {
+    return polkit.Result.YES;
+  }
+  if (subject.user !== "tako-updater") return;
+  if ((unit === "tako-agent.service" && verb === "restart") ||
+      (unit === "tako-proxy.service" && (verb === "reload" || verb === "restart")) ||
+      (unit === "tako-runtime-restart.service" && verb === "start")) {
+    return polkit.Result.YES;
+  }
+});
+EOF
+  chmod 0644 /etc/polkit-1/rules.d/50-tako.rules
+
+  cat > /etc/systemd/system/tako-runtime-restart.service <<EOF
+[Unit]
+Description=Restart only the Tako OCI controller and verify its API
+Requires=user@$tako_uid.service
+After=user@$tako_uid.service
+[Service]
+Type=oneshot
+User=$TAKO_USER
+Group=$TAKO_USER
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
+ExecStart=systemctl --user restart tako-runtime.service
+ExecStart=/usr/local/bin/tako-runtime runtime-ctl check
+TimeoutStartSec=90
+EOF
+  cat > /etc/systemd/system/tako-updater-recover.service <<'EOF'
+[Unit]
+Description=Restore the previous Tako Server release after an interrupted upgrade
+Before=tako-runtime-ready.service tako-agent.service tako-proxy.service
+[Service]
+Type=oneshot
+User=tako-updater
+Group=tako-updater
+ExecStart=/usr/local/libexec/tako/tako-updater recover
+RemainAfterExit=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tako-updater
+PrivateNetwork=yes
+EOF
+  for mode in manual automatic approved; do
+    name=tako-updater
+    if [ "$mode" != manual ]; then name=$name-$mode; fi
+    cat > "/etc/systemd/system/$name.service" <<EOF
+[Unit]
+Description=Tako Server signed update ($mode)
+Wants=network-online.target
+After=network-online.target tako-updater-recover.service
+Requires=tako-updater-recover.service
+StartLimitIntervalSec=15min
+StartLimitBurst=3
+[Service]
+Type=oneshot
+User=tako-updater
+Group=tako-updater
+ExecStart=/usr/local/libexec/tako/tako-updater $mode
+Restart=on-abnormal
+RestartSec=5
+TimeoutStartSec=20min
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tako-updater
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+UMask=0022
+EOF
+  done
+  cat > /etc/systemd/system/tako-updater.timer <<'EOF'
+[Unit]
+Description=Check the local Tako Server patch policy
+[Timer]
+Unit=tako-updater-automatic.service
+OnCalendar=hourly
+RandomizedDelaySec=15min
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+}
 install_systemd_service_unit() {
   mkdir -p /etc/systemd/system
-  cat > /etc/systemd/system/tako-server.service <<EOF
+  cat > /usr/local/libexec/tako/activate-network <<'SH'
+#!/bin/sh
+set -eu
+# The private DNS and HTTP sockets must match this machine's WireGuard ID.
+address="$(runuser -u tako -- /usr/local/libexec/tako/tako-agent --dns-address --data-dir /opt/tako)"
+case "$address" in ''|*[!0-9a-f:]*) echo "invalid native address" >&2; exit 1 ;; esac
+for port in "$1" "$2"; do
+  case "$port" in ''|*[!0-9]*) exit 1 ;; esac
+done
+cat > /etc/systemd/system/tako-dns.socket <<EOF
 [Unit]
-Description=Tako Server
-After=network.target tako-runtime-ready.service
-Requires=tako-runtime-ready.service
+Description=Tako private DNS
+[Socket]
+Service=tako-network-agent.service
+FreeBind=yes
+BindIPv6Only=ipv6-only
+ListenStream=[$address]:53
+ListenDatagram=[$address]:53
+EOF
+private=""
+if [ "$1" != 80 ]; then private="ListenStream=[$address]:80"; fi
+cat > /etc/systemd/system/tako-proxy.socket <<EOF
+[Unit]
+Description=Tako public listeners
+[Socket]
+FreeBind=yes
+BindIPv6Only=ipv6-only
+ListenStream=0.0.0.0:$1
+ListenStream=[::]:$1
+ListenStream=0.0.0.0:$2
+ListenStream=[::]:$2
+ListenStream=127.0.0.1:9898
+$private
+[Install]
+WantedBy=sockets.target
+EOF
+systemctl daemon-reload
+systemctl enable --now tako-network-agent.service
+SH
+  chmod 0755 /usr/local/libexec/tako/activate-network
+
+  cat > /etc/systemd/system/tako-provision.socket <<EOF
+[Socket]
+ListenStream=/run/tako-provision.sock
+Accept=yes
+MaxConnections=16
+SocketGroup=$TAKO_USER
+SocketMode=0660
+RemoveOnStop=yes
+EOF
+  cat > /etc/systemd/system/tako-provision@.service <<'EOF'
+[Service]
+ExecStart=/usr/local/libexec/tako/tako-provision
+User=root
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID CAP_AUDIT_WRITE
+RuntimeMaxSec=60
+EOF
+  cat > /etc/systemd/system/tako-images.socket <<EOF
+[Socket]
+ListenStream=/run/tako-images.sock
+Accept=yes
+MaxConnections=8
+SocketGroup=$TAKO_USER
+SocketMode=0660
+RemoveOnStop=yes
+EOF
+  cat > /etc/systemd/system/tako-images@.service <<'EOF'
+[Service]
+ExecStart=/usr/local/bin/tako-proxy --image-worker
+User=tako-images
+Group=tako-images
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+Environment=VIPS_CONCURRENCY=2
+LimitNOFILE=128
+LimitAS=2G
+TasksMax=64
+MemoryMax=1G
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+EOF
+
+  cat > /etc/systemd/system/tako-agent.service <<EOF
+[Unit]
+Description=Tako Server management agent
+Requires=tako-runtime-ready.service tako-provision.socket
+After=network.target tako-runtime-ready.service tako-provision.socket tako-network-agent.service tako-updater-recover.service
+Requires=tako-updater-recover.service
 $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
 Type=notify
-NotifyAccess=all
 User=$TAKO_USER
 Group=$TAKO_USER
-# sudo is restricted to the root-owned provisioning and maintenance helpers.
-# DAC_READ_SEARCH stays bounding-only for PAM shadow reads by those helpers.
-NoNewPrivileges=false
 SupplementaryGroups=tako-app
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
 Environment=TAKO_SYSTEM_SERVICES=1
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
-Delegate=yes
-AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/local/bin/tako-server --socket $TAKO_SOCKET --data-dir $TAKO_HOME $TAKO_PUBLIC_PORT_ARGS
-ExecReload=/bin/kill -HUP \$MAINPID
+ExecStart=/usr/local/bin/tako-agent --socket $TAKO_SOCKET --data-dir $TAKO_HOME $TAKO_PUBLIC_PORT_ARGS
 Restart=always
 RestartSec=1
 LimitNOFILE=1048576
-KillMode=mixed
-TimeoutStopSec=30min
+WatchdogSec=30s
+TimeoutStartSec=180
+TimeoutStopSec=120
 RuntimeDirectory=tako
 RuntimeDirectoryMode=0700
-
 [Install]
 WantedBy=multi-user.target
 EOF
-}
-
-install_systemd_standby_unit() {
-  cat > /etc/systemd/system/tako-server-standby.service <<EOF
+  cat > /etc/systemd/system/tako-proxy.service <<EOF
 [Unit]
-Description=Tako Server Standby
-After=network.target tako-runtime-ready.service
-Requires=tako-runtime-ready.service
-$TAKO_NETWORK_UNIT_ARGS
+Description=Tako Server HTTP and TLS proxy
+Requires=tako-proxy.socket tako-images.socket
+Wants=tako-agent.service
+After=tako-proxy.socket tako-images.socket tako-agent.service
 
 [Service]
 Type=notify
-NotifyAccess=all
 User=$TAKO_USER
 Group=$TAKO_USER
-NoNewPrivileges=false
 SupplementaryGroups=tako-app
-Environment=TAKO_SYSTEM_SERVICES=1
-Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
-Delegate=yes
-AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
-Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/local/bin/tako-server --standby --socket $TAKO_SOCKET --data-dir $TAKO_HOME $TAKO_PUBLIC_PORT_ARGS --instance-port-offset 1000
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ExecStart=/usr/local/bin/tako-proxy --data-dir $TAKO_HOME $TAKO_PUBLIC_PORT_ARGS
+ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
 RestartSec=1
+WatchdogSec=30s
 LimitNOFILE=1048576
 KillMode=mixed
 TimeoutStopSec=30min
-RuntimeDirectory=tako
-RuntimeDirectoryMode=0700
-
 [Install]
 WantedBy=multi-user.target
 EOF
@@ -2057,10 +2039,12 @@ EOF
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
   install_runtime_userns_helpers
   install_systemd_runtime_units
+  mkdir -p /etc/systemd/system/tako-runtime-ready.service.d
+  printf '[Unit]\nRequires=tako-updater-recover.service\nAfter=tako-updater-recover.service\n' > /etc/systemd/system/tako-runtime-ready.service.d/recovery.conf
   install_systemd_service_unit
-  install_systemd_standby_unit
+  install_updater_units
   install_systemd_pairing_units
-  sha256sum /usr/local/bin/tako-server \
+  sha256sum /usr/local/libexec/tako/tako-agent \
     /usr/local/libexec/tako/tako-network /usr/local/libexec/tako/complete-pairing \
     /etc/systemd/system/tako-pairing.service /etc/systemd/system/tako-pairing-complete.service \
     /etc/systemd/system/tako-pairing-complete.path > /usr/local/libexec/tako/installed-pairing.sha256
@@ -2068,7 +2052,6 @@ fi
 
 if [ "$SERVICE_MANAGER" = "systemd" ]; then
   systemctl daemon-reload
-  /bin/sh /usr/local/libexec/tako/service sync-runtime
   if is_enabled "$TAKO_RESTART_SERVICE" && [ ! -e "$TAKO_HOME/native-network.json" ] && [ ! -L "$TAKO_HOME/native-network.json" ]; then
     if [ -n "${console_requested:-}" ]; then
       connect_console
@@ -2086,30 +2069,11 @@ if [ "$SERVICE_MANAGER" = "systemd" ]; then
     echo 'OK installed tako-server. Run this installer in a terminal to pair, or set TAKO_PAIRING_TOKEN_FILE for a protected handoff.'
   elif is_enabled "$TAKO_RESTART_SERVICE"; then
     echo 'This server is already enrolled. Using its existing network membership.'
-    systemctl enable tako-server
-    if systemctl is-active --quiet tako-server; then
-      echo "Restarting tako-server service"
-      systemctl restart tako-server
-      echo "OK tako-server restarted with updated service settings"
-    else
-      echo "Starting tako-server service"
-      systemctl start tako-server
-    fi
-    systemctl --no-pager status tako-server || true
-    if ! systemctl is-active --quiet tako-server; then
-      echo "error: tako-server failed to start; see service status above" >&2
-      exit 1
-    fi
+    /usr/local/libexec/tako/activate-network "$TAKO_HTTP_PORT" "$TAKO_HTTPS_PORT"
+    systemctl enable --now tako-agent.service tako-proxy.socket tako-proxy.service tako-updater.timer
     if [ -n "${console_requested:-}" ]; then connect_console; fi
   else
-    if systemctl is-active --quiet tako-server; then
-      # Upgrades refresh a running service without restarting it. Repair boot startup too.
-      systemctl enable tako-server
-      echo "OK refreshed tako-server service without restarting"
-    else
-      echo "OK installed tako-server service (not started)"
-      echo 'Run this installer on each deployed machine to pair it.'
-    fi
+    echo "OK installed Tako Server units without starting services"
   fi
 else
   # Install-refresh mode can run before init is active (for example in image builds).

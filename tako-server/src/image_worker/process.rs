@@ -1,58 +1,86 @@
+use super::IMAGE_LOG_SOURCE;
+#[cfg(any(test, not(target_os = "linux")))]
+use super::IMAGE_WORKER_STDERR_LIMIT;
 use super::framing::{read_worker_frame_async, write_worker_frame_async};
-use super::{IMAGE_LOG_SOURCE, IMAGE_WORKER_STDERR_LIMIT};
+#[cfg(not(target_os = "linux"))]
 use std::process::Stdio;
 use std::time::Instant;
 use tako_images::ImageError;
+#[cfg(not(target_os = "linux"))]
 use tokio::io::AsyncReadExt;
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::Child;
+#[cfg(not(target_os = "linux"))]
+use tokio::process::{ChildStderr, Command};
 
 pub(super) struct ImageWorkerProcess {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: ChildStdout,
+    child: Option<Child>,
+    stdin: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    stdout: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
     pub(super) idle_since: Instant,
 }
 
 impl ImageWorkerProcess {
     pub(super) async fn spawn(app_name: &str) -> Result<Self, ImageError> {
-        let exe = worker_executable_path()?;
-        let mut command = Command::new(exe);
-        command
-            .arg("--image-worker")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        isolate_worker_command(&mut command).map_err(|error| {
-            tracing::warn!(%error, "Failed to isolate image worker");
-            ImageError::TransformFailed
-        })?;
-        let mut child = command.spawn().map_err(|error| {
-            tracing::warn!(
-                app = %app_name,
-                source = IMAGE_LOG_SOURCE,
-                error = %error,
-                "Failed to start image worker process"
-            );
-            ImageError::TransformFailed
-        })?;
-
-        if let Some(stderr) = child.stderr.take() {
-            drain_worker_stderr(app_name, stderr);
+        #[cfg(target_os = "linux")]
+        {
+            let socket = tokio::net::UnixStream::connect("/run/tako-images.sock")
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, app=%app_name, "Image worker unavailable");
+                    ImageError::TransformFailed
+                })?;
+            let (stdout, stdin) = socket.into_split();
+            Ok(Self {
+                child: None,
+                stdin: Box::new(stdin),
+                stdout: Box::new(stdout),
+                idle_since: Instant::now(),
+            })
         }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let exe = worker_executable_path()?;
+            let mut command = Command::new(exe);
+            command
+                .arg("--image-worker")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            isolate_worker_command(&mut command).map_err(|error| {
+                tracing::warn!(%error, "Failed to isolate image worker");
+                ImageError::TransformFailed
+            })?;
+            let mut child = command.spawn().map_err(|error| {
+                tracing::warn!(
+                    app = %app_name,
+                    source = IMAGE_LOG_SOURCE,
+                    error = %error,
+                    "Failed to start image worker process"
+                );
+                ImageError::TransformFailed
+            })?;
 
-        let stdin = child.stdin.take().ok_or(ImageError::TransformFailed)?;
-        let stdout = child.stdout.take().ok_or(ImageError::TransformFailed)?;
-        Ok(Self {
-            child,
-            stdin,
-            stdout,
-            idle_since: Instant::now(),
-        })
+            if let Some(stderr) = child.stderr.take() {
+                drain_worker_stderr(app_name, stderr);
+            }
+
+            let stdin = child.stdin.take().ok_or(ImageError::TransformFailed)?;
+            let stdout = child.stdout.take().ok_or(ImageError::TransformFailed)?;
+            Ok(Self {
+                child: Some(child),
+                stdin: Box::new(stdin),
+                stdout: Box::new(stdout),
+                idle_since: Instant::now(),
+            })
+        }
     }
 
     pub(super) fn is_running(&mut self, app_name: &str) -> bool {
-        match self.child.try_wait() {
+        let Some(child) = self.child.as_mut() else {
+            return true;
+        };
+        match child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) => {
                 tracing::warn!(
@@ -106,11 +134,14 @@ impl ImageWorkerProcess {
     }
 
     pub(super) async fn stop(mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn isolate_worker_command(command: &mut Command) -> Result<(), String> {
     let isolation = worker_isolation()?;
     command
@@ -125,8 +156,9 @@ fn isolate_worker_command(command: &mut Command) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn worker_isolation() -> Result<tako_spawn::ProcessIsolation, String> {
-    let mut policy = tako_spawn::ProcessIsolation {
+    let policy = tako_spawn::ProcessIsolation {
         resource_limits: tako_spawn::ResourceLimits {
             open_files: Some(128),
             processes: Some(64),
@@ -138,23 +170,10 @@ fn worker_isolation() -> Result<tako_spawn::ProcessIsolation, String> {
         },
         ..Default::default()
     };
-    if cfg!(target_os = "linux") {
-        let (uid, gid) = crate::unix::lookup_user_ids("tako-images")
-            .map_err(|e| e.to_string())?
-            .ok_or("image worker identity is not installed")?;
-        if uid == 0 || uid == unsafe { libc::geteuid() } {
-            return Err("image worker identity must differ from root and the service".into());
-        }
-        policy.user = Some(tako_spawn::UserIds {
-            uid,
-            gid,
-            supplementary_gids: Vec::new(),
-        });
-        policy.parent_death_signal = Some(libc::SIGTERM);
-    }
     Ok(policy)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn drain_worker_stderr(app_name: &str, mut stderr: ChildStderr) {
     let app_name = app_name.to_string();
     tokio::spawn(async move {
@@ -200,6 +219,7 @@ fn drain_worker_stderr(app_name: &str, mut stderr: ChildStderr) {
     });
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn worker_stderr_snippet(bytes: &[u8]) -> String {
     let snippet = String::from_utf8_lossy(bytes)
         .replace('\r', "\\r")
@@ -212,14 +232,6 @@ fn worker_stderr_snippet(bytes: &[u8]) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn worker_executable_path() -> Result<std::path::PathBuf, ImageError> {
-    // During upgrades, the installed tako-server path can be replaced while
-    // the old process is still serving. `/proc/self/exe` spawns the currently
-    // running process image instead of resolving the on-disk install path.
-    Ok(std::path::PathBuf::from("/proc/self/exe"))
-}
-
 #[cfg(not(target_os = "linux"))]
 fn worker_executable_path() -> Result<std::path::PathBuf, ImageError> {
     std::env::current_exe().map_err(|_| ImageError::TransformFailed)
@@ -229,60 +241,12 @@ fn worker_executable_path() -> Result<std::path::PathBuf, ImageError> {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "requires installed tako-images account and service SETUID/SETGID or root"]
-    async fn image_child_exec_has_private_identity_and_bounded_resources() {
-        let (uid, _) = crate::unix::lookup_user_ids("tako-images")
-            .unwrap()
-            .unwrap();
-        let mut command = Command::new("/bin/sh");
-        command
-            .env("CONTROL_PLANE_SECRET", "must-not-leak")
-            .args(["-c", "cat /proc/self/status; env; ulimit -n; ulimit -v"]);
-        isolate_worker_command(&mut command).unwrap();
-        let output = command.output().await.unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let text = String::from_utf8(output.stdout).unwrap();
-        for field in [
-            format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}"),
-            "CapEff:\t0000000000000000".into(),
-            "CapPrm:\t0000000000000000".into(),
-            "CapAmb:\t0000000000000000".into(),
-            "NoNewPrivs:\t1".into(),
-        ] {
-            // CodeQL[rust/cleartext-logging]: this test prints OS identity metadata from an isolated child with a cleared environment.
-            assert!(text.contains(&field), "missing {field}: {text}");
-        }
-        assert_eq!(
-            text.lines()
-                .find_map(|line| line.strip_prefix("Groups:"))
-                .map(str::trim),
-            Some("")
-        );
-        assert!(!text.contains("CONTROL_PLANE_SECRET"), "{text}");
-        assert!(text.ends_with("128\n2097152\n"), "{text}");
-    }
-
     #[test]
     fn worker_stderr_snippet_is_single_line() {
         assert_eq!(worker_stderr_snippet(b""), "<empty>");
         assert_eq!(
             worker_stderr_snippet(b"first line\nsecond line\r\n"),
             "first line\\nsecond line\\r\\n"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn worker_executable_path_uses_running_process_image_on_linux() {
-        assert_eq!(
-            worker_executable_path().expect("worker executable path"),
-            std::path::PathBuf::from("/proc/self/exe")
         );
     }
 

@@ -49,7 +49,7 @@ EOF
   cat > /etc/systemd/system/tako-network.target <<'EOF'
 [Unit]
 Description=Tako native networks
-Before=tako-server.service tako-server-standby.service
+Before=tako-agent.service tako-proxy.service
 [Install]
 WantedBy=multi-user.target
 EOF
@@ -70,18 +70,20 @@ EOF
 
   cat > /etc/systemd/system/tako-network-agent.service <<'EOF'
 [Unit]
-Description=Tako native network agent
+Description=Tako peer grant enforcement and private DNS
+Requires=tako-dns.socket
+After=tako-dns.socket
 Requires=tako-network.socket
 After=network-online.target tako-network.target tako-network.socket
 Wants=network-online.target tako-network.target
-Before=tako-server.service tako-server-standby.service
+Before=tako-agent.service tako-proxy.service
 ConditionPathExists=/opt/tako/native-network.json
 [Service]
 Type=exec
 User=tako
 Group=tako
 WorkingDirectory=/opt/tako
-ExecStart=/usr/local/bin/tako-server --network-agent --data-dir /opt/tako
+ExecStart=/usr/local/libexec/tako/tako-agent --network-agent --data-dir /opt/tako
 Restart=on-failure
 RestartSec=1
 KillMode=control-group
@@ -93,8 +95,8 @@ ReadWritePaths=/opt/tako
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=
+WatchdogSec=30s
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 [Install]
 WantedBy=multi-user.target
@@ -109,11 +111,7 @@ After=tako-network.target'
     if systemctl is-active --quiet tako-network.service; then
       systemctl restart tako-network.service
     fi
-    systemctl enable tako-network-agent.service
   fi
-  # Retire the old entry points only after SSH and systemd have switched.
-  rm -f "$helper.py" /usr/local/libexec/tako/native-address \
-    /usr/local/libexec/tako/vpn-address /usr/local/libexec/tako/network-authorized-keys
   # The running agent owns peer grants. With the agent stopped, restore only the link.
   if [ "$SERVICE_MANAGER" = systemd ] && ! systemctl is-active --quiet tako-network-agent.service; then
     for desired_file in /opt/tako/networks/*/desired.json; do
@@ -122,10 +120,6 @@ After=tako-network.target'
       native_id="${native_id##*/}"
       /usr/local/libexec/tako/tako-network "$native_id" isolate
     done
-  fi
-  if [ "$SERVICE_MANAGER" = systemd ] && is_enabled "$TAKO_RESTART_SERVICE" &&
-     [ -f /opt/tako/native-network.json ]; then
-    systemctl restart tako-network-agent.service
   fi
   echo 'OK native WireGuard installed. Allow its UDP listen port in your cloud security group if required.'
   echo 'OK native network agent installed; activation requires native-network.json and service-start mode.'

@@ -361,44 +361,12 @@ pub(super) async fn restart_server(
         }
         drop(_t);
     } else {
-        let old_pid = ssh
-            .tako_server_info()
-            .await
-            .map_err(|e| format!("Failed to read runtime config: {e}"))?
-            .pid;
-
-        let _t = output::timed("Reload tako-server");
-        match output::with_spinner_async(
-            "Reloading tako-server",
-            "tako-server reloaded",
+        output::with_spinner_async(
+            "Reloading the HTTP proxy",
+            "The new proxy is serving traffic",
             ssh.tako_reload(),
         )
-        .await
-        {
-            Ok(()) => {
-                if let Err(e) = super::upgrade::wait_for_primary_ready(
-                    &mut ssh,
-                    super::upgrade::UPGRADE_SOCKET_WAIT_TIMEOUT,
-                    old_pid,
-                    name,
-                )
-                .await
-                {
-                    drop(_t);
-                    output::error(&format!("Reload failed: {}", e));
-                    ssh.disconnect().await?;
-                    return Err(format!("Failed to reload tako-server: {}", e).into());
-                }
-                output::success("tako-server is running");
-            }
-            Err(e) => {
-                drop(_t);
-                output::error(&format!("Reload failed: {}", e));
-                ssh.disconnect().await?;
-                return Err(format!("Failed to reload tako-server: {}", e).into());
-            }
-        }
-        drop(_t);
+        .await?;
     }
 
     ssh.disconnect().await?;

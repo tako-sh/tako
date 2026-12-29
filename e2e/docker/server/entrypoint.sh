@@ -80,7 +80,8 @@ chown -R tako:tako /home/tako/.ssh /var/run/tako /opt/tako || true
 
 # Install the exact tested build on the host using the normal image handoff.
 archive=/opt/e2e-tako-server.tar.zst
-tar -cf - -C /opt/e2e/bin/glibc tako-server tako-runtime tako-network tako-run | zstd -f -o "$archive"
+printf '%s\n' '{"version":"0.0.0-local","breaking":false,"safe_patch":false}' > /tmp/version.json
+tar -cf - -C /opt/e2e/bin/glibc tako-agent tako-proxy tako-runtime tako-network tako-run tako-provision tako-updater -C /tmp version.json | zstd -f -o "$archive"
 sha256sum "$archive" | awk '{print $1}' > "$archive.sha256"
 
 # The host-recovery fixture needs an administrator. Keep the tako account restricted
@@ -149,24 +150,33 @@ function splitShell(input: string): string[] {
   return args;
 }
 
-const unit = readFileSync("/etc/systemd/system/tako-server.service", "utf8");
+const unit = readFileSync("/etc/systemd/system/tako-proxy.service", "utf8");
 const commands = unit
   .split(/\r?\n/)
   .filter((line) => line.startsWith("ExecStart="));
 if (commands.length !== 1) throw new Error("expected one installed proxy command");
 const args = splitShell(commands[0]!.slice("ExecStart=".length));
-if (args[0] !== "/usr/local/bin/tako-server") {
+if (args[0] !== "/usr/local/bin/tako-proxy") {
   throw new Error("unexpected installed proxy executable");
 }
 if (!args.includes("--no-acme")) args.push("--no-acme");
 process.execve(args[0]!, args);
 TS
 chmod 0755 /usr/local/bin/tako-e2e-proxy
-mkdir -p /etc/systemd/system/tako-server.service.d
-cat > /etc/systemd/system/tako-server.service.d/e2e.conf <<'UNIT'
+mkdir -p /etc/systemd/system/tako-proxy.service.d
+cat > /etc/systemd/system/tako-proxy.service.d/e2e.conf <<'UNIT'
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/tako-e2e-proxy
+EnvironmentFile=/etc/tako-e2e.env
+Environment=RUST_LOG=info
+StandardOutput=append:/tmp/tako-server.log
+StandardError=append:/tmp/tako-server.log
+UNIT
+
+mkdir -p /etc/systemd/system/tako-agent.service.d
+cat > /etc/systemd/system/tako-agent.service.d/e2e.conf <<'UNIT'
+[Service]
 EnvironmentFile=/etc/tako-e2e.env
 Environment=RUST_LOG=info
 StandardOutput=append:/tmp/tako-server.log

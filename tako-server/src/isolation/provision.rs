@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 
 const CONFIG: &str = "/etc/tako/isolation.conf";
 #[cfg(target_os = "linux")]
-const HELPER: &str = "/usr/local/bin/tako-provision-app";
+const SOCKET: &str = "/run/tako-provision.sock";
 
 fn component(value: &str) -> Result<(), String> {
     if value.is_empty()
@@ -116,21 +116,39 @@ pub(super) fn request(data_dir: &Path, app: &str, release: Option<&Path>) -> Res
         );
     }
     validate_service_context(data_dir)?;
-    let mut command = std::process::Command::new("/usr/bin/sudo");
-    command
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .args(["-n", "--", HELPER, app]);
-    if let Some(version) = version {
-        command.arg(version);
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let exchange = || -> io::Result<()> {
+        let mut socket = UnixStream::connect(SOCKET)?;
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(65)))?;
+        let mut args = vec![app];
+        if let Some(version) = version {
+            args.push(version);
+        }
+        socket.write_all(&serde_json::to_vec(&args)?)?;
+        socket.shutdown(std::net::Shutdown::Write)?;
+        let mut ack = [0; 2];
+        socket.read_exact(&mut ack)?;
+        if ack != *b"OK" {
+            return Err(io::Error::other("provisioning denied"));
+        }
+        Ok(())
+    };
+    exchange().map_err(|e| format!("provision app identity: {e}"))
+}
+
+/// One socket-activated request. The service unit fixes the executable, user,
+/// environment and deadline. No caller-controlled locations or commands.
+pub(crate) fn provision_stdio() -> io::Result<()> {
+    use std::io::{Read, Write};
+    let mut bytes = Vec::new();
+    io::stdin().lock().take(1025).read_to_end(&mut bytes)?;
+    if bytes.len() > 1024 {
+        return Err(io::Error::other("oversized provisioning request"));
     }
-    let status = command
-        .status()
-        .map_err(|e| format!("provision app identity: {e}"))?;
-    if !status.success() {
-        return Err(format!("app provisioning failed: {status}"));
-    }
-    Ok(())
+    let args: Vec<String> = serde_json::from_slice(&bytes)?;
+    run_helper(&args).map_err(io::Error::other)?;
+    io::stdout().lock().write_all(b"OK")
 }
 
 pub(crate) fn run_helper(args: &[String]) -> Result<(), String> {

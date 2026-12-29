@@ -540,7 +540,7 @@ Readers receive every message before the marker, then the terminal signal, then 
 
 The JavaScript SDK's `channel(params).close()` sends `channel_close` with params normalized as for `channel_publish`, `build` when `TAKO_BUILD` is set, and the definition's lifecycle; params and build are omitted when empty or unset, as for publish. It rejects ephemeral definitions and runs only in the server runtime. Its `from: "start"` subscribe/connect option sends `from=start` only when no cursor is given. The SDK treats SSE `tako.close` and WebSocket 4200 as final, calling `close()` on a custom `EventSource`, and never delivers the marker as an application message. JavaScript `defineChannel` and Go `Channels.Register` reject channel and presence params schemas that declare `from` or `last_message_id`; Store params travel as JSON and are not affected. Go has no server-side channel publish or close, network `publish` has no close operation, and neither Go nor Rust has a channel subscribe client.
 
-The server accepts lifecycle settings atomically with each publish. Transport failures never select a weaker publish path. Server upgrades restart the running network agent and standby before releasing upgrade mode, including when the primary binary is already current.
+The server accepts lifecycle settings atomically with each publish. Transport failures never select a weaker publish path. Server upgrades activate changed components one node at a time. The CLI holds maintenance SSH locks through node health checks. The proxy releases its listeners only after a ready successor has inherited them.
 
 ### Shared WebSocket transport
 

@@ -6,7 +6,7 @@
       "type": "framework",
       "description": "Build, run, deploy, and debug Tako applications. Use for projects with tako.toml, tako.sh imports, the Tako Go or Rust SDK, or tasks involving Tako local HTTPS, deployments, logs, routing, typed HTTP contracts, secrets, storage, hosted databases, KV stores, channels, presence, stores, and workflows.",
       "url": "https://tako.sh/.well-known/agent-skills/tako/SKILL.md",
-      "sha256": "8a0d5b78c0b33549c07378659043dd64d42af254b33b17e7a6ffcf12ddf033b5"
+      "sha256": "5bf9bc1b663a4a111d7773549bea6669389aa469d3751a9c939536a46e070dea"
     },
     {
       "name": "tako-sdk-go",

@@ -296,8 +296,9 @@ describe("NativeInstallerTests", () => {
       "User=tako",
       "Group=tako",
       "NoNewPrivileges=true",
-      "CapabilityBoundingSet=CAP_NET_BIND_SERVICE",
-      "AmbientCapabilities=CAP_NET_BIND_SERVICE",
+      "CapabilityBoundingSet=",
+      "Requires=tako-dns.socket",
+      "WatchdogSec=30s",
       "UMask=0077",
       "TimeoutStopSec=120",
       "KillMode=control-group",
@@ -305,7 +306,7 @@ describe("NativeInstallerTests", () => {
       "ReadWritePaths=/opt/tako",
       "Type=exec",
       `ConditionPathExists=${root}/opt/tako/native-network.json`,
-      `ExecStart=${root}/usr/local/bin/tako-server --network-agent --data-dir /opt/tako`,
+      `ExecStart=${root}/usr/local/libexec/tako/tako-agent --network-agent --data-dir /opt/tako`,
       "Requires=tako-network.socket",
     ]) {
       expect(unit.split("\n")).toContain(line);
@@ -322,49 +323,21 @@ describe("NativeInstallerTests", () => {
     ]) {
       expect(unit).not.toContain(forbidden);
     }
-    expect(unit).toContain("Before=tako-server.service tako-server-standby.service");
+    expect(unit).toContain("Before=tako-agent.service tako-proxy.service");
     removeTemp(root);
   });
 
-  test("agent activation requires config and restart mode", () => {
-    for (const prepared of [false, true]) {
-      for (const restart of ["0", "false", "1"]) {
-        const { root, result } = install({
-          manager: "systemd",
-          restart,
-          prepared,
-        });
-        expectOk(result, result.stderr);
-        const calls = readFile(join(root, "systemctl.log")).split("\n").filter(Boolean);
-        expect(calls).toContain("enable tako-network-agent.service");
-        const activation = calls.filter(
-          (call) => call.startsWith("start ") || call.startsWith("restart "),
-        );
-        const expected = prepared && restart === "1" ? ["restart tako-network-agent.service"] : [];
-        expect(activation).toEqual(expected);
-        expect(calls.indexOf("enable --now tako-network.socket")).toBeLessThan(
-          calls.indexOf("enable tako-network-agent.service"),
-        );
-        if (expected.length) {
-          expect(calls.indexOf("enable tako-network-agent.service")).toBeLessThan(
-            calls.indexOf(expected[0]),
-          );
-        }
-        removeTemp(root);
-      }
+  test("network grants stay active across server installs until private listeners are ready", () => {
+    const {root,result} = install({manager:"systemd",restart:"1",prepared:true});
+    try {
+      expectOk(result,result.stderr);
+      const calls = readFile(join(root,"systemctl.log"));
+      expect(calls).toContain("enable --now tako-network.socket");
+      expect(calls).not.toContain("restart tako-network-agent.service");
+      expect(SOURCE).toContain("systemctl enable --now tako-network-agent.service");
+    } finally {
+      removeTemp(root);
     }
-  });
-
-  test("agent start failure fails install", () => {
-    const { root, result } = install({
-      manager: "systemd",
-      restart: "1",
-      prepared: true,
-      agentFails: true,
-    });
-    expect(result.status).not.toBe(0);
-    expect(result.stdout).not.toContain("OK native network agent installed");
-    removeTemp(root);
   });
 
   test("image bootstrap writes agent without activation", () => {
@@ -378,7 +351,8 @@ describe("NativeInstallerTests", () => {
   test.skipIf(!hasSystemdAnalyze)("generated units pass offline systemd verification", () => {
     const { root, result } = install({});
     expectOk(result, result.stderr);
-    const server = join(root, "usr/local/bin/tako-server");
+    const server = join(root, "usr/local/libexec/tako/tako-agent");
+    writeFile(join(root,"etc/systemd/system/tako-dns.socket"), "[Socket]\nService=tako-network-agent.service\nListenStream=[::1]:53\n");
     writeExecutable(server, "#!/bin/sh\nexit 0\n");
     const unitDir = join(root, "etc/systemd/system");
     const units = run("find", [unitDir, "-maxdepth", "1", "-name", "tako-*", "-type", "f"]);
@@ -404,12 +378,12 @@ describe("NativeInstallerTests", () => {
         SOURCE.indexOf("detect_libc() {"),
       ) +
       SOURCE.slice(
-        SOURCE.indexOf("for binary in tako-server"),
-        SOURCE.indexOf('tmp_bin="$tmp_extract/tako-server"'),
+        SOURCE.indexOf("for binary in tako-agent"),
+        SOURCE.indexOf("# Create `tako` user."),
       );
     const tmp = tempDir();
     try {
-      const server = join(tmp, "tako-server");
+      const server = join(tmp, "tako-agent");
       const helper = join(tmp, "tako-network");
       const valid = (missing = "") => {
         const probe = `
@@ -423,6 +397,7 @@ ldd() { if [ "\${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fo
           }).status === 0
         );
       };
+      for (const file of ["tako-provision", "tako-proxy", "tako-updater", "version.json"]) writeFile(join(tmp,file),file);
       writeFile(server, "server");
       expect(valid()).toBe(false);
       writeFile(helper, "");
@@ -443,7 +418,7 @@ ldd() { if [ "\${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fo
       expect(valid("tako-runtime")).toBe(false);
       expect(valid()).toBe(true);
       expect(valid("tako-run")).toBe(false);
-      expect(valid("tako-server")).toBe(false);
+      expect(valid("tako-agent")).toBe(false);
       expect(valid("tako-network")).toBe(false);
     } finally {
       removeTemp(tmp);

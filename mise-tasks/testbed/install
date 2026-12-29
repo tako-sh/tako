@@ -31,36 +31,11 @@ ssh "${ssh_args[@]}" root@localhost \
     < ./scripts/install-tako-server.sh
 
 ssh "${ssh_args[@]}" root@localhost 'sh -eu' <<'REMOTE'
-list_tako_pids() {
-    if command -v pidof >/dev/null 2>&1; then
-        pidof tako-server 2>/dev/null || true
-        return
-    fi
-    if command -v pgrep >/dev/null 2>&1; then
-        pgrep -f "/usr/local/bin/tako-server" 2>/dev/null || true
-        return
-    fi
-    for proc in /proc/[0-9]*; do
-        [ -r "$proc/cmdline" ] || continue
-        cmd="$(tr "\\000" " " < "$proc/cmdline" 2>/dev/null || true)"
-        case "$cmd" in
-            *"/usr/local/bin/tako-server"*) printf "%s " "${proc##*/}" ;;
-        esac
-    done
-}
-pids="$(list_tako_pids)"
-if [ -n "$pids" ]; then
-    for pid in $pids; do kill "$pid" >/dev/null 2>&1 || true; done
-    sleep 1
-    for pid in $(list_tako_pids); do kill -9 "$pid" >/dev/null 2>&1 || true; done
-fi
-if id -u tako >/dev/null 2>&1; then
-    if command -v usermod >/dev/null 2>&1; then usermod -U tako >/dev/null 2>&1 || true; fi
-    if command -v passwd >/dev/null 2>&1; then passwd -u tako >/dev/null 2>&1 || true; passwd -d tako >/dev/null 2>&1 || true; fi
-fi
-if id -u tako >/dev/null 2>&1; then
-    su -s /bin/sh -c "nohup /usr/local/bin/tako-server --socket /var/run/tako/tako.sock --data-dir /opt/tako >/opt/tako/tako-server.log 2>&1 &" tako
+# Use the production lifecycle. A testbed requires a running systemd manager.
+test -d /run/systemd/system
+if [ -f /opt/tako/native-network.json ]; then
+  /usr/local/bin/tako-server-service configure 80 443
 else
-    nohup /usr/local/bin/tako-server --socket /var/run/tako/tako.sock --data-dir /opt/tako >/opt/tako/tako-server.log 2>&1 &
+  systemctl start tako-pairing-complete.path tako-pairing.service
 fi
 REMOTE

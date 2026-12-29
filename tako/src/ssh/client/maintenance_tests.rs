@@ -13,7 +13,7 @@ fn helper_body(name: &str) -> &str {
 #[test]
 fn maintenance_helpers_reject_extra_arguments_before_touching_host() {
     for (name, arguments) in [
-        ("refresh", vec!["unexpected"]),
+        ("service", vec!["refresh"]),
         ("service", vec!["restart", "unexpected"]),
         ("service", vec!["rollback", "unexpected"]),
         ("service", vec!["implode", "unexpected"]),
@@ -35,190 +35,16 @@ fn maintenance_helpers_reject_extra_arguments_before_touching_host() {
     }
 }
 
-#[cfg(unix)]
-fn executable(path: &std::path::Path, contents: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, contents).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 #[test]
-fn service_maintenance_enables_boot_startup_before_reload_or_restart() {
-    for action in ["reload", "restart"] {
-        let directory = tempfile::tempdir().unwrap();
-        let log = directory.path().join("calls");
-        let command = format!(
-            "systemctl() {{ printf '%s\\n' \"$*\" >> '{}'; }};\n{}",
-            log.display(),
-            helper_body("service")
-        );
-        let output = std::process::Command::new("sh")
-            .args(["-c", &command, "service", action])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(
-            std::fs::read_to_string(log).unwrap(),
-            format!("enable tako-server\n{action} tako-server\n")
-        );
-    }
-}
-
-#[test]
-fn service_maintenance_fails_without_restarting_when_boot_startup_cannot_be_enabled() {
-    let directory = tempfile::tempdir().unwrap();
-    let log = directory.path().join("calls");
-    let command = format!(
-        "systemctl() {{ printf '%s\\n' \"$*\" >> '{}'; [ \"$1\" != enable ]; }};\n{}",
-        log.display(),
-        helper_body("service")
-    );
-    let output = std::process::Command::new("sh")
-        .args(["-c", &command, "service", "restart"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert_eq!(
-        std::fs::read_to_string(log).unwrap(),
-        "enable tako-server\n"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn configure_helper_updates_ports_enables_and_restarts_existing_service() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
-    let service = root.join("service");
-    std::fs::write(
-        &service,
-        "ExecStart=tako-server --http-port 80 --https-port 443\n",
-    )
-    .unwrap();
-    let log = root.join("calls");
-    executable(
-        &root.join("systemctl"),
-        &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()),
-    );
-    #[cfg(target_os = "macos")]
-    executable(
-        &root.join("sed"),
-        "#!/bin/sh\nshift\nexec /usr/bin/sed -i '' \"$@\"\n",
-    );
-    let command = helper_body("service")
-        .replace(
-            "/etc/systemd/system/tako-server.service",
-            service.to_str().unwrap(),
-        )
-        .replace(
-            "/etc/systemd/system/tako-server-standby.service",
-            root.join("absent-standby").to_str().unwrap(),
-        );
-    let output = std::process::Command::new("sh")
-        .args(["-c", &command, "service", "configure", "8080", "8443"])
-        .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        std::fs::read_to_string(service).unwrap(),
-        "ExecStart=tako-server --http-port 8080 --https-port 8443\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(log).unwrap(),
-        "daemon-reload\nenable tako-server\nrestart tako-server\n"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn refresh_helper_binds_download_to_verified_hash_before_installing() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
-    let settings = root.join("install-settings");
-    std::fs::write(
-        &settings,
-        "custom-user\n/srv/custom-tako\n/run/custom-tako/server.sock\n",
-    )
-    .unwrap();
-    let binary = root.join("tako-server");
-    std::fs::write(&binary, "old binary").unwrap();
-    let backups = [
-        root.join("upgrade.prev.tar"),
-        root.join("upgrade.prev.tar.active"),
-    ];
-    for backup in &backups {
-        std::fs::write(backup, "previous upgrade").unwrap();
-    }
-    let archive = root.join("payload");
-    let installer = root.join("installer");
-    let installed = root.join("installed");
-    std::fs::write(&installer, format!("#!/bin/sh\nset -eu\nprintf '%s\\n' \"$TAKO_USER\" \"$TAKO_HOME\" \"$TAKO_SOCKET\" \"$TAKO_RESTART_SERVICE\" > '{}'\ncp \"${{TAKO_SERVER_URL#file://}}\" '{}'\n", installed.display(), binary.display())).unwrap();
-    let mut package = tar::Builder::new(Vec::new());
-    package
-        .append_path_with_name(&installer, "scripts/install-tako-server.sh")
-        .unwrap();
-    let payload = zstd::stream::encode_all(package.into_inner().unwrap().as_slice(), 1).unwrap();
-    std::fs::write(&archive, &payload).unwrap();
-    let urls = root.join("urls");
-    executable(
-        &root.join("curl"),
-        &format!(
-            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$2\" >> '{}'\ncase \"$2\" in\n https://tako.sh/install-server.sh) exit 92 ;;\n https://github.com/tako-sh/tako/releases/download/latest/tako-server-linux-x86_64-glibc.tar.zst) cp '{}' \"$4\" ;;\n *) exit 91 ;;\nesac\n",
-            urls.display(),
-            archive.display()
-        ),
-    );
-    let command = helper_body("refresh")
-        .replace("/usr/local/libexec/tako", root.to_str().unwrap())
-        .replace("/usr/local/bin/tako-server", binary.to_str().unwrap());
-    let path = std::env::join_paths(
-        std::iter::once(root.to_owned())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
-    let digest = openssl::sha::sha256(&payload);
-    let sha = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    for (hash, succeeds) in [("0".repeat(64), false), (sha, true)] {
-        let output = std::process::Command::new("sh")
-            .args([
-                "-c",
-                &command,
-                "refresh",
-                "tako-server-linux-x86_64-glibc.tar.zst",
-                &hash,
-            ])
-            .env("PATH", &path)
-            .env("TAKO_HOME", "/untrusted")
-            .env("TAKO_SERVER_URL", "https://untrusted.invalid/archive")
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.success(),
-            succeeds,
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(installed.exists(), succeeds);
-        for backup in &backups {
-            assert_eq!(backup.exists(), !succeeds, "{}", backup.display());
-        }
-    }
-    assert_eq!(std::fs::read(binary).unwrap(), payload);
+fn only_the_updater_identity_can_switch_installed_releases() {
+    let script = INSTALL_SERVER_SCRIPT;
+    assert!(!script.contains("NOPASSWD"));
+    assert!(!script.contains("/etc/sudoers.d/"));
     assert!(
-        !std::fs::read_to_string(urls)
-            .unwrap()
-            .contains("tako.sh/install-server.sh")
+        script.contains("runuser -u tako-updater -- /usr/local/libexec/tako/tako-updater seed")
     );
-    assert_eq!(
-        std::fs::read_to_string(root.join("tako-server.prev")).unwrap(),
-        "old binary"
-    );
-    assert_eq!(
-        std::fs::read_to_string(installed).unwrap(),
-        "custom-user\n/srv/custom-tako\n/run/custom-tako/server.sock\n0\n"
-    );
+    assert!(script.contains("User=tako-updater"));
+    assert!(script.contains("ReadWritePaths=/var/lib/tako-updater"));
+    assert!(script.contains("action.id !== \"org.freedesktop.systemd1.manage-units\""));
+    assert!(!helper_body("service").contains("download"));
 }

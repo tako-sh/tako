@@ -74,7 +74,6 @@ describe("NativeAgentLifecycleTests", () => {
 
   function maintenance(options: {
     action: string;
-    standby?: boolean;
     failAgent?: boolean;
     resetState?: string;
     failCleanup?: boolean;
@@ -101,13 +100,10 @@ describe("NativeAgentLifecycleTests", () => {
       join(root, "usr/local/libexec/tako/install-settings"),
       `tako\n${root}/opt/tako\n${root}/run/tako/tako.sock\n`,
     );
-    writeFile(join(root, "usr/local/bin/tako-server.prev"), "previous binary\n");
+    writeFile(join(root, "usr/local/bin/tako-agent"), "agent\n");
     writeFile(join(root, "etc/systemd/system/tako-network-agent.service"), "agent\n");
     writeFile(join(root, "etc/systemd/user/tako-runtime.service"), "runtime\n");
-    if (options.standby) {
-      writeFile(join(root, "etc/systemd/system/tako-server-standby.service"), "standby\n");
-    }
-    let script = MAINTENANCE;
+    let script = MAINTENANCE.replaceAll("exec systemctl", "systemctl");
     if (options.resetState !== undefined) {
       const state = join(root, "var/lib/tako-network");
       writeFile(join(state, "state.json"), options.resetState);
@@ -139,67 +135,18 @@ ${script}`,
     return { root, result };
   }
 
-  test("proxy reload and restart do not touch agent", () => {
+  test("reload and restart only affect their intended unit", () => {
     for (const action of ["reload", "restart"]) {
       const { root, result } = maintenance({ action });
       try {
         expectOk(result, result.stderr);
         expect(result.stdout.split("\n").filter(Boolean)).toEqual([
-          "systemctl enable tako-server",
-          `systemctl ${action} tako-server`,
+          action === "reload" ? "systemctl reload tako-proxy.service" : "systemctl restart tako-agent.service",
         ]);
         expect(existsSync(join(root, "etc/systemd/system/tako-network-agent.service"))).toBe(true);
       } finally {
         removeTemp(root);
       }
-    }
-  });
-
-  test("native rollback preserves capability-free executable", () => {
-    const { root, result } = maintenance({ action: "rollback" });
-    try {
-      expectOk(result, result.stderr);
-      expect(readFile(join(root, "usr/local/bin/tako-server"))).toBe("previous binary\n");
-      expect(result.stdout.includes("setcap ")).toBe(false);
-      expect(result.stdout.includes("systemctl ")).toBe(false);
-    } finally {
-      removeTemp(root);
-    }
-  });
-
-  test("refresh restarts only an incompatible active controller", () => {
-    const script = MAINTENANCE.replace('[ -S "$runtime_dir/bus" ]', "true");
-    for (const [active, compatible, failRestart] of [
-      [0, 0, 0],
-      [1, 1, 0],
-      [1, 0, 0],
-      [1, 0, 1],
-    ] as const) {
-      const fake = `
-id() { echo 990; }
-runuser() {
-  case "$*" in
-    *is-active*) [ "$ACTIVE" = 1 ];;
-    *runtime-ctl*) [ "$COMPATIBLE" = 1 ];;
-    *restart*) echo "$*"; [ "$FAIL" = 0 ] || return 1; COMPATIBLE=1;;
-  esac
-}
-`;
-      const result = run("sh", ["-s", "--", "sync-runtime"], {
-        input: fake + script,
-        env: {
-          ACTIVE: String(active),
-          COMPATIBLE: String(compatible),
-          FAIL: String(failRestart),
-        },
-        timeout: 5000,
-      });
-      expect(result.status === 0, result.stderr).toBe(failRestart === 0);
-      expect(result.stdout.includes("restart tako-runtime.service")).toBe(
-        Boolean(active && !compatible),
-      );
-      expect(result.stdout).not.toContain("tako-runtime-anchor");
-      expect(result.stdout).not.toContain("tako-runtime-network");
     }
   });
 
@@ -214,268 +161,6 @@ runuser() {
       expect(result.stderr).toContain("invalid nats executable");
       expect(readFile(join(root, "bin/nats"))).toBe("old");
       expect(existsSync(join(root, "bin/nats.new"))).toBe(false);
-    } finally {
-      removeTemp(root);
-    }
-  });
-
-  test("previous refresh can undo an early install failure", () => {
-    const root = tempDir();
-    try {
-      const tools = join(root, "usr/local/libexec/tako");
-      mkdirSync(tools, { recursive: true });
-      const binary = join(root, "usr/local/bin/tako-server");
-      mkdirSync(join(root, "usr/local/bin"), { recursive: true });
-      writeFile(binary, "old");
-      writeFile(`${binary}.prev`, "old");
-      const companions = ["umoci", "nats"];
-      for (const name of companions) writeFile(join(tools, name), "old");
-      writeFile(
-        join(tools, "service"),
-        "cp usr/local/bin/tako-server.prev usr/local/bin/tako-server\n",
-      );
-      writeFile(
-        join(root, "service.new"),
-        MAINTENANCE.replaceAll("/usr/local/", `${root}/usr/local/`)
-          .replaceAll("tar -C / ", `tar -C ${root} `)
-          .replaceAll("/run/user/", `${root}/run/user/`),
-      );
-      const workStart = SOURCE.indexOf('tmp_bin="$tmp_extract/tako-server"');
-      const workEnd = SOURCE.indexOf('mkdir -p "$TAKO_HOME" "$socket_dir"');
-      const work = SOURCE.slice(workStart, workEnd)
-        .replaceAll("cd /", `cd ${root}`)
-        .replaceAll("/usr/local/", `${root}/usr/local/`);
-      const fake = `
-SERVICE_MANAGER=systemd
-TAKO_USER=tako
-tmp_extract=.
-arch=x86_64
-id() { echo 990; }
-getent() { :; }
-usermod() { :; }
-verify_oci_subids() { :; }
-systemctl() { [ "$1" != is-active ]; }
-install_upgrade_helpers() { cp service.new usr/local/libexec/tako/service; }
-install_umoci() { echo new > "$3"; }
-install_broker_tools() { echo new > "$3/nats"; }
-need_cmd() { return 1; }
-install() { echo 'simulated failure copying server' >&2; return 1; }
-`;
-      const result = run("sh", ["-eu"], {
-        input: fake + work,
-        cwd: root,
-        timeout: 5000,
-      });
-      expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain("simulated failure copying server");
-      for (const name of companions) expect(readFile(join(tools, name)).trim()).toBe("new");
-      const rollback =
-        "id() { echo 990; }\nsystemctl() { :; }\n" + readFile(join(tools, "service"));
-      expectOk(sh(rollback, ["rollback"], { cwd: root, timeout: 5000 }));
-      for (const name of companions) expect(readFile(join(tools, name))).toBe("old");
-      expect(readFile(binary)).toBe("old");
-      expect(existsSync(join(tools, "upgrade.prev.tar"))).toBe(false);
-    } finally {
-      removeTemp(root);
-    }
-  });
-
-  test("runtime failure recovers active companions and preserves rollback backup for retry", () => {
-    const root = tempDir();
-    try {
-      const binary = join(root, "usr/local/bin/tako-server");
-      mkdirSync(join(root, "usr/local/bin"), { recursive: true });
-      writeFile(`${binary}.prev`, "old");
-      const backup = join(root, "usr/local/libexec/tako/upgrade.prev.tar");
-      mkdirSync(join(root, "usr/local/libexec/tako"), { recursive: true });
-      let script = MAINTENANCE.replaceAll("/usr/local/", `${root}/usr/local/`).replaceAll(
-        "tar -C / ",
-        `tar -C ${root} `,
-      );
-      script = script.replace('[ -S "$runtime_dir/bus" ]', '[ "$failure" != bus ]');
-      const fake = `
-id() { echo 990; }
-systemctl() {
-  echo "$*" >> calls
-  case "$1" in
-    is-active) [ "$3" = tako-network.service ];;
-  esac
-}
-runuser() {
-  case "$*" in
-    *is-active*) return 1;;
-    *'restart tako-runtime.service') [ "$failure" != restart ];;
-    *runtime-ctl*) [ "$failure" != readiness ];;
-  esac
-}
-`;
-      for (const failure of ["bus", "restart", "readiness"]) {
-        expectOk(run("tar", ["-cf", backup, "--files-from", "/dev/null"]));
-        const active = `${backup}.active`;
-        writeFile(
-          active,
-          "tako-runtime\ntako-network\ntako-network-agent\ntako-server-standby\n",
-        );
-        writeFile(join(root, "calls"), "");
-        const result = run("sh", ["-s", "--", "rollback"], {
-          input: fake + script,
-          cwd: root,
-          env: { failure },
-          timeout: 5000,
-        });
-        expect(result.status).not.toBe(0);
-        const calls = readFile(join(root, "calls")).split("\n").filter(Boolean);
-        expect(calls).toContain("try-restart tako-network.service");
-        expect(calls).toContain("start tako-network-agent.service");
-        expect(calls).toContain("start tako-server-standby.service");
-        expect(existsSync(backup)).toBe(true);
-        expect(existsSync(active)).toBe(true);
-      }
-    } finally {
-      removeTemp(root);
-    }
-  });
-
-  test("rollback restores matching companions and units", () => {
-    const root = tempDir();
-    try {
-      const binary = join(root, "usr/local/bin/tako-server");
-      mkdirSync(join(root, "usr/local/bin"), { recursive: true });
-      writeFile(`${binary}.prev`, "old");
-      const paths = [
-        "usr/local/bin/tako-run",
-        "usr/local/libexec/tako/tako-network",
-        "usr/local/libexec/tako/enter-runtime",
-        "usr/local/libexec/tako/umoci",
-        "usr/local/libexec/tako/nats",
-        "etc/systemd/system/tako-network-agent.service",
-        "etc/systemd/system/tako-server-standby.service",
-        "etc/systemd/user/tako-runtime.service",
-        "etc/systemd/system/tako-server.service",
-      ];
-      for (const path of paths) writeFile(join(root, path), "old");
-      const backupStart = SOURCE.indexOf("# The previous refresh helper");
-      const backupEnd = SOURCE.indexOf('install_umoci "$arch"');
-      let old = SOURCE.slice(backupStart, backupEnd)
-        .replaceAll("cd /", `cd ${root}`)
-        .replaceAll("/usr/local/bin/", `${root}/usr/local/bin/`);
-      const fake = `
-id() { echo 990; }
-systemctl() {
-  unit="\${3:-\${2:-}}"
-  unit="\${unit%.service}"
-  case "$1" in
-    is-active) test -e "$unit";;
-    try-restart|restart|start)
-      if [ "$1" = try-restart ] && [ ! -e "$unit" ]; then return 0; fi
-      rm -f "$unit"
-      test "$(cat usr/local/bin/tako-server)" = old || return 1
-      touch "$unit";;
-  esac
-}
-`;
-      writeFile(join(root, "tako-network-agent"), "");
-      expectOk(
-        run("sh", ["-eu"], {
-          cwd: root,
-          input: fake + old,
-          env: { SERVICE_MANAGER: "systemd" },
-          timeout: 5000,
-        }),
-      );
-      for (const path of paths) writeFile(join(root, path), "new");
-      writeFile(binary, "new");
-      let script = MAINTENANCE.replaceAll("/usr/local/", `${root}/usr/local/`)
-        .replaceAll("tar -C / ", `tar -C ${root} `)
-        .replaceAll("/run/user/", `${root}/run/user/`)
-        .replaceAll("/etc/", `${root}/etc/`);
-      const runAction = (action: string) =>
-        run("sh", ["-s", "--", action], {
-          cwd: root,
-          input: fake + script,
-          timeout: 5000,
-        });
-      expect(runAction("upgrade-companions").status).not.toBe(0);
-      expect(existsSync(join(root, "tako-network-agent"))).toBe(false);
-      expectOk(runAction("rollback"));
-      expectOk(runAction("upgrade-companions"));
-      expect(existsSync(join(root, "tako-network-agent"))).toBe(true);
-      expect(existsSync(join(root, "tako-server-standby"))).toBe(false);
-      expect(readFile(binary)).toBe("old");
-      for (const path of paths) expect(readFile(join(root, path))).toBe("old");
-    } finally {
-      removeTemp(root);
-    }
-  });
-
-  test("rollback recovers a controller that failed to restart", () => {
-    const root = tempDir();
-    try {
-      const binary = join(root, "usr/local/bin/tako-server");
-      mkdirSync(join(root, "usr/local/bin"), { recursive: true });
-      writeFile(binary, "new");
-      writeFile(`${binary}.prev`, "old");
-      const backup = join(root, "usr/local/libexec/tako/upgrade.prev.tar");
-      mkdirSync(join(root, "usr/local/libexec/tako"), { recursive: true });
-      expectOk(run("tar", ["-cf", backup, "--files-from", "/dev/null"]));
-      let script = MAINTENANCE.replaceAll("/usr/local/", `${root}/usr/local/`)
-        .replaceAll("tar -C / ", `tar -C ${root} `)
-        .replace('[ -S "$runtime_dir/bus" ]', "true");
-      const fake = `
-systemctl() { :; }
-id() { echo 990; }
-runuser() {
-  case "$*" in
-    *is-active*) test -e active;;
-    *runtime-ctl*) test -e active && test "$(cat usr/local/bin/tako-server)" = old;;
-    *'restart tako-runtime.service')
-      rm -f active
-      test "$(cat usr/local/bin/tako-server)" = old || return 1
-      touch active;;
-  esac
-}
-`;
-      const runAction = (action: string) =>
-        run("sh", ["-s", "--", action], {
-          cwd: root,
-          input: fake + script,
-          timeout: 5000,
-        });
-      const active = join(root, "active");
-      writeFile(active, "");
-      expect(runAction("sync-runtime").status).not.toBe(0);
-      expect(existsSync(active)).toBe(false);
-      const rollback = runAction("rollback");
-      expectOk(rollback, rollback.stderr);
-      expect(readFile(binary)).toBe("old");
-      expect(existsSync(active)).toBe(true);
-      expect(existsSync(backup)).toBe(false);
-    } finally {
-      removeTemp(root);
-    }
-  });
-
-  test("upgrade refreshes installed companions without starting inactive services", () => {
-    for (const standby of [false, true]) {
-      const { root, result } = maintenance({ action: "upgrade-companions", standby });
-      try {
-        expectOk(result, result.stderr);
-        const expected = ["systemctl try-restart tako-network-agent"];
-        if (standby) expected.push("systemctl try-restart tako-server-standby");
-        expect(result.stdout.split("\n").filter(Boolean)).toEqual(expected);
-      } finally {
-        removeTemp(root);
-      }
-    }
-  });
-
-  test("upgrade reports a companion restart failure", () => {
-    const { root, result } = maintenance({
-      action: "upgrade-companions",
-      failAgent: true,
-    });
-    try {
-      expect(result.status).not.toBe(0);
     } finally {
       removeTemp(root);
     }
@@ -499,7 +184,7 @@ runuser() {
         expect(cleanup).toContain(`XDG_RUNTIME_DIR=${root}/run/user/990`);
         expect(cleanup).toContain(`DBUS_SESSION_BUS_ADDRESS=unix:path=${root}/run/user/990/bus`);
         const steps = [
-          "systemctl stop tako-server tako-server-standby",
+          "systemctl stop tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service",
           "systemctl start user@990.service",
           cleanup!,
           stop!,
@@ -525,7 +210,7 @@ runuser() {
   });
 
   test("only explicit removal unlinks both copies of retained layer", () => {
-    for (const action of ["upgrade-companions", "rollback", "reset", "implode"]) {
+    for (const action of ["restart", "reload", "reset", "implode"]) {
       const { root, result } = maintenance({ action, withLayer: true });
       try {
         expectOk(result, result.stderr);
@@ -568,7 +253,7 @@ runuser() {
       expect(calls).not.toContain("systemctl daemon-reload");
       expect(existsSync(join(root, "opt/tako"))).toBe(false);
       expect(existsSync(join(root, "etc/systemd/system/tako-network-agent.service"))).toBe(true);
-      expect(existsSync(join(root, "usr/local/bin/tako-server.prev"))).toBe(true);
+      expect(existsSync(join(root, "usr/local/bin/tako-agent"))).toBe(true);
       expect(existsSync(join(root, "usr/local/libexec/tako/install-settings"))).toBe(true);
     } finally {
       removeTemp(root);
@@ -603,8 +288,12 @@ runuser() {
     }
   });
 
-  test("reset is allowed to the service account", () => {
-    const sudoers = SOURCE.split("cat > /etc/sudoers.d/tako <<EOF\n", 2)[1].split("\nEOF\n", 1)[0];
-    expect(sudoers).toContain("$TAKO_SERVER_SERVICE_HELPER reset,");
+  test("host administration is unavailable to the service account", () => {
+    expect(SOURCE).not.toContain("NOPASSWD");
+    const policy = SOURCE.split("polkit.addRule(")[1].split("\nEOF")[0];
+    expect(policy).toContain("org.freedesktop.systemd1.manage-units");
+    for (const action of ["reset","implode","tako-network.service","tako-provision","start-transient-unit"]) {
+      expect(policy).not.toContain(action);
+    }
   });
 });

@@ -1,6 +1,44 @@
-# tako-server
+# Tako Server
 
-Rust crate for the remote Tako runtime and proxy.
+The Linux installer configures systemd. `tako-agent` orchestrates the node,
+`tako-proxy` accepts HTTP and TLS on activated sockets, and `tako-runtime`
+manages rootless OCI tasks. The agent can restart independently. Pingora
+keeps the last admitted routing table in memory and reconnects to the
+agent over a private Unix socket. A cold service needs the agent to wake.
+A proxy reload passes the listening descriptors to its successor and
+starts draining only after the new process reports ready.
+
+`tako-network` handles privileged WireGuard operations on demand. A
+separate unprivileged network agent maintains time-limited access grants
+independently of deployments. The root-owned `tako-provision` helper and
+the image worker are socket activated. Install or replace host helpers
+explicitly with the administrator installer.
+
+## Updates
+
+Run `tako network server upgrade` to roll out a signed release. The CLI
+requires access to the entire network, even for a single target. It locks
+the members, checks their health and membership, and waits for recovery
+between nodes. `--allow-breaking` approves a breaking Server update.
+Database major versions are outside this process.
+
+`tako-updater` runs as a separate OS user. It verifies both signatures
+and the archive digest, stages the release in `/var/lib/tako-updater`,
+then atomically switches `current`. Only changed components are restarted.
+The old release stays available in `previous`. A failed activation rolls
+back. A pending journal at boot restores the old pointer before startup.
+Inspect `journalctl -u 'tako-updater*'` after a failed update.
+
+Opt in on single-server networks with a root-owned `/etc/tako/updates.json`.
+
+```json
+{"automatic":true,"window_utc":[2,5]}
+```
+
+The hourly timer admits signed, explicitly safe stable patches within
+the UTC hours [2,5) in this example. Use `"pin":"1.2.3"` to hold a specific
+version. Development releases never qualify. Multi-server networks use
+the coordinated CLI rollout. Neither path requires Tako Platform.
 
 ## Responsibilities
 
@@ -57,21 +95,13 @@ scope, pool bounds and tests. This does not enable TLS handshake offloading.
 - Public HTTP/HTTPS: `--http-port` and `--https-port` (defaults: `80` and `443`)
 - Remote management: pinned HTTPS on the configured HTTPS port over the native network
 - Data root: `/opt/tako`
-- Server state: `/opt/tako/state.redb`, shared by the primary and standby.
+- Server state: `/opt/tako/state.redb`, owned by the management agent.
 - Server identity: `/opt/tako/identity.key`, `/opt/tako/identity.pub`
 - App releases: `/opt/tako/apps/<app>/<env>/releases/<version>/`
 - App data: `/opt/tako/apps/<app>/<env>/data/app/` and `/opt/tako/apps/<app>/<env>/data/tako/`
 - HTTP response cache: `--http-cache-mib` overrides the shared budget (1/64 of RAM, 32–64 MiB, 32 MiB if unknown). Set it to `0` to disable caching.
 - Image source cache: in-memory, scoped to each app release.
 - Image transform cache: system temp directory, usually `/tmp/tako-image-cache`.
-
-### Starting with fresh server state
-
-The first boot with redb starts with an empty app registry. Stop the standby
-before stopping the primary, then install and enroll the server with a fresh data
-directory. Start the primary and deploy the apps with a full-access client so
-their routes have owners before granting deploy-only access. Start the standby
-afterward. Servers already sharing the redb state format can use hot reload.
 
 ## Run and Test
 
@@ -85,7 +115,7 @@ Build a Linux release for one architecture with `mise run build:tako-server x86_
 
 ```bash
 cargo test -p tako-images
-cargo run -p tako-server -- --help
+cargo run -p tako-server --bin tako-agent -- --help
 cargo test -p tako-server
 ```
 
@@ -99,7 +129,7 @@ do not mistake a PID 1 test runner for an exited parent.
 Example local run:
 
 ```bash
-cargo run -p tako-server -- \
+cargo run -p tako-server --bin tako-agent -- \
   --socket /tmp/tako.sock \
   --http-port 8080 \
   --https-port 8443 \

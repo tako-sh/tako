@@ -1,6 +1,6 @@
 
 run_tako_server() {
-  runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server --data-dir "$TAKO_HOME" "$@"
+  runuser -u "$TAKO_USER" -- /usr/local/bin/tako-agent --data-dir "$TAKO_HOME" "$@"
 }
 
 configure_server_name() {

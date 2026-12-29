@@ -203,7 +203,7 @@ seven days; after expiry, review preserved drafts before explicitly publishing
 with `secret sync --retry-expired`. That action can overwrite remote changes.
 An invitation cannot recover unpublished drafts.
 
-When every full client is lost, run `sudo tako-server client invite` from a
+When every full client is lost, run `sudo /usr/local/libexec/tako/tako-agent client invite` from a
 surviving server's provider console or root SSH, then `network join` on the
 replacement. Verify the new client before revoking the lost device. Revocation
 affects only the revoked device: clients it invited keep their access, so revoke

@@ -1,30 +1,6 @@
-mod compatibility;
-mod readiness;
-mod task_tree;
-
-use crate::output;
 use crate::ssh::{SshClient, SshResult};
 use std::time::Duration;
 use tako_core::{Command, Response};
-use tracing::Instrument;
-
-use compatibility::{remote_cleanup_upgrade_reload_command, remote_prepare_upgrade_reload_command};
-pub(super) use readiness::wait_for_primary_ready;
-use task_tree::{Step, UpgradeTaskTreeController};
-
-pub(super) const UPGRADE_SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
-const UPGRADE_POLL_INTERVAL: Duration = Duration::from_millis(500);
-
-const REPO_OWNER: &str = "tako-sh";
-const REPO_NAME: &str = "tako";
-const LATEST_TAG: &str = "latest";
-const SERVER_CHECKSUM_MANIFEST_ASSET: &str = "tako-server-sha256s.txt";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct VerifiedReleaseAsset {
-    download_url: String,
-    expected_sha256: String,
-}
 
 fn build_upgrade_owner(server_name: &str) -> Result<String, String> {
     // Different controllers can have the same PID and start in the same second.
@@ -84,84 +60,12 @@ async fn release_after_failure<F: Future<Output = SshResult<Response>> + Send>(
     }
 }
 
-fn first_non_empty_line(value: &str) -> Option<&str> {
-    value.lines().map(str::trim).find(|line| !line.is_empty())
-}
-
-fn server_binary_archive_name(target: &crate::config::ServerTarget) -> String {
-    format!("tako-server-linux-{}-{}.tar.zst", target.arch, target.libc)
-}
-
-fn default_download_base() -> String {
-    format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{LATEST_TAG}")
-}
-
-#[cfg(test)]
-fn parse_sha256_manifest_value(manifest: &str, filename: &str) -> Result<String, String> {
-    crate::release_trust::checksum(manifest.as_bytes(), filename)
-}
-
-async fn resolve_verified_server_release_asset(
-    target: &crate::config::ServerTarget,
-) -> Result<VerifiedReleaseAsset, String> {
-    let custom_base = std::env::var("TAKO_DOWNLOAD_BASE_URL").ok();
-    if custom_base
-        .as_deref()
-        .is_some_and(|base| !base.trim().is_empty())
-    {
-        return Err(
-            "Server upgrades use official releases. Install custom builds as administrator."
-                .to_string(),
-        );
-    }
-    let base = default_download_base();
-    let archive_name = server_binary_archive_name(target);
-    let download_url = format!("{base}/{archive_name}");
-    let manifest_url = format!("{base}/{SERVER_CHECKSUM_MANIFEST_ASSET}");
-    let expected_sha256 =
-        crate::release_trust::verified_checksum(&manifest_url, &archive_name).await?;
-    Ok(VerifiedReleaseAsset {
-        download_url,
-        expected_sha256,
-    })
-}
-
-fn remote_binary_replace_command(url: &str, expected_sha256: &str) -> String {
-    let archive_name = crate::shell::shell_single_quote(url.rsplit('/').next().unwrap_or(""));
-    let expected_sha256 = crate::shell::shell_single_quote(expected_sha256);
-    SshClient::run_as_root(&format!(
-        "/usr/local/bin/tako-server-install-refresh {archive_name} {expected_sha256}"
-    ))
-}
-
-fn remote_restore_previous_binary_command() -> String {
-    SshClient::run_as_root("/usr/local/bin/tako-server-service rollback")
-}
-
-fn remote_cleanup_previous_binary_command() -> String {
-    SshClient::run_as_root("/usr/local/bin/tako-server-service cleanup-upgrade")
-}
-
-async fn refresh_upgrade_companions(ssh: &SshClient) -> Result<(), String> {
-    let command = SshClient::run_as_root("/usr/local/bin/tako-server-service upgrade-companions");
-    let output = ssh
-        .exec(&command)
-        .await
-        .map_err(|error| error.to_string())?;
-    if !output.success() {
-        return Err(format!(
-            "Failed to restart upgrade companions: {}",
-            output.combined().trim()
-        ));
-    }
-    Ok(())
-}
-
 pub(super) async fn upgrade_servers(
     ctx: &crate::context::Ctx,
     name: Option<&str>,
     network: Option<&str>,
     options: &super::MaintenanceSsh,
+    allow_breaking: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let servers = crate::commands::helpers::load_management_servers(ctx.ui, None).await?;
     if servers.is_empty() {
@@ -186,358 +90,156 @@ pub(super) async fn upgrade_servers(
         return Err("Choose one server when overriding its SSH host or port".into());
     }
 
-    // Resolve the real latest version from GitHub. The CLI's own version is
-    // only authoritative on release builds; dev builds report bare "0.0.0".
-    let latest_version = crate::commands::upgrade::version::fetch_latest_version()
-        .await
-        .map_err(|e| format!("Failed to resolve latest version: {e}"))?;
-    tracing::info!("Upgrading to {latest_version}");
-    ctx.ui.line(&format!("Latest version: {latest_version}"));
-    ctx.ui.blank_line();
-
-    let task_tree = ctx
-        .uses_task_tree()
-        .then(|| UpgradeTaskTreeController::for_ctx(ctx, &names));
-
-    let mut handles = Vec::new();
-    for server_name in &names {
-        let mut server = servers
-            .get(server_name)
-            .ok_or_else(|| format!("Server '{}' not found.", server_name))?
-            .clone();
-        options.apply(&mut server);
-        let name = server_name.clone();
-        let latest = latest_version.clone();
-        let tree = task_tree.clone();
-        let span = output::scope(&name);
-        handles.push(tokio::spawn(
-            async move {
-                let result = upgrade_one_server(&name, &server, &latest, tree.as_ref()).await;
-                (name, result)
+    // Include unselected peers. A second operator may target another node.
+    let network_id = &servers
+        .get(&names[0])
+        .and_then(|s| s.native.as_ref())
+        .ok_or("Missing native network membership")?
+        .network
+        .id;
+    let mut peers = Vec::new();
+    for name in servers.names() {
+        let Some(entry) = servers.get(name) else {
+            continue;
+        };
+        if entry
+            .native
+            .as_ref()
+            .is_some_and(|n| &n.network.id == network_id)
+        {
+            let mut entry = entry.clone();
+            if names.iter().any(|s| s == name) {
+                options.apply(&mut entry);
             }
-            .instrument(span),
-        ));
-    }
-
-    let mut results: Vec<(String, Result<(), String>)> = Vec::new();
-    for handle in handles {
-        match handle.await {
-            Ok(pair) => results.push(pair),
-            Err(e) => return Err(format!("Upgrade task panicked: {e}").into()),
+            let ssh = SshClient::connect_to(&entry)
+                .await
+                .map_err(|e| format!("{name} is unreachable. Rollout stopped. {e}"))?;
+            peers.push((name.to_owned(), ssh));
         }
     }
+    peers.sort_by(|a, b| a.0.cmp(&b.0));
 
-    finish_upgrades(&results, task_tree.as_ref())
-}
-
-fn finish_upgrades(
-    results: &[(String, Result<(), String>)],
-    tree: Option<&UpgradeTaskTreeController>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let failures: Vec<_> = results
-        .iter()
-        .filter_map(|(name, result)| {
-            result
-                .as_ref()
-                .err()
-                .map(|error| format!("{name}: {error}"))
-        })
-        .collect();
-    if !failures.is_empty() {
-        let total = results.len();
-        let succeeded = total - failures.len();
-        let summary = format!("Upgraded {succeeded}/{total} servers");
-        if let Some(tree) = tree {
-            if tree.is_live() {
-                tree.set_error_summary(summary);
-                tree.finalize();
-                return Err(output::silent_exit_error().into());
-            }
-            tree.finalize();
-        }
-        return Err(format!("{summary}\n{}", failures.join("\n")).into());
+    // flock lives on a dedicated SSH channel, survives an agent restart and
+    // is released by sshd even if this CLI dies halfway through a rollout.
+    let mut locks = Vec::new();
+    for (name, ssh) in &peers {
+        locks.push(
+            ssh.rollout_lock()
+                .await
+                .map_err(|e| format!("{name}: {e}"))?,
+        );
     }
-
-    if let Some(tree) = tree {
-        tree.finalize();
+    let mut release = None;
+    for name in names {
+        check_peers(&peers).await?;
+        let (_, ssh) = peers
+            .iter_mut()
+            .find(|(n, _)| n == &name)
+            .ok_or("Server left the network")?;
+        ctx.ui.line(&format!("Updating {name}"));
+        let owner = build_upgrade_owner(&name)?;
+        enter_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd)).await?;
+        let result = ssh.exec_checked(update_command(allow_breaking)).await;
+        ssh.clear_tako_hello_cache();
+        if let Err(e) = result {
+            release_after_failure(&owner, |cmd| ssh.maintenance_rpc(cmd)).await;
+            return Err(format!("{name} update failed. Rollout stopped. {e}").into());
+        }
+        let info = ssh.tako_server_info().await?;
+        if info.mode == tako_core::UpgradeMode::Upgrading {
+            exit_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd)).await?;
+        }
+        let output = ssh
+            .exec_checked("cat /var/lib/tako-updater/current/version.json")
+            .await?;
+        let version = serde_json::from_str::<serde_json::Value>(&output.stdout)?
+            .get("version")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing installed version")?
+            .to_owned();
+        if release.get_or_insert_with(|| version.clone()) != &version {
+            return Err(format!(
+                "{name} is at {version}. Versions differ, check pins before continuing."
+            )
+            .into());
+        }
+        wait_for_recovery(&peers).await?;
+        ctx.ui.line(&format!("{name} is healthy on {version}"));
+    }
+    for lock in locks {
+        let _ = lock.eof().await;
+        let _ = lock.close().await;
     }
     Ok(())
 }
 
-async fn upgrade_one_server(
-    name: &str,
-    server: &crate::config::ServerEntry,
-    latest_version: &str,
-    task_tree: Option<&UpgradeTaskTreeController>,
-) -> Result<(), String> {
-    if let Some(tree) = task_tree {
-        tree.mark_server_running(name);
-        tree.mark_step_running(name, Step::VersionCheck);
-    }
-
-    let mut ssh = match SshClient::connect_to(server).await {
-        Ok(ssh) => ssh,
-        Err(e) => {
-            let msg = e.to_string();
-            if let Some(tree) = task_tree {
-                tree.fail_step(name, Step::VersionCheck, &msg);
-                tree.fail_server(name);
-            }
-            return Err(msg);
-        }
-    };
-
-    let current_version = {
-        let _t = output::timed(&format!("[{name}] Check current version"));
-        ssh.tako_version().await.ok().flatten()
-    };
-    let current_label = current_version.clone().unwrap_or_else(|| "unknown".into());
-
-    if let Some(tree) = task_tree {
-        tree.rename_step(
-            name,
-            Step::VersionCheck,
-            format!("Current version: {current_label}"),
-        );
-        tree.succeed_step(name, Step::VersionCheck, None);
-    }
-
-    if current_version.as_deref() == Some(latest_version) {
-        tracing::debug!("[{name}] already on latest ({current_label})");
-        if let Some(tree) = task_tree {
-            tree.rename_step(name, Step::Upgrade, "Already on latest");
-            tree.succeed_step(name, Step::Upgrade, None);
-            tree.succeed_server(name, None);
-        }
-        let _ = ssh.disconnect().await;
-        return Ok(());
-    }
-
-    if let Some(tree) = task_tree {
-        tree.mark_step_running(name, Step::Upgrade);
-    }
-
-    let target = match super::wizard::detect_server_target(&ssh).await {
-        Ok(t) => t,
-        Err(e) => {
-            let msg = format!("Could not detect server target: {e}");
-            if let Some(tree) = task_tree {
-                tree.fail_step(name, Step::Upgrade, &msg);
-                tree.fail_server(name);
-            }
-            let _ = ssh.disconnect().await;
-            return Err(msg);
-        }
-    };
-
-    let result = run_server_upgrade(name, &mut ssh, current_version.as_deref(), &target).await;
-    let _ = ssh.disconnect().await;
-
-    match result {
-        Ok(version_after) => {
-            let new_version = version_after.as_deref().unwrap_or("unknown").to_string();
-            let new_label = if new_version == current_label {
-                "Already on latest"
-            } else {
-                "Upgraded"
-            };
-            if let Some(tree) = task_tree {
-                tree.rename_step(name, Step::Upgrade, new_label);
-                tree.succeed_step(name, Step::Upgrade, None);
-                tree.succeed_server(name, None);
-            }
-            Ok(())
-        }
-        Err(e) => {
-            let clean_err = if let Some(pos) = e.find(" (owner:") {
-                e[..pos].to_string()
-            } else {
-                e
-            };
-            if let Some(tree) = task_tree {
-                tree.fail_step(name, Step::Upgrade, &clean_err);
-                tree.fail_server(name);
-            }
-            Err(clean_err)
-        }
+fn update_command(allow_breaking: bool) -> &'static str {
+    if allow_breaking {
+        "systemctl --no-ask-password start tako-updater-approved.service"
+    } else {
+        "systemctl --no-ask-password start tako-updater.service"
     }
 }
 
-async fn run_server_upgrade(
-    name: &str,
-    ssh: &mut SshClient,
-    running_version: Option<&str>,
-    target: &crate::config::ServerTarget,
-) -> Result<Option<String>, String> {
-    let owner = build_upgrade_owner(name)?;
-    let mut upgrade_mode_entered = false;
-    let mut binary_replaced = false;
-    let mut reload_handoff_data_dir = None;
-    let mut rollback_from_pid = None;
+const HEALTH: &str = r#"set -eu
+for unit in tako-agent tako-proxy tako-network-agent; do
+    systemctl is-active --quiet "$unit.service" || { echo "$unit is unavailable" >&2; exit 1; }
+done
+for unit in tako-updater tako-updater-automatic tako-updater-approved; do
+    case "$(systemctl show -p ActiveState --value "$unit.service")" in inactive|failed) ;; *) exit 1 ;; esac
+done
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+/usr/local/bin/tako-runtime runtime-ctl check >/dev/null
+systemctl show -p StatusText --value tako-agent.service
+date +%s"#;
 
-    let result: Result<Option<String>, String> = async {
-        let status = ssh
-            .tako_status()
-            .await
-            .map_err(|e| format!("Failed to query status: {e}"))?;
-        if status != "active" {
-            return Err(format!("tako-server not active (status: {status})"));
-        }
+fn fresh_membership(status: &str, count: usize) -> bool {
+    let Some((status, now)) = status.trim().split_once('\n') else {
+        return false;
+    };
+    let Some((servers, time)) = status.split_once(" observed=") else {
+        return false;
+    };
+    let (Ok(now), Ok(observed)) = (now.parse::<u64>(), time.parse::<u64>()) else {
+        return false;
+    };
+    count > 0
+        && servers == format!("servers={count}")
+        && now.checked_sub(observed).is_some_and(|age| age <= 6)
+}
 
-        let verified_release = resolve_verified_server_release_asset(target)
-            .await
-            .map_err(|e| format!("Failed to verify release metadata: {e}"))?;
-
-        let _t = output::timed("Enter upgrade mode");
-        enter_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd)).await?;
-        drop(_t);
-        upgrade_mode_entered = true;
-
-        let old_info = ssh
-            .tako_server_info()
-            .await
-            .map_err(|e| format!("Failed to read runtime config: {e}"))?;
-        let old_pid = old_info.pid;
-        rollback_from_pid = Some(old_pid);
-
-        let _t = output::timed("Download latest tako-server binary");
-        let install_output = ssh
-            .exec(&remote_binary_replace_command(
-                &verified_release.download_url,
-                &verified_release.expected_sha256,
-            ))
-            .await
-            .map_err(|e| format!("Binary download failed: {e}"))?;
-        drop(_t);
-        if !install_output.success() {
-            tracing::debug!("Binary replace failed: {}", install_output.stderr.trim());
-            let combined = install_output.combined();
-            let message =
-                first_non_empty_line(combined.trim()).unwrap_or("binary download/install failed");
-            return Err(message.to_string());
-        }
-        binary_replaced = true;
-
-        let version_after_install = ssh.tako_version().await.ok().flatten();
-        if version_after_install.as_deref() == running_version {
-            tracing::debug!("Binary unchanged, skipping reload");
-            // An earlier upgrade may have left these on an older binary.
-            refresh_upgrade_companions(ssh).await?;
-            exit_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd))
+async fn check_peers(peers: &[(String, SshClient)]) -> Result<(), String> {
+    for (name, ssh) in peers {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            ssh.tako_server_info()
                 .await
-                .map_err(|error| format!("Failed to exit upgrading mode: {error}"))?;
-            upgrade_mode_entered = false;
-            if let Err(error) = ssh.exec(&remote_cleanup_previous_binary_command()).await {
-                tracing::warn!("Failed to remove previous tako-server binary: {error}");
+                .map_err(|e| format!("{name}: {e}"))?;
+            let out = ssh
+                .exec_checked(HEALTH)
+                .await
+                .map_err(|e| format!("{name}: {e}"))?;
+            if !fresh_membership(&out.stdout, peers.len()) {
+                return Err(format!(
+                    "{name} does not confirm current network membership"
+                ));
             }
-            return Ok(version_after_install);
-        }
-
-        let handoff = ssh
-            .exec(&remote_prepare_upgrade_reload_command(
-                &old_info.data_dir,
-                &owner,
-            ))
-            .await
-            .map_err(|error| format!("Failed to prepare upgrade reload: {error}"))?;
-        if !handoff.success() {
-            return Err(format!(
-                "Failed to prepare upgrade reload: {}",
-                handoff.combined().trim()
-            ));
-        }
-        reload_handoff_data_dir = Some(old_info.data_dir.clone());
-
-        let _t = output::timed(&format!(
-            "Reload server (pid: {old_pid}) + wait for new process"
-        ));
-        ssh.tako_reload()
-            .await
-            .map_err(|e| format!("Reload failed: {e}"))?;
-        let info = wait_for_primary_ready(ssh, UPGRADE_SOCKET_WAIT_TIMEOUT, old_pid, name).await?;
-        rollback_from_pid = Some(info.pid);
-        tracing::debug!("New server process ready (pid: {})", info.pid);
-
-        refresh_upgrade_companions(ssh).await?;
-
-        exit_upgrade_mode(&owner, |cmd| ssh.maintenance_rpc(cmd))
-            .await
-            .map_err(|error| format!("Failed to exit upgrading mode: {error}"))?;
-        upgrade_mode_entered = false;
-
-        let version = ssh.tako_version().await.ok().flatten();
-        tracing::debug!("Upgraded (version: {version:?})");
-
-        if let Err(e) = ssh.exec(&remote_cleanup_previous_binary_command()).await {
-            tracing::warn!("Failed to remove previous tako-server binary: {e}");
-        }
-        Ok(version)
+            Ok(())
+        })
+        .await
+        .map_err(|_| format!("{name} failed to respond"))??;
     }
-    .await;
+    Ok(())
+}
 
-    let mut rollback_error = None;
-    if result.is_err() && binary_replaced {
-        match ssh.exec(&remote_restore_previous_binary_command()).await {
-            Ok(output) if output.success() => {
-                tracing::warn!("Restored previous tako-server binary after failed upgrade");
-                let reload_result = async {
-                    ssh.tako_restart()
-                        .await
-                        .map_err(|error| format!("restart previous binary: {error}"))?;
-                    refresh_upgrade_companions(ssh).await?;
-                    if let Some(pid) = rollback_from_pid {
-                        wait_for_primary_ready(ssh, UPGRADE_SOCKET_WAIT_TIMEOUT, pid, name)
-                            .await
-                            .map(|_| ())
-                            .map_err(|error| format!("wait for previous binary: {error}"))?;
-                    }
-                    Ok::<(), String>(())
-                }
-                .await;
-                match reload_result {
-                    Ok(()) => upgrade_mode_entered = false,
-                    Err(error) => {
-                        tracing::warn!("Failed to restart previous tako-server binary: {error}");
-                        rollback_error = Some(error);
-                    }
-                }
-            }
-            Ok(output) => {
-                let error = format!("restore previous binary: {}", output.combined().trim());
-                tracing::warn!("Failed to restore previous tako-server binary: {error}");
-                rollback_error = Some(error);
-            }
-            Err(e) => {
-                tracing::warn!("Failed to restore previous tako-server binary: {e}");
-                rollback_error = Some(format!("restore previous binary: {e}"));
-            }
+async fn wait_for_recovery(peers: &[(String, SshClient)]) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    while let Err(error) = check_peers(peers).await {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("Rollout stopped during recovery. {error}"));
         }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-
-    if result.is_err() && upgrade_mode_entered {
-        release_after_failure(&owner, |cmd| ssh.maintenance_rpc(cmd)).await;
-    }
-
-    if let Some(data_dir) = reload_handoff_data_dir {
-        match ssh
-            .exec(&remote_cleanup_upgrade_reload_command(&data_dir))
-            .await
-        {
-            Ok(output) if output.success() => {}
-            Ok(output) => tracing::warn!(
-                "Failed to remove upgrade reload marker: {}",
-                output.combined().trim()
-            ),
-            Err(error) => tracing::warn!("Failed to remove upgrade reload marker: {error}"),
-        }
-    }
-
-    match (result, rollback_error) {
-        (Err(error), Some(rollback_error)) => {
-            Err(format!("{error}; rollback failed: {rollback_error}"))
-        }
-        (result, _) => result,
-    }
+    Ok(())
 }
 
 #[cfg(test)]

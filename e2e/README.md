@@ -95,14 +95,14 @@ Production Compose tests use the rootless Tako runtime on Linux. Local developme
 
 ```bash
 cargo test -p tako-compose -- --ignored --test-threads=1
-cargo test -p tako-server --bin tako-server first_compose_prepare_uses_incoming_secrets_without_committing_them -- --ignored
-cargo test -p tako-server --bin tako-server tests::compose_scaling -- --ignored --test-threads=1
+cargo test -p tako-server --lib first_compose_prepare_uses_incoming_secrets_without_committing_them -- --ignored
+cargo test -p tako-server --lib tests::compose_scaling -- --ignored --test-threads=1
 cargo test -p tako-cli --bin tako-dev-server tests::compose -- --ignored
 ```
 
 When running these tests inside a container, share its temporary project paths and loopback with the corresponding engine. These tests use unique projects and remove their own test volumes afterward.
 
-For `on_demand_integration` and `rolling_update_integration`, an installed disposable Linux host can set `TAKO_E2E_DISPOSABLE_HOST=1` and `TAKO_TEST_SERVER_WRAPPER=/workspace/e2e/docker/server/test-wrapper.sh`. Run the test executables as root with `--test-threads=1`, with Bun on the test runner's PATH to compile the executable fixtures. The wrapper installs the test binary with production capabilities, points the real isolation helper at each temporary data directory, and starts the service as `tako`. The fixture uploader reproduces the ownership of an SSH upload. The wrapper refuses to run outside a root Docker test container.
+For `on_demand_integration` and `rolling_update_integration`, an installed disposable Linux host can set `TAKO_E2E_DISPOSABLE_HOST=1` and `TAKO_TEST_SERVER_WRAPPER=/workspace/e2e/docker/server/test-wrapper.sh`. Run the test executables as root with `--test-threads=1`, with Bun on the test runner's PATH to compile the executable fixtures. The wrapper drops all privileges for the test binary, points the real isolation helper at each temporary data directory, and starts the service as `tako`. The fixture uploader reproduces the ownership of an SSH upload. The wrapper refuses to run outside a root Docker test container.
 
 On disposable GitHub Actions runners, `e2e/prepare-ci-host.sh` loads the host's WireGuard module and verifies interface creation and IPv6 addressing in a temporary network namespace. The runner's AppArmor profiles also apply inside the privileged AlmaLinux fixture. The script permits DAC reads by `unix-chkpwd` for the mode-000 shadow file and lets `pasta` receive SIGTERM from Podman during namespace teardown ([runner issue 15182](https://github.com/actions/runner-images/issues/15182)). These changes apply only to the disposable runner.
 

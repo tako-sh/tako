@@ -690,7 +690,7 @@ fn report_ready(
     }
     output::hint(&format!("Checking readiness of {name} on {}", alias.alias));
     wait_ready(profile, device).map_err(|error| format!(
-        "{name} is paired with {} but is not ready ({error}). Check tako-network-agent and tako-server on the host and its advertised HTTPS port, then run `tako network server add --network {} --name {name} --resume`.",
+        "{name} is paired with {} but is not ready ({error}). Check tako-network-agent, tako-agent and tako-proxy on the host and its advertised HTTPS port, then run `tako network server add --network {} --name {name} --resume`.",
         alias.alias, alias.alias
     ))?;
     if let Err(error) = network::state::pull(alias, None) {

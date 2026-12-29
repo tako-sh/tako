@@ -34,7 +34,8 @@ else
         "$builder" sh scripts/build-tako-run.sh --target-dir /out
 fi
 name="tako-server-linux-${arch}-glibc.tar.zst"
-tar -cf - -C "target/$target/release" tako-agent tako-proxy tako-runtime tako-network tako-run | zstd -f -o "$artifacts_dir/$name"
+printf '%s\n' '{"version":"0.0.0-local","breaking":false,"safe_patch":false}' > "target/$target/release/version.json"
+tar -cf - -C "target/$target/release" tako-agent tako-proxy tako-runtime tako-network tako-run tako-provision tako-updater version.json | zstd -f -o "$artifacts_dir/$name"
 cd "$artifacts_dir"
 if command -v sha256sum >/dev/null; then
     sha256sum "$name" > "$name.sha256"

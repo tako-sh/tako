@@ -440,6 +440,6 @@ The [runner fixtures](benchmarks/runtime/workloads/README.md) cover other applic
 
 ## Load balancer lookup
 
-Run `cargo test --release -p tako-server --bin tako-server benchmark_get_backend -- --ignored --nocapture`
+Run `cargo test --release -p tako-server --lib benchmark_get_backend -- --ignored --nocapture`
 on an idle host. This measures one million lookups across eight healthy instances
 in memory. It excludes proxy I/O and request handling.

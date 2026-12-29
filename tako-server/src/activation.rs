@@ -28,9 +28,28 @@ fn cloexec(fd: i32, flags: i32) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn verify_activation(count: i32) -> io::Result<()> {
+    if env::var("LISTEN_PID")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        != Some(std::process::id())
+        || env::var("LISTEN_FDS")
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            != Some(count)
+    {
+        return Err(Error::other("invalid activation PID or socket count"));
+    }
+    for fd in 3..3 + count {
+        cloexec(fd, libc::FD_CLOEXEC)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn install(
     server: &pingora_core::server::Server,
     config: &crate::proxy::ProxyConfig,
+    private: Option<&str>,
 ) -> io::Result<()> {
     let Some(count) = env::var_os("LISTEN_FDS") else {
         return Ok(());
@@ -44,6 +63,9 @@ pub(crate) fn install(
     for port in [config.http_port, config.https_port] {
         expected.insert(format!("0.0.0.0:{port}"));
         expected.insert(format!("[::]:{port}"));
+    }
+    if let Some(addr) = private {
+        expected.insert(addr.to_owned());
     }
     if let Some(port) = config.metrics_port {
         expected.insert(format!("127.0.0.1:{port}"));

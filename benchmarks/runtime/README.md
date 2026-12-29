@@ -81,7 +81,7 @@ host with ports 18080 and 18081 available.
 ```sh
 cargo build --release --locked --manifest-path "$bench/supervisor/Cargo.toml"
 cargo test --locked --release --manifest-path "$bench/supervisor/Cargo.toml"
-cargo test --locked --release -p tako-server --bin tako-server --no-run \
+cargo test --locked --release -p tako-server --lib --no-run \
   --message-format=json >"$out/build.jsonl"
 proxy=$(jq -r 'select(.target.name=="tako-server" and .profile.test and .executable) | .executable' "$out/build.jsonl")
 bun "$bench/lifecycle.ts" "$out/go-oci" \

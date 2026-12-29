@@ -1,11 +1,11 @@
 /// Observe the Tako runtime as the service account. Fault injection is Docker-fixture-only.
-import { chmodSync, existsSync, openSync, readFileSync, writeSync, closeSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { createConnection } from "node:net";
 
-const UNIT = "tako-server.service";
+const UNIT = "tako-agent.service";
 const OWNER = "e2e-upgrade";
-const MARKER = "/opt/tako/.upgrade-reload";
+const PROXY = "tako-proxy.service";
 
 async function run(args: string[], options: { timeout?: number } = {}): Promise<string> {
   const proc = Bun.spawn(args, {
@@ -67,7 +67,7 @@ function control(command: string, params: Record<string, unknown> = {}): Promise
 async function primary(): Promise<number> {
   const info = await control("server_info");
   const pid = Number(await run(["systemctl", "show", "-p", "MainPID", "--value", UNIT]));
-  if (pid <= 1 || info.pid !== pid || info.standby) {
+  if (pid <= 1 || info.pid !== pid) {
     throw new Error(`systemd PID ${pid} disagrees with primary ${info.pid}`);
   }
   return pid;
@@ -238,41 +238,23 @@ async function waitForSuccessor(old: number, timeout = 75): Promise<number> {
 
 async function reloadProxy(old: number): Promise<void> {
   if ((await primary()) !== old || (await control("server_info")).mode !== "upgrading") {
-    throw new Error("Installer restarted the proxy or cleared the upgrade lock");
+    throw new Error("The agent or upgrade lock changed during installation");
   }
-  // An automatic systemd restart can also change MainPID. Verify that the
-  // successor took over the original systemd service invocation.
-  const invocation = async () =>
-    await run(["systemctl", "show", "-p", "InvocationID", "--value", UNIT]);
-  const before = await invocation();
-  if (existsSync(MARKER)) {
-    throw new Error("Upgrade marker already exists");
+  const show = (key: string) => run(["systemctl", "show", "-p", key, "--value", PROXY]);
+  const before = await show("InvocationID");
+  const pid = await show("MainPID");
+  await run(["systemctl", "--no-ask-password", "reload", PROXY]);
+  const deadline = performance.now() + 45000;
+  while (performance.now() < deadline && (await show("MainPID")) === pid) await Bun.sleep(200);
+  const successor = await show("MainPID");
+  if (!before || (await show("InvocationID")) !== before || successor === pid || Number(successor) <= 1) {
+    throw new Error("The proxy failed to take over the same systemd service");
   }
-  const fd = openSync(MARKER, "wx", 0o644);
-  try {
-    writeSync(fd, `${OWNER}\n`);
-  } finally {
-    closeSync(fd);
-  }
-  chmodSync(MARKER, 0o644);
-  await run(["sudo", "-n", "/usr/local/bin/tako-server-service", "reload"], {
-    timeout: 20_000,
-  });
-  const successor = await waitForSuccessor(old);
-  if (!before || (await invocation()) !== before || existsSync(MARKER)) {
-    throw new Error("Upgrade lost its systemd invocation or missed the handoff marker");
-  }
-  if ((await control("server_info")).mode !== "upgrading") {
-    throw new Error("Upgrade lock did not survive handover");
-  }
-  await run(["sudo", "-n", "/usr/local/bin/tako-server-service", "upgrade-companions"], {
-    timeout: 45_000,
-  });
   await control("exit_upgrading", { owner: OWNER });
-  if ((await primary()) !== successor || (await control("server_info")).mode !== "normal") {
-    throw new Error("Successor did not exit upgrade mode");
+  if ((await primary()) !== old || (await control("server_info")).mode !== "normal") {
+    throw new Error("The proxy reload disrupted the agent");
   }
-  console.log(`Upgrade completed inside invocation ${before}: ${old} -> ${successor}`);
+  console.log(`Proxy handoff within invocation ${before} from ${pid} to ${successor}`);
 }
 
 async function restartRuntime(service: string, crash: boolean): Promise<void> {
@@ -349,7 +331,7 @@ async function main(action: string, ...args: string[]): Promise<void> {
     }
   } else if (action === "restart") {
     const old = await primary();
-    await run(["sudo", "-n", "/usr/local/bin/tako-server-service", "restart"], {
+    await run(["systemctl", "--no-ask-password", "restart", UNIT], {
       timeout: 90_000,
     });
     console.log(`Restarted primary ${old} -> ${await waitForSuccessor(old)}`);

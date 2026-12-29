@@ -14,19 +14,19 @@ Repository scripts used by installers, CI checks, and local development workflow
   - Both installers download assets from the rolling `latest` release (override with `TAKO_RELEASE_TAG`).
   - GitHub-hosted downloads use `GH_TOKEN` when set, falling back to `GITHUB_TOKEN`.
   - Hosted installers require HTTPS download overrides by default; set `TAKO_ALLOW_INSECURE_DOWNLOAD_BASE=1` only for local test mirrors.
-  - Requires glibc and systemd on Linux servers. Hosted downloads require OpenSSL 3.5+ with ML-DSA-65. The verified archive includes `tako-server`, `tako-runtime`, `tako-run` and `tako-network`. None require Python on the server.
+  - Requires glibc and systemd. Hosted downloads require OpenSSL 3.5+ with ML-DSA-65. See [Tako Server](../tako-server/README.md) for the release layout and update policy.
   - On an unpaired live host, enables a restricted pairing listener and prints a 10-minute, single-use token to the terminal. Set `TAKO_PAIRING_TOKEN_FILE` for a protected unattended handoff. Pair from the workstation with `tako network server add --network <alias>`. See [Server setup](../website/docs/servers.md) for endpoints, ports, image provisioning, and recovery.
-  - Restarts an already enrolled host with its existing membership. `TAKO_RESTART_SERVICE=0` installs without starting the server or issuing a token.
+  - Starts an already enrolled host with its existing membership. `TAKO_RESTART_SERVICE=0` installs without starting the server or issuing a token.
   - Detects host architecture (`x86_64`/`aarch64`) and verifies glibc before downloading the matching server artifact.
-  - The installed systemd service grants the required capabilities for privileged ports, app-user switching, and stopping app processes.
+  - Systemd supplies public HTTP, TLS, pairing and native DNS listeners to unprivileged services.
   - Creates `tako` (server), `tako-images` (image decoding), and the shared `tako-app` traversal group. App/environment pairs receive separate hashed Unix users and groups at provisioning time.
   - Prepares `/opt/tako` and `/var/run/tako` ownership without recursively traversing existing app releases.
-  - Installs restricted maintenance helpers (`/usr/local/bin/tako-server-install-refresh`, `/usr/local/bin/tako-server-service`) and `/usr/local/bin/tako-provision-app`. Sudo permits these fixed operations, with no general root shell. Root-owned `/etc/tako/isolation.conf` binds provisioning to the installed data directory and service identity. App arguments cannot select paths, commands, or Unix IDs.
+  - The administrator installs host helpers under `/usr/local/libexec/tako`. Only the `tako-updater` account can switch release files. Routine upgrades use a fixed Polkit allowlist.
   - Requires cgroup v2 with writable CPU, memory, and process controllers. Each app gets a 2 GiB memory limit, no swap, a two-CPU quota, and a 512-process limit. Provisioning fails if those limits cannot be installed. Image workers use a separate identity, no supplementary groups, a cleared environment, and address-space/file/process limits.
-  - App and image children clear all effective, permitted, inheritable, and ambient capabilities before execution, enable `no_new_privs`, and apply resource limits. The service itself permits its restricted sudo helpers; its additional bounding-set capabilities are not ambient and are used only by the privileged helpers.
+  - The agent, proxy and per-request image worker have empty capability sets and run with `NoNewPrivileges=yes`.
   - Enrolls `TAKO_SSH_PUBKEY` for `tako` SSH login.
   - Existing operator SSH keys are retained. A new key is installed only when explicitly supplied.
-  - Installs a systemd unit with `Type=notify`, `ExecReload=/bin/kill -HUP $MAINPID`, high file-descriptor limits, and capability bounding for bind, app-user switching, and app-process stop capabilities.
+  - Systemd watches the agent, proxy and runtime. A proxy reload passes the activated listeners to a replacement and drains the old process.
   - Installs Netavark, Aardvark DNS, slirp4netns, Bubblewrap, Skopeo and the UID mapping helpers. The signed release includes the tako-run launcher and the pinned umoci unpacker. The service account's three independent user units maintain the namespaces, network broker and runtime.
   - Installs the NATS CLI for snapshots. The broker server and built-in PostgreSQL writer run as [OCI system services](../tako-server/README.md#system-services) using images pinned by digest. Hosts that pull these images need Skopeo.
 - `check_critical_coverage.sh`: coverage gate for selected critical source files.

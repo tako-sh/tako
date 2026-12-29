@@ -301,25 +301,17 @@ fn extract_socket_stdout_errors_on_empty_output() {
 }
 
 #[test]
-fn tako_restart_command_uses_service_helper_with_root_or_sudo() {
-    let command = SshClient::tako_restart_command();
-    assert!(command.contains("if [ \"$(id -u)\" -eq 0 ]"));
-    assert!(command.contains("command -v sudo"));
-    assert!(command.contains("/usr/local/bin/tako-server-service restart"));
-}
-
-#[test]
-fn tako_reload_command_uses_direct_sudo() {
-    let command = SshClient::tako_reload_command();
-    assert!(command.contains("if [ \"$(id -u)\" -eq 0 ]"));
-    assert!(command.contains("command -v sudo"));
-    assert!(command.contains("/usr/local/bin/tako-server-service reload"));
-    // run_as_root uses direct sudo, not sh -c wrapping
-    assert!(
-        !command.contains("sudo sh -c"),
-        "reload should use direct sudo with restricted sudoers rules"
+fn component_maintenance_uses_fixed_polkit_actions() {
+    let restart = SshClient::tako_restart_command();
+    let reload = SshClient::tako_reload_command();
+    assert_eq!(
+        restart,
+        "systemctl --no-ask-password restart tako-agent.service"
     );
-    assert!(command.contains("then sudo /usr/local/bin/tako-server-service reload"));
+    assert!(reload.contains("systemctl --no-ask-password reload tako-proxy.service"));
+    assert!(reload.contains("MainPID"));
+    assert!(!reload.contains("sudo"));
+    assert!(!reload.contains("tako-agent"));
 }
 
 #[test]
@@ -341,7 +333,7 @@ fn run_as_root_when_already_root() {
 #[test]
 fn tako_service_status_command_uses_systemd() {
     let command = SshClient::tako_service_status_command();
-    assert!(command.contains("systemctl is-active tako-server"));
+    assert!(command.contains("systemctl is-active tako-agent.service"));
     assert!(command.contains("echo unknown"));
 }
 
@@ -413,7 +405,7 @@ fn install_server_script_installs_and_verifies_runtime_dependencies() {
     assert!(script.contains("Error loading shared library"));
 
     let install_index = script
-        .find("install -m 0755 \"$tmp_bin\" /usr/local/bin/tako-server")
+        .find("runuser -u tako-updater -- /usr/local/libexec/tako/tako-updater seed")
         .unwrap();
     let runtime_check_index = script
         .find(r#"verify_runtime_libraries "$tmp_extract/$binary""#)
@@ -428,7 +420,7 @@ fn install_server_script_starts_pairing_on_a_fresh_live_host() {
     assert!(script.contains("TAKO_RESTART_SERVICE=\"${TAKO_RESTART_SERVICE:-1}\""));
     assert!(script.contains("systemctl restart tako-pairing.service"));
     assert!(script.contains("issue_pairing_token"));
-    assert!(script.contains("systemctl enable tako-server"));
+    assert!(script.contains("systemctl enable --now tako-agent.service tako-proxy.socket"));
     assert!(script.contains("TAKO_RESTART_SERVICE    default: 1"));
 }
 
@@ -436,15 +428,15 @@ fn install_server_script_starts_pairing_on_a_fresh_live_host() {
 fn install_server_script_supports_explicit_stopped_bootstrap_install() {
     let script = super::tako::INSTALL_SERVER_SCRIPT;
 
-    assert!(script.contains("OK installed tako-server service (not started)"));
-    assert!(script.contains("Run this installer on each deployed machine to pair it."));
+    assert!(script.contains("OK installed Tako Server units without starting services"));
+    assert!(script.contains("Run this installer in a terminal to pair"));
 }
 
 #[test]
 fn install_server_script_uses_bundled_helper_without_an_interpreter() {
     let script = super::tako::INSTALL_SERVER_SCRIPT;
     assert!(script.contains(
-        r#"runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server --data-dir "$TAKO_HOME""#
+        r#"runuser -u "$TAKO_USER" -- /usr/local/bin/tako-agent --data-dir "$TAKO_HOME""#
     ));
     assert!(script.contains(r#"run_tako_server --server-name="$TAKO_SERVER_NAME""#));
     assert!(!script.contains("tako-network --server-name"));
@@ -773,6 +765,6 @@ fn expand_tilde_resolves_home_prefix() {
 fn upgrade_uses_direct_socket_request_transport() {
     assert_eq!(
         SshClient::socket_request_command(),
-        "/usr/local/bin/tako-server --socket-request"
+        "/usr/local/bin/tako-agent --socket-request"
     );
 }

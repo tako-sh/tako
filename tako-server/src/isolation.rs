@@ -10,7 +10,7 @@ pub(crate) mod fixture;
 #[cfg(any(target_os = "linux", test))]
 mod provision;
 #[cfg(target_os = "linux")]
-pub(crate) use provision::run_helper;
+pub(crate) use provision::provision_stdio;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn provision_app_data(data_dir: &Path, app_id: &str) -> Result<(), String> {

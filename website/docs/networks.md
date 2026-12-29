@@ -244,7 +244,7 @@ This removes trust on the servers you can reach. Retry for any unavailable hosts
 If the only full client's laptop is lost, open a surviving server through the provider's web console or the server's SSH and run:
 
 ```bash
-sudo tako-server client invite
+sudo /usr/local/libexec/tako/tako-agent client invite
 ```
 
 On the replacement machine, run `tako network join` and paste the invitation at the prompt. The string includes the issuing server's IP and ports, certificate trust information, network name and ID, a single-use token, and its expiry. The replacement generates its own private keys. The issuing server must remain reachable until the join completes.

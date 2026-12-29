@@ -2,10 +2,9 @@ use super::IMAGE_WORKER_FRAME_MAX_BYTES;
 use std::io::{ErrorKind, Read, Write};
 use tako_images::ImageError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{ChildStdin, ChildStdout};
 
 pub(super) async fn write_worker_frame_async(
-    writer: &mut ChildStdin,
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     bytes: &[u8],
 ) -> Result<(), ImageError> {
     let len = worker_frame_len(bytes.len()).map_err(|_| ImageError::TransformFailed)?;
@@ -24,7 +23,7 @@ pub(super) async fn write_worker_frame_async(
 }
 
 pub(super) async fn read_worker_frame_async(
-    reader: &mut ChildStdout,
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Result<Vec<u8>, ImageError> {
     let mut len = [0_u8; 4];
     reader

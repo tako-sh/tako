@@ -24,17 +24,29 @@ pub(super) async fn serve(path: &Path, identity: Identity, port: u16) -> Result<
             PrivatePkcs8KeyDer::from(identity.key.to_vec()).into(),
         )?;
     let tls = TlsAcceptor::from(Arc::new(config));
-    let listener = match tokio::net::TcpSocket::new_v6() {
-        Ok(socket) => {
-            socket2::SockRef::from(&socket).set_only_v6(false)?;
-            socket.set_reuseaddr(true)?;
-            socket.bind(([0u16; 8], port).into())?;
-            socket.listen(128)?
+    let listener = if std::env::var_os("LISTEN_FDS").is_some() {
+        use std::os::fd::FromRawFd;
+        crate::activation::verify_activation(1)?;
+        // SAFETY: tako-pairing.socket passes one listening TCP socket.
+        let listener = unsafe { std::net::TcpListener::from_raw_fd(3) };
+        if listener.local_addr()?.port() != port {
+            return Err(std::io::Error::other("pairing activation port mismatch").into());
         }
-        Err(e) if e.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
-            TcpListener::bind(("0.0.0.0", port)).await?
+        listener.set_nonblocking(true)?;
+        TcpListener::from_std(listener)?
+    } else {
+        match tokio::net::TcpSocket::new_v6() {
+            Ok(socket) => {
+                socket2::SockRef::from(&socket).set_only_v6(false)?;
+                socket.set_reuseaddr(true)?;
+                socket.bind(([0u16; 8], port).into())?;
+                socket.listen(128)?
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+                TcpListener::bind(("0.0.0.0", port)).await?
+            }
+            Err(error) => return Err(error.into()),
         }
-        Err(error) => return Err(error.into()),
     };
     let capacity = Arc::new(Semaphore::new(16));
     let mut tasks = JoinSet::new();

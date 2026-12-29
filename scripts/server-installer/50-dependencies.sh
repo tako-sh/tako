@@ -93,7 +93,7 @@ install_server_dependencies() {
   set --
   if ! need_cmd curl && { [ -n "${console_requested:-}" ] || ! need_cmd wget; }; then set -- curl; fi
   if ! need_cmd sha256sum; then set -- "$@" coreutils; fi
-  for tool in tar sudo unzip zstd; do
+  for tool in tar unzip zstd; do
     if ! need_cmd "$tool"; then set -- "$@" "$tool"; fi
   done
   # Hosted archives and signed Console reporting both require OpenSSL.
@@ -101,6 +101,11 @@ install_server_dependencies() {
     :file://*) ;;
     *) if ! need_cmd openssl; then set -- "$@" openssl; fi ;;
   esac
+  if ! need_cmd pkcheck; then
+    if need_cmd apt-get; then set -- "$@" polkitd
+    else set -- "$@" polkit
+    fi
+  fi
   if ! need_cmd wg; then set -- "$@" wireguard-tools; fi
   if ! need_cmd nft; then set -- "$@" nftables; fi
   if ! need_cmd ip; then
@@ -114,7 +119,7 @@ install_server_dependencies() {
     fi
   fi
   install_oci_runtime "$@"
-  for tool in tar sudo unzip zstd sha256sum useradd groupadd usermod wg ip nft /usr/sbin/sshd ssh-keygen; do
+  for tool in tar unzip zstd sha256sum useradd groupadd usermod wg ip nft /usr/sbin/sshd ssh-keygen; do
     need_cmd "$tool" || { echo "error: missing server dependency: $tool" >&2; exit 1; }
   done
 }

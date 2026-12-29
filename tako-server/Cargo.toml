@@ -16,6 +16,14 @@ path = "src/frontend.rs"
 name = "tako-runtime"
 path = "src/runtime.rs"
 
+[[bin]]
+name = "tako-provision"
+path = "src/provision.rs"
+
+[[bin]]
+name = "tako-updater"
+path = "src/updater.rs"
+
 [dependencies]
 tako-broker = { path = "../tako-broker" }
 tako-oci = { path = "../tako-oci" }

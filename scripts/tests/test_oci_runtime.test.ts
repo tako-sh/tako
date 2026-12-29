@@ -56,10 +56,17 @@ describe("OciRuntimeTests", () => {
         "Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus",
       );
     }
-    for (const serverName of ["tako-server", "tako-server-standby"]) {
-      const service = unit("system", serverName);
-      expect(service).toContain("Requires=tako-runtime-ready.service");
-      expect(service).toContain("KillMode=mixed");
+    const agent = unit("system","tako-agent");
+    const proxy = unit("system","tako-proxy");
+    expect(agent).toContain("Requires=tako-runtime-ready.service");
+    expect(proxy).toContain("KillMode=mixed");
+    expect(proxy).toContain("Requires=tako-proxy.socket");
+    expect(proxy).not.toContain("Requires=tako-agent.service");
+    for (const service of [agent,proxy]) {
+      expect(service).toContain("WatchdogSec=30s");
+      expect(service).toContain("NoNewPrivileges=yes");
+      expect(service).toContain("CapabilityBoundingSet=\n");
+      expect(service).not.toContain("AmbientCapabilities=");
     }
   });
 
@@ -159,7 +166,7 @@ install_server_dependencies
         routes,
         "nftables",
         "openssh-server",
-        "sudo",
+        manager === "aptget" ? "polkitd" : "polkit",
         "tar",
         "zstd",
         "coreutils",

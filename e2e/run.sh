@@ -108,9 +108,9 @@ cleanup() {
         systemctl --no-pager --failed || true
         journalctl --no-pager --lines=80 -u "user@$uid.service" -u "user-runtime-dir@$uid.service" -u tako-runtime-ready.service || true
         journalctl --no-pager --lines=80 --user-unit=tako-runtime.service --user-unit=tako-runtime-network.service --user-unit=tako-runtime-anchor.service || true
-        systemctl --no-pager --full status e2e-install.service tako-pairing.service tako-pairing-complete.service tako-network-agent.service tako-network.service tako-server.service || true
+        systemctl --no-pager --full status e2e-install.service tako-pairing.service tako-pairing-complete.service tako-network-agent.service tako-network.service tako-agent.service tako-proxy.service || true
         journalctl --no-pager --lines=100 -u e2e-install.service -u tako-pairing.service -u tako-pairing-complete.service -u tako-network-agent.service -u tako-network.service || true
-        journalctl --no-pager --lines=50 -u tako-server.service --grep="restor|Workflow store|Failed to start workflows|Started workflows" || true
+        journalctl --no-pager --lines=50 -u tako-agent.service --grep="restor|Workflow store|Failed to start workflows|Started workflows" || true
         if [ -f /tmp/tako-server.log ]; then tail -100 /tmp/tako-server.log; fi
       ' || true
     done
@@ -160,11 +160,14 @@ if [[ "$E2E_USE_PREBUILT" != 1 ]] && { [[ ! -f "$E2E_BIN_DIR/glibc/tako" ]] || [
     "$GLIBC_BUILDER_IMAGE" \
     sh -ec 'sh scripts/build-tako-run.sh && exec cargo build "$@"' sh \
       -p tako-server -p tako-network-helper -p tako-cli \
-      --bin tako --bin tako-dev-server --bin tako-server --bin tako-runtime --bin tako-network \
+      --bin tako --bin tako-dev-server --bin tako-agent --bin tako-proxy --bin tako-runtime --bin tako-network --bin tako-provision --bin tako-updater \
       --locked --release
   cp "$E2E_CARGO_TARGET_DIR/release/tako" \
      "$E2E_CARGO_TARGET_DIR/release/tako-dev-server" \
-     "$E2E_CARGO_TARGET_DIR/release/tako-server" \
+     "$E2E_CARGO_TARGET_DIR/release/tako-agent" \
+     "$E2E_CARGO_TARGET_DIR/release/tako-proxy" \
+     "$E2E_CARGO_TARGET_DIR/release/tako-updater" \
+     "$E2E_CARGO_TARGET_DIR/release/tako-provision" \
      "$E2E_CARGO_TARGET_DIR/release/tako-runtime" \
      "$E2E_CARGO_TARGET_DIR/release/tako-network" \
      "$E2E_CARGO_TARGET_DIR/release/tako-run" \
@@ -176,7 +179,7 @@ fi
 
 remove_fixture
 if [[ "$E2E_USE_PREBUILT" == 1 ]]; then
-  for binary in tako tako-dev-server tako-server tako-runtime tako-network tako-run; do
+  for binary in tako tako-dev-server tako-agent tako-proxy tako-runtime tako-network tako-run tako-provision tako-updater; do
     test -x "$E2E_BIN_DIR/glibc/$binary"
   done
   for service in server-ubuntu server-alma runner; do

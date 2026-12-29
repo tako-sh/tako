@@ -14,7 +14,7 @@ bench=benchmarks/runtime/launcher
 rustc --edition 2024 -O -C target-feature=+crt-static -C panic=abort "$bench/probe.rs" -o "$out/proc-http"
 bun "$bench/../workloads/scratch.ts" "$out" proc "$(go env GOARCH)"
 cargo test --locked -p tako-oci --test installed --no-run
-cargo test --locked --release -p tako-server --bin tako-server --no-run
+cargo test --locked --release -p tako-server --lib --no-run
 ( set -C; : > "$out/proxy.jsonl" )
 data="$out/service.jsonl"
 printf '{"manifest":"%s","config":"%s","workload":"installed-sdk","samples":%d,"warmups":%d,"engines":["tako-run"]}\n' \
@@ -27,7 +27,7 @@ for ((round = 0; round < rounds; round++)); do
     export TAKO_MEASURE_OFFSET=$((base + offset))
     systemctl --user restart tako-runtime.service
     cargo test -p tako-oci --locked --test installed -- --ignored --exact installed_sdk
-    cargo test -p tako-server --locked --release --bin tako-server -- --ignored --exact \
+    cargo test -p tako-server --locked --release --lib -- --ignored --exact \
       proxy::server::runtime_benchmark::installed_proxy
   done
 done

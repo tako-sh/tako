@@ -18,8 +18,8 @@ const START = SOURCE.lastIndexOf('\nif [ "$SERVICE_MANAGER" = "systemd" ]; then\
 const END = SOURCE.indexOf('\necho "OK installed tako-server"');
 if (START < 0 || END < 0) throw new Error("could not locate service setup block");
 const SERVICE_SETUP = SOURCE.slice(START, END).replace(
-  "/usr/local/libexec/tako/service",
-  '"$TAKO_HOME/service"',
+  "/usr/local/libexec/tako/activate-network",
+  'sh "$TAKO_HOME/service"',
 );
 
 interface SetupOptions {
@@ -35,7 +35,7 @@ interface SetupOptions {
 function runSetup(options: SetupOptions = {}) {
   const tmp = tempDir();
   try {
-    writeFile(join(tmp, "service"), 'test "$*" = sync-runtime && test "$TEST_RUNTIME_FAILS" = 0\n');
+    writeFile(join(tmp, "service"), 'test "$*" = "80 443" && test "$TEST_RUNTIME_FAILS" = 0\n');
     if (options.enrolled !== false) writeFile(join(tmp, "native-network.json"), "");
     const log = join(tmp, "systemctl.log");
     const input = `${IS_ENABLED}
@@ -60,6 +60,8 @@ ${SERVICE_SETUP}`;
       env: {
         SERVICE_MANAGER: options.manager ?? "systemd",
         TAKO_HOME: tmp,
+        TAKO_HTTP_PORT: "80",
+        TAKO_HTTPS_PORT: "443",
         TAKO_PAIRING_TOKEN_FILE: options.handoff ? join(tmp, "token") : "",
         TAKO_RESTART_SERVICE: options.restart === false ? "0" : "1",
         TEST_SERVICE_ACTIVE: options.active ? "1" : "0",
@@ -80,12 +82,10 @@ ${SERVICE_SETUP}`;
 }
 
 describe("ServerServiceTests", () => {
-  test("runtime failure prevents proxy handoff", () => {
-    for (const restart of [true, false]) {
-      const { result, calls } = runSetup({ active: true, restart, runtimeFails: true });
-      expectFail(result);
-      expect(calls).toEqual(["daemon-reload"]);
-    }
+  test("network activation failure prevents proxy handoff", () => {
+    const { result, calls } = runSetup({ runtimeFails: true });
+    expectFail(result);
+    expect(calls).toEqual(["daemon-reload"]);
   });
 
   test("unpaired host starts only pairing then issues token", () => {
@@ -107,46 +107,25 @@ describe("ServerServiceTests", () => {
     expect(result.stdout).toContain("TAKO_PAIRING_TOKEN_FILE");
   });
 
-  test("default install enables stopped service before starting", () => {
-    const { result, calls } = runSetup();
-    expectOk(result, result.stderr);
-    expect(calls.indexOf("enable tako-server")).toBeLessThan(calls.indexOf("start tako-server"));
-  });
-
-  test("default install enables running service before restarting", () => {
-    const { result, calls } = runSetup({ active: true });
-    expectOk(result, result.stderr);
-    expect(calls.indexOf("enable tako-server")).toBeLessThan(calls.indexOf("restart tako-server"));
-  });
-
-  test("install fails before starting when boot startup cannot be enabled", () => {
-    for (const active of [false, true]) {
-      const { result, calls } = runSetup({ active, enableFails: true });
-      expectFail(result);
-      expect(result.stderr).toContain("Failed to enable unit");
-      expect(calls).toEqual(["daemon-reload", "enable tako-server"]);
+  const start = "enable --now tako-agent.service tako-proxy.socket tako-proxy.service tako-updater.timer";
+  test("an enrolled host starts independent services without restarting running instances", () => {
+    for (const active of [false,true]) {
+      const { result, calls } = runSetup({active});
+      expectOk(result, result.stderr);
+      expect(calls).toEqual(["daemon-reload", start]);
     }
   });
 
-  test("refresh repairs boot startup without restarting running service", () => {
-    const { result, calls } = runSetup({ active: true, restart: false });
-    expectOk(result, result.stderr);
-    expect(calls).toEqual(["daemon-reload", "is-active --quiet tako-server", "enable tako-server"]);
-    expect(result.stdout).toContain("without restarting");
-  });
-
-  test("refresh fails when boot startup cannot be repaired", () => {
-    const { result } = runSetup({ active: true, restart: false, enableFails: true });
+  test("installation reports failure if systemd cannot start the components", () => {
+    const {result,calls} = runSetup({enableFails:true});
     expectFail(result);
-    expect(result.stderr).toContain("Failed to enable unit");
-    expect(result.stdout).not.toContain("OK refreshed");
+    expect(calls).toEqual(["daemon-reload", start]);
   });
 
-  test("bootstrap does not enable or start stopped service", () => {
-    const { result, calls } = runSetup({ restart: false });
-    expectOk(result, result.stderr);
-    expect(calls).toEqual(["daemon-reload", "is-active --quiet tako-server"]);
-    expect(result.stdout).toContain("service (not started)");
+  test("offline bootstrap does not request activation", () => {
+    const {result,calls} = runSetup({restart:false});
+    expectOk(result,result.stderr);
+    expect(calls).toEqual(["daemon-reload"]);
   });
 
   test("image bootstrap does not require systemd", () => {

@@ -47,9 +47,19 @@ ensure_pairing_host_key() (
 )
 
 install_systemd_pairing_units() {
+  cat > /etc/systemd/system/tako-pairing.socket <<EOF
+[Unit]
+Description=Tako enrollment listener
+ConditionPathExists=!/opt/tako/native-network.json
+[Socket]
+ListenStream=[::]:$TAKO_HTTPS_PORT
+BindIPv6Only=both
+EOF
   cat > /etc/systemd/system/tako-pairing.service <<EOF
 [Unit]
 Description=Tako server pairing
+Requires=tako-pairing.socket
+After=tako-pairing.socket
 After=network.target
 ConditionPathExists=!/opt/tako/native-network.json
 [Service]
@@ -64,9 +74,8 @@ ReadWritePaths=/opt/tako
 PrivateDevices=true
 PrivateTmp=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-ExecStart=/usr/local/bin/tako-server pairing serve --data-dir /opt/tako --listen-port $TAKO_HTTPS_PORT
+CapabilityBoundingSet=
+ExecStart=/usr/local/libexec/tako/tako-agent pairing serve --data-dir /opt/tako --listen-port $TAKO_HTTPS_PORT
 Restart=on-failure
 RestartSec=1
 [Install]
@@ -95,7 +104,7 @@ EOF
   cat > /usr/local/libexec/tako/complete-pairing <<'EOF'
 #!/bin/sh
 set -eu
-systemctl enable --now tako-network-agent.service
+/usr/local/libexec/tako/activate-network "$1" "$2"
 # Give the listener time to finish its response and the agent time to apply
 # the signed network membership. The helper verifies the assigned address.
 count=0
@@ -107,7 +116,8 @@ while systemctl is-active --quiet tako-pairing.service || ! /usr/local/libexec/t
   fi
   sleep 1
 done
-/usr/local/bin/tako-server-service configure "$1" "$2"
+systemctl stop tako-pairing.socket
+systemctl enable --now tako-agent.service tako-proxy.socket tako-proxy.service tako-updater.timer
 systemctl disable tako-pairing.service tako-pairing-complete.path
 EOF
   chmod 0755 /usr/local/libexec/tako/complete-pairing
@@ -136,7 +146,7 @@ issue_pairing_token() {
     /usr/local/libexec/tako/tako-network --pairing-file "$TAKO_PAIRING_TOKEN_FILE" "$@"
     echo 'OK wrote the one-time pairing token to the protected handoff file'
   else
-    runuser -u "$TAKO_USER" -- /usr/local/bin/tako-server pairing issue "$@" > /dev/tty
+    runuser -u "$TAKO_USER" -- /usr/local/libexec/tako/tako-agent pairing issue "$@" > /dev/tty
   fi
 }
 

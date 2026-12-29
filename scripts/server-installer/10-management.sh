@@ -19,36 +19,6 @@ cmdline_arg_value() {
   '
 }
 
-process_has_public_ports() {
-  pid="$1"
-  http_port="$2"
-  https_port="$3"
-  case "$pid" in
-    ''|0|*[!0-9]*)
-      return 1
-      ;;
-  esac
-  if [ ! -r "/proc/$pid/cmdline" ]; then
-    return 1
-  fi
-
-  cmdline="$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
-  running_http="$(cmdline_arg_value "$cmdline" "--http-port")"
-  if [ -z "$running_http" ]; then
-    running_http="$(cmdline_arg_value "$cmdline" "--port")"
-  fi
-  running_https="$(cmdline_arg_value "$cmdline" "--https-port")"
-  if [ -z "$running_https" ]; then
-    running_https="$(cmdline_arg_value "$cmdline" "--tls-port")"
-  fi
-
-  [ "${running_http:-80}" = "$http_port" ] && [ "${running_https:-443}" = "$https_port" ]
-}
-
-systemd_main_pid() {
-  systemctl show -p MainPID --value tako-server 2>/dev/null || true
-}
-
 require_secure_download_override() {
   value="$1"
   case "$value" in
@@ -94,7 +64,7 @@ SERVICE_MANAGER="$(detect_service_manager)"
 
 existing_service_arg_value() {
   _arg="$1"
-  for _file in /etc/systemd/system/tako-server.service; do
+  for _file in /etc/systemd/system/tako-proxy.service; do
     if [ -r "$_file" ]; then
       _value="$(cmdline_arg_value "$(sed -n 's/.*ExecStart=//p' "$_file" 2>/dev/null)" "$_arg")"
       if [ -n "$_value" ]; then
@@ -107,11 +77,11 @@ existing_service_arg_value() {
 }
 
 existing_http_port() {
-  existing_service_arg_value "--http-port" || existing_service_arg_value "--port" || true
+  existing_service_arg_value "--http-port" || true
 }
 
 existing_https_port() {
-  existing_service_arg_value "--https-port" || existing_service_arg_value "--tls-port" || true
+  existing_service_arg_value "--https-port" || true
 }
 
 validate_port_value() {

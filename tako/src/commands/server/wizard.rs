@@ -1,11 +1,6 @@
 use crate::context::Ui;
 use crate::output;
 
-mod connection;
-pub(super) use connection::detect_server_target;
-#[cfg(test)]
-use connection::{parse_detected_arch, parse_detected_libc};
-
 pub async fn prompt_to_add_server(
     ui: Ui,
     reason: &str,
@@ -42,6 +37,3 @@ pub(super) async fn add(
     }
     super::native::add(ui, &alias, name, token_stdin, resume).await
 }
-
-#[cfg(test)]
-mod tests;

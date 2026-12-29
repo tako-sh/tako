@@ -260,6 +260,10 @@ impl NativeProxy {
             }
         }
         self.import(&directory, now)?;
+        if self.export_owner.is_some() {
+            let count = self.directory.read().server_addresses(now).len();
+            let _ = crate::supervision::notify(&format!("STATUS=servers={count} observed={now}"));
+        }
         self.refresh_database_routes(state, now);
         Ok(())
     }

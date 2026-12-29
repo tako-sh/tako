@@ -112,6 +112,7 @@ else
   echo "error: could not fetch SHA256 ($sha_url); aborting install" >&2
   exit 1
 fi
+release_id="$actual"
 echo "OK verified tako-server checksum"
 
 echo "Extracting tako-server"
@@ -123,14 +124,14 @@ case "$download_url" in
     tar -xzf "$tmp_payload" -C "$tmp_extract"
     ;;
 esac
-for binary in tako-server tako-runtime tako-network tako-run; do
+for binary in tako-agent tako-proxy tako-runtime tako-network tako-run tako-provision tako-updater; do
   [ -f "$tmp_extract/$binary" ] && [ ! -L "$tmp_extract/$binary" ] && [ -s "$tmp_extract/$binary" ] || {
     echo "error: archive must contain a regular, nonempty $binary binary" >&2
     exit 1
   }
   verify_runtime_libraries "$tmp_extract/$binary"
 done
-tmp_bin="$tmp_extract/tako-server"
+test -s "$tmp_extract/version.json" && test ! -L "$tmp_extract/version.json" || { echo "error: missing release metadata" >&2; exit 1; }
 
 # Create `tako` user.
 if ! id -u "$TAKO_USER" >/dev/null 2>&1; then
@@ -151,68 +152,32 @@ if ! id -u tako-images >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tako-images
 fi
 
-# An older refresh wrapper calls the installed service on any error.
-# Publish rollback support before replacing even the first companion.
-install_upgrade_helpers
-
-# The previous refresh helper already saved the server executable. Save the
-# matching root-owned companions before changing any of them, including when
-# upgrading from a release that did not know about this archive.
-if [ "$SERVICE_MANAGER" = systemd ] && [ -f /usr/local/bin/tako-server.prev ]; then
-  (
-    umask 077
-    cd /
-    set --
-    for path in usr/local/bin/tako-run usr/local/libexec/tako/tako-network \
-        usr/local/libexec/tako/nats \
-        usr/local/libexec/tako/umoci \
-        usr/local/libexec/tako/enter-runtime \
-        usr/local/libexec/tako/check-runtime \
-        usr/local/libexec/tako/complete-pairing \
-        usr/local/libexec/tako/installed-pairing.sha256 \
-        usr/local/libexec/tako/userns/unshare \
-        usr/local/libexec/tako/userns/nsenter \
-        usr/local/libexec/tako/userns/bwrap \
-        etc/systemd/user/tako-runtime.service \
-        etc/systemd/user/tako-runtime-anchor.service \
-        etc/systemd/user/tako-runtime-network.service \
-        etc/systemd/system/tako-server.service \
-        etc/systemd/system/tako-server-standby.service \
-        etc/systemd/system/tako-runtime-ready.service \
-        etc/systemd/system/tako-network-agent.service \
-        etc/systemd/system/tako-network.service \
-        etc/systemd/system/tako-network@.service \
-        etc/systemd/system/tako-pairing.service \
-        etc/systemd/system/tako-pairing-complete.service etc/systemd/system/tako-pairing-complete.path \
-        etc/systemd/system/tako-network.socket etc/systemd/system/tako-network.target; do
-      if [ -f "$path" ]; then set -- "$@" "$path"; fi
-    done
-    backup=usr/local/libexec/tako/upgrade.prev.tar
-    tar -cf "$backup.new" "$@"
-    # try-restart alone cannot recover a unit left inactive by a failed restart.
-    : > "$backup.active"
-    for unit in tako-network tako-network-agent tako-server-standby; do
-      if systemctl is-active --quiet "$unit.service"; then printf '%s\n' "$unit" >> "$backup.active"; fi
-    done
-    mv -f "$backup.new" "$backup"
-  )
+if ! id -u tako-updater >/dev/null 2>&1; then
+  useradd --system --user-group --no-create-home --home-dir /var/lib/tako-updater --shell /usr/sbin/nologin tako-updater
 fi
-
+[ "$(id -u tako-updater)" != 0 ] && [ "$(id -u tako-updater)" != "$(id -u "$TAKO_USER")" ] || exit 1
+install_host_helpers
 install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
 install_broker_tools "$arch" "$tmp_extract" /usr/local/libexec/tako
 
-install -m 0755 "$tmp_extract/tako-runtime" /usr/local/bin/tako-runtime.new
-mv -f /usr/local/bin/tako-runtime.new /usr/local/bin/tako-runtime
-# Publish a complete helper before the supervisor can select it.
-if ! need_cmd cmp || ! cmp -s "$tmp_extract/tako-run" /usr/local/bin/tako-run; then
-  install -m 0755 "$tmp_extract/tako-run" /usr/local/bin/tako-run.new
-  mv -f /usr/local/bin/tako-run.new /usr/local/bin/tako-run
-fi
-if ! need_cmd cmp || ! cmp -s "$tmp_bin" /usr/local/bin/tako-server; then
-  install -m 0755 "$tmp_bin" /usr/local/bin/tako-server.new
-  mv -f /usr/local/bin/tako-server.new /usr/local/bin/tako-server
-fi
-echo "OK installed tako-server binary"
+# Only this explicit administrator installation can change the trust roots,
+# provisioning, host networking and network enforcement executables.
+for binary in tako-provision tako-updater tako-agent; do
+  install -o root -g root -m 0755 "$tmp_extract/$binary" "/usr/local/libexec/tako/$binary.new"
+  mv -f "/usr/local/libexec/tako/$binary.new" "/usr/local/libexec/tako/$binary"
+done
+
+# Drop privileges before touching anything in the updater's state directory.
+install -d -o tako-updater -g tako-updater -m 0755 /var/lib/tako-updater
+chmod 0711 "$tmp_extract"
+for binary in tako-agent tako-proxy tako-runtime tako-run version.json; do
+  chmod 0644 "$tmp_extract/$binary"
+done
+runuser -u tako-updater -- /usr/local/libexec/tako/tako-updater seed "$tmp_extract" "$release_id"
+for binary in tako-agent tako-proxy tako-runtime tako-run; do
+  ln -sfnT "/var/lib/tako-updater/current/$binary" "/usr/local/bin/$binary"
+done
+echo "OK installed Tako Server"
 
 mkdir -p "$TAKO_HOME" "$socket_dir"
 chown "$TAKO_USER":tako-app "$TAKO_HOME"

@@ -4,6 +4,34 @@ use super::super::error::{SshError, SshResult};
 use super::{CommandOutput, SshClient};
 
 impl SshClient {
+    pub(crate) async fn rollout_lock(&self) -> SshResult<russh::Channel<russh::client::Msg>> {
+        let mut channel = self
+            .handle
+            .as_ref()
+            .ok_or(SshError::NotConnected)?
+            .channel_open_session()
+            .await
+            .map_err(|e| SshError::Channel(e.to_string()))?;
+        // Use a stable directory inode independent of the installed release.
+        channel
+            .exec(
+                true,
+                "exec 9</etc/tako && flock -n 9 && printf 1 && cat >/dev/null",
+            )
+            .await
+            .map_err(|e| SshError::CommandFailed(e.to_string()))?;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } if data.as_ref() == b"1" => return Ok(channel),
+                ChannelMsg::Success => (),
+                _ => break,
+            }
+        }
+        Err(SshError::CommandFailed(
+            "Could not acquire the network rollout lock".into(),
+        ))
+    }
+
     /// Execute a command on the remote server
     pub async fn exec(&self, command: &str) -> SshResult<CommandOutput> {
         self.exec_with_stdin(command, &[]).await

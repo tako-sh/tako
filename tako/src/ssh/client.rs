@@ -18,8 +18,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tako_core::Response;
 
-const TAKO_SERVER_SERVICE_HELPER: &str = "/usr/local/bin/tako-server-service";
-
 /// SSH connection configuration
 #[derive(Clone)]
 pub struct SshConfig {

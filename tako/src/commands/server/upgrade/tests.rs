@@ -1,56 +1,24 @@
 use super::*;
-
-#[test]
-fn upgrades_without_a_task_tree_report_the_failed_target_and_cause() {
-    let results = [
-        (
-            "production/edge".to_owned(),
-            Err("SSH key was not accepted".to_owned()),
-        ),
-        ("production/worker".to_owned(), Ok(())),
-    ];
-    let error = finish_upgrades(&results, None).unwrap_err().to_string();
-    assert!(error.contains("Upgraded 1/2 servers"));
-    assert!(error.contains("production/edge: SSH key was not accepted"));
-    assert!(!error.contains("worker"));
-}
 use base64::Engine;
 
 #[test]
-fn maintenance_commands_use_fixed_approved_helpers() {
-    assert_eq!(
-        remote_binary_replace_command(
-            "https://example.test/tako-server-linux-x86_64-glibc.tar.zst",
-            "abc"
-        ),
-        SshClient::run_as_root(
-            "/usr/local/bin/tako-server-install-refresh 'tako-server-linux-x86_64-glibc.tar.zst' 'abc'"
-        )
-    );
-    assert_eq!(
-        remote_restore_previous_binary_command(),
-        SshClient::run_as_root("/usr/local/bin/tako-server-service rollback")
-    );
-    assert_eq!(
-        remote_cleanup_previous_binary_command(),
-        SshClient::run_as_root("/usr/local/bin/tako-server-service cleanup-upgrade")
-    );
+fn missing_stale_or_partial_membership_stops_rollout() {
+    assert!(fresh_membership("servers=3 observed=14\n20\n", 3));
+    for output in [
+        "servers=2 observed=20\n20",
+        "servers=3 observed=13\n20",
+        "servers=3 observed=22\n20",
+        "",
+        "servers=3 observed=20\n",
+    ] {
+        assert!(!fresh_membership(output, 3));
+    }
 }
 
 #[test]
-fn upgrade_marker_commands_work_as_service_user() {
-    let directory = tempfile::tempdir().unwrap();
-    let data_dir = directory.path().to_str().unwrap();
-    for command in [
-        remote_prepare_upgrade_reload_command(data_dir, "controller-a"),
-        remote_cleanup_upgrade_reload_command(data_dir),
-    ] {
-        let result = std::process::Command::new("sh")
-            .args(["-c", &format!("sudo() {{ return 99; }}; {command}")])
-            .status()
-            .unwrap();
-        assert!(result.success());
-    }
+fn operator_approval_selects_a_fixed_unit() {
+    assert!(update_command(false).ends_with(" start tako-updater.service"));
+    assert!(update_command(true).ends_with(" start tako-updater-approved.service"));
 }
 
 // Keep this signed fixture byte-for-byte: its asset names are opaque signature input.
@@ -101,27 +69,6 @@ async fn rejected_upgrade_does_not_attempt_to_release_another_owner() {
 }
 
 #[test]
-fn server_release_base_uses_official_latest_tag() {
-    assert_eq!(
-        default_download_base(),
-        "https://github.com/tako-sh/tako/releases/download/latest"
-    );
-}
-
-#[test]
-fn parse_sha256_manifest_value_finds_named_asset() {
-    let sha = parse_sha256_manifest_value(
-        TEST_SERVER_CHECKSUM_MANIFEST,
-        "tako-server-linux-aarch64-musl.tar.zst",
-    )
-    .unwrap();
-    assert_eq!(
-        sha,
-        "2222222222222222222222222222222222222222222222222222222222222222"
-    );
-}
-
-#[test]
 fn classical_release_signature_alone_is_rejected() {
     let signature = base64::engine::general_purpose::STANDARD
         .decode(TEST_SERVER_CHECKSUM_MANIFEST_SIG_BASE64)
@@ -147,31 +94,10 @@ fn verify_signed_server_checksum_manifest_rejects_tampering() {
 }
 
 #[test]
-fn upgrade_reload_handoff_commands_write_and_remove_owner_marker() {
-    let prepare = remote_prepare_upgrade_reload_command("/opt/tako data", "controller-a");
-    let cleanup = remote_cleanup_upgrade_reload_command("/opt/tako data");
-
-    assert!(prepare.contains("umask 077"));
-    assert!(prepare.contains("chmod 0644"));
-    assert!(prepare.contains(tako_core::UPGRADE_RELOAD_MARKER_FILE));
-    assert!(prepare.contains("controller-a"));
-    assert!(cleanup.contains("rm -f"));
-    assert!(cleanup.contains(tako_core::UPGRADE_RELOAD_MARKER_FILE));
-}
-
-#[test]
 fn build_upgrade_owner_differs_by_server_name() {
     let a = build_upgrade_owner("prod-1").unwrap();
     let b = build_upgrade_owner("prod-2").unwrap();
     assert_ne!(a, b, "different servers should produce different owner IDs");
     assert!(a.contains("prod-1"));
     assert!(b.contains("prod-2"));
-}
-
-#[test]
-fn first_non_empty_line_skips_blanks() {
-    assert_eq!(first_non_empty_line("\n\n  hello\nworld"), Some("hello"));
-    assert_eq!(first_non_empty_line(""), None);
-    assert_eq!(first_non_empty_line("\n\n"), None);
-    assert_eq!(first_non_empty_line("first"), Some("first"));
 }

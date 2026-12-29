@@ -1,0 +1,473 @@
+//! Unprivileged oneshot. The installer and the host helpers are never run
+//! from a downloaded release. A durable pending record precedes the switch.
+#[path = "updater/download.rs"]
+mod download;
+#[path = "updater/systemd.rs"]
+mod systemd;
+#[path = "../../release/trust.rs"]
+mod trust;
+use serde::{Deserialize, Serialize};
+use std::{
+    env,
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const ROOT: &str = "/var/lib/tako-updater";
+const FILES: [&str; 5] = [
+    "tako-agent",
+    "tako-proxy",
+    "tako-runtime",
+    "tako-run",
+    "version.json",
+];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Version {
+    version: String,
+    breaking: bool,
+    safe_patch: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Policy {
+    automatic: bool,
+    pin: Option<String>,
+    window_utc: Option<[u8; 2]>,
+}
+
+impl Policy {
+    fn in_window(&self, hour: u8) -> Result<bool> {
+        let Some([start, end]) = self.window_utc else {
+            return Ok(true);
+        };
+        if start >= 24 || end >= 24 || start == end {
+            return Err("invalid UTC maintenance window".into());
+        }
+        Ok(if start < end {
+            (start..end).contains(&hour)
+        } else {
+            hour >= start || hour < end
+        })
+    }
+
+    fn permits(&self, old: &Version, new: &Version, mode: Mode) -> Result<bool> {
+        if self.pin.as_deref().is_some_and(|v| v != new.version) {
+            return Ok(false);
+        }
+        let (a, b) = (numbers(&old.version)?, numbers(&new.version)?);
+        if mode == Mode::Automatic {
+            return Ok(self.automatic
+                && new.safe_patch
+                && !new.breaking
+                && !new.version.contains('-')
+                && !old.version.contains('-')
+                && a[..2] == b[..2]
+                && b[2] > a[2]);
+        }
+        if mode != Mode::Approved && (new.breaking || a[0] != b[0] || b < a) {
+            return Err("release needs explicit approval with --allow-breaking".into());
+        }
+        Ok(true)
+    }
+}
+fn numbers(s: &str) -> Result<[u32; 3]> {
+    let base = s.split_once('-').map_or(s, |v| v.0);
+    let ns: Vec<u32> = base
+        .split('.')
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()?;
+    ns.try_into().map_err(|_| "invalid release version".into())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Automatic,
+    Manual,
+    Approved,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Component {
+    Runtime,
+    Agent,
+    Proxy,
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+}
+fn sync(dir: &Path) -> Result<()> {
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+fn link(root: &Path, name: &str, id: &str) -> Result<()> {
+    if !valid_id(id) {
+        return Err("invalid release identity".into());
+    }
+    let staging = root.join(format!(".{name}.new"));
+    match fs::remove_file(&staging) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    symlink(id, &staging)?;
+    fs::rename(staging, root.join(name))?;
+    sync(root)
+}
+fn current(root: &Path) -> Result<String> {
+    let id = fs::read_link(root.join("current"))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "invalid release link")?;
+    if !valid_id(&id) {
+        return Err("invalid release identity".into());
+    }
+    Ok(id)
+}
+
+fn version(path: &Path) -> Result<Version> {
+    let meta: Version = serde_json::from_reader(File::open(path.join("version.json"))?)?;
+    numbers(&meta.version)?;
+    Ok(meta)
+}
+
+fn stage(root: &Path, source: &Path, id: &str) -> Result<PathBuf> {
+    if !valid_id(id) {
+        return Err("invalid release identity".into());
+    }
+    let release = root.join(id);
+    version(source)?;
+    if release.exists() {
+        for name in FILES {
+            if digest(&release.join(name))? != digest(&source.join(name))? {
+                return Err("installed release does not match verified bundle".into());
+            }
+        }
+        return Ok(release);
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("install-")
+        .tempdir_in(root)?;
+    for name in FILES {
+        let file = source.join(name);
+        let meta = fs::symlink_metadata(&file)?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(format!("missing regular artifact: {name}").into());
+        }
+        let target = temp.path().join(name);
+        fs::copy(file, &target)?;
+        fs::set_permissions(
+            &target,
+            fs::Permissions::from_mode(if name == "version.json" { 0o444 } else { 0o555 }),
+        )?;
+        File::open(target)?.sync_all()?;
+    }
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))?;
+    sync(temp.path())?;
+    fs::rename(temp.path(), &release)?;
+    sync(root)?;
+    Ok(release)
+}
+
+fn digest(path: &Path) -> Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let mut f = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0; 65536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hash.finalize().to_vec())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    previous: String,
+    changed: Vec<Component>,
+}
+fn finish(root: &Path) -> Result<()> {
+    fs::remove_file(root.join("pending.json"))?;
+    sync(root)
+}
+
+fn recover(root: &Path, mut activate: impl FnMut(Component) -> Result<()>) -> Result<bool> {
+    let path = root.join("pending.json");
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    let record: Pending = serde_json::from_reader(File::open(path)?)?;
+    if !valid_id(&record.previous) {
+        return Err("invalid recovery record".into());
+    }
+    version(&root.join(&record.previous))?;
+    link(root, "current", &record.previous)?;
+    let mut failures = Vec::new();
+    for c in record.changed {
+        if let Err(error) = activate(c) {
+            failures.push(format!("{c:?}: {error}"));
+        }
+    }
+    if !failures.is_empty() {
+        return Err(format!("rollback incomplete: {}", failures.join(", ")).into());
+    }
+    finish(root)?;
+    Ok(true)
+}
+
+fn apply(root: &Path, id: &str, mut activate: impl FnMut(Component) -> Result<()>) -> Result<()> {
+    let old = current(root)?;
+    if id == old {
+        return Ok(());
+    }
+    if !valid_id(id) {
+        return Err("invalid release identity".into());
+    }
+    let different = |name: &str| -> Result<bool> {
+        Ok(digest(&root.join(&old).join(name))? != digest(&root.join(id).join(name))?)
+    };
+    let mut changed = Vec::new();
+    if different("tako-runtime")? || different("tako-run")? {
+        changed.push(Component::Runtime)
+    }
+    if different("tako-agent")? {
+        changed.push(Component::Agent)
+    }
+    if different("tako-proxy")? {
+        changed.push(Component::Proxy)
+    }
+    let record = Pending {
+        previous: old,
+        changed,
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+    tmp.write_all(&serde_json::to_vec(&record)?)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(root.join("pending.json"))?;
+    sync(root)?;
+    let result: Result<()> = (|| {
+        link(root, "current", id)?;
+        for &component in &record.changed {
+            activate(component)?;
+        }
+        link(root, "previous", &record.previous)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        recover(root, activate)?;
+        return Err(format!("{error}. Reverted to previous release").into());
+    }
+    finish(root)?;
+    // Retain exactly one verified rollback target, including after a power cut.
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if valid_id(&s) && s != id && s != record.previous && entry.file_type()?.is_dir() {
+            if let Err(error) = fs::remove_dir_all(entry.path()) {
+                eprintln!("Old release cleanup: {error}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let root = Path::new(ROOT);
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join("lock"))?;
+    lock.try_lock()
+        .map_err(|_| "another update is in progress")?;
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    if args == ["recover"] {
+        // Ordered before every component at boot. No controller is running yet.
+        recover(root, |_| Ok(()))?;
+        return Ok(());
+    }
+    if let [command, source, id] = args.as_slice()
+        && command == "seed"
+    {
+        recover(root, |_| Ok(()))?;
+        stage(root, Path::new(source), id)?;
+        if let Ok(previous) = current(root)
+            && previous != *id
+        {
+            link(root, "previous", &previous)?;
+        }
+        return link(root, "current", id);
+    }
+    if recover(root, systemd::activate)? {
+        return Err("recovered an interrupted update".into());
+    }
+    let mode = match args.first().map(String::as_str) {
+        Some("automatic") => Mode::Automatic,
+        Some("approved") => Mode::Approved,
+        Some("manual") => Mode::Manual,
+        _ => return Err("expected automatic, manual, approved or recover".into()),
+    };
+    let policy: Policy = match File::open("/etc/tako/updates.json") {
+        Ok(file) => serde_json::from_reader(file)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Policy::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let automatic = mode == Mode::Automatic;
+    if automatic
+        && (!policy.automatic || !policy.in_window(time::OffsetDateTime::now_utc().hour())?)
+    {
+        return Ok(());
+    }
+    if automatic && !systemd::single_node()? {
+        eprintln!("Use a coordinated CLI rollout for a network");
+        return Ok(());
+    }
+    let old = current(root)?;
+    let base = version(&root.join(&old))?;
+    if policy.pin.as_deref() == Some(&base.version) {
+        println!("Pinned at {}", base.version);
+        return Ok(());
+    }
+    let (bundle, id) = download::verified(root).await?;
+    if old == id {
+        return Ok(());
+    }
+    let candidate = version(bundle.path())?;
+    if !policy.permits(&base, &candidate, mode)? {
+        if automatic {
+            return Ok(());
+        }
+        return Err("release blocked by the local version pin".into());
+    }
+    stage(root, bundle.path(), &id)?;
+    if automatic
+        && (!policy.in_window(time::OffsetDateTime::now_utc().hour())? || !systemd::single_node()?)
+    {
+        return Ok(());
+    }
+    apply(root, &id, systemd::activate)?;
+    println!("Tako Server {} installed", candidate.version);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn release(root: &Path, i: char, binary: &str) -> String {
+        let id = i.to_string().repeat(64);
+        let tmp = tempfile::tempdir().unwrap();
+        for name in FILES {
+            let text = if name == "version.json" {
+                r#"{"version":"1.0.0","breaking":false,"safe_patch":false}"#
+            } else if name == binary {
+                "changed"
+            } else {
+                "stable"
+            };
+            fs::write(tmp.path().join(name), text).unwrap();
+        }
+        stage(root, tmp.path(), &id).unwrap();
+        id
+    }
+    #[test]
+    fn rollback_is_idempotent_and_restarts_only_changed_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base = release(root, 'a', "");
+        let target = release(root, 'b', "tako-proxy");
+        link(root, "current", &base).unwrap();
+        let mut calls = Vec::new();
+        assert!(
+            apply(root, &target, |c| {
+                calls.push((c, current(root)?));
+                if calls.len() == 1 {
+                    Err("failed startup".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err()
+        );
+        assert_eq!(
+            calls,
+            [
+                (Component::Proxy, target.clone()),
+                (Component::Proxy, base.clone())
+            ]
+        );
+        assert_eq!(current(root).unwrap(), base);
+        assert!(!recover(root, |_| unreachable!()).unwrap());
+        apply(root, &target, |c| {
+            assert_eq!(c, Component::Proxy);
+            Ok(())
+        })
+        .unwrap();
+        apply(root, &target, |_| unreachable!()).unwrap();
+        assert_eq!(current(root).unwrap(), target);
+    }
+    #[test]
+    fn crash_after_switch_and_interrupted_recovery_preserve_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base = release(root, 'a', "");
+        let target = release(root, 'b', "tako-runtime");
+        link(root, "current", &base).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| apply(root, &target, |_| panic!("power cut"))).is_err()
+        );
+        assert_eq!(current(root).unwrap(), target);
+        assert!(recover(root, |_| Err("service unavailable".into())).is_err());
+        assert_eq!(current(root).unwrap(), base);
+        assert!(
+            recover(root, |c| {
+                assert_eq!(c, Component::Runtime);
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(!recover(root, |_| unreachable!()).unwrap());
+    }
+    #[test]
+    fn automation_accepts_only_opted_in_forward_stable_patches() {
+        let version = |v: &str| Version {
+            version: v.into(),
+            breaking: false,
+            safe_patch: true,
+        };
+        let mut policy = Policy {
+            window_utc: Some([22, 3]),
+            ..Default::default()
+        };
+        assert!(policy.in_window(0).unwrap() && policy.in_window(22).unwrap());
+        assert!(!policy.in_window(3).unwrap());
+        let old = version("1.2.3");
+        let new = version("1.2.4");
+        assert!(!policy.permits(&old, &new, Mode::Automatic).unwrap());
+        policy.automatic = true;
+        assert!(policy.permits(&old, &new, Mode::Automatic).unwrap());
+        for v in ["1.2.3", "1.2.2", "1.3.0", "2.0.0", "1.2.4-test"] {
+            assert!(!policy.permits(&old, &version(v), Mode::Automatic).unwrap());
+        }
+        assert!(
+            policy
+                .permits(&old, &version("2.0.0"), Mode::Manual)
+                .is_err()
+        );
+        policy.pin = Some("1.2.3".into());
+        assert!(!policy.permits(&old, &new, Mode::Approved).unwrap());
+    }
+}
