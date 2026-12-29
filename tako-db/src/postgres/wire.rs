@@ -95,10 +95,10 @@ async fn challenge(socket: &mut TcpStream, code: u32) -> Result<Vec<u8>> {
     Ok(frame[4..].to_vec())
 }
 
-async fn writer(db: Database) -> Result<TcpStream> {
-    let mut stream = TcpStream::connect(db.cluster.address).await?;
+async fn writer(address: std::net::SocketAddr, identity: super::Identity) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect(address).await?;
     stream.set_nodelay(true)?;
-    let name = db.identity.name();
+    let name = identity.name();
     let mut buf = BytesMut::new();
     frontend::startup_message(
         [
@@ -116,10 +116,7 @@ async fn writer(db: Database) -> Result<TcpStream> {
             .any(|m| m == b"SCRAM-SHA-256"),
         "writer requires SCRAM"
     );
-    let mut sasl = ScramSha256::new(
-        db.identity.password.as_bytes(),
-        ChannelBinding::unsupported(),
-    );
+    let mut sasl = ScramSha256::new(identity.password.as_bytes(), ChannelBinding::unsupported());
     frontend::sasl_initial_response("SCRAM-SHA-256", sasl.message(), &mut buf)?;
     stream.write_all(&buf.split()).await?;
     sasl.update(&challenge(&mut stream, 11).await?)?;
@@ -206,8 +203,16 @@ async fn open(
             ensure!(super::is_postgres(&database.path), "invalid database");
             let guard = host.admit(database).await?;
             let path = database.path.clone();
-            let db = tokio::task::spawn_blocking(move || Database::open(&path)).await??;
-            let remote = writer(db).await?;
+            let external = *host.inner.writer.read();
+            let (addr, login) = tokio::task::spawn_blocking(move || -> Result<_> {
+                if let Some(addr) = external {
+                    return Ok((addr, super::Identity::read(&path)?));
+                }
+                let db = Database::open(&path)?;
+                Ok((db.cluster.address, db.identity))
+            })
+            .await??;
+            let remote = writer(addr, login).await?;
             database.mark_changed();
             (remote, Some(guard))
         }

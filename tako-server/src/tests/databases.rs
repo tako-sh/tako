@@ -2320,6 +2320,9 @@ async fn container_sql_socket_is_pinned_to_the_app_and_checks_each_grant() {
     let connection = &connections["main"];
     assert_eq!(connection.url, "unix:///run/tako/db.sock");
     let token = &connection.auth_token;
+    let gateway = crate::databases::gateway::Gateway::new(temp.path());
+    let refresh = || gateway.publish(state.databases.sql_routes()).unwrap();
+    refresh();
     assert!(postgres_query_succeeds(&socket, token).await);
     assert!(!postgres_query_succeeds(&foreign, token).await);
     let (release, _) = state
@@ -2327,12 +2330,95 @@ async fn container_sql_socket_is_pinned_to_the_app_and_checks_each_grant() {
         .begin_release(&app, &config, requested)
         .unwrap();
     let hook = &release["main"].auth_token;
+    refresh();
     assert!(postgres_query_succeeds(&socket, hook).await);
     state.databases.end_release(&app);
+    refresh();
     assert!(!postgres_query_succeeds(&socket, hook).await);
     assert!(postgres_query_succeeds(&socket, token).await);
     state.databases.remove_bindings(&app);
+    refresh();
     assert!(!postgres_query_succeeds(&socket, token).await);
     state.retire_sdk_socket(&app).await;
     assert!(!socket.exists());
+}
+
+#[tokio::test]
+async fn agent_restart_preserves_sql_transaction_and_new_logins_until_revoked() {
+    let temp = TempDir::new().unwrap();
+    let first = state(&temp);
+    first.open_databases(None).await.unwrap();
+    create(&first, ID, None).await;
+    let app = "editor/production";
+    let token = tako_db::generate_token();
+    let bindings = HashMap::from([(
+        "main".into(),
+        crate::state_store::AppDatabase {
+            token: token.clone(),
+            binding: tako_core::DatabaseBinding {
+                name: ID.into(),
+                server: "local".into(),
+                peer_key: None,
+                engine: tako_core::DatabaseEngine::Sql,
+            },
+        },
+    )]);
+    let socket = first.prepare_sdk_socket(app).unwrap().join("db.sock");
+    first.databases.apply_bindings(app, &[&bindings]);
+    crate::proxy_feed::listen(first.clone()).await.unwrap();
+    let view = crate::proxy_feed::View::new(temp.path());
+    view.subscribe().await.unwrap();
+    let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (client, connection) = tokio_postgres::Config::new()
+        .user("tako")
+        .dbname("tako")
+        .password(&token)
+        .ssl_mode(tokio_postgres::config::SslMode::Disable)
+        .connect_raw(stream, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let connection = tokio::spawn(connection);
+    client
+        .batch_execute("BEGIN; CREATE TEMP TABLE counter(n int); INSERT INTO counter VALUES (41)")
+        .await
+        .unwrap();
+    first.shutdown_runtime().await;
+    tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+    assert!(postgres_query_succeeds(&socket, &token).await);
+    client
+        .batch_execute("UPDATE counter SET n = n + 1")
+        .await
+        .unwrap();
+    let next = state(&temp);
+    next.open_databases(None).await.unwrap();
+    next.prepare_sdk_socket(app).unwrap();
+    next.databases.apply_bindings(app, &[&bindings]);
+    crate::proxy_feed::listen(next.clone()).await.unwrap();
+    next.proxy_progress.wait_for_proxy().await.unwrap();
+    let value: i32 = client
+        .query_one("SELECT n FROM counter", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(value, 42);
+    client.batch_execute("COMMIT").await.unwrap();
+    next.databases.remove_bindings(app);
+    next.proxy_progress.wait_for_proxy().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), connection)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert!(!postgres_query_succeeds(&socket, &token).await);
+    // The proxy must release its lock before an identity can be replaced.
+    let id = tako_db::DatabaseId::parse(ID).unwrap();
+    let _guard = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        next.databases.host.pause(&id, "restore"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 }

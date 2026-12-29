@@ -250,6 +250,8 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
         assert!(matches!(created, Response::Ok { .. }), "{created:?}");
     }
     deploy(&server, dir.path(), "first").await;
+    let gateway = crate::databases::gateway::Gateway::new(dir.path());
+    gateway.publish(server.databases.sql_routes()).unwrap();
     let token = server.state_store.get_compose_token(APP).unwrap().unwrap();
     assert_eq!(token.len(), 64);
     let app = server.project_manager.get_project(APP).unwrap();
@@ -436,6 +438,8 @@ async fn sdk_bootstrap_carries_sql_and_kv_but_no_server_owned_tokens() {
         );
     }
     server.prepare_container_sdk(&mut config).unwrap();
+    let gateway = crate::databases::gateway::Gateway::new(dir.path());
+    gateway.publish(server.databases.sql_routes()).unwrap();
     let sdk = crate::compose_runtime::sdk_runtime(&config).unwrap();
     let data: Value = serde_json::from_str(&sdk.envelope).unwrap();
     assert_eq!(

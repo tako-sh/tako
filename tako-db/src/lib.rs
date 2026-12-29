@@ -17,7 +17,7 @@ pub mod testing;
 pub use engine::{EngineConfig, local_path, open, reset, restore};
 pub use host::{
     AdminQuery, Binding, DatabaseHost, DatabaseId, Home, HostConfig, HostError, PauseGuard,
-    TokenHash, generate_token, hash_token,
+    SqlRoutes, TokenHash, generate_token, hash_token,
 };
 pub use migrate::{Migration, MigrationReport};
 pub use proto::Value;

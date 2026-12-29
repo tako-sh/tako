@@ -242,9 +242,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .zip(native_services.as_ref())
         .map(|(config, proxy)| (config.server_id.to_string(), proxy.clone()));
-    if let Err(error) = rt.block_on(state.start_databases(database_network)) {
-        tracing::error!(%error, "Failed to start hosted databases");
-    }
+    rt.block_on(state.start_databases(database_network))?;
     #[cfg(target_os = "linux")]
     if let Some(handoff) = native_handoff {
         let management = rt.block_on(crate::native_management_listener::prepare(
@@ -292,7 +290,6 @@ pub(super) fn proxy(args: crate::ProxyArgs) -> Result<(), Box<dyn std::error::Er
     let rt = Runtime::new()?;
     let data_dir = args.data_dir;
     let view = crate::proxy_feed::View::new(&data_dir);
-    rt.block_on(view.subscribe())?;
     let cert_dir = data_dir.join("certs");
     let cert_manager = Arc::new(CertManager::new(CertManagerConfig {
         cert_dir: cert_dir.clone(),
@@ -311,6 +308,10 @@ pub(super) fn proxy(args: crate::ProxyArgs) -> Result<(), Box<dyn std::error::Er
     } else {
         None
     };
+    rt.block_on(async {
+        view.sql.listen(native_services.clone())?;
+        view.subscribe().await
+    })?;
     let server_config = read_server_config(&data_dir);
     let trusted_proxy_config = match server_config.trusted_proxy.as_ref() {
         Some(config) => proxy::TrustedProxyConfig::from_raw(

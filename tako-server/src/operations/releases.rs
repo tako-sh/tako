@@ -242,6 +242,11 @@ impl crate::ServerState {
                 Err(error) => return Response::error(format!("Release command failed: {error}")),
             };
         }
+        if socket_dir.is_some()
+            && let Err(error) = self.proxy_progress.wait_for_bindings().await
+        {
+            return Response::error(format!("SQL gateway did not confirm the release: {error}"));
+        }
         let storages = if manifest.container_options.sdk {
             let applied = match self.state_store.get_storages(app_name) {
                 Ok(storages) => storages,

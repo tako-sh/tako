@@ -21,6 +21,14 @@ use tokio_postgres::{Client, SimpleQueryMessage, types::Type};
 pub use cluster::{IMAGE, reconcile};
 const INFO: &str = "postgres.json";
 
+/// Only the loopback endpoint is needed to relay application sessions.
+pub fn external_writer() -> Result<Option<std::net::SocketAddr>> {
+    if std::env::var_os("TAKO_POSTGRES_URL").is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Cluster::load(Path::new(""), false)?.address))
+}
+
 pub fn local_path(directory: &Path, name: &str) -> PathBuf {
     directory.join(format!("{name}.pg"))
 }

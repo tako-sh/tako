@@ -25,6 +25,7 @@ use crate::instances::ProjectConfig;
 use crate::state_store::{AppDatabase, DatabaseSecrets, StoredDatabase};
 
 pub(crate) mod backups;
+pub(crate) mod gateway;
 mod objects;
 mod snapshots;
 mod transfer;
@@ -47,7 +48,8 @@ pub(crate) struct Databases {
     started: std::sync::atomic::AtomicBool,
     /// Listener and scheduler tasks, stopped when this process hands over.
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
-    app_sockets: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    app_sockets: Mutex<HashMap<String, PathBuf>>,
+    external_writer: RwLock<Option<SocketAddr>>,
     pub(crate) backups: Mutex<HashMap<String, backups::BackupState>>,
     /// Disk space held for restores, resets, and transfers in progress.
     pub(crate) snapshot_space: work::SnapshotSpace,
@@ -128,7 +130,8 @@ impl Databases {
             opened: std::sync::atomic::AtomicBool::new(false),
             started: std::sync::atomic::AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
-            app_sockets: Mutex::new(HashMap::new()),
+            app_sockets: Default::default(),
+            external_writer: Default::default(),
             backups: Mutex::new(HashMap::new()),
             snapshot_space: work::SnapshotSpace::default(),
             applied: Mutex::new(HashMap::new()),
@@ -143,7 +146,6 @@ impl Databases {
     pub(crate) fn ready(&self) -> bool {
         self.started.load(std::sync::atomic::Ordering::Acquire)
             && self.tasks.lock().iter().all(|t| !t.is_finished())
-            && self.app_sockets.lock().values().all(|t| !t.is_finished())
     }
 
     /// Pins the databases a deploy binds until the returned guard drops.
@@ -418,31 +420,21 @@ impl Databases {
         self.resolve_bindings(scope, &[]);
     }
 
-    /// Replace the entry atomically on takeover. Containers mount the
-    /// directory, so a new connection follows the new listener automatically.
     pub(crate) fn start_app_socket(&self, app: &str, directory: &Path) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let mut sockets = self.app_sockets.lock();
-        if sockets.get(app).is_some_and(|task| !task.is_finished()) {
-            return Ok(());
-        }
-        let temp = directory.join(format!("db-{}.tmp", std::process::id()));
-        let _ = std::fs::remove_file(&temp);
-        let listener = tokio::net::UnixListener::bind(&temp)?;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o666))?;
-        std::fs::rename(temp, directory.join("db.sock"))?;
-        let task = tokio::spawn(tako_db::http::serve_app(
-            self.host.clone(),
-            listener,
-            app.into(),
-        ));
-        sockets.insert(app.into(), task.abort_handle());
+        self.app_sockets
+            .lock()
+            .insert(app.to_owned(), directory.to_owned());
         Ok(())
     }
 
     pub(crate) fn stop_app_socket(&self, app: &str) {
-        if let Some(task) = self.app_sockets.lock().remove(app) {
-            task.abort();
+        self.app_sockets.lock().remove(app);
+    }
+
+    pub(crate) fn sql_routes(&self) -> gateway::Routes {
+        gateway::Routes {
+            sockets: self.app_sockets.lock().clone(),
+            sql: self.host.sql_routes(*self.external_writer.read()),
         }
     }
 
@@ -710,7 +702,8 @@ impl ServerState {
             self.spawn_replay_listener()
                 .inspect_err(|_| databases.opened.store(false, Ordering::Release))?;
         }
-        self.spawn_database_app_listener();
+        *databases.external_writer.write() =
+            tako_db::postgres::external_writer().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -776,7 +769,7 @@ impl ServerState {
                     databases.set_remote_grants(&scope, &grant.databases, &grant.key);
                 }
             }
-            Err(error) => tracing::error!(%error, "Failed to read database grants"),
+            Err(error) => return Err(format!("Failed to read database grants: {error}")),
         }
         let reaper = databases.host.spawn_reaper();
         databases.tasks.lock().push(reaper.abort_handle());
@@ -789,9 +782,9 @@ impl ServerState {
     /// Stop local management tasks and close client handles. The OCI
     /// runtime keeps the broker and PostgreSQL processes running.
     pub(crate) async fn stop_databases(&self) {
-        for (_, task) in self.databases.app_sockets.lock().drain() {
-            task.abort();
-        }
+        self.databases
+            .started
+            .store(false, std::sync::atomic::Ordering::Release);
         for task in self.databases.tasks.lock().drain(..) {
             task.abort();
         }
@@ -838,38 +831,12 @@ impl ServerState {
         Ok(())
     }
 
-    fn spawn_database_app_listener(self: &Arc<Self>) {
-        let state = self.clone();
-        let task = tokio::spawn(async move {
-            let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), app_port());
-            loop {
-                match bind_reuseport(address) {
-                    Ok(listener) => {
-                        tracing::info!(%address, "Serving databases to apps");
-                        tako_db::http::serve(
-                            state.databases.host.clone(),
-                            listener,
-                            tako_db::http::Access::Apps,
-                        )
-                        .await;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%address, %error, "Database listener unavailable; retrying");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                    }
-                }
-            }
-        });
-        self.databases.tasks.lock().push(task.abort_handle());
-    }
-
     fn spawn_database_peer_listener(self: &Arc<Self>) {
         let Some(proxy) = self.databases.proxy.read().clone() else {
             return;
         };
-        let host = self.databases.host.clone();
         let kv = self.databases.kv.clone();
-        let kv_proxy = proxy.clone();
+        let kv_proxy = proxy;
         let task = tokio::spawn(async move {
             let address = SocketAddr::new(IpAddr::V6(kv_proxy.address), tako_core::KV_PEER_PORT);
             loop {
@@ -887,31 +854,6 @@ impl ServerState {
                     Err(error) => {
                         // The WireGuard interface may not be up yet.
                         tracing::debug!(%address, %error, "KV peer listener unavailable; retrying");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                    }
-                }
-            }
-        });
-        self.databases.tasks.lock().push(task.abort_handle());
-        let task = tokio::spawn(async move {
-            let address = SocketAddr::new(IpAddr::V6(proxy.address), tako_core::DATABASE_PEER_PORT);
-            loop {
-                match bind_reuseport(address) {
-                    Ok(listener) => {
-                        tracing::info!(%address, "Serving databases to network servers");
-                        let proxy = proxy.clone();
-                        tako_db::http::serve(
-                            host.clone(),
-                            listener,
-                            tako_db::http::Access::Peers {
-                                allow: Arc::new(move |peer| proxy.is_server_address(peer)),
-                            },
-                        )
-                        .await;
-                    }
-                    Err(error) => {
-                        // The WireGuard interface may not be up yet.
-                        tracing::debug!(%address, %error, "Database peer listener unavailable; retrying");
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
                 }

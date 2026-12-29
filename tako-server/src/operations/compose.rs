@@ -96,6 +96,15 @@ impl crate::ServerState {
             // host must know it first; the running group's tokens stay valid.
             self.databases
                 .apply_bindings(&app_name, &[&previous_databases, &config.databases]);
+            if config.sdk_socket_dir.is_some()
+                && let Err(error) = self.proxy_progress.wait_for_bindings().await
+            {
+                self.databases
+                    .apply_bindings(&app_name, &[&previous_databases]);
+                return Response::error(format!(
+                    "SQL gateway did not confirm the deployment: {error}"
+                ));
+            }
             let prepared = self
                 .prepare_app_workflows(
                     &app_name,

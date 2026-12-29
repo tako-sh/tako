@@ -13,15 +13,27 @@ use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, Semaphore};
 
+mod projection;
 use crate::engine::{self, EngineConfig};
 use crate::proto::Error;
 use crate::response_budget::Budget;
+pub use projection::SqlRoutes;
 
 /// A database's identifier: its name, unique within a network. Names start
 /// with a lowercase letter and contain only lowercase letters, digits, `-`
 /// and `_`, at most 63 characters.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String")]
 pub struct DatabaseId(String);
+
+impl TryFrom<String> for DatabaseId {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, String> {
+        Self::parse(&value)
+    }
+}
 
 impl DatabaseId {
     pub fn parse(value: &str) -> Result<Self, String> {
@@ -148,7 +160,7 @@ impl Default for HostConfig {
 }
 
 /// Where a binding's database lives.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Home {
     /// On this server.
     Local,
@@ -177,14 +189,14 @@ impl std::fmt::Debug for Home {
 }
 
 /// What a server grants an app environment that runs on other servers.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Grant {
     databases: BTreeSet<DatabaseId>,
     key_hash: TokenHash,
 }
 
 /// A binding of one app environment on this server.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Binding {
     pub token_hash: TokenHash,
     pub database: DatabaseId,
@@ -430,6 +442,7 @@ pub(crate) struct HostInner {
     by_token: RwLock<HashMap<TokenHash, ScopedBinding>>,
     /// Databases on this server that apps on other servers may use.
     remote_grants: RwLock<HashMap<String, Grant>>,
+    pub(crate) writer: RwLock<Option<SocketAddr>>,
     pub(crate) streams: Mutex<HashMap<[u8; 16], StreamEntry>>,
     pub(crate) stored_sql: Arc<StoredSqlBudget>,
     /// Bytes of request bodies, responses and cursor output buffered; see
@@ -506,6 +519,7 @@ impl DatabaseHost {
                 bindings: RwLock::new(HashMap::new()),
                 by_token: RwLock::new(HashMap::new()),
                 remote_grants: RwLock::new(HashMap::new()),
+                writer: Default::default(),
                 streams: Mutex::new(HashMap::new()),
                 stored_sql,
                 buffered,

@@ -13,7 +13,7 @@ use crate::{
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{self, Error},
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -80,6 +80,13 @@ impl Progress {
             .map_err(|_| Error::other("proxy feed stopped"))
     }
 
+    pub(crate) async fn wait_for_bindings(&self) -> io::Result<()> {
+        if self.0.borrow().is_none() {
+            return Ok(());
+        }
+        self.wait_for_proxy().await
+    }
+
     pub(crate) async fn wait_for_proxy(&self) -> io::Result<()> {
         timeout(DEADLINE, self.acknowledged(Instant::now())).await?
     }
@@ -127,6 +134,7 @@ struct Deployment {
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Snapshot {
+    sql: crate::databases::gateway::Routes,
     apps: BTreeMap<String, Deployment>,
     challenges: BTreeMap<String, String>,
     draining: bool,
@@ -188,6 +196,7 @@ impl Snapshot {
             });
         }
         Self {
+            sql: state.databases.sql_routes(),
             apps,
             draining: state.is_draining(),
             challenges: state.challenge_tokens.read().clone().into_iter().collect(),
@@ -198,6 +207,8 @@ impl Snapshot {
 
 #[derive(Clone)]
 pub(crate) struct View {
+    pub sql: Arc<crate::databases::gateway::Gateway>,
+    pending: Arc<parking_lot::Mutex<BTreeSet<tako_db::DatabaseId>>>,
     pub lb: Arc<LoadBalancer>,
     pub routes: Arc<RwLock<RouteTable>>,
     pub challenges: ChallengeTokens,
@@ -213,6 +224,8 @@ impl View {
         let mut manager = ProjectManager::new(data_dir.to_owned());
         manager.agent = Some(data_dir.join(SOCKET));
         Self {
+            sql: Arc::new(crate::databases::gateway::Gateway::new(data_dir)),
+            pending: Default::default(),
             lb: Arc::new(LoadBalancer::new(Arc::new(manager))),
             routes: Default::default(),
             challenges: Default::default(),
@@ -233,6 +246,7 @@ impl View {
                 return Err(Error::other("invalid proxy deployment"));
             }
         }
+        self.sql.publish(snapshot.sql)?;
         let manager = self.lb.project_manager();
         let mut routes = RouteTable::default();
         let mut prepared = Vec::new();
@@ -307,7 +321,7 @@ struct Activity {
 #[derive(Serialize, Deserialize)]
 enum Request {
     Probe,
-    Refresh(Vec<Activity>),
+    Refresh(Vec<Activity>, Vec<tako_db::DatabaseId>),
     Wake(String),
 }
 
@@ -421,11 +435,19 @@ async fn handle(mut socket: UnixStream, state: Arc<ServerState>) -> io::Result<(
                 let _ = Snapshot::capture(&state);
                 return socket.write_u8(1).await;
             }
-            Request::Refresh(activity) => {
+            Request::Refresh(activity, dirty) => {
+                for id in dirty {
+                    state.databases.host.mark_changed(&id);
+                }
                 session.account(&state.project_manager(), activity)?;
                 state.proxy_progress.refresh(pid, sent_at);
                 sent_at = Some(Instant::now());
                 let next = Snapshot::capture(&state);
+                // The departing agent detaches replicas and closes its
+                // registrations. Never publish that teardown to a live proxy.
+                if state.retiring() {
+                    return Ok(());
+                }
                 if previous.as_ref() == Some(&next) {
                     timeout(DEADLINE, send(&mut socket, &[])).await??;
                 } else {
@@ -512,8 +534,18 @@ async fn refresh(
         });
         true
     });
-    send(socket, &serde_json::to_vec(&Request::Refresh(items))?).await?;
+    let dirty = {
+        let mut pending = view.pending.lock();
+        pending.extend(view.sql.activity()?);
+        pending.iter().cloned().collect()
+    };
+    send(
+        socket,
+        &serde_json::to_vec(&Request::Refresh(items, dirty))?,
+    )
+    .await?;
     let bytes = read(socket).await?;
+    view.pending.lock().clear();
     if !bytes.is_empty() {
         view.publish(serde_json::from_slice(&bytes)?, observers)?;
     }
@@ -737,7 +769,7 @@ mod tests {
         let state = fixture(dir.path());
         let (mut proxy, agent) = UnixStream::pair().unwrap();
         let server = tokio::spawn(handle(agent, state.clone()));
-        let refresh = serde_json::to_vec(&Request::Refresh(vec![])).unwrap();
+        let refresh = serde_json::to_vec(&Request::Refresh(vec![], vec![])).unwrap();
         send(&mut proxy, &refresh).await.unwrap();
         assert!(!read(&mut proxy).await.unwrap().is_empty());
         let wait = state.proxy_progress.wait_for_proxy();
@@ -794,6 +826,9 @@ mod tests {
             send(
                 &mut socket,
                 &serde_json::to_vec(&Snapshot {
+                    sql: tako_db::DatabaseHost::new(Default::default())
+                        .sql_routes(None)
+                        .into(),
                     apps: Default::default(),
                     challenges: Default::default(),
                     generation: 2,

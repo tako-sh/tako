@@ -187,6 +187,10 @@ impl ServerState {
         }
     }
 
+    pub(crate) fn retiring(&self) -> bool {
+        self.retiring.load(Ordering::Acquire)
+    }
+
     pub fn is_draining(&self) -> bool {
         if self.retiring.load(Ordering::Acquire) {
             return true;
