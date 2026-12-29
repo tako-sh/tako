@@ -2083,12 +2083,10 @@ async fn deleting_a_database_ends_its_transfers() {
     let upload_id = upload["upload_id"].as_str().unwrap().to_owned();
     let export = ok(&state, Command::BeginDatabaseExport { name: ID.into() }).await;
     let export_id = export["export_id"].as_str().unwrap().to_owned();
-    // Both hold disk space in the ledger snapshots and restores share.
-    let size = state
-        .databases
-        .host
-        .size_bytes(&tako_db::DatabaseId::parse(ID).unwrap())
-        .unwrap();
+    // A PostgreSQL cluster can grow during pg_dump. The ledger now holds
+    // the exact exported bytes alongside the import and its staging copy.
+    let size = export["size_bytes"].as_u64().unwrap();
+    assert!(size > 0);
     assert_eq!(
         state.databases.snapshot_space.reserved_bytes(),
         2 * bytes.len() as u64 + size

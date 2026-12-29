@@ -71,6 +71,22 @@ pub(crate) struct SpaceReservation {
     bytes: u64,
 }
 
+impl SpaceReservation {
+    /// The completed dump has a known size, which can differ from the
+    /// original estimate even for a database with no application writes.
+    pub(super) fn staged(&mut self, actual: u64, available: u64) -> Result<(), String> {
+        let mut reserved = self.reserved.lock();
+        let others = reserved.saturating_sub(self.bytes);
+        // available already reflects the file just written.
+        if available < others.saturating_add(DISK_RESERVE_BYTES) {
+            return Err("not enough free disk space after staging the export".into());
+        }
+        *reserved = others.saturating_add(actual);
+        self.bytes = actual;
+        Ok(())
+    }
+}
+
 impl Drop for SpaceReservation {
     fn drop(&mut self) {
         let mut reserved = self.reserved.lock();
@@ -180,6 +196,23 @@ pub(super) async fn keeping_fresh<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_dump_reconciles_only_its_own_disk_reservation() {
+        let space = SnapshotSpace::default();
+        let other = space.reserve(20, u64::MAX, "import").unwrap();
+        let mut export = space.reserve(10, u64::MAX, "export").unwrap();
+        assert!(export.staged(15, DISK_RESERVE_BYTES + 19).is_err());
+        assert_eq!(space.reserved_bytes(), 30);
+        export.staged(15, DISK_RESERVE_BYTES + 20).unwrap();
+        assert_eq!(space.reserved_bytes(), 35);
+        export.staged(4, DISK_RESERVE_BYTES + 20).unwrap();
+        assert_eq!(space.reserved_bytes(), 24);
+        drop(export);
+        assert_eq!(space.reserved_bytes(), 20);
+        drop(other);
+        assert_eq!(space.reserved_bytes(), 0);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn long_work_keeps_its_directory_from_the_stale_cleanup() {

@@ -287,7 +287,7 @@ pub(crate) async fn begin_export(
     let work = fresh_work_dir(state, id, "export")?;
     let size = snapshots::size_bytes(state, &stored);
     let available = crate::operations::available_bytes(&work.path)?;
-    let space = state
+    let mut space = state
         .databases
         .snapshot_space
         .reserve(size, available, "the export")
@@ -300,6 +300,7 @@ pub(crate) async fn begin_export(
     let (sha256, size) = tokio::task::spawn_blocking(move || sha256_file(&hash_path))
         .await
         .map_err(|e| e.to_string())??;
+    space.staged(size, crate::operations::available_bytes(&work.path)?)?;
     let export_id = transfer_id();
     state.databases.transfers().exports.insert(
         export_id.clone(),
