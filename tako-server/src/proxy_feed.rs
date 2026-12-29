@@ -13,7 +13,7 @@ use crate::{
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{self, Error},
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -249,15 +249,34 @@ struct Session(HashMap<Key, (Weak<Instance>, u64, u64)>);
 
 impl Session {
     fn account(&mut self, manager: &ProjectManager, activity: Vec<Activity>) -> io::Result<()> {
+        // Each frame replaces this proxy's complete contribution. Validate
+        // before applying it so a malformed report cannot partially drain it.
+        let mut seen = HashSet::with_capacity(activity.len());
+        for item in &activity {
+            let active = item.active;
+            if active >> 32 > 65536 || active as u32 as u64 > active >> 32 {
+                return Err(Error::other("invalid active request count"));
+            }
+            if !seen.insert(&item.key) {
+                return Err(Error::other("duplicate proxy activity"));
+            }
+        }
+        self.0.retain(|key, (instance, active, _)| {
+            let Some(instance) = instance.upgrade() else {
+                return false;
+            };
+            if seen.contains(key) {
+                return true;
+            }
+            instance.proxy_activity(*active, 0, 0);
+            false
+        });
         for Activity {
             key,
             active,
             requests,
         } in activity
         {
-            if active >> 32 > 65536 || active as u32 as u64 > active >> 32 {
-                return Err(Error::other("invalid active request count"));
-            }
             let Some(instance) = manager
                 .get_project(&key.0)
                 .and_then(|app| app.get_instance(&key.1))
@@ -278,8 +297,6 @@ impl Session {
             slot.1 = active;
             slot.2 = requests;
         }
-        self.0
-            .retain(|_, (instance, _, _)| instance.strong_count() > 0);
         Ok(())
     }
 }
@@ -419,8 +436,7 @@ impl View {
     pub(crate) async fn subscribe(&self) -> io::Result<()> {
         let path = self.lb.project_manager().agent.clone().unwrap();
         let mut observers = Observers::default();
-        let mut socket = UnixStream::connect(&path).await?;
-        check_peer(&socket)?;
+        let mut socket = connect_agent(&path).await?;
         timeout(DEADLINE, refresh(self, &mut socket, &mut observers)).await??;
         let view = self.clone();
         tokio::spawn(async move {
@@ -448,10 +464,34 @@ impl View {
     }
 }
 
+// An agent upgrade briefly removes the socket. Retry only connection
+// establishment. Replaying a partly sent wake could start an extra replica.
+async fn connect_agent(path: &Path) -> io::Result<UnixStream> {
+    timeout(DEADLINE, async {
+        loop {
+            match UnixStream::connect(path).await {
+                Ok(socket) => {
+                    check_peer(&socket)?;
+                    return Ok(socket);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    sleep(TICK).await
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await?
+}
+
 pub(crate) async fn wake(path: &Path, id: &str, lb: &LoadBalancer) -> io::Result<()> {
     timeout(Duration::from_secs(30), async {
-        let mut socket = UnixStream::connect(path).await?;
-        check_peer(&socket)?;
+        let mut socket = connect_agent(path).await?;
         send(
             &mut socket,
             &serde_json::to_vec(&Request::Wake(id.to_owned()))?,
@@ -574,10 +614,31 @@ mod tests {
         assert_eq!(instance.requests_total(), 5);
         assert_eq!(instance.short_in_flight(), 3);
         assert_eq!(instance.long_lived_in_flight(), 2);
+        let mut duplicate = report(7);
+        duplicate.extend(report(7));
+        assert!(first.account(&manager, duplicate).is_err());
+        assert_eq!(instance.requests_total(), 5);
+        first.account(&manager, Vec::new()).unwrap();
+        assert_eq!(instance.in_flight(), 2);
         drop(first);
         assert_eq!(instance.in_flight(), 2);
         drop(second);
         assert_eq!(instance.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn cold_request_can_connect_across_an_agent_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SOCKET);
+        let client = tokio::spawn({
+            let path = path.clone();
+            async move { connect_agent(&path).await }
+        });
+        sleep(TICK / 2).await;
+        assert!(!client.is_finished());
+        let listener = UnixListener::bind(&path).unwrap();
+        timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+        client.await.unwrap().unwrap();
     }
 
     #[tokio::test]
