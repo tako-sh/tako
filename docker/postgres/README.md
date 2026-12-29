@@ -69,7 +69,7 @@ For production, isolate the target from live members and etcd, mount read-only r
 
 ## Release and upgrade
 
-The [workflow](../../.github/workflows/postgres.yml) tests both native architectures on PRs, weekly and before release. Review Renovate PRs and the full Trivy reports. Fixable high or critical findings block checks. Any remaining critical finding blocks publication. After review, tag a commit on master with the matching PostgreSQL version and a new revision, for example `postgres-19.0-r1`. The release stages the tested images, attests their SPDX SBOMs and the multi-platform manifest, then publishes the immutable `19.0-r1` tag on GHCR. Pin the digest from the job summary.
+The [workflow](../../.github/workflows/postgres.yml) tests both native architectures on PRs, weekly and before release. Review Renovate PRs and the full Trivy reports. Fixable high or critical findings block checks. Any remaining critical finding blocks publication. After review, tag a commit on master with the matching PostgreSQL version and a new revision, for example `postgres-19.0-r2`. The release stages the tested images, attests their SPDX SBOMs and the multi-platform manifest, then publishes the immutable `19.0-r2` tag on GHCR. Pin the digest from the job summary.
 
 The `19` alias advances only to a higher PostgreSQL minor version or a higher revision of the same minor. A late release keeps its own tag. If the registry lookup fails or the platform labels disagree, the workflow stops before updating the release tags.
 
@@ -77,7 +77,7 @@ The `19` alias advances only to a higher PostgreSQL minor version or a higher re
 image=ghcr.io/tako-sh/postgres
 docker pull "$image@$DIGEST"
 gh attestation verify "oci://$image@$DIGEST" --repo tako-sh/tako
-gh attestation verify "oci://$image@$PLATFORM_DIGEST" --repo tako-sh/tako --predicate-type https://spdx.dev/Document
+gh attestation verify "oci://$image@$PLATFORM_DIGEST" --repo tako-sh/tako --predicate-type https://spdx.dev/Document/v2.3
 ```
 
 Back up first. Update one replica at a time, verify streaming and catch-up, run `patronictl -c /etc/patroni/patroni.yml switchover tako`, then update the former writer. To roll back a compatible patch, repeat with the previous digest. For incompatible changes restore to a new cluster. PostgreSQL major upgrades require an explicit migration.

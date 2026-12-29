@@ -23,6 +23,13 @@
   "customManagers": [
     {
       "customType": "regex",
+      "managerFilePatterns": ["/^tako-db/src/postgres/cluster[.]rs$/"],
+      "matchStrings": ["// (?<depName>ghcr\\.io/tako-sh/postgres):(?<currentValue>19\\.\\d+-r\\d+)\\s+pub const IMAGE: &str =\\s*\"ghcr\\.io/tako-sh/postgres@(?<currentDigest>sha256:[a-f0-9]{64})\""],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "regex:^(?<major>19)[.](?<minor>[0-9]+)-r(?<patch>[0-9]+)$",
+    },
+    {
+      "customType": "regex",
       "managerFilePatterns": ["/^\\.github/workflows/postgres\\.yml$/"],
       "matchStrings": ["TRIVY: (?<depName>aquasec/trivy):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
       "datasourceTemplate": "docker",
@@ -58,7 +65,7 @@
       "allowedVersions": "/^26[.]04$/",
     },
     {
-      "matchFileNames": ["docker/postgres/**", ".github/workflows/postgres.yml"],
+      "matchFileNames": ["docker/postgres/**", ".github/workflows/postgres.yml", "tako-db/src/postgres/cluster.rs"],
       "groupName": "PostgreSQL image and release tools",
       "automerge": false,
     },
