@@ -172,7 +172,6 @@ impl Project {
         self.recovery.lock().status(Instant::now())
     }
 
-    #[cfg(test)]
     pub(crate) fn healthy_instances(&self) -> Vec<Arc<Instance>> {
         self.healthy_instances
             .read()
@@ -345,7 +344,7 @@ impl Project {
         eligible.nth(request_index % count).cloned()
     }
 
-    fn add_healthy_instance(&self, instance: &Arc<Instance>) {
+    pub(crate) fn add_healthy_instance(&self, instance: &Arc<Instance>) {
         if self
             .routing_suppressed_instances
             .read()
@@ -452,6 +451,25 @@ impl Project {
             self.log_handle.clone(),
             token,
         ));
+        self.instances.insert(id, instance.clone());
+        instance
+    }
+
+    pub(crate) fn observe_replica(
+        &self,
+        id: String,
+        version: String,
+        token: String,
+        previous: Option<Arc<Instance>>,
+    ) -> Arc<Instance> {
+        let instance = previous.unwrap_or_else(|| {
+            Arc::new(Instance::new_inner_with_token(
+                id.clone(),
+                version,
+                self.log_handle.clone(),
+                Some(token),
+            ))
+        });
         self.instances.insert(id, instance.clone());
         instance
     }

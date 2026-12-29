@@ -371,7 +371,7 @@ impl Server {
 
     /// Get the configured file descriptors for listening
     #[cfg(unix)]
-    fn listen_fds(&self) -> ListenFds {
+    pub fn listen_fds(&self) -> ListenFds {
         self.bootstrap.lock().get_fds()
     }
 

@@ -110,6 +110,7 @@ impl Drop for ProcessTestLock {
 #[allow(dead_code)]
 pub struct TestServer {
     child: Option<Child>,
+    proxy: proxy::Proxy,
     _process_lock: ProcessTestLock,
     _lock: MutexGuard<'static, ()>,
     pub socket_path: PathBuf,
@@ -143,10 +144,10 @@ impl TestServer {
 
         let mut cmd = if let Some(wrapper) = std::env::var_os("TAKO_TEST_SERVER_WRAPPER") {
             let mut cmd = Command::new(wrapper);
-            cmd.arg(env!("CARGO_BIN_EXE_tako-server"));
+            cmd.arg(env!("CARGO_BIN_EXE_tako-agent"));
             cmd
         } else {
-            Command::new(env!("CARGO_BIN_EXE_tako-server"))
+            Command::new(env!("CARGO_BIN_EXE_tako-agent"))
         };
         cmd.args([
             "--socket",
@@ -166,6 +167,7 @@ impl TestServer {
         apply_coverage_env(&mut cmd);
         let mut child = cmd.spawn().expect("failed to start tako-server");
 
+        let proxy = proxy::Proxy::start(data_dir.path(), http_port, tls_port);
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut startup_error: Option<String> = None;
         while Instant::now() < deadline {
@@ -180,6 +182,7 @@ impl TestServer {
             {
                 return Self {
                     child: Some(child),
+                    proxy,
                     _process_lock: process_lock,
                     _lock: lock,
                     socket_path,
@@ -513,3 +516,5 @@ const server = Bun.serve({{
     .unwrap();
     package_bun_fixture(app_dir, "src/index.ts", 300);
 }
+
+mod proxy;

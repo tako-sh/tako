@@ -1,0 +1,628 @@
+//! The proxy keeps its last complete view in memory. Warm requests never
+//! call the agent. Only healthy, admitted replicas enter the view, with no
+//! deployment environment, launch plan, database URLs or cloud credentials.
+use crate::{
+    ServerState,
+    instances::{Instance, ProjectConfig, ProjectManager},
+    lb::LoadBalancer,
+    proxy::{self, BackendResolution},
+    routing::RouteTable,
+    socket::{InstanceState, ProjectState},
+    tls::ChallengeTokens,
+};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::{self, Error},
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    time::{sleep, timeout},
+};
+
+const TICK: Duration = Duration::from_millis(200);
+const DEADLINE: Duration = Duration::from_secs(5);
+const MAX_FRAME: usize = 32 * 1024 * 1024;
+const SOCKET: &str = "proxy.sock";
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Endpoint {
+    port: u16,
+    service: Option<String>,
+    token: String,
+    version: String,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Deployment {
+    name: String,
+    environment: String,
+    version: String,
+    path: PathBuf,
+    state: ProjectState,
+    routes: Vec<String>,
+    source_ip: tako_core::SourceIpMode,
+    compose: Option<tako_core::compose::ComposeConfig>,
+    tcp_port: Option<u16>,
+    on_demand: bool,
+    images: tako_images::ImagesConfig,
+    local_storage: BTreeMap<String, tako_core::StorageBinding>,
+    endpoints: BTreeMap<String, Endpoint>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Snapshot {
+    apps: BTreeMap<String, Deployment>,
+    challenges: BTreeMap<String, String>,
+    draining: bool,
+    generation: u64,
+}
+
+impl Snapshot {
+    fn capture(state: &ServerState) -> Self {
+        let manager = state.project_manager();
+        let mut apps = BTreeMap::new();
+        for id in manager.list_projects() {
+            let Some(app) = manager.get_project(&id) else {
+                continue;
+            };
+            let config = app.config.read();
+            let endpoints = app
+                .healthy_instances()
+                .into_iter()
+                .filter_map(|instance| {
+                    Some((
+                        instance.id.clone(),
+                        Endpoint {
+                            port: instance.port()?,
+                            service: instance.compose_service(),
+                            token: instance.internal_token().to_owned(),
+                            version: instance.build_version().to_owned(),
+                        },
+                    ))
+                })
+                .collect();
+            let local_storage = config
+                .storages
+                .iter()
+                .filter(|(_, binding)| binding.provider == tako_core::StorageProvider::Local)
+                .map(|(name, binding)| {
+                    let mut local = binding.clone();
+                    local.access_key_id = None;
+                    local.secret_access_key = None;
+                    (name.clone(), local)
+                })
+                .collect();
+            apps.insert(
+                id.clone(),
+                Deployment {
+                    name: config.name.clone(),
+                    environment: config.environment.clone(),
+                    version: config.version.clone(),
+                    path: config.path.clone(),
+                    state: app.state(),
+                    routes: state.routes.read().routes_for_app(&id),
+                    source_ip: config.source_ip,
+                    compose: config.compose.clone(),
+                    tcp_port: config.container_options.tcp_port,
+                    on_demand: config.min_instances == 0,
+                    images: config.images.clone(),
+                    local_storage,
+                    endpoints,
+                },
+            );
+        }
+        Self {
+            apps,
+            draining: state.is_draining(),
+            challenges: state.challenge_tokens.read().clone().into_iter().collect(),
+            generation: state.channel_credentials_generation.load(Ordering::Acquire),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct View {
+    pub lb: Arc<LoadBalancer>,
+    pub routes: Arc<RwLock<RouteTable>>,
+    pub challenges: ChallengeTokens,
+    pub draining: Arc<AtomicBool>,
+    pub generation: Arc<AtomicU64>,
+}
+
+type Key = (String, String);
+type Observers = HashMap<Key, Weak<Instance>>;
+
+impl View {
+    pub(crate) fn new(data_dir: &Path) -> Self {
+        let mut manager = ProjectManager::new(data_dir.to_owned());
+        manager.agent = Some(data_dir.join(SOCKET));
+        Self {
+            lb: Arc::new(LoadBalancer::new(Arc::new(manager))),
+            routes: Default::default(),
+            challenges: Default::default(),
+            draining: Default::default(),
+            generation: Default::default(),
+        }
+    }
+
+    fn publish(&self, snapshot: Snapshot, observers: &mut Observers) -> io::Result<()> {
+        // Validate an entire revision before publishing any of its projects.
+        for (id, app) in &snapshot.apps {
+            let deployment = if app.environment.is_empty() {
+                app.name.clone()
+            } else {
+                tako_core::project_deployment_id(&app.name, &app.environment)
+            };
+            if id != &deployment || id.is_empty() || app.endpoints.values().any(|e| e.port == 0) {
+                return Err(Error::other("invalid proxy deployment"));
+            }
+        }
+        let manager = self.lb.project_manager();
+        let mut routes = RouteTable::default();
+        let mut prepared = Vec::new();
+        for (id, app) in snapshot.apps {
+            let mut config = ProjectConfig {
+                name: app.name,
+                environment: app.environment,
+                version: app.version,
+                path: app.path,
+                source_ip: app.source_ip,
+                images: app.images,
+                compose: app.compose,
+                storages: app.local_storage.into_iter().collect(),
+                min_instances: u32::from(!app.on_demand),
+                observe_http: true,
+                ..Default::default()
+            };
+            config.container_options.tcp_port = app.tcp_port;
+            routes.set_config_routes(&config, app.routes);
+            let project = manager.prepare_project(config);
+            project.set_state(app.state);
+            for (key, endpoint) in app.endpoints {
+                let identity = (id.clone(), key.clone());
+                let previous = observers
+                    .get(&identity)
+                    .and_then(Weak::upgrade)
+                    .filter(|i| {
+                        i.port() == Some(endpoint.port)
+                            && i.internal_token() == endpoint.token
+                            && i.compose_service() == endpoint.service
+                            && i.build_version() == endpoint.version
+                    });
+                let instance =
+                    project.observe_replica(key, endpoint.version, endpoint.token, previous);
+                instance.set_port(endpoint.port);
+                if let Some(service) = endpoint.service {
+                    instance.set_projected_service(service);
+                }
+                instance.set_state(InstanceState::Healthy);
+                project.add_healthy_instance(&instance);
+                observers.insert(identity, Arc::downgrade(&instance));
+            }
+            prepared.push(project);
+        }
+        let mut previous = manager.list_projects();
+        let mut active = self.routes.write();
+        for project in prepared {
+            previous.retain(|id| id != &project.name());
+            manager.publish_project(&project);
+            self.lb.register_project(project);
+        }
+        for id in previous {
+            self.lb.unregister_app(&id);
+            manager.remove_project(&id);
+        }
+        *active = routes;
+        *self.challenges.write() = snapshot.challenges.into_iter().collect();
+        self.generation
+            .store(snapshot.generation, Ordering::Release);
+        self.draining.store(snapshot.draining, Ordering::Release);
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Activity {
+    key: Key,
+    active: u64,
+    requests: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Request {
+    Refresh(Vec<Activity>),
+    Wake(String),
+}
+
+#[derive(Default)]
+struct Session(HashMap<Key, (Weak<Instance>, u64, u64)>);
+
+impl Session {
+    fn account(&mut self, manager: &ProjectManager, activity: Vec<Activity>) -> io::Result<()> {
+        for Activity {
+            key,
+            active,
+            requests,
+        } in activity
+        {
+            if active >> 32 > 65536 || active as u32 as u64 > active >> 32 {
+                return Err(Error::other("invalid active request count"));
+            }
+            let Some(instance) = manager
+                .get_project(&key.0)
+                .and_then(|app| app.get_instance(&key.1))
+            else {
+                continue;
+            };
+            let slot = self
+                .0
+                .entry(key)
+                .or_insert_with(|| (Arc::downgrade(&instance), 0, 0));
+            if !slot.0.ptr_eq(&Arc::downgrade(&instance)) {
+                if let Some(old) = slot.0.upgrade() {
+                    old.proxy_activity(slot.1, 0, 0);
+                }
+                *slot = (Arc::downgrade(&instance), 0, 0);
+            }
+            instance.proxy_activity(slot.1, active, requests.saturating_sub(slot.2));
+            slot.1 = active;
+            slot.2 = requests;
+        }
+        self.0
+            .retain(|_, (instance, _, _)| instance.strong_count() > 0);
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for (instance, active, _) in self.0.values() {
+            if let Some(instance) = instance.upgrade() {
+                instance.proxy_activity(*active, 0, 0);
+            }
+        }
+    }
+}
+
+async fn read(socket: &mut UnixStream) -> io::Result<Vec<u8>> {
+    let size = socket.read_u32().await? as usize;
+    if size > MAX_FRAME {
+        return Err(Error::other("oversized proxy frame"));
+    }
+    let mut bytes = vec![0; size];
+    socket.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+async fn send(socket: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() > MAX_FRAME {
+        return Err(Error::other("oversized proxy frame"));
+    }
+    socket.write_u32(bytes.len() as u32).await?;
+    socket.write_all(bytes).await
+}
+
+fn check_peer(socket: &UnixStream) -> io::Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if socket.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+        return Err(Error::other("unexpected proxy peer"));
+    }
+    Ok(())
+}
+
+async fn handle(mut socket: UnixStream, state: Arc<ServerState>) -> io::Result<()> {
+    check_peer(&socket)?;
+    let mut session = Session::default();
+    let mut previous = None;
+    loop {
+        match serde_json::from_slice(&timeout(DEADLINE, read(&mut socket)).await??)? {
+            Request::Refresh(activity) => {
+                session.account(&state.project_manager(), activity)?;
+                let next = Snapshot::capture(&state);
+                if previous.as_ref() == Some(&next) {
+                    timeout(DEADLINE, send(&mut socket, &[])).await??;
+                } else {
+                    timeout(DEADLINE, send(&mut socket, &serde_json::to_vec(&next)?)).await??;
+                    previous = Some(next);
+                }
+            }
+            Request::Wake(id) => {
+                let result = proxy::resolve_app_backend(
+                    &state.load_balancer,
+                    &state.cold_start,
+                    &state.drain_flag(),
+                    &state.spawn_gate,
+                    &id,
+                )
+                .await;
+                let ready = matches!(result, BackendResolution::Ready { .. });
+                return socket.write_u8(u8::from(ready)).await;
+            }
+        }
+    }
+}
+
+pub(crate) async fn listen(state: Arc<ServerState>) -> io::Result<()> {
+    let path = state.runtime_config().data_dir.join(SOCKET);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        // SAFETY: geteuid has no preconditions.
+        if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
+            return Err(Error::other("unexpected proxy socket path"));
+        }
+        std::fs::remove_file(&path)?;
+    }
+    let listener = UnixListener::bind(&path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let permits = Arc::new(tokio::sync::Semaphore::new(256));
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((socket, _)) => {
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(error) = handle(socket, state).await {
+                            tracing::debug!(%error, "proxy session ended");
+                        }
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "failed to accept proxy session");
+                    sleep(TICK).await;
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn refresh(
+    view: &View,
+    socket: &mut UnixStream,
+    observers: &mut Observers,
+) -> io::Result<()> {
+    let mut items = Vec::new();
+    observers.retain(|key, weak| {
+        let Some(instance) = weak.upgrade() else {
+            return false;
+        };
+        let (active, requests) = instance.local_activity();
+        items.push(Activity {
+            key: key.clone(),
+            active,
+            requests,
+        });
+        true
+    });
+    send(socket, &serde_json::to_vec(&Request::Refresh(items))?).await?;
+    let bytes = read(socket).await?;
+    if !bytes.is_empty() {
+        view.publish(serde_json::from_slice(&bytes)?, observers)?;
+    }
+    Ok(())
+}
+
+impl View {
+    pub(crate) async fn subscribe(&self) -> io::Result<()> {
+        let path = self.lb.project_manager().agent.clone().unwrap();
+        let mut observers = Observers::default();
+        let mut socket = UnixStream::connect(&path).await?;
+        check_peer(&socket)?;
+        timeout(DEADLINE, refresh(self, &mut socket, &mut observers)).await??;
+        let view = self.clone();
+        tokio::spawn(async move {
+            loop {
+                sleep(TICK).await;
+                if matches!(
+                    timeout(DEADLINE, refresh(&view, &mut socket, &mut observers)).await,
+                    Ok(Ok(()))
+                ) {
+                    continue;
+                }
+                tracing::warn!("Agent disconnected, retaining current routes");
+                loop {
+                    sleep(TICK).await;
+                    if let Ok(next) = UnixStream::connect(&path).await
+                        && check_peer(&next).is_ok()
+                    {
+                        socket = next;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+pub(crate) async fn wake(path: &Path, id: &str, lb: &LoadBalancer) -> io::Result<()> {
+    timeout(Duration::from_secs(30), async {
+        let mut socket = UnixStream::connect(path).await?;
+        check_peer(&socket)?;
+        send(
+            &mut socket,
+            &serde_json::to_vec(&Request::Wake(id.to_owned()))?,
+        )
+        .await?;
+        if socket.read_u8().await? != 1 {
+            return Err(Error::other("agent rejected wake"));
+        }
+        while lb.get_backend(id).is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::{CertManager, CertManagerConfig};
+
+    fn fixture(path: &Path) -> Arc<ServerState> {
+        let certificates = Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: path.join("certs"),
+            ..Default::default()
+        }));
+        let state = Arc::new(
+            ServerState::new(path.into(), certificates, None, Default::default()).unwrap(),
+        );
+        let config = ProjectConfig {
+            name: "web".into(),
+            environment: "production".into(),
+            version: "v1".into(),
+            secrets: HashMap::from([("CREDENTIAL".into(), "do-not-forward".into())]),
+            ..Default::default()
+        };
+        let id = config.deployment_id();
+        let project = state.project_manager().register_project(config);
+        project.set_state(ProjectState::Running);
+        let instance = project.allocate_instance();
+        instance.set_port(4040);
+        project.set_instance_state(&instance, InstanceState::Healthy);
+        state
+            .routes
+            .write()
+            .set_app_routes(id, vec!["web.localhost".into()]);
+        state.load_balancer.register_project(project);
+        state
+    }
+
+    #[tokio::test]
+    async fn revisions_preserve_traffic_and_reject_invalid_or_unadmitted_backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path());
+        let view = View::new(dir.path());
+        let mut observers = Observers::default();
+        let next = Snapshot::capture(&state);
+        let id = next.apps.keys().next().unwrap().clone();
+        assert!(
+            !serde_json::to_string(&next)
+                .unwrap()
+                .contains("do-not-forward")
+        );
+        view.publish(next, &mut observers).unwrap();
+        assert_eq!(
+            view.routes.read().select("web.localhost", "/"),
+            Some(id.clone())
+        );
+        let backend = view.lb.get_backend(&id).unwrap();
+        backend.request_started();
+        view.publish(Snapshot::capture(&state), &mut observers)
+            .unwrap();
+        assert_eq!(view.lb.get_backend(&id).unwrap().instance().in_flight(), 1);
+        let mut invalid = Snapshot::capture(&state);
+        invalid
+            .apps
+            .get_mut(&id)
+            .unwrap()
+            .endpoints
+            .values_mut()
+            .next()
+            .unwrap()
+            .port = 0;
+        assert!(view.publish(invalid, &mut observers).is_err());
+        assert_eq!(
+            view.lb.get_backend(&id).unwrap().endpoint().unwrap().port(),
+            4040
+        );
+        state
+            .project_manager()
+            .get_project(&id)
+            .unwrap()
+            .suppress_instance_routing(backend.instance_id());
+        view.publish(Snapshot::capture(&state), &mut observers)
+            .unwrap();
+        assert!(view.lb.get_backend(&id).is_none());
+        backend.request_finished();
+    }
+
+    #[tokio::test]
+    async fn a_dead_proxy_releases_only_its_own_request_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path());
+        let manager = state.project_manager();
+        let id = manager.list_projects().pop().unwrap();
+        let app = manager.get_project(&id).unwrap();
+        let instance = app.get_instances().pop().unwrap();
+        let report = |count: u64| {
+            vec![Activity {
+                key: (id.clone(), instance.id.clone()),
+                active: (count << 32) + 1,
+                requests: count,
+            }]
+        };
+        let mut first = Session::default();
+        first.account(&manager, report(3)).unwrap();
+        first.account(&manager, report(3)).unwrap();
+        let mut second = Session::default();
+        second.account(&manager, report(2)).unwrap();
+        assert_eq!(instance.requests_total(), 5);
+        assert_eq!(instance.short_in_flight(), 3);
+        assert_eq!(instance.long_lived_in_flight(), 2);
+        drop(first);
+        assert_eq!(instance.in_flight(), 2);
+        drop(second);
+        assert_eq!(instance.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn proxy_keeps_last_routes_when_agent_exits_and_reconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path());
+        let path = dir.path().join(SOCKET);
+        let listener = UnixListener::bind(&path).unwrap();
+        let view = View::new(dir.path());
+        let id = state.project_manager().list_projects().pop().unwrap();
+        let serving =
+            tokio::spawn(async move { handle(listener.accept().await.unwrap().0, state).await });
+        view.subscribe().await.unwrap();
+        serving.abort();
+        let _ = serving.await;
+        sleep(TICK * 3).await;
+        assert_eq!(
+            view.lb.get_backend(&id).unwrap().endpoint().unwrap().port(),
+            4040
+        );
+        std::fs::remove_file(&path).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read(&mut socket).await.unwrap();
+            send(
+                &mut socket,
+                &serde_json::to_vec(&Snapshot {
+                    apps: Default::default(),
+                    challenges: Default::default(),
+                    generation: 2,
+                    draining: false,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        });
+        timeout(DEADLINE, async {
+            while view.lb.get_backend(&id).is_some() {
+                sleep(TICK).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.await.unwrap();
+    }
+}

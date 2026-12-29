@@ -78,6 +78,9 @@ pub(crate) fn build_server_with_acme(build: ServerBuildConfig) -> Result<Server>
 
     let mut server = Server::new_with_opt_and_conf(None, proxy_server_conf()?);
     server.bootstrap();
+    crate::activation::install(&server, &config).map_err(|error| {
+        Error::because(ErrorType::InternalError, "invalid activated sockets", error)
+    })?;
 
     let mut proxy = if let Some(tokens) = acme_tokens {
         TakoProxy::with_acme(

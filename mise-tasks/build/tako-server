@@ -33,9 +33,8 @@ else
     docker run --rm --platform "$platform" -v "$PWD:/workspace:ro" -v "$PWD/target/$target:/out" \
         "$builder" sh scripts/build-tako-run.sh --target-dir /out
 fi
-cp "target/$target/release/tako-server" "$artifacts_dir/tako-server-linux-${arch}-glibc"
 name="tako-server-linux-${arch}-glibc.tar.zst"
-tar -cf - -C "target/$target/release" tako-server tako-runtime tako-network tako-run | zstd -f -o "$artifacts_dir/$name"
+tar -cf - -C "target/$target/release" tako-agent tako-proxy tako-runtime tako-network tako-run | zstd -f -o "$artifacts_dir/$name"
 cd "$artifacts_dir"
 if command -v sha256sum >/dev/null; then
     sha256sum "$name" > "$name.sha256"

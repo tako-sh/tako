@@ -5,8 +5,12 @@ edition.workspace = true
 publish = false
 
 [[bin]]
-name = "tako-server"
-path = "src/main.rs"
+name = "tako-agent"
+path = "src/agent.rs"
+
+[[bin]]
+name = "tako-proxy"
+path = "src/frontend.rs"
 
 [[bin]]
 name = "tako-runtime"

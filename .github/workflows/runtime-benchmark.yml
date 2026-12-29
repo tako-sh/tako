@@ -102,9 +102,9 @@ jobs:
           cargo test -p tako-compose --locked --test detached --test runtime -- --ignored --test-threads=1
           pgrep -u "$USER" -x tako-run
           cargo test -p tako-compose --locked --lib -- --ignored --test-threads=1
-          cargo test -p tako-server --locked --bin tako-server compose_runtime::tests -- --ignored --test-threads=1
-          cargo test -p tako-server --locked --bin tako-server tests::compose_scaling -- --ignored --test-threads=1
-          cargo test -p tako-server --locked --bin tako-server tests::compose_sdk -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --lib compose_runtime::tests -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --lib tests::compose_scaling -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --lib tests::compose_sdk -- --ignored --test-threads=1
           cargo test -p tako-cli --locked --bin tako-dev-server tests::compose -- --ignored --test-threads=1
       - name: Stop test services
         if: always()

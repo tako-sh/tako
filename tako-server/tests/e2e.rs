@@ -136,6 +136,8 @@ Bun.serve({{
 /// E2E test environment with tako-server running.
 struct E2EEnvironment {
     server_process: Option<Child>,
+    _proxy: proxy::Proxy,
+    https_port: u16,
     _test_lock: MutexGuard<'static, ()>,
     server_socket: PathBuf,
     http_port: u16,
@@ -152,7 +154,7 @@ impl E2EEnvironment {
 
         let (http_port, https_port) = pick_unused_port_pair().unwrap_or((18080, 18443));
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tako-server"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tako-agent"));
         cmd.arg("--socket")
             .arg(&server_socket)
             .arg("--data-dir")
@@ -170,6 +172,8 @@ impl E2EEnvironment {
 
         let mut env = E2EEnvironment {
             server_process: Some(server_process),
+            _proxy: proxy::Proxy::start(data_dir.path(), http_port, https_port),
+            https_port,
             _test_lock: test_lock,
             server_socket,
             http_port,
@@ -183,7 +187,9 @@ impl E2EEnvironment {
     fn wait_for_ready(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
-            if self.server_socket.exists() {
+            if self.server_socket.exists()
+                && std::net::TcpStream::connect(("127.0.0.1", self.http_port)).is_ok()
+            {
                 thread::sleep(Duration::from_millis(200));
                 return;
             }
@@ -515,7 +521,7 @@ mod reload {
             return;
         }
 
-        let env = E2EEnvironment::new();
+        let mut env = E2EEnvironment::new();
         let app_source = bun_app_source("reload-test-v1");
 
         // Deploy an app
@@ -549,28 +555,28 @@ mod reload {
             .and_then(|p| p.as_u64())
             .expect("server_info should include pid") as u32;
 
-        // Send SIGHUP to trigger reload
-        unsafe {
-            libc::kill(old_pid as i32, libc::SIGHUP);
-        }
-
-        // Wait for new process to take over
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut new_pid = None;
-        while Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(300));
-            let resp = env.send_command(&serde_json::json!({ "command": "server_info" }));
-            if let Some(pid) = resp
-                .get("data")
-                .and_then(|d| d.get("pid"))
-                .and_then(|p| p.as_u64())
-                && pid as u32 != old_pid
-            {
-                new_pid = Some(pid as u32);
-                break;
-            }
-        }
-        let new_pid = new_pid.expect("new server should take over after SIGHUP");
+        let mut old = env.server_process.take().unwrap();
+        old.kill().unwrap();
+        old.wait().unwrap();
+        assert!(
+            http_get_as_https(env.http_port, "/", "reload-test.localhost")
+                .unwrap()
+                .contains("reload-test-v1")
+        );
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tako-agent"));
+        cmd.arg("--socket")
+            .arg(&env.server_socket)
+            .arg("--data-dir")
+            .arg(env.data_dir.path())
+            .arg("--http-port")
+            .arg(env.http_port.to_string())
+            .arg("--https-port")
+            .arg(env.https_port.to_string())
+            .arg("--no-acme");
+        apply_coverage_env(&mut cmd);
+        env.server_process = Some(cmd.spawn().unwrap());
+        assert_ne!(env.server_process.as_ref().unwrap().id(), old_pid);
+        env.wait_for_ready();
 
         // Verify app is still listed
         let list_resp = env.send_command(&serde_json::json!({ "command": "list" }));
@@ -599,11 +605,6 @@ mod reload {
             body.contains("reload-test-v1"),
             "expected app response after reload, got: {body}"
         );
-
-        // Clean up new process
-        unsafe {
-            libc::kill(new_pid as i32, libc::SIGTERM);
-        }
     }
 }
 
@@ -719,3 +720,6 @@ mod acme_challenge {
         );
     }
 }
+
+#[path = "support/proxy.rs"]
+mod proxy;

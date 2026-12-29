@@ -1,4 +1,4 @@
-use crate::boot::{read_server_config, should_signal_parent_on_ready};
+use crate::boot::read_server_config;
 use crate::identity::load_or_create_server_identity;
 use crate::metrics;
 use crate::proxy::{self, ProxyConfig};
@@ -16,17 +16,11 @@ use tokio::runtime::Runtime;
 mod acme;
 mod cloudflare;
 mod data_dir;
-#[cfg(target_os = "linux")]
-mod native_promotion;
-mod signals;
-mod standby;
 mod tasks;
 
 use acme::{AcmeInitConfig, init_acme_client, spawn_certificate_renewals};
 use cloudflare::spawn_cloudflare_ip_refresh;
 pub(crate) use data_dir::prepare_data_dir;
-use signals::{TakoShutdownSignalWatch, spawn_reload_signal_handlers};
-use standby::{StandbyPromotionConfig, spawn_standby_monitor};
 use tasks::{
     spawn_health_monitoring, spawn_idle_monitoring, spawn_instance_event_bridge,
     spawn_instance_reconcile, spawn_management_socket, spawn_workflow_retries,
@@ -56,12 +50,9 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         "/var/lib/tako".to_string()
     });
 
-    let standby = args.standby;
+    let standby = false;
 
     tracing::info!("Tako Server v{}", crate::server_version());
-    if standby {
-        tracing::info!("Mode: standby");
-    }
     tracing::info!("Socket: {}", socket);
     tracing::info!("HTTP port: {}", args.http_port);
     tracing::info!("HTTPS port: {}", args.https_port);
@@ -69,8 +60,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let data_dir = PathBuf::from(&data_dir_str);
     prepare_data_dir(&data_dir)?;
-    #[cfg(target_os = "linux")]
-    native_promotion::guard_promotion_startup(&data_dir)?;
     let server_identity = if standby {
         None
     } else {
@@ -99,7 +88,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let native_control =
         crate::native_control::NativeControl::load(&data_dir, &cert_manager)?.map(Arc::new);
-    let native_channels = crate::server_state::native_channel_client(&data_dir)?;
     let native_config = native_control
         .as_ref()
         .map(|_| tako_network::NodeConfig::load(&data_dir))
@@ -119,14 +107,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let server_config = read_server_config(&data_dir);
-    let trusted_proxy_config = match server_config.trusted_proxy.as_ref() {
-        Some(config) => proxy::TrustedProxyConfig::from_raw(
-            config.proxy_protocol,
-            &config.trusted_cidrs,
-            &config.client_ip_headers,
-        )?,
-        None => proxy::TrustedProxyConfig::default(),
-    };
     let challenge_tokens: ChallengeTokens = Arc::new(parking_lot::RwLock::new(HashMap::new()));
 
     let acme_client = init_acme_client(
@@ -192,59 +172,19 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    #[cfg(target_os = "linux")]
-    native_promotion::guard_promotion_startup(&data_dir)?;
-    let challenge_tokens_for_promote = challenge_tokens.clone();
-    #[cfg(target_os = "linux")]
-    let promotion_child = native_promotion::is_promotion_child();
-    #[cfg(not(target_os = "linux"))]
-    let promotion_child = false;
-    let reload_owner = if promotion_child {
-        None
-    } else {
-        take_upgrade_reload_owner(&data_dir)?
-    };
-    let reload_owner = if should_signal_parent_on_ready() {
-        reload_owner.as_deref()
-    } else {
-        None
-    };
-    // Only a normal start while no other server process (such as a hot
-    // standby) serves this data directory removes what interrupted release
-    // uploads left. A standby, an upgrade reload and a promotion child never
-    // do.
-    let (recovery_mode, recovery_lease) = startup_recovery_mode(
-        &data_dir,
-        if standby {
-            crate::operations::RecoveryMode::Standby
-        } else if promotion_child || reload_owner.is_some() {
-            crate::operations::RecoveryMode::Successor
-        } else {
-            crate::operations::RecoveryMode::Primary
-        },
-    );
+    let (recovery_mode, recovery_lease) =
+        startup_recovery_mode(&data_dir, crate::operations::RecoveryMode::Primary);
     crate::operations::sweep_release_staging_dirs(&data_dir, recovery_mode);
     crate::operations::sweep_retired_archive_state(&data_dir, recovery_mode);
     // This process takes its own shared lease below.
     drop(recovery_lease);
-    let state = Arc::new(if let Some(reload_owner) = reload_owner {
-        ServerState::new_with_runtime_for_reload(
-            data_dir.clone(),
-            cert_manager.clone(),
-            acme_client.clone(),
-            challenge_tokens,
-            runtime,
-            reload_owner,
-        )?
-    } else {
-        ServerState::new_with_runtime(
-            data_dir.clone(),
-            cert_manager.clone(),
-            acme_client.clone(),
-            challenge_tokens,
-            runtime,
-        )?
-    });
+    let state = Arc::new(ServerState::new_with_runtime(
+        data_dir.clone(),
+        cert_manager,
+        acme_client,
+        challenge_tokens,
+        runtime,
+    )?);
     // Apps restored below reach their databases as soon as they start.
     if !standby {
         #[cfg(target_os = "linux")]
@@ -304,29 +244,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         return Err(e.into());
     }
 
-    let cloudflare_ips = proxy::CloudflareIpRanges::default();
-    tracing::info!(
-        cidrs = cloudflare_ips.count(),
-        "Loaded static Cloudflare IP ranges"
-    );
-    let cloudflare_ip_cache_path = data_dir.join("cloudflare-ips.json");
-    if cloudflare_ip_cache_path.exists() {
-        match cloudflare_ips.load_cache_file(&cloudflare_ip_cache_path) {
-            Ok(()) => {
-                tracing::info!(
-                    cidrs = cloudflare_ips.count(),
-                    path = %cloudflare_ip_cache_path.display(),
-                    "Loaded cached Cloudflare IP ranges"
-                );
-            }
-            Err(error) => {
-                tracing::warn!(
-                    path = %cloudflare_ip_cache_path.display(),
-                    "Cloudflare IP range cache ignored: {error}"
-                );
-            }
-        }
-    }
     spawn_instance_event_bridge(&rt, state.clone());
     spawn_health_monitoring(&rt, state.clone());
     spawn_instance_reconcile(&rt, state.clone());
@@ -357,23 +274,80 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if standby {
-        spawn_standby_monitor(
-            &rt,
-            StandbyPromotionConfig {
-                socket_path: socket.clone(),
-                state: state.clone(),
-                cert_manager: cert_manager.clone(),
-                acme_staging: args.acme_staging,
-                acme_email: server_config.acme_email.clone(),
-                no_acme: args.no_acme,
-                renewal_interval_hours: args.renewal_interval_hours,
-                data_dir: data_dir.clone(),
-                challenge_tokens: challenge_tokens_for_promote.clone(),
-            },
-        );
-    }
+    metrics::init(state.runtime_config().server_name.as_deref());
+    rt.block_on(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        crate::proxy_feed::listen(state.clone()).await?;
+        crate::supervision::watchdog();
+        crate::supervision::notify("READY=1")?;
+        tokio::select! {
+            _ = term.recv() => (),
+            _ = interrupt.recv() => (),
+        }
+        let _ = crate::supervision::notify("STOPPING=1");
+        // The OCI controller and proxy keep their own lifetimes.
+        state.shutdown_runtime().await;
+        Ok(())
+    })
+}
 
+pub(super) fn proxy(args: crate::ProxyArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let rt = Runtime::new()?;
+    let data_dir = args.data_dir;
+    let view = crate::proxy_feed::View::new(&data_dir);
+    rt.block_on(view.subscribe())?;
+    let cert_dir = data_dir.join("certs");
+    let cert_manager = Arc::new(CertManager::new(CertManagerConfig {
+        cert_dir: cert_dir.clone(),
+        ..Default::default()
+    }));
+    cert_manager.init()?;
+    let native_control =
+        crate::native_control::NativeControl::load(&data_dir, &cert_manager)?.map(Arc::new);
+    let native_channels = crate::server_state::native_channel_client(&data_dir)?;
+    let native_services = if native_control.is_some() {
+        Some(crate::native_proxy::NativeProxy::observe(
+            &rt,
+            &tako_network::NodeConfig::load(&data_dir)?,
+            &data_dir,
+        )?)
+    } else {
+        None
+    };
+    let server_config = read_server_config(&data_dir);
+    let trusted_proxy_config = match server_config.trusted_proxy.as_ref() {
+        Some(config) => proxy::TrustedProxyConfig::from_raw(
+            config.proxy_protocol,
+            &config.trusted_cidrs,
+            &config.client_ip_headers,
+        )?,
+        None => proxy::TrustedProxyConfig::default(),
+    };
+    let cloudflare_ips = proxy::CloudflareIpRanges::default();
+    tracing::info!(
+        cidrs = cloudflare_ips.count(),
+        "Loaded static Cloudflare IP ranges"
+    );
+    let cloudflare_ip_cache_path = data_dir.join("cloudflare-ips.json");
+    if cloudflare_ip_cache_path.exists() {
+        match cloudflare_ips.load_cache_file(&cloudflare_ip_cache_path) {
+            Ok(()) => {
+                tracing::info!(
+                    cidrs = cloudflare_ips.count(),
+                    path = %cloudflare_ip_cache_path.display(),
+                    "Loaded cached Cloudflare IP ranges"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %cloudflare_ip_cache_path.display(),
+                    "Cloudflare IP range cache ignored: {error}"
+                );
+            }
+        }
+    }
     let proxy_config = ProxyConfig {
         http_port: args.http_port,
         https_port: args.https_port,
@@ -397,52 +371,52 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("HTTPS enabled on port {}", args.https_port);
     }
 
-    spawn_reload_signal_handlers(&rt, exe);
-
-    metrics::init(state.runtime_config().server_name.as_deref());
-    if args.metrics_port != 0 {
-        tako_workflows::monitoring::register(
-            &state.workflows,
-            metrics::server(),
-            prometheus::default_registry(),
-        )?;
-    }
+    metrics::init(server_config.server_name.as_deref());
     spawn_cloudflare_ip_refresh(
         &rt,
         cloudflare_ips.clone(),
         cloudflare_ip_cache_path,
-        state.routes(),
+        view.routes.clone(),
     );
-
+    let certificates = cert_manager.clone();
+    rt.spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            if let Err(error) = certificates.init() {
+                tracing::warn!(%error, "Certificate refresh failed");
+            }
+        }
+    });
+    let replay = data_dir.join("replay.sock");
     let server = proxy::build_server_with_acme(proxy::ServerBuildConfig {
-        draining: state.drain_flag(),
-        spawn_gate: state.spawn_gate.clone(),
-        proxy_requests: state.proxy_requests.clone(),
+        draining: view.draining,
+        spawn_gate: Default::default(),
+        proxy_requests: crate::request_drain::RequestDrain::default(),
         native_control,
         native_channels,
         native_services,
-        lb: state.load_balancer(),
-        routes: state.routes(),
+        lb: view.lb,
+        routes: view.routes,
         config: proxy_config,
-        acme_tokens: Some(challenge_tokens_for_promote),
+        acme_tokens: Some(view.challenges),
         cert_manager: Some(cert_manager),
-        cold_start: state.cold_start(),
+        cold_start: Arc::new(crate::scaling::ColdStartManager::new(Default::default())),
         cloudflare_ips,
-        channel_target: {
-            let store = state.state_store.clone();
-            Arc::new(move |app: &str| crate::channels::ChannelTarget::for_app(&store, app))
-        },
-        direct_channel_stores: state.direct_channel_stores.clone(),
-        channel_credentials_generation: state.channel_credentials_generation.clone(),
-        channel_registry: state.channel_registry.clone(),
+        channel_target: Arc::new(move |app| {
+            crate::native_channel_client::app_scope(app)?;
+            Ok(crate::channels::ChannelTarget::Broker {
+                socket: replay.clone(),
+            })
+        }),
+        direct_channel_stores: Default::default(),
+        channel_credentials_generation: view.generation,
+        channel_registry: Arc::new(crate::channels::registry::ChannelRegistry::new()),
     })?;
-
-    let apps = state.project_manager();
-    server.run(RunArgs {
-        shutdown_signal: Box::new(TakoShutdownSignalWatch::new(state)),
-    });
-    rt.block_on(apps.shutdown_all());
-
+    rt.block_on(async {
+        crate::supervision::watchdog();
+        crate::activation::reload_handler()
+    })?;
+    server.run(RunArgs::default());
     Ok(())
 }
 
@@ -479,6 +453,7 @@ fn startup_recovery_mode(
     }
 }
 
+#[cfg(test)]
 fn take_upgrade_reload_owner(data_dir: &std::path::Path) -> std::io::Result<Option<String>> {
     let marker_path = data_dir.join(tako_core::UPGRADE_RELOAD_MARKER_FILE);
     let owner = match std::fs::read_to_string(&marker_path) {

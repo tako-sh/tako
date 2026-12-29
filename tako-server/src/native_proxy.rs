@@ -70,11 +70,10 @@ impl NativeProxy {
         Ok(())
     }
 
-    pub(crate) fn start(
-        runtime: &tokio::runtime::Runtime,
-        state: Arc<ServerState>,
+    fn new(
         config: &NodeConfig,
-        draining: Arc<AtomicBool>,
+        data_dir: &std::path::Path,
+        publisher: bool,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
         let member = config
             .bootstrap
@@ -89,8 +88,8 @@ impl NativeProxy {
                 config.network.id.clone(),
                 config.server_id.clone(),
             )),
-            path: config.network_dir(&state.runtime_config().data_dir),
-            export_owner: (!state.runtime_config().standby).then(|| nanoid::nanoid!(32)),
+            path: config.network_dir(data_dir),
+            export_owner: publisher.then(|| nanoid::nanoid!(32)),
             export_replaced: AtomicBool::new(false),
             invocations: Default::default(),
             database_peers: Default::default(),
@@ -98,6 +97,39 @@ impl NativeProxy {
             #[cfg(target_os = "linux")]
             service_port: streams::PORT,
         });
+        Ok(service)
+    }
+
+    pub(crate) fn observe(
+        runtime: &tokio::runtime::Runtime,
+        config: &NodeConfig,
+        data_dir: &std::path::Path,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
+        let service = Self::new(config, data_dir, false)?;
+        let directory = Directory::open(&service.path, true)?;
+        let observer = service.clone();
+        runtime.spawn(async move {
+            loop {
+                if let Err(error) = observer.import(&directory, now()) {
+                    tracing::debug!(%error, "Native service projection unavailable");
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        Ok(service)
+    }
+
+    pub(crate) fn start(
+        runtime: &tokio::runtime::Runtime,
+        state: Arc<ServerState>,
+        config: &NodeConfig,
+        draining: Arc<AtomicBool>,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
+        let service = Self::new(
+            config,
+            &state.runtime_config().data_dir,
+            !state.runtime_config().standby,
+        )?;
         let directory = Directory::open(&service.path, true)?;
         {
             let router = Arc::downgrade(&service);
@@ -227,6 +259,12 @@ impl NativeProxy {
                 tracing::info!("Native service export now belongs to a replacement server");
             }
         }
+        self.import(&directory, now)?;
+        self.refresh_database_routes(state, now);
+        Ok(())
+    }
+
+    fn import(&self, directory: &Directory, now: u64) -> Result<(), String> {
         let projection = directory
             .read("services.json", 32 * 1024 * 1024 + 1024)
             .map_err(|error| error.to_string())?;
@@ -235,7 +273,7 @@ impl NativeProxy {
         {
             Some(snapshot) => {
                 self.directory.write().replace_snapshot(&snapshot, now)?;
-                self.refresh_database_routes(state, now);
+
                 Ok(())
             }
             None => {

@@ -100,6 +100,8 @@ pub struct Instance {
     started_at: RwLock<Option<Instant>>,
     /// Total requests handled
     requests_total: AtomicU64,
+    projected_service: std::sync::OnceLock<String>,
+    proxy_in_flight: AtomicU64,
 
     /// In-flight requests (best-effort; used to avoid killing while serving),
     /// packed with the long-lived subset; see `IN_FLIGHT_ONE`.
@@ -169,6 +171,8 @@ impl Instance {
             observed_exit: RwLock::new(None),
             started_at: RwLock::new(None),
             requests_total: AtomicU64::new(0),
+            projected_service: Default::default(),
+            proxy_in_flight: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
             last_request_ms: AtomicU64::new(now_unix_millis()),
             last_heartbeat_ms: AtomicU64::new(now_unix_millis()),
@@ -387,7 +391,14 @@ impl Instance {
         });
     }
 
+    pub(crate) fn set_projected_service(&self, name: String) {
+        let _ = self.projected_service.set(name);
+    }
+
     pub(crate) fn compose_service(&self) -> Option<String> {
+        if let Some(name) = self.projected_service.get() {
+            return Some(name.clone());
+        }
         self.compose.read().as_ref().map(|c| c.service.clone())
     }
 
@@ -465,18 +476,41 @@ impl Instance {
         }
     }
 
+    // Each connected proxy owns one contribution. Its session guard removes it
+    // on disconnect, including SIGKILL, without touching other draining proxies.
+    pub(crate) fn proxy_activity(&self, previous: u64, current: u64, started: u64) {
+        self.proxy_in_flight
+            .fetch_add(current.wrapping_sub(previous), Ordering::Relaxed);
+        self.requests_total.fetch_add(started, Ordering::Relaxed);
+        if started != 0 || current != previous {
+            self.last_request_ms
+                .store(now_unix_millis(), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn local_activity(&self) -> (u64, u64) {
+        (
+            self.in_flight.load(Ordering::Relaxed),
+            self.requests_total.load(Ordering::Relaxed),
+        )
+    }
+
+    fn all_in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::Relaxed) + self.proxy_in_flight.load(Ordering::Relaxed)
+    }
+
     pub fn in_flight(&self) -> u64 {
-        self.in_flight.load(Ordering::Relaxed) >> 32
+        self.all_in_flight() >> 32
     }
 
     /// In-flight requests an instance drain waits for: all but long-lived ones.
     pub fn short_in_flight(&self) -> u64 {
-        let packed = self.in_flight.load(Ordering::Relaxed);
+        let packed = self.all_in_flight();
         (packed >> 32).saturating_sub(packed & LONG_LIVED_MASK)
     }
 
     pub fn long_lived_in_flight(&self) -> u64 {
-        self.in_flight.load(Ordering::Relaxed) & LONG_LIVED_MASK
+        self.all_in_flight() & LONG_LIVED_MASK
     }
 
     pub fn requests_total(&self) -> u64 {

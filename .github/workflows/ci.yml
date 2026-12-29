@@ -235,9 +235,9 @@ jobs:
           tako-runtime runtime-ctl check
           cargo test -p tako-cli --locked --bin tako dockerfile_archives_use_each_target_image -- --ignored
           cargo test -p tako-compose --locked --lib --test runtime --test detached -- --ignored --test-threads=1
-          cargo test -p tako-server --locked --bin tako-server compose_runtime::tests -- --ignored --test-threads=1
-          cargo test -p tako-server --locked --bin tako-server tests::compose_scaling -- --ignored --test-threads=1
-          cargo test -p tako-server --locked --bin tako-server tests::compose_sdk -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --lib compose_runtime::tests -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --lib tests::compose_scaling -- --ignored --test-threads=1
+          cargo test -p tako-server --locked --lib tests::compose_sdk -- --ignored --test-threads=1
           cargo test -p tako-cli --locked --bin tako-dev-server tests::compose -- --ignored --test-threads=1
 
       - name: Test patched Pingora buffering and protocols
@@ -571,7 +571,8 @@ jobs:
         with:
           name: bin-tako-server-linux-x86_64-glibc
           path: |
-            target/release/tako-server
+            target/release/tako-agent
+            target/release/tako-proxy
             target/release/tako-runtime
             target/release/tako-network
             target/release/tako-run
@@ -624,7 +625,8 @@ jobs:
         with:
           name: bin-tako-server-linux-aarch64-glibc
           path: |
-            target/release/tako-server
+            target/release/tako-agent
+            target/release/tako-proxy
             target/release/tako-runtime
             target/release/tako-network
             target/release/tako-run
@@ -754,7 +756,7 @@ jobs:
           sh e2e/prepare-ci-host.sh
           docker compose -p tako-e2e -f e2e/docker/compose.yml build server-ubuntu server-alma runner
           docker run --rm --privileged --cgroupns=private \
-            -e TAKO_TEST_SERVER_BIN=/workspace/.e2e-bin/glibc/tako-server \
+            -e TAKO_TEST_SERVER_BIN=/workspace/.e2e-bin/glibc/tako-agent \
             -v "$PWD:/workspace:ro" tako-e2e-server-ubuntu \
             sh /workspace/e2e/docker/server/verify-isolation.sh
           # Exercise the database and broker on both hosts before the other deploys.

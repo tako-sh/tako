@@ -523,9 +523,7 @@ async fn open_append(path: &Path) -> std::io::Result<tokio::fs::File> {
         .await
 }
 
-/// Create a no-op log handle for tests. Entries are sent to a channel that is
-/// immediately dropped, so writes silently succeed without touching disk.
-#[cfg(test)]
+/// Proxy observations and tests never own the deployment log writer.
 pub fn noop_log_handle() -> AppLogHandle {
     let (tx, _rx) = mpsc::channel(1);
     AppLogHandle {

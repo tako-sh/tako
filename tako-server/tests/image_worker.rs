@@ -27,7 +27,7 @@ fn hidden_image_worker_mode_returns_protocol_errors_on_stdout() {
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-server"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
         .arg("--image-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -70,7 +70,7 @@ fn hidden_image_worker_mode_transforms_valid_sources() {
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-server"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
         .arg("--image-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -123,7 +123,7 @@ fn hidden_image_worker_mode_transforms_large_jpeg_sources() {
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-server"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
         .arg("--image-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -174,7 +174,7 @@ fn hidden_image_worker_mode_transforms_animated_gif_sources() {
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-server"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
         .arg("--image-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -225,7 +225,7 @@ fn hidden_image_worker_mode_falls_back_to_webp_for_animated_gif_avif_requests() 
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-server"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
         .arg("--image-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -292,7 +292,7 @@ fn hidden_image_worker_mode_handles_multiple_framed_requests_in_one_process() {
         }
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-server"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
         .arg("--image-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

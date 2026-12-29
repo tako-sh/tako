@@ -10,7 +10,7 @@ async fn forwards_only_one_request_and_does_not_wait_for_socket_eof() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.sock");
         let listener = UnixListener::bind(&path).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tako-server"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tako-agent"))
             .args(["--socket-request", "--socket"])
             .arg(path)
             .stdin(Stdio::piped())

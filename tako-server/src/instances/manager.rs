@@ -12,6 +12,7 @@ use super::{
 
 /// Manages all projects
 pub struct ProjectManager {
+    pub(crate) agent: Option<PathBuf>,
     /// All registered projects
     projects: DashMap<String, Arc<Project>>,
     /// Instance spawner
@@ -29,6 +30,7 @@ impl ProjectManager {
         let (tx, rx) = mpsc::channel(1024);
         Self {
             projects: DashMap::new(),
+            agent: None,
             spawner: Arc::new(Spawner::new().with_data_dir(data_dir.clone())),
             event_tx: tx,
             event_rx: RwLock::new(Some(rx)),
@@ -51,7 +53,11 @@ impl ProjectManager {
     pub(crate) fn prepare_project(&self, config: ProjectConfig) -> Arc<Project> {
         let name = config.deployment_id();
         let log_dir = self.data_dir.join("apps").join(&name).join("logs");
-        let log_handle = spawn_app_logger(&name, log_dir);
+        let log_handle = if self.agent.is_some() {
+            super::logger::noop_log_handle()
+        } else {
+            spawn_app_logger(&name, log_dir)
+        };
         Arc::new(Project::new(config, self.event_tx.clone(), log_handle))
     }
 

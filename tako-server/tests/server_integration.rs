@@ -78,6 +78,7 @@ fn e2e_enabled() -> bool {
 /// Helper to start tako-server in background
 struct TestServer {
     child: Option<Child>,
+    proxy: proxy::Proxy,
     socket_path: PathBuf,
     data_dir: TempDir,
     http_port: u16,
@@ -101,12 +102,14 @@ impl TestServer {
 
             let _ = fs::remove_file(&socket_path);
             let mut child = spawn_test_server(&socket_path, data_dir.path(), http_port, tls_port);
+            let proxy = proxy::Proxy::start(data_dir.path(), http_port, tls_port);
             match wait_for_server_socket(&socket_path, &mut child)
                 .and_then(|()| wait_for_server_http(http_port, &mut child))
             {
                 Ok(()) => {
                     return TestServer {
                         child: Some(child),
+                        proxy,
                         socket_path,
                         data_dir,
                         http_port,
@@ -237,7 +240,7 @@ fn spawn_test_server(
     http_port: u16,
     tls_port: u16,
 ) -> Child {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tako-server"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tako-agent"));
     cmd.arg("--socket")
         .arg(socket_path)
         .arg("--data-dir")
@@ -320,3 +323,6 @@ mod localhost_bind;
 mod protocol;
 #[path = "server_integration/server_info.rs"]
 mod server_info;
+
+#[path = "support/proxy.rs"]
+mod proxy;

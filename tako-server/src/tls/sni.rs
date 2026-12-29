@@ -259,6 +259,9 @@ impl TlsAccept for SniCertResolver {
                     }
                 }
             }
+            None if crate::is_private_local_hostname(&sni_hostname) => {
+                self.set_default_cert(ssl, "private-host");
+            }
             None => {
                 crate::metrics::record_tls_handshake_failure("cert_missing");
                 if let Some(suppressed) = UNKNOWN_HOST_LIMITER.check() {

@@ -102,36 +102,54 @@ pub(crate) async fn resolve_service_backend(
     if begin.leader {
         let app_name = app_name.to_string();
         let app = app.clone();
-        let spawner = lb.project_manager().spawner();
-        let cold_start = cold_start.clone();
-        let draining = draining.clone();
-        let spawn_gate = spawn_gate.clone();
+        if let Some(socket) = lb.project_manager().agent.as_ref() {
+            // A proxy cannot start processes. Keep the bounded cold-start
+            // queue local and let the agent re-check deployment admission.
+            let socket = socket.clone();
+            let cold_start = cold_start.clone();
+            let lb = lb.clone();
+            tokio::spawn(async move {
+                if crate::proxy_feed::wake(&socket, &app_name, &lb)
+                    .await
+                    .is_ok()
+                {
+                    cold_start.mark_ready(&app_name);
+                } else {
+                    cold_start.mark_failed(&app_name, "agent_unavailable");
+                }
+            });
+        } else {
+            let spawner = lb.project_manager().spawner();
+            let cold_start = cold_start.clone();
+            let draining = draining.clone();
+            let spawn_gate = spawn_gate.clone();
 
-        tokio::spawn(async move {
-            // Transfer admission to the task before it can be scheduled. A stop
-            // waits for this attempt, then removes every instance it produced.
-            let _lifecycle = lifecycle;
-            // A drain holds the gate for writing while it stops instances, so
-            // a spawn admitted here is still stopped by it. Never wait: a
-            // pending drain fails every cold start anyway.
-            let Ok(_spawning) = spawn_gate.try_read() else {
-                cold_start.mark_failed(&app_name, "server_draining");
-                return;
-            };
-            if draining.load(std::sync::atomic::Ordering::Acquire) {
-                cold_start.mark_failed(&app_name, "server_draining");
-                return;
-            }
-            app.set_state_unless_deploying(crate::socket::ProjectState::Running);
-            let instance = app.allocate_instance();
-            if let Err(e) = spawner.spawn(&app, instance.clone()).await {
-                tracing::error!(app = %app_name, "cold start spawn failed: {}", e);
-                app.set_state_unless_deploying(crate::socket::ProjectState::Error);
-                app.set_last_error(format!("Cold start failed: {}", e));
-                app.remove_instance(&instance.id);
-                cold_start.mark_failed(&app_name, "spawn_failed");
-            }
-        });
+            tokio::spawn(async move {
+                // Transfer admission to the task before it can be scheduled. A stop
+                // waits for this attempt, then removes every instance it produced.
+                let _lifecycle = lifecycle;
+                // A drain holds the gate for writing while it stops instances, so
+                // a spawn admitted here is still stopped by it. Never wait: a
+                // pending drain fails every cold start anyway.
+                let Ok(_spawning) = spawn_gate.try_read() else {
+                    cold_start.mark_failed(&app_name, "server_draining");
+                    return;
+                };
+                if draining.load(std::sync::atomic::Ordering::Acquire) {
+                    cold_start.mark_failed(&app_name, "server_draining");
+                    return;
+                }
+                app.set_state_unless_deploying(crate::socket::ProjectState::Running);
+                let instance = app.allocate_instance();
+                if let Err(e) = spawner.spawn(&app, instance.clone()).await {
+                    tracing::error!(app = %app_name, "cold start spawn failed: {}", e);
+                    app.set_state_unless_deploying(crate::socket::ProjectState::Error);
+                    app.set_last_error(format!("Cold start failed: {}", e));
+                    app.remove_instance(&instance.id);
+                    cold_start.mark_failed(&app_name, "spawn_failed");
+                }
+            });
+        }
     } else {
         drop(lifecycle);
     }

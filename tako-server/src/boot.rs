@@ -148,30 +148,7 @@ pub(crate) fn server_name(
 }
 
 pub(crate) fn sd_notify_ready() {
-    #[cfg(unix)]
-    {
-        if let Ok(socket_path) = std::env::var("NOTIFY_SOCKET") {
-            use std::os::unix::net::UnixDatagram;
-            if let Ok(sock) = UnixDatagram::unbound() {
-                let pid = std::process::id();
-                let msg = format!("READY=1\nMAINPID={pid}\n");
-                let path = if let Some(stripped) = socket_path.strip_prefix('@') {
-                    format!("\0{}", stripped)
-                } else {
-                    socket_path
-                };
-                let _ = sock.send_to(msg.as_bytes(), path);
-            }
-        }
-
-        if !should_signal_parent_on_ready() {
-            return;
-        }
-        let ppid = unsafe { libc::getppid() };
-        if ppid > 1 {
-            unsafe { libc::kill(ppid, libc::SIGUSR1) };
-        }
-    }
+    crate::activation::ready();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
