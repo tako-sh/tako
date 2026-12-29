@@ -61,16 +61,14 @@ chmod 0640 /etc/tako-e2e.env
 mkdir -p /etc/systemd/user/tako-runtime.service.d
 printf '[Service]\nEnvironmentFile=/etc/tako-e2e.env\n' >/etc/systemd/user/tako-runtime.service.d/e2e.conf
 
-# App deployment uses the native runtime. Only PostgreSQL uses rootless Podman.
-for command in docker dockerd docker-compose podman-compose; do
+# A server fixture must exercise the local rootless image store only.
+for command in docker dockerd docker-compose podman podman-compose; do
   if command -v "$command" >/dev/null; then
     echo "unexpected server dependency: $command" >&2
     exit 1
   fi
 done
 test ! -S /var/run/docker.sock
-test ! -S /run/podman/podman.sock
-podman --version
 skopeo --version
 /usr/local/libexec/tako/umoci --version
 
@@ -175,11 +173,23 @@ StandardOutput=append:/tmp/tako-server.log
 StandardError=append:/tmp/tako-server.log
 UNIT
 
-if [ -f /opt/e2e/bin/postgres.tar ]; then
+# The first host owns the fixture database. Run the image's PGDG packages
+# on loopback so the deployment suite needs no nested container engine.
+if [ "${E2E_POSTGRES:-0}" = 1 ]; then
+  password=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+  pwfile=$(mktemp /var/lib/postgresql/e2e.XXXXXX)
+  printf '%s\n' "$password" > "$pwfile"
+  chown postgres:postgres "$pwfile"
+  pg_createcluster 19 e2e -p 5432 -o shared_preload_libraries=pg_stat_statements -- --auth-host=scram-sha-256 --auth-local=peer --pwfile="$pwfile"
+  rm -f "$pwfile"
+  (umask 077; printf 'TAKO_POSTGRES_URL=postgresql://postgres:%s@127.0.0.1:5432/postgres\n' "$password" > /etc/e2e-pg.env)
+  unset password
   cat > /etc/systemd/system/tako-server.service.d/postgres.conf <<'UNIT'
+[Unit]
+Requires=postgresql@19-e2e.service
+After=postgresql@19-e2e.service
 [Service]
-Environment=TAKO_POSTGRES_IMAGE=localhost/tako-postgres:test
-ExecStartPre=/bin/sh -ec 'podman image exists localhost/tako-postgres:test || podman load -q -i /opt/e2e/bin/postgres.tar'
+EnvironmentFile=/etc/e2e-pg.env
 UNIT
 fi
 

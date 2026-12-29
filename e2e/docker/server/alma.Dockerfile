@@ -17,7 +17,7 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
       systemd systemd-resolved dbus iproute wireguard-tools nftables \
       curl \
       unzip \
-      slirp4netns netavark aardvark-dns shadow-utils bubblewrap skopeo podman util-linux \
+      slirp4netns netavark aardvark-dns shadow-utils bubblewrap skopeo util-linux \
       xz \
       zstd \
     && dnf clean all \

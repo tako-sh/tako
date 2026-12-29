@@ -118,7 +118,9 @@ The CLI shares one cluster under `$HOME/.tako/postgres` across projects. Each pr
 
 ### Choose a PostgreSQL server
 
-The default container is a single writer on one host. For HA, run the [three-node Patroni deployment](https://github.com/tako-sh/tako/tree/master/docker/postgres) with separate etcd, and provide a local router that tracks the writable primary. Configure `TAKO_POSTGRES_URL` on the server process with a PostgreSQL administrator URL at a loopback IP. The endpoint must support PostgreSQL 19, SCRAM-SHA-256 authentication, database and role creation, and `pg_stat_statements`. Install matching `pg_dump` and `pg_restore` tools on the host for an external endpoint. Secure the upstream leg at the router. Keep administrator credentials out of app configuration.
+The default container is a single writer on one host. Before the first `tako db create`, make rootless Podman or Docker available to the Tako service account on that host. The server installer leaves this choice to you. Test access as the service account with `podman info` or `docker info`. An existing local PostgreSQL writer also works without either runtime.
+
+For HA, run the [three-node Patroni deployment](https://github.com/tako-sh/tako/tree/master/docker/postgres) with separate etcd, and provide a local router that tracks the writable primary. Configure `TAKO_POSTGRES_URL` on the server process with a PostgreSQL administrator URL at a loopback IP. The endpoint must support PostgreSQL 19, SCRAM-SHA-256 authentication, database and role creation, and `pg_stat_statements`. Install matching `pg_dump` and `pg_restore` tools on the host for an external endpoint. Secure the upstream leg at the router. Keep administrator credentials out of app configuration.
 
 Provisioning a single container does not set up replication, a standby gateway or continuous WAL archiving. Follow the image deployment guide for Patroni, pgBackRest, incremental backups and point-in-time recovery. Use encrypted host storage for data at rest.
 
