@@ -1,4 +1,5 @@
 pub mod authorize;
+pub mod broker;
 mod client;
 mod cursor;
 mod mesh;

@@ -5,6 +5,9 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+hex.workspace = true
+tako-broker = { path = "../tako-broker", default-features = false }
 async-trait.workspace = true
 getrandom = "0.4"
 base64 = "0.23"
@@ -26,10 +29,12 @@ serde_json = { version = "1.0", features = ["float_roundtrip"] }
 tako-core = { path = "../tako-core" }
 tako-db = { path = "../tako-db", features = ["client"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "macros", "time", "net", "io-util"] }
 tracing.workspace = true
 
 [dev-dependencies]
+tako-broker = { path = "../tako-broker", features = ["testing"] }
+tokio.workspace = true
 tako-db = { path = "../tako-db", features = ["testing"] }
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }

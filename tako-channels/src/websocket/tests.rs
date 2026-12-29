@@ -11,8 +11,16 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 async fn presence_websockets_isolate_chats_and_track_verified_tabs() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let db = crate::test_db::TestDb::start();
-    let store = db.open().await;
+    // A missing replay socket cannot prevent a live-only handshake.
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        crate::ChannelStore::open_broker(
+            dir.path().join("offline.sock"),
+            "live/production".into(),
+            false,
+        )
+        .unwrap(),
+    );
     let server = tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();

@@ -5,7 +5,7 @@ use std::{fmt, str::FromStr};
 use crate::ChannelError;
 
 /// One database epoch and stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CursorScope {
     epoch: [u8; 16],
     stream: [u8; 16],
@@ -13,7 +13,7 @@ pub(crate) struct CursorScope {
 
 /// An opaque replay position. Positions belong to one stream of one database
 /// epoch: a reset, restore or import gives the history a new epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReplayCursor {
     pub(crate) scope: Option<CursorScope>,
     pub(crate) position: i64,

@@ -22,6 +22,11 @@ impl TrustedPublication {
     /// Stores choose their stream from the payload's `scopeParams`; channels
     /// choose it from the command's `params`.
     pub fn parse(channel: &str, params: &Value, payload: Value) -> Result<Self, ChannelError> {
+        if channel.starts_with(PRESENCE_CHANNEL_PREFIX) {
+            return Err(ChannelError::BadRequest(
+                "presence updates require a live session".into(),
+            ));
+        }
         let stream = if channel.starts_with(STORE_CHANNEL_PREFIX) {
             ChannelStream::with_key(channel, publication_channel(channel, &payload)?)
         } else {
@@ -33,6 +38,13 @@ impl TrustedPublication {
             .map(serde_json::from_value::<ChannelLifecycle>)
             .transpose()
             .map_err(|e| ChannelError::BadRequest(format!("invalid channel lifecycle: {e}")))?;
+        if channel.starts_with(STORE_CHANNEL_PREFIX)
+            && lifecycle.as_ref().is_some_and(|life| life.ephemeral)
+        {
+            return Err(ChannelError::BadRequest(
+                "Store invalidations require replay".into(),
+            ));
+        }
         let payload: ChannelPublishPayload = serde_json::from_value(payload)
             .map_err(|e| ChannelError::BadRequest(format!("invalid payload: {e}")))?;
         if payload.r#type == CLOSE_MESSAGE_TYPE {

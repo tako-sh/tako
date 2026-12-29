@@ -1,0 +1,326 @@
+//! One file-backed JetStream stream per project/environment, one hashed subject
+//! per parameterized room. Each publish commits its lifecycle, replay floor and
+//! event together. No separate KV index can get ahead of an acknowledged event.
+use super::*;
+use crate::{CLOSE_MESSAGE_TYPE, MAX_STREAMS, store::IDLE_STREAM_GRACE_MS};
+use sha2::{Digest, Sha256};
+use tako_broker::stream::{Record, Stream};
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    epoch: [u8; 16],
+    at: i64,
+    lifecycle: ChannelLifecycle,
+    // A sync can extend activity without allocating a user-visible position.
+    head: u64,
+    // On disk, head is the last event immediately preceding this record.
+    // Preserve it during decoding to detect holes after concurrent trims.
+    #[serde(skip)]
+    predecessor: u64,
+    floor: u64,
+    event: Option<ChannelPublishPayload>,
+}
+impl Entry {
+    fn decode(record: Record) -> Result<Self> {
+        let mut entry: Entry = serde_json::from_slice(&record.bytes).map_err(invalid)?;
+        entry.predecessor = entry.head;
+        if entry.event.is_some() {
+            entry.head = record.seq;
+        }
+        if entry.floor > entry.head || entry.head > record.seq || record.seq > i64::MAX as u64 {
+            return Err(invalid("bounds"));
+        }
+        Ok(entry)
+    }
+    fn empty(at: i64) -> Result<Self> {
+        let mut epoch = [0; 16];
+        getrandom::fill(&mut epoch).map_err(invalid)?;
+        Ok(Self {
+            epoch,
+            at,
+            lifecycle: ChannelLifecycle::default(),
+            head: 0,
+            predecessor: 0,
+            floor: 0,
+            event: None,
+        })
+    }
+    fn closed(&self) -> bool {
+        self.event
+            .as_ref()
+            .is_some_and(|event| event.r#type == CLOSE_MESSAGE_TYPE)
+    }
+    fn message(&self, channel: &str) -> Result<ChannelMessage> {
+        let payload = self.event.as_ref().ok_or_else(|| invalid("message"))?;
+        Ok(ChannelMessage {
+            id: ReplayCursor::scoped(self.epoch, channel, self.head as i64).to_string(),
+            event_id: None,
+            channel: channel.into(),
+            r#type: payload.r#type.clone(),
+            data: payload.data.clone(),
+        })
+    }
+    fn cursor(&self, channel: &str, requested: Option<ReplayCursor>) -> Result<ReplayCursor> {
+        let head = ReplayCursor::scoped(self.epoch, channel, self.head as i64);
+        if let Some(cursor) = requested {
+            if head.scope != cursor.scope
+                || !(self.floor as i64..=self.head as i64).contains(&cursor.position)
+            {
+                return Err(ChannelError::StaleCursor);
+            }
+            Ok(cursor)
+        } else {
+            Ok(head)
+        }
+    }
+    // Use the leader's timestamp for both expiry and activity. Expired
+    // positions stay below the floor when a later deployment extends a window.
+    fn advance(&mut self, stream: &Stream, key: &str, now: i64) -> Result<()> {
+        let ttl = self.lifecycle.inactivity_ttl_ms;
+        if ttl > 0 && self.at.saturating_add_unsigned(ttl) < now {
+            self.floor = self.head;
+            return Ok(());
+        }
+        let window = self.lifecycle.replay_window_ms;
+        let mut pos = self.floor;
+        while pos < self.head {
+            let Some(record) = stream.next_for(key, pos + 1).map_err(unavailable)? else {
+                return Err(ChannelError::StaleCursor);
+            };
+            if record.seq <= pos {
+                return Err(invalid("sequence"));
+            }
+            pos = record.seq;
+            let row = Entry::decode(record)?;
+            if row.epoch != self.epoch || row.head > self.head {
+                return Err(ChannelError::StaleCursor);
+            }
+            // The first retained record remembers the last purged position,
+            // even when cleanup raced a reader or the retention window grew.
+            self.floor = self.floor.max(row.predecessor);
+            if row.event.is_some() {
+                if window == 0 || row.at.saturating_add_unsigned(window) >= now {
+                    break;
+                }
+                self.floor = pos;
+            }
+        }
+        Ok(())
+    }
+    fn page(
+        &self,
+        stream: &Stream,
+        key: &str,
+        channel: &str,
+        after: Option<ReplayCursor>,
+        limit: u32,
+    ) -> Result<(Vec<ChannelMessage>, bool)> {
+        let mut pos = if after.is_some() {
+            self.cursor(channel, after)?.position as u64
+        } else {
+            self.floor
+        };
+        let mut previous = pos;
+        let mut out = Vec::new();
+        let mut budget = MAX_FRAME / 2;
+        while pos < self.head && out.len() < (limit as usize).min(256) {
+            let Some(row) = stream.next_for(key, pos + 1).map_err(unavailable)? else {
+                return Err(ChannelError::StaleCursor);
+            };
+            if row.seq <= pos || row.seq > self.head {
+                return Err(ChannelError::StaleCursor);
+            }
+            let size = row.bytes.len() + channel.len() + 256;
+            if size > budget && !out.is_empty() {
+                break;
+            }
+            pos = row.seq;
+            let entry = Entry::decode(row)?;
+            if entry.epoch != self.epoch || entry.predecessor != previous {
+                return Err(ChannelError::StaleCursor);
+            }
+            if entry.event.is_some() {
+                previous = entry.head;
+                budget = budget.saturating_sub(size);
+                out.push(entry.message(channel)?)
+            }
+        }
+        Ok((out, pos < self.head))
+    }
+}
+fn subject(channel: &str) -> String {
+    hex::encode(Sha256::digest(channel.as_bytes()))
+}
+
+fn prune(stream: &Stream, now: i64, offset: usize) -> Result<usize> {
+    let keys = stream.room_keys(offset).map_err(unavailable)?;
+    let mut count = 0;
+    for key in keys.iter().take(64) {
+        count += 1;
+        let Some(last) = stream.last(key).map_err(unavailable)? else {
+            continue;
+        };
+        let seq = last.seq;
+        let mut state = Entry::decode(last)?;
+        state.advance(stream, key, now)?;
+        let idle = state
+            .at
+            .saturating_add_unsigned(state.lifecycle.max_connection_lifetime_ms)
+            .saturating_add(IDLE_STREAM_GRACE_MS)
+            < now;
+        // Never purge the record carrying the current replay floor until the
+        // entire room expires. A recreated room always gets a fresh epoch.
+        let before = if state.floor == state.head && idle {
+            seq + 1
+        } else if state.floor == state.head {
+            seq
+        } else {
+            state.floor + 1
+        };
+        if before > 1 {
+            stream.trim_room(key, before).map_err(unavailable)?
+        }
+    }
+    Ok(if count == 0 { 0 } else { offset + count })
+}
+
+fn execute(bus: &Bus, req: Request) -> Result<serde_json::Value> {
+    let stream = bus.channels(&req.app);
+    stream.ensure().map_err(unavailable)?;
+    for _ in 0..16 {
+        let info = bus.inspect(stream.name()).map_err(unavailable)?;
+        let last = info["state"]["last_seq"]
+            .as_u64()
+            .ok_or_else(|| invalid("sequence"))?;
+        let stamp = info["ts"].as_str().ok_or_else(|| invalid("clock"))?;
+        let now = chrono::DateTime::parse_from_rfc3339(stamp)
+            .map_err(invalid)?
+            .timestamp_millis();
+        let channel = match &req.op {
+            Operation::Prune(offset) => {
+                return serde_json::to_value(prune(&stream, now, *offset)?).map_err(invalid);
+            }
+            Operation::Heads(channels, since) => {
+                let mut heads = Heads::new();
+                if *since != Some(last) {
+                    for channel in channels {
+                        if let Some(record) = stream.last(&subject(channel)).map_err(unavailable)? {
+                            heads.push((channel.clone(), Entry::decode(record)?.head as i64));
+                        }
+                    }
+                }
+                return serde_json::to_value((heads, last)).map_err(invalid);
+            }
+            Operation::Sync(c, _)
+            | Operation::Publish(c, _, _)
+            | Operation::Read(c, _, _)
+            | Operation::CloseMarker(c)
+            | Operation::Cursor(c, _) => c,
+        };
+        let key = subject(channel);
+        let existing = stream.last(&key).map_err(unavailable)?;
+        let previous = existing.as_ref().map_or(0, |row| row.seq);
+        if previous > last {
+            continue;
+        }
+        let mut state = match existing {
+            Some(row) => Entry::decode(row)?,
+            None => {
+                match &req.op {
+                    Operation::Cursor(_, Some(_)) | Operation::Read(_, Some(_), _) => {
+                        return Err(ChannelError::StaleCursor);
+                    }
+                    Operation::Read(..) => return Ok(serde_json::json!([[], false])),
+                    Operation::CloseMarker(_) => return Ok(serde_json::Value::Null),
+                    _ => {}
+                }
+                if info["state"]["num_subjects"].as_i64().unwrap_or(0) >= MAX_STREAMS {
+                    return Err(ChannelError::StreamLimit);
+                }
+                Entry::empty(now)?
+            }
+        };
+        state.advance(&stream, &key, now)?;
+        let (payload, settings) = match &req.op {
+            Operation::Read(_, after, limit) => {
+                return serde_json::to_value(state.page(&stream, &key, channel, *after, *limit)?)
+                    .map_err(invalid);
+            }
+            Operation::Cursor(_, requested) if previous > 0 => {
+                return serde_json::to_value(state.cursor(channel, *requested)?).map_err(invalid);
+            }
+            Operation::Cursor(..) => (None, None),
+            Operation::CloseMarker(_) => {
+                return if state.closed() && state.head > state.floor {
+                    serde_json::to_value(state.message(channel)?).map_err(invalid)
+                } else {
+                    Ok(serde_json::Value::Null)
+                };
+            }
+            Operation::Publish(_, payload, life) => {
+                if state.closed() {
+                    if payload.r#type != CLOSE_MESSAGE_TYPE {
+                        return Err(ChannelError::StreamClosed);
+                    }
+                    return serde_json::to_value((state.message(channel)?, false)).map_err(invalid);
+                }
+                (Some(payload.clone()), life.as_ref())
+            }
+            Operation::Sync(_, life) => {
+                if state.closed()
+                    || (previous != 0
+                        && state.lifecycle == *life
+                        && state.at.saturating_add(1000) > now
+                        && life.inactivity_ttl_ms == 0)
+                {
+                    return Ok(serde_json::Value::Null);
+                }
+                (None, Some(life))
+            }
+            _ => unreachable!(),
+        };
+        if let Some(life) = settings {
+            if life.ephemeral {
+                return Err(ChannelError::BadRequest(
+                    "ephemeral events have no replay".into(),
+                ));
+            }
+            let max_lifetime = if previous == 0 {
+                0
+            } else {
+                state.lifecycle.max_connection_lifetime_ms
+            };
+            state.lifecycle = life.clone();
+            state.lifecycle.max_connection_lifetime_ms =
+                max_lifetime.max(life.max_connection_lifetime_ms);
+        }
+        state.at = state.at.max(now);
+        state.event = payload;
+        let bytes = serde_json::to_vec(&state).map_err(invalid)?;
+        // Reject a stale lifecycle or close decision. Only a definitive CAS
+        // conflict can retry. A lost acknowledgement may already have committed.
+        let seq = match stream.append(&key, bytes, Some(last), None) {
+            Ok(seq) => seq,
+            Err(e) if tako_broker::stream::conflict(&e) => continue,
+            Err(e) => return Err(unavailable(e)),
+        };
+        if previous > 0 && state.floor == state.head {
+            if let Err(error) = stream.trim_room(&key, previous + 1) {
+                tracing::warn!(%error,"channel prefix cleanup deferred");
+            }
+        }
+        return if state.event.is_some() {
+            state.head = seq;
+            serde_json::to_value((state.message(channel)?, true)).map_err(invalid)
+        } else if matches!(req.op, Operation::Cursor(..)) {
+            serde_json::to_value(state.cursor(channel, None)?).map_err(invalid)
+        } else {
+            Ok(serde_json::Value::Null)
+        };
+    }
+    Err(unavailable("concurrent publishes"))
+}
+
+pub(super) fn dispatch(bus: &Bus, req: Request) -> Vec<u8> {
+    reply(execute(bus, req))
+}

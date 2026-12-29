@@ -11,10 +11,71 @@ use crate::{
 };
 use hosted::HostedChannelStore;
 
+pub(super) trait Replay: Send + Sync {
+    fn publish(
+        &self,
+        channel: &str,
+        payload: &ChannelPublishPayload,
+        lifecycle: Option<&ChannelLifecycle>,
+    ) -> Result<(ChannelMessage, bool), ChannelError>;
+    fn sync_channel(&self, channel: &str, auth: &ChannelAuthResponse) -> Result<(), ChannelError>;
+    fn replay_cursor(
+        &self,
+        channel: &str,
+        requested: Option<ReplayCursor>,
+    ) -> Result<Option<ReplayCursor>, ChannelError>;
+    fn close_marker(&self, channel: &str) -> Result<Option<ChannelMessage>, ChannelError>;
+    fn read_after(
+        &self,
+        channel: &str,
+        after: Option<ReplayCursor>,
+        limit: u32,
+    ) -> Result<Vec<ChannelMessage>, ChannelError>;
+    fn latest_ids(&self, channels: &[String]) -> Result<(Vec<(String, i64)>, bool), ChannelError>;
+    fn prune(&self) -> Result<(), ChannelError>;
+}
+impl Replay for HostedChannelStore {
+    fn publish(
+        &self,
+        channel: &str,
+        payload: &ChannelPublishPayload,
+        lifecycle: Option<&ChannelLifecycle>,
+    ) -> Result<(ChannelMessage, bool), ChannelError> {
+        self.publish(channel, payload, lifecycle)
+    }
+    fn sync_channel(&self, channel: &str, auth: &ChannelAuthResponse) -> Result<(), ChannelError> {
+        self.sync_channel(channel, auth)
+    }
+    fn replay_cursor(
+        &self,
+        channel: &str,
+        requested: Option<ReplayCursor>,
+    ) -> Result<Option<ReplayCursor>, ChannelError> {
+        self.replay_cursor(channel, requested)
+    }
+    fn close_marker(&self, channel: &str) -> Result<Option<ChannelMessage>, ChannelError> {
+        self.close_marker(channel)
+    }
+    fn read_after(
+        &self,
+        channel: &str,
+        after: Option<ReplayCursor>,
+        limit: u32,
+    ) -> Result<Vec<ChannelMessage>, ChannelError> {
+        self.read_after(channel, after, limit)
+    }
+    fn latest_ids(&self, channels: &[String]) -> Result<(Vec<(String, i64)>, bool), ChannelError> {
+        self.latest_ids(channels)
+    }
+    fn prune(&self) -> Result<(), ChannelError> {
+        self.prune()
+    }
+}
+
 /// One hosted head query per poll tick; larger subscription sets span ticks.
 const HOSTED_HEAD_BATCH: usize = 256;
 /// A connection may outlive its lifetime by the time its last frames take.
-const IDLE_STREAM_GRACE_MS: i64 = 60_000;
+pub(super) const IDLE_STREAM_GRACE_MS: i64 = 60_000;
 /// Most streams one app keeps bookkeeping for. Each distinct params binding is
 /// a stream, so without a bound a client choosing new values could grow the
 /// metadata maintenance scans without limit. Every stream holding a message
@@ -68,7 +129,7 @@ impl ChannelStoreConfig {
 }
 
 pub struct ChannelStore {
-    backend: Arc<HostedChannelStore>,
+    backend: Arc<dyn Replay>,
     delivery: Arc<DeliveryState>,
     presence: parking_lot::Mutex<presence::Leases>,
     _lifetime: Arc<()>,
@@ -76,7 +137,7 @@ pub struct ChannelStore {
 }
 
 impl ChannelStore {
-    fn from_backend(backend: HostedChannelStore, read_only: bool) -> Result<Self, ChannelError> {
+    fn from_backend(backend: impl Replay + 'static, read_only: bool) -> Result<Self, ChannelError> {
         let backend = Arc::new(backend);
         let delivery = Arc::<DeliveryState>::default();
         let lifetime = Arc::new(());
@@ -103,7 +164,7 @@ impl ChannelStore {
                         next_prune = std::time::Instant::now() + std::time::Duration::from_secs(1);
                     }
                     // Commits in this process wake subscribers directly. Polling
-                    // covers other processes and servers writing to the database.
+                    // covers other processes and servers writing to replay storage.
                     if pending_channels.is_empty() {
                         // Snapshot a round so subscription churn cannot starve later batches.
                         let mut streams = worker_delivery.changes.lock();
@@ -137,7 +198,7 @@ impl ChannelStore {
     }
 
     fn assemble(
-        backend: Arc<HostedChannelStore>,
+        backend: Arc<dyn Replay>,
         delivery: Arc<DeliveryState>,
         lifetime: Arc<()>,
         read_only: bool,
@@ -258,6 +319,16 @@ impl ChannelStore {
     /// Open an existing broker-owned history without schema or replay mutations.
     pub fn open_reader_config(config: ChannelStoreConfig) -> Result<Self, ChannelError> {
         Self::open_mode(config, true)
+    }
+
+    /// The caller supplies a server-owned local endpoint. No JetStream
+    /// credential is serialized into a proxy registration or an app.
+    pub fn open_broker(
+        socket: std::path::PathBuf,
+        app: String,
+        read_only: bool,
+    ) -> Result<Self, ChannelError> {
+        Self::from_backend(crate::broker::Client::new(socket, app), read_only)
     }
 
     fn open_mode(config: ChannelStoreConfig, read_only: bool) -> Result<Self, ChannelError> {
@@ -462,7 +533,7 @@ impl ChannelStore {
         auth: &ChannelAuthResponse,
     ) -> Result<(), ChannelError> {
         self.ensure_writable()?;
-        if auth.ephemeral {
+        if auth.ephemeral || channel.starts_with(crate::PRESENCE_CHANNEL_PREFIX) {
             return Ok(());
         }
         self.backend.sync_channel(channel, auth)

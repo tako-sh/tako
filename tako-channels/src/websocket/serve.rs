@@ -90,15 +90,17 @@ pub(crate) async fn serve_on(
         return write_close(session, crate::ChannelCloseCode::VerifyRejected, true).await;
     }
     let mut resets = store.resets(key);
-    let mut changes = store.changes(key);
-    if !auth.ephemeral
-        && let Err(error) = writer.sync_channel(key, &auth).await
-    {
+    let is_presence = channel.starts_with(PRESENCE_CHANNEL_PREFIX);
+    let durable = !auth.ephemeral && !is_presence;
+    // Only durable subscriptions register a head poller. A presence session
+    // refreshes its own live snapshot on the one-second timer below.
+    let mut changes = durable.then(|| store.changes(key));
+    if durable && let Err(error) = writer.sync_channel(key, &auth).await {
         tracing::error!("failed to sync websocket channel metadata: {error}");
         return write_close(session, crate::ChannelCloseCode::VerifyRejected, true).await;
     }
 
-    let mut ephemeral = if auth.ephemeral {
+    let mut ephemeral = if auth.ephemeral && !is_presence {
         match store.subscribe_ephemeral(key) {
             Ok(events) => Some(events),
             Err(error) => {
@@ -109,7 +111,7 @@ pub(crate) async fn serve_on(
     } else {
         None
     };
-    let mut presence = if channel.starts_with(PRESENCE_CHANNEL_PREFIX) {
+    let mut presence = if is_presence {
         let scope = crate::presence_scope(channel, &params);
         let presence =
             PresenceSession::new_with_writer(writer.clone(), &scope, auth.subject.clone())
@@ -119,7 +121,7 @@ pub(crate) async fn serve_on(
         None
     };
     // Nothing is retained on an ephemeral stream, so it always starts live.
-    let mut after = if auth.ephemeral {
+    let mut after = if !durable {
         None
     } else {
         match store.replay_from_async(key, requested).await {
@@ -134,7 +136,7 @@ pub(crate) async fn serve_on(
         }
     };
 
-    let mut read_replay = presence.is_none() && !auth.ephemeral;
+    let mut read_replay = durable;
     if read_replay {
         match crate::sse::closed_before(store, stream, after).await {
             Ok(Some(_)) => {
@@ -170,7 +172,6 @@ pub(crate) async fn serve_on(
         }
         let next_presence = tokio::time::Instant::now() + Duration::from_secs(1);
         if let Some(presence) = &mut presence {
-            changes.borrow_and_update();
             if let Some(snapshot) = presence
                 .snapshot()
                 .await
@@ -182,7 +183,10 @@ pub(crate) async fn serve_on(
             }
         }
         let messages = if read_replay {
-            changes.borrow_and_update();
+            changes
+                .as_mut()
+                .expect("durable replay")
+                .borrow_and_update();
             match store.read_after_async(key, after, page_size as u32).await {
                 Ok(messages) => messages,
                 Err(ChannelError::StaleCursor) => {
@@ -272,7 +276,12 @@ pub(crate) async fn serve_on(
             tokio::select! {
                 body = &mut read => WebSocketAction::Read(body?),
                 _ = &mut sleep => WebSocketAction::Tick,
-                _ = changes.changed(), if !auth.ephemeral => WebSocketAction::Changed,
+                _ = async {
+                    match changes.as_mut() {
+                        Some(rx) => { let _ = rx.changed().await; }
+                        None => std::future::pending().await,
+                    }
+                } => WebSocketAction::Changed,
                 _ = std::future::ready(()), if read_replay => WebSocketAction::Changed,
                 _ = resets.changed() => WebSocketAction::Reset,
                 message = async {

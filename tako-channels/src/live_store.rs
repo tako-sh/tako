@@ -25,6 +25,9 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub fn validate_store_lifecycle(
     auth: &ChannelAuthResponse,
 ) -> std::result::Result<(), ChannelError> {
+    if auth.ephemeral {
+        return Err(ChannelError::AuthUnavailable);
+    }
     let now = tokio::time::Instant::now();
     for milliseconds in [auth.keepalive_interval_ms, auth.max_connection_lifetime_ms] {
         if milliseconds == 0

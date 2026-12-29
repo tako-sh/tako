@@ -1,4 +1,4 @@
-//! Synchronous facade for use on KV and workflow blocking executors.
+//! Synchronous facade for use on KV, workflow and channel blocking executors.
 //! All applications on this server share a connection, including after a
 //! broker generation change. Only the server ever gets a credential.
 use crate::Result;
@@ -25,12 +25,22 @@ impl PartialEq for Bus {
     }
 }
 impl Eq for Bus {}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Kv,
+    Workflow,
+    Replay,
+}
+
+/// A replay stream has a hard budget separate from KV and workflow reservations.
+pub const REPLAY_LIMIT: i64 = 32 << 20;
+
 #[derive(Clone)]
 pub struct Stream {
     bus: Bus,
     name: String,
     subject: String,
-    kv: bool,
+    kind: Kind,
 }
 #[derive(Debug)]
 pub struct Record {
@@ -125,23 +135,26 @@ impl Bus {
     /// Hash names to isolate application and environment subjects, including
     /// names containing dots, wildcards, and non-ASCII characters.
     pub fn namespace(&self, id: &str) -> Stream {
-        self.resource(id, true)
+        self.resource(id, Kind::Kv)
     }
     pub fn workflows(&self, app: &str) -> Stream {
-        self.resource(app, false)
+        self.resource(app, Kind::Workflow)
     }
-    fn resource(&self, id: &str, kv: bool) -> Stream {
+    pub fn channels(&self, app: &str) -> Stream {
+        self.resource(app, Kind::Replay)
+    }
+    fn resource(&self, id: &str, kind: Kind) -> Stream {
         let hash = hex::encode(Sha256::digest(id.as_bytes()));
-        let (name, subject) = if kv {
-            (format!("KV_T{hash}"), format!("$KV.T{hash}"))
-        } else {
-            (format!("WF_{hash}"), format!("tako.wf.{hash}"))
+        let (name, subject) = match kind {
+            Kind::Kv => (format!("KV_T{hash}"), format!("$KV.T{hash}")),
+            Kind::Workflow => (format!("WF_{hash}"), format!("tako.wf.{hash}")),
+            Kind::Replay => (format!("CH_{hash}"), format!("tako.ch.{hash}")),
         };
         Stream {
             bus: self.clone(),
             name,
             subject,
-            kv,
+            kind,
         }
     }
 }
@@ -184,7 +197,7 @@ impl Stream {
                     "subjects": [format!("{}.>", self.subject)],
                     "max_bytes": 8i64 << 20,
                 });
-                if self.kv {
+                if self.kind == Kind::Kv {
                     cfg["max_msgs_per_subject"] = json!(1);
                     cfg["allow_msg_ttl"] = json!(true);
                     cfg["allow_rollup_hdrs"] = json!(true);
@@ -196,17 +209,20 @@ impl Stream {
         };
         let config = &info["config"];
         if config["num_replicas"] != c.replicas
+            || (self.kind == Kind::Replay
+                && !matches!(config["max_bytes"].as_i64(), Some(1..=REPLAY_LIMIT)))
             || config["storage"] != "file"
             || config["discard"] != "new"
             || config["retention"] != "limits"
             || config["allow_direct"] == true
             || config["max_age"].as_u64().unwrap_or_default() != 0
-            || (!self.kv
+            || (self.kind != Kind::Kv
                 && config["max_msgs_per_subject"]
                     .as_i64()
                     .is_some_and(|n| n > 0))
             || config["subjects"] != json!([format!("{}.>", self.subject)])
-            || (self.kv && (config["max_msgs_per_subject"] != 1 || config["allow_msg_ttl"] != true))
+            || (self.kind == Kind::Kv
+                && (config["max_msgs_per_subject"] != 1 || config["allow_msg_ttl"] != true))
         {
             return Err("incompatible JetStream resource settings".into());
         }
@@ -262,13 +278,56 @@ impl Stream {
     pub fn next(&self, seq: u64) -> Result<Option<Record>> {
         self.read(json!({"seq":seq,"next_by_subj":format!("{}.>",self.subject)}))
     }
+    /// Skip other rooms without allocating a consumer for every subscriber.
+    pub fn next_for(&self, key: &str, seq: u64) -> Result<Option<Record>> {
+        self.read(json!({"seq":seq,"next_by_subj":format!("{}.{key}",self.subject)}))
+    }
+
+    /// JetStream purges strictly before seq. A concurrent append survives.
+    pub fn trim_room(&self, key: &str, before: u64) -> Result<()> {
+        if self.kind != Kind::Replay
+            || key.len() != 64
+            || !key.bytes().all(|b| b.is_ascii_hexdigit())
+            || before == 0
+        {
+            return Err("invalid replay prefix".into());
+        }
+        let res = self.bus.link()?.api(
+            &format!("STREAM.PURGE.{}", self.name),
+            json!({"filter":format!("{}.{key}",self.subject),"seq":before}),
+        )?;
+        if res["success"] != true {
+            return Err("channel history purge failed".into());
+        }
+        Ok(())
+    }
+    pub fn room_keys(&self, offset: usize) -> Result<Vec<String>> {
+        if self.kind != Kind::Replay {
+            return Err("not a replay stream".into());
+        }
+        let res = self.bus.link()?.api(
+            &format!("STREAM.INFO.{}", self.name),
+            json!({"subjects_filter":format!("{}.>",self.subject),"offset":offset}),
+        )?;
+        let prefix = format!("{}.", self.subject);
+        Ok(res["state"]["subjects"]
+            .as_object()
+            .into_iter()
+            .flat_map(|obj| obj.keys())
+            .filter_map(|name| name.strip_prefix(&prefix).map(str::to_owned))
+            .collect())
+    }
     // MaxBytes is a disk *reservation*. Reserve 8 MiB for each new stream
     // and increase it only on a definitive maximum-bytes rejection. An
     // existing stream keeps its reservation even if another stream fills.
     fn grow(&self) -> Result<()> {
         let mut config = self.bus.inspect(&self.name)?["config"].take();
         let current = config["max_bytes"].as_i64().ok_or("missing reservation")?;
-        let limit = if self.kv { 512i64 << 20 } else { 2i64 << 30 };
+        let limit = match self.kind {
+            Kind::Kv => 512i64 << 20,
+            Kind::Workflow => 2i64 << 30,
+            Kind::Replay => REPLAY_LIMIT,
+        };
         if current <= 0 || current >= limit {
             return Err(Rejected(10077).into());
         }
@@ -288,7 +347,7 @@ impl Stream {
         let mut h = HeaderMap::new();
         if let Some(n) = expected {
             h.insert(
-                if self.kv {
+                if self.kind == Kind::Kv {
                     "Nats-Expected-Last-Subject-Sequence"
                 } else {
                     "Nats-Expected-Last-Sequence"

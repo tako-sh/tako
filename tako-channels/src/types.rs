@@ -290,7 +290,7 @@ fn default_max_connection_lifetime_ms() -> u64 {
     DEFAULT_MAX_CONNECTION_LIFETIME_MS
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, Serialize, Deserialize)]
 pub enum ChannelError {
     #[error("invalid channel path")]
     InvalidPath,
