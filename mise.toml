@@ -111,7 +111,7 @@ description = "Run CLI integration tests"
 run = [
   "cargo build -p tako-network --example cli-fixture",
   "cargo build -p tako-cli --bin tako",
-  'TAKO_BIN="$(pwd)/target/debug/tako" bun test --cwd e2e/cli',
+  'bin=$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd) && TAKO_BIN="$bin/tako" TAKO_NETWORK_FIXTURE_BIN="$bin/examples/cli-fixture" bun test --cwd e2e/cli',
 ]
 
 [hooks]

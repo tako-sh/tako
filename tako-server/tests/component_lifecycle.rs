@@ -72,12 +72,21 @@ fn notification(socket: &UnixDatagram, expected: &str) -> String {
     }
 }
 
-fn redirect(port: u16) {
+fn begin_request(port: u16) -> TcpStream {
     let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
     client.set_read_timeout(Some(3 * SECOND)).unwrap();
     client
-        .write_all(b"GET / HTTP/1.1\r\nHost: test.localhost\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET / HTTP/1.1\r\nHost: test.localhost\r\n")
         .unwrap();
+    client
+}
+
+fn redirect(port: u16) {
+    finish_request(begin_request(port));
+}
+
+fn finish_request(mut client: TcpStream) {
+    client.write_all(b"Connection: close\r\n\r\n").unwrap();
     let mut status = [0; 12];
     client.read_exact(&mut status).unwrap();
     assert_eq!(&status, b"HTTP/1.1 307");
@@ -146,7 +155,13 @@ fn activation_agent_loss_watchdog_and_readiness_gated_proxy_handoff() {
     std::thread::sleep(SECOND / 3);
     // Drain any heartbeat queued just before the stop.
     agent_events.set_read_timeout(Some(SECOND / 2)).unwrap();
-    while agent_events.recv(&mut [0; 256]).is_ok() {}
+    let stopped = Instant::now();
+    while agent_events.recv(&mut [0; 256]).is_ok() {
+        assert!(
+            stopped.elapsed() < 3 * SECOND,
+            "agent continued heartbeating"
+        );
+    }
     notification(&proxy_events, "WATCHDOG=1");
     redirect(http);
     drop(agent);
@@ -164,6 +179,10 @@ fn activation_agent_loss_watchdog_and_readiness_gated_proxy_handoff() {
 
     fs::remove_file(&executable).unwrap();
     symlink(env!("CARGO_BIN_EXE_tako-proxy"), &executable).unwrap();
+    // This socket is connected before the replacement exists. Complete
+    // its headers after takeover, then make a fresh connection as well.
+    let inflight = begin_request(http);
+    redirect(http);
     proxy.signal(libc::SIGHUP);
     let handoff = notification(&proxy_events, "MAINPID=");
     let (pid, ready) = handoff.split_once('\n').unwrap();
@@ -175,5 +194,6 @@ fn activation_agent_loss_watchdog_and_readiness_gated_proxy_handoff() {
         .unwrap();
     assert_ne!(pid, proxy.0.id());
     assert!(pid > 1);
+    finish_request(inflight);
     redirect(http);
 }

@@ -63,7 +63,7 @@ async fn service_spawner_executes_app_in_its_cgroup() {
 
 #[tokio::test]
 async fn app_and_subprocess_receive_env_secrets_and_metadata_only_once() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
     let config = ProjectConfig {
         path: dir.path().into(),
         command: vec!["/bin/sh".into(), "-c".into(),
@@ -73,7 +73,7 @@ async fn app_and_subprocess_receive_env_secrets_and_metadata_only_once() {
     let (child, _) = spawn_child_process(
         &config,
         &HashMap::new(),
-        Default::default(),
+        crate::isolation::app_process_isolation(dir.path(), "demo/production").unwrap(),
         "token",
         &HashMap::from([("API_KEY".into(), "private".into())]),
     )
@@ -230,7 +230,7 @@ async fn spawn_timeout_reports_startup_timeout() {
             command: vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                "echo startup boom >&2; sleep 2".to_string(),
+                "echo startup boom >&2; exec sleep 2".to_string(),
             ],
             startup_timeout: Duration::from_millis(500),
             ..Default::default()
@@ -288,7 +288,10 @@ async fn failed_starts_still_report_their_output() {
     let spawner = Spawner::new().with_data_dir(dir.path().to_path_buf());
     for (script, expected) in [
         ("echo exit boom >&2; exit 3", "exit code 3): exit boom"),
-        ("echo timeout boom >&2; sleep 5", "readiness: timeout boom"),
+        (
+            "echo timeout boom >&2; exec sleep 5",
+            "readiness: timeout boom",
+        ),
     ] {
         let app = shell_app(dir.path(), script, Duration::from_millis(1500));
         let error = spawner

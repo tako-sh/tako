@@ -1,5 +1,5 @@
 //! Explicit local account substitute for behavior tests, never compiled into the server.
-//! Installed Linux tests exercise real account creation, sudo, and cgroup delegation.
+//! Installed Linux tests exercise real account creation, provisioning and cgroup delegation.
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;

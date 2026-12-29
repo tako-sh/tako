@@ -343,15 +343,24 @@ async fn status_reports_restarts_the_real_exit_and_the_next_attempt() {
     // Becomes ready, then dies with a recognizable exit code once the test
     // releases it. A process that exits in the instant it reports ready can
     // lose the race with its own start and fail that start instead.
+    // A shell builtin waits for the test. Forking a sleep subprocess for
+    // each poll can hit the fixture user's process limit and mask the exit.
+    use std::io::Write;
     let gate = dir.path().join("exit-gate");
-    std::fs::create_dir_all(&gate).unwrap();
-    let held = format!(
-        "echo 43210 >&4; while [ ! -e {}/$$ ]; do sleep 0.01; done",
-        gate.display()
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
     );
-    let release = |pid: Option<u32>| {
-        std::fs::write(gate.join(pid.unwrap().to_string()), b"").unwrap();
-    };
+    let mut gate_writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gate)
+        .unwrap();
+    let held = format!(r#"echo 43210 >&4; read -r line < "{}""#, gate.display());
+    let mut release = || gate_writer.write_all(b"exit\n").unwrap();
     let app = running_app(
         &state,
         dir.path(),
@@ -379,7 +388,7 @@ async fn status_reports_restarts_the_real_exit_and_the_next_attempt() {
         .restore_project(&name, true)
         .await
         .unwrap();
-    release(app.get_instances()[0].pid());
+    release();
     // Run the real checker so the exit is observed where production observes it.
     // Nothing listens on the reported port, so failed probes must never count
     // here: only the process exit may report an instance dead.
@@ -423,7 +432,7 @@ async fn status_reports_restarts_the_real_exit_and_the_next_attempt() {
     assert_eq!(data["last_error"], "Instance marked dead");
 
     // The replacement dies the same way. Now Tako waits, and says until when.
-    release(app.get_instances()[0].pid());
+    release();
     handle_health_event(&state, next_dead().await).await;
     monitor.abort();
     let data = status(state.clone(), name.clone()).await;
@@ -437,7 +446,7 @@ async fn status_reports_restarts_the_real_exit_and_the_next_attempt() {
     app.config.write().command = sh(&format!("{held}; kill -KILL $$"));
     tick_after_backoff(&state).await;
     let instance = app.get_instances().remove(0);
-    release(instance.pid());
+    release();
     tokio::time::timeout(Duration::from_secs(10), async {
         while instance.is_alive().await {
             tokio::time::sleep(Duration::from_millis(5)).await;

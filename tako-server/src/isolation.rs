@@ -64,6 +64,10 @@ pub(crate) fn app_process_isolation(
             parent_death_signal: app_child_parent_death_signal(),
             umask: Some(tako_spawn::APP_DATA_UMASK),
             resource_limits: tako_spawn::ResourceLimits {
+                // This fixture shares the CI account with unrelated builds.
+                // RLIMIT_NPROC counts every thread for that real UID. The
+                // installed isolation test checks the per-app cgroup limit.
+                processes: None,
                 address_space_bytes: None,
                 ..Default::default()
             },
