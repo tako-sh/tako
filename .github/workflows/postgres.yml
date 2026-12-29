@@ -213,7 +213,7 @@ jobs:
             fi
           fi
           for tag in "${tags[@]}"; do
-            docker buildx imagetools create -t "$PACKAGE:$tag" "$PACKAGE@$DIGEST"
+            skopeo copy --all --preserve-digests "docker://$PACKAGE@$DIGEST" "docker://$PACKAGE:$tag"
             test "$(docker buildx imagetools inspect "$PACKAGE:$tag" | awk '/^Digest:/ {print $2}')" = "$DIGEST"
           done
           echo "docker pull $PACKAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
