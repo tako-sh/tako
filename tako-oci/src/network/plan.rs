@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use super::{Network, NetworkSpec, PublishedPort, native_gateway};
@@ -43,6 +43,23 @@ pub(super) struct Lease {
 }
 
 impl Lease {
+    pub(super) fn matches_task(&self, root: &Path, id: &str) -> bool {
+        if self.state.namespace != root.join(id).join("netns") {
+            return false;
+        }
+        // An isolated task has no netavark request. Its namespace path
+        // carries its identity, and it must have no external resources.
+        if self.request.is_null() {
+            self.links.is_empty()
+                && self.native.is_none()
+                && self.state.ip.is_unspecified()
+                && self.state.ports.is_empty()
+                && self.state.resolv_conf.is_empty()
+        } else {
+            !self.links.is_empty() && self.request["container_id"] == id
+        }
+    }
+
     /// Accept only a complete status map. A helper silently omitting a link
     /// or an address would otherwise leave an unreachable task marked ready.
     pub(super) fn verify_setup(&self, output: &[u8]) -> Result<(), String> {
@@ -370,6 +387,30 @@ mod tests {
 
     fn plan(id: u64, spec: &NetworkSpec, leases: &HashMap<String, Lease>) -> Result<Lease, String> {
         build(&format!("{id:064x}"), spec, PathBuf::from("/netns"), leases)
+    }
+
+    #[test]
+    fn persisted_leases_recover_only_for_the_correct_task() {
+        let root = Path::new("/rootless/networks");
+        let id = "a".repeat(64);
+        for disabled in [true, false] {
+            let spec = NetworkSpec {
+                disabled,
+                ..Default::default()
+            };
+            let lease = build(&id, &spec, root.join(&id).join("netns"), &HashMap::new()).unwrap();
+            let mut saved: Lease =
+                serde_json::from_slice(&serde_json::to_vec(&lease).unwrap()).unwrap();
+            assert!(saved.matches_task(root, &id));
+            assert!(!saved.matches_task(root, &"b".repeat(64)));
+            assert!(!saved.matches_task(Path::new("/another"), &id));
+            if disabled {
+                saved.state.ip = Ipv4Addr::LOCALHOST;
+            } else {
+                saved.request = Value::Null;
+            }
+            assert!(!saved.matches_task(root, &id));
+        }
     }
 
     #[test]

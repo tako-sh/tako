@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, path::Path};
 mod files;
 pub(crate) mod install;
 pub(crate) mod limits;
+mod managed_bind;
 mod parse;
 mod process;
 mod seccomp;

@@ -527,3 +527,19 @@ fn projects_cannot_request_peer_listeners() {
         assert!(Spec::try_from(service.clone()).is_err());
     }
 }
+
+#[test]
+fn image_worker_does_not_inherit_host_groups() {
+    let mut worker = request();
+    worker.network_disabled = true;
+    worker.mounts.push(
+        service::Mount::bind(
+            "/opt/tako/runtime/images/worker-7aZ289",
+            "/run/tako-images",
+            true,
+        )
+        .unwrap(),
+    );
+    let spec = Spec::try_from(worker).unwrap();
+    assert_eq!(spec.option("group-add"), None);
+}

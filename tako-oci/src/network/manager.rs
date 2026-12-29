@@ -205,7 +205,7 @@ impl NetworkManager {
             }
             let lease: Lease = serde_json::from_reader(File::open(lease).map_err(err)?)
                 .map_err(|e| e.to_string())?;
-            if lease.state.namespace != task.join("netns") || lease.request["container_id"] != id {
+            if !lease.matches_task(&dir, &id) {
                 return Err("Wrong network lease identity".into());
             }
             leases.insert(id, lease);

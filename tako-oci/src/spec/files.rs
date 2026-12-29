@@ -1,4 +1,7 @@
-use super::{Image, Mount, NetworkState, Spec, parse::identifier};
+use super::{
+    Image, Mount, NetworkState, Spec,
+    managed_bind::{self, identifier},
+};
 use crate::images::directory_in_root;
 use rustix::{
     fs::{self as sys, Mode, OFlags, ResolveFlags},
@@ -225,18 +228,8 @@ pub(super) fn managed(root: &Path, mount: &Mount) -> Result<PathBuf, String> {
     let relative = source
         .strip_prefix(root)
         .map_err(|_| "Bind source outside Tako data")?;
-    let parts: Vec<_> = relative.iter().map(|s| s.to_str().unwrap_or("")).collect();
-    match parts.as_slice() {
-        ["apps", app, env, "data", "app"] if identifier(app) && identifier(env) => (),
-        ["shared", "data", "app"] if mount.target == "/tako/shared-data" => (),
-        ["runtime", "images", worker]
-            if worker.starts_with("worker-")
-                && identifier(worker)
-                && mount.target == "/run/tako-images"
-                && mount.read_only => {}
-        ["runtime", "compose", project]
-            if identifier(project) && mount.target == "/run/tako" && mount.read_only => {}
-        _ => return Err("Unapproved host bind source".into()),
+    if !managed_bind::allowed(relative, &mount.target, mount.read_only) {
+        return Err("Unapproved host bind source".into());
     }
     directory(source)?;
     Ok(source.to_owned())

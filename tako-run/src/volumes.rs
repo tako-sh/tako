@@ -1,6 +1,9 @@
 //! Mounts approved by tako-oci. Pin sources without traversing symlinks.
 //! Use the overlay and our own tmpfs mounts as the only staging areas.
 //! Nothing in a persistent volume can redirect a later mount.
+#[path = "../../tako-oci/src/spec/managed_bind.rs"]
+mod managed_bind;
+
 use crate::mounts::restrict;
 use linux_raw_sys::general::{
     MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY,
@@ -81,13 +84,7 @@ fn approved(source: &Path, dest: &str, ro: bool, cache_owner: Option<(u32, u32)>
     let Ok(relative) = source.strip_prefix(root) else {
         return false;
     };
-    let parts: Vec<_> = relative.iter().map(|s| s.to_str().unwrap_or("")).collect();
-    match parts.as_slice() {
-        ["apps", _, _, "data", "app"] => true,
-        ["shared", "data", "app"] => dest == "/tako/shared-data",
-        ["runtime", "compose", _] => dest == "/run/tako" && ro,
-        _ => false,
-    }
+    managed_bind::allowed(relative, dest, ro)
 }
 
 pub fn validate(mounts: &[Volume], job_owner: Option<(u32, u32)>) -> std::io::Result<()> {

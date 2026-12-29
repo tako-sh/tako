@@ -1,4 +1,4 @@
-use super::{Mount, Secret, Spec, limits};
+use super::{Mount, Secret, Spec, limits, managed_bind::identifier};
 use crate::network::{Network, PublishedPort};
 use crate::service;
 use std::{collections::HashSet, path::Path};
@@ -7,15 +7,6 @@ use std::{collections::HashSet, path::Path};
 // user mounts and secrets, and the native runtime rejects more than 1024.
 pub(super) const MAX_MOUNTS: usize = 1021;
 pub(super) const MAX_PORTS: usize = 1024;
-
-pub(super) fn identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 255
-        && !value.starts_with(['-', '.'])
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-}
 
 pub(super) fn octal(v: &str, max: u32) -> Result<u32, String> {
     u32::from_str_radix(v, 8)
@@ -423,7 +414,7 @@ impl TryFrom<service::Service> for Spec {
                 "group-add",
                 spec.mounts
                     .iter()
-                    .any(|m| m.kind == "bind")
+                    .any(|m| m.kind == "bind" && m.target != "/run/tako-images")
                     .then(|| "keep-groups".into()),
             ),
             ("no-healthcheck", health.disabled.then(|| "true".into())),
