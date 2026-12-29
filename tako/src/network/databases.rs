@@ -22,12 +22,6 @@ use crate::config::LocalNetwork;
 /// How long a publication may be retried before it expires.
 const PUBLICATION_SECONDS: u64 = 10 * 60;
 
-/// The server-owned service a generated database was created for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ServiceOwner {
-    Channels,
-}
-
 /// Where a database lives.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -41,9 +35,6 @@ pub(crate) struct DatabaseRecord {
     /// SQL database or a KV store. Both share the network's names.
     #[serde(default, skip_serializing_if = "tako_core::DatabaseEngine::is_sql")]
     pub engine: tako_core::DatabaseEngine,
-    /// Set only when deploy creates an implicit replay database for this app/env.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel_owner: Option<String>,
 }
 
 fn scope() -> Result<ProjectEnv> {
@@ -237,7 +228,6 @@ mod tests {
             generation: "0123456789abcdef0123456789abcdef".into(),
             created_at_unix_secs: 1,
             engine: tako_core::DatabaseEngine::Sql,
-            channel_owner: Some("shop/production".into()),
         };
         let json = serde_json::to_string(&record).unwrap();
         assert_eq!(

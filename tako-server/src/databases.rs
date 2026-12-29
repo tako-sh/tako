@@ -14,9 +14,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use parking_lot::{Mutex, RwLock};
 use tako_core::{
-    CHANNEL_REPLAY_BINDING, DatabaseBinding, DatabaseConnection, DatabaseEngine, DatabaseInfo,
-    DatabaseQueryResult, DatabaseRestoreTarget, KvConnection, Response, StorageBinding,
-    StorageProvider, WORKFLOWS_BINDING, channel_replay_grant_scope,
+    DatabaseBinding, DatabaseConnection, DatabaseEngine, DatabaseInfo, DatabaseQueryResult,
+    DatabaseRestoreTarget, KvConnection, Response, StorageBinding, StorageProvider,
+    WORKFLOWS_BINDING,
 };
 use tako_db::{Binding, DatabaseHost, DatabaseId, Home, HostConfig};
 
@@ -340,7 +340,6 @@ impl Databases {
     fn resolve_bindings(&self, scope: &str, sets: &[HashMap<String, AppDatabase>]) {
         let mut seen = BTreeSet::new();
         let mut bindings = Vec::new();
-        let mut replay = Vec::new();
         let mut workflows = Vec::new();
         let mut kv = Vec::new();
         for set in sets {
@@ -355,7 +354,6 @@ impl Databases {
                             continue;
                         };
                         let target = match alias.as_str() {
-                            CHANNEL_REPLAY_BINDING => &mut replay,
                             WORKFLOWS_BINDING => &mut workflows,
                             _ => &mut bindings,
                         };
@@ -403,8 +401,6 @@ impl Databases {
         self.host.set_bindings(scope, bindings);
         self.kv.set_bindings(scope, kv);
         if !scope.ends_with(RELEASE_SCOPE_SUFFIX) {
-            self.host
-                .set_bindings(&channel_replay_grant_scope(scope), replay);
             self.host
                 .set_bindings(&tako_core::workflows_grant_scope(scope), workflows);
         }
@@ -468,19 +464,9 @@ impl Databases {
                 );
             }
             if tako_core::is_runtime_binding(&name) {
-                let needs = if name == CHANNEL_REPLAY_BINDING {
-                    "Channel replay"
-                } else {
-                    "Workflow storage"
-                };
-                // App code reaches channels through its SDK. Workflow runs
-                // are stored by tako-server itself.
-                if name == CHANNEL_REPLAY_BINDING && !sdk {
-                    return Err("Hosted channel replay requires an SDK-enabled release.".into());
-                }
                 if binding.engine != DatabaseEngine::Sql {
                     return Err(format!(
-                        "{needs} needs a SQL database; {} is a KV store.",
+                        "Workflow storage needs a SQL database; {} is a KV store.",
                         binding.name
                     ));
                 }
@@ -521,11 +507,9 @@ impl Databases {
                 && !local
                 && binding.peer_key.as_deref().is_none_or(str::is_empty)
             {
-                return Err(if name == CHANNEL_REPLAY_BINDING {
-                    "Remote channel replay requires a database grant from a full client.".into()
-                } else {
-                    "Remote workflow storage requires a database grant from a full client.".into()
-                });
+                return Err(
+                    "Remote workflow storage requires a database grant from a full client.".into(),
+                );
             }
             prepared.insert(name, AppDatabase { binding, token });
         }
@@ -543,9 +527,6 @@ impl Databases {
         // Release commands get their own tokens, and the environment's peer
         // keys, which deployers without administration do not send.
         let mut requested = requested;
-        if requested.contains_key(CHANNEL_REPLAY_BINDING) {
-            return Err("Release commands cannot use the channel replay binding.".into());
-        }
         if requested.contains_key(WORKFLOWS_BINDING) {
             return Err("Release commands cannot use the workflow storage binding.".into());
         }
@@ -662,13 +643,6 @@ pub(crate) fn kv_connections(
 }
 
 impl ServerState {
-    /// The server's committed hosted replay connection for an app environment.
-    pub fn channel_replay_database(&self, app: &str) -> Result<Option<DatabaseConnection>, String> {
-        self.state_store
-            .channel_credentials(app)
-            .map_err(|_| "channel database binding unavailable".into())
-    }
-
     /// Opens the hosted databases and serves them to this server's apps.
     /// Runs before apps are restored, so they reach their databases at boot;
     /// their bindings are applied as each app is restored. Only a primary
@@ -720,6 +694,10 @@ impl ServerState {
                 }
                 Err(error) => tracing::error!(%error, "Failed to open database"),
             }
+        }
+        if databases.kv.uses_broker() {
+            self.spawn_replay_listener()
+                .inspect_err(|_| databases.opened.store(false, Ordering::Release))?;
         }
         self.spawn_database_app_listener();
         Ok(())
@@ -834,6 +812,35 @@ impl ServerState {
     /// new binding sets.
     pub(crate) fn refresh_database_routes(&self) {
         self.databases.refresh_homes();
+    }
+
+    fn spawn_replay_listener(&self) -> Result<(), String> {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let path = self.state_store.replay_socket();
+        // Only a primary reaches this point. Never unlink a file or a
+        // symlink in place of a stale listener from an earlier primary.
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !meta.file_type().is_socket() {
+                return Err("invalid channel socket path".into());
+            }
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        let listener = tokio::net::UnixListener::bind(&path).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+        let databases = self.databases.clone();
+        let bus = databases.brokers.primary().bus.clone();
+        let task = tokio::spawn(async move {
+            if let Err(error) = tako_channels::broker::serve(listener, bus, move || {
+                databases.brokers.primary().request()
+            })
+            .await
+            {
+                tracing::error!(%error,"Channel replay listener stopped");
+            }
+        });
+        self.databases.tasks.lock().push(task.abort_handle());
+        Ok(())
     }
 
     fn spawn_database_app_listener(self: &Arc<Self>) {
@@ -1451,10 +1458,9 @@ impl ServerState {
         ids: Vec<String>,
         keep_existing: bool,
     ) -> Result<serde_json::Value, String> {
-        let base = app.strip_suffix("#channels").unwrap_or(app);
-        base.parse::<tako_network::ProjectEnv>()
+        app.parse::<tako_network::ProjectEnv>()
             .map_err(|_| "Grants name an app environment as `<app>/<env>`.".to_owned())?;
-        crate::release::validate_app_name(base)?;
+        crate::release::validate_app_name(app)?;
         // Pinned while the grant is stored, so a delete cannot pass its
         // revocation in between: one already under way makes this fail, and
         // one that starts meanwhile is refused. Grants kept from before are
@@ -1854,7 +1860,7 @@ mod tests {
     }
 
     #[test]
-    fn only_sdk_releases_can_bind_hosted_replay_and_app_sql() {
+    fn only_sdk_releases_can_bind_app_sql_and_none_can_bind_replay() {
         use crate::instances::ProjectLaunch;
         let dir = tempfile::tempdir().unwrap();
         let databases = Databases::new(dir.path());
@@ -1867,20 +1873,20 @@ mod tests {
             )
         };
         let mut config = ProjectConfig::default();
-        assert!(prepare(CHANNEL_REPLAY_BINDING, &config).is_ok());
+        assert!(prepare("@channels", &config).is_err());
         assert!(prepare("main", &config).is_ok());
         config.launch = ProjectLaunch::Container {
             image: "app".into(),
             port: 3000,
         };
-        assert!(prepare(CHANNEL_REPLAY_BINDING, &config).is_ok());
+        assert!(prepare("@channels", &config).is_err());
         assert!(prepare("main", &config).is_ok());
         config.container_options.sdk = false;
         assert!(prepare("main", &config).is_err());
-        assert!(prepare(CHANNEL_REPLAY_BINDING, &config).is_err());
+        assert!(prepare("@channels", &config).is_err());
         config.launch = ProjectLaunch::Compose;
         config.compose = Some(Default::default());
-        assert!(prepare(CHANNEL_REPLAY_BINDING, &config).is_err());
+        assert!(prepare("@channels", &config).is_err());
         config.compose.as_mut().unwrap().services.insert(
             "worker".into(),
             tako_core::compose::ComposeServiceConfig {
@@ -1888,7 +1894,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(prepare(CHANNEL_REPLAY_BINDING, &config).is_ok());
+        assert!(prepare("@channels", &config).is_err());
         assert!(prepare("main", &config).is_ok());
     }
 }

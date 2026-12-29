@@ -2,11 +2,11 @@
 
 use std::path::Path;
 
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{DocumentMut, Item};
 
-use super::edit::{edit_document, environment_table};
+use super::edit::edit_document;
 use super::schema::TakoToml;
-use crate::config::error::{ConfigError, Result};
+use crate::config::error::Result;
 
 /// Removes the bindings under `key` (`databases` or `kv`) that name `name`
 /// in the environments of `network`, dropping tables left empty. Returns
@@ -50,52 +50,8 @@ fn remove_env_bindings(doc: &mut DocumentMut, key: &str, name: &str, network: &s
 }
 
 impl TakoToml {
-    /// Records generated runtime bindings after their databases have been provisioned.
-    pub(crate) fn record_runtime_databases<'a>(
-        &self,
-        path: &Path,
-        env: &str,
-        network: &str,
-        bindings: impl Iterator<Item = (&'static str, &'a str)>,
-    ) -> Result<bool> {
-        let mut bindings = bindings.peekable();
-        if bindings.peek().is_none() {
-            return Ok(false);
-        }
-        edit_document(path, |doc| {
-            if doc.get("name").and_then(Item::as_str) != self.name.as_deref() {
-                return Err(ConfigError::Validation(format!(
-                    "The app name in {} changed during deploy. Retry the deploy.",
-                    path.display()
-                )));
-            }
-            let table = environment_table(doc, path, env)?;
-            if table.get("network").and_then(Item::as_str) != Some(network) {
-                return Err(ConfigError::Validation(format!(
-                    "The network for '{env}' in {} changed during deploy. Retry the deploy.",
-                    path.display()
-                )));
-            }
-            for (kind, name) in bindings {
-                if let Some(section) = table.get(kind) {
-                    if section.get("db").and_then(Item::as_str) == Some(name) {
-                        continue;
-                    }
-                    return Err(ConfigError::Validation(format!(
-                        "[envs.{env}.{kind}].db in {} changed during deploy. Retry the deploy.",
-                        path.display()
-                    )));
-                }
-                let mut section = Table::new();
-                section.insert("db", value(name));
-                table.insert(kind, Item::Table(section));
-            }
-            Ok(())
-        })
-    }
-
     /// Remove bindings in the selected network. A backup override is shared by
-    /// every network and can still apply to an implicit channel database there.
+    /// every network and may apply to a different database with the same name.
     pub fn remove_database_from_file(path: &Path, name: &str, network: &str) -> Result<()> {
         edit_document(path, |doc| {
             let other_network = remove_env_bindings(doc, "db", name, network);
@@ -144,65 +100,6 @@ mod tests {
     }
 
     #[test]
-    fn records_generated_runtime_databases_in_the_selected_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("release.toml");
-        let network = "a".repeat(32);
-        let neighboring_config = write(&dir, "name = 'other'\n");
-        for environment in [
-            format!(
-                "[envs.production]\nroute = 'shop.example.com'\nnetwork = '{network}' # fleet\n"
-            ),
-            format!(
-                "envs = {{ production = {{ route = 'shop.example.com', network = '{network}' }} }} # fleet\n"
-            ),
-        ] {
-            fs::write(&path, format!("# app\nname = 'shop'\n{environment}")).unwrap();
-            let config = TakoToml::load_from_file(&path).unwrap();
-            let bindings = [("channels", "shop-replay")];
-            let record = || {
-                config.record_runtime_databases(&path, "production", &network, bindings.into_iter())
-            };
-            assert!(record().unwrap());
-            let saved = fs::read_to_string(&path).unwrap();
-            assert!(saved.starts_with("# app\nname = 'shop'\n"), "{saved}");
-            assert!(saved.contains("# fleet"), "{saved}");
-            let reloaded = TakoToml::parse(&saved).unwrap();
-            let env = &reloaded.envs["production"];
-            assert_eq!(env.channels.as_ref().unwrap().db, "shop-replay");
-            assert!(!record().unwrap());
-            assert_eq!(fs::read_to_string(&path).unwrap(), saved);
-        }
-        assert_eq!(
-            fs::read_to_string(neighboring_config).unwrap(),
-            "name = 'other'\n"
-        );
-    }
-
-    #[test]
-    fn recording_generated_databases_preserves_a_binding_added_during_deploy() {
-        let dir = tempfile::tempdir().unwrap();
-        let network = "a".repeat(32);
-        let original = format!(
-            "name = 'shop'\n[envs.production]\nroute = 'shop.example.com'\nnetwork = '{network}'\n"
-        );
-        let path = write(&dir, &original);
-        let config = TakoToml::parse(&original).unwrap();
-        let edited = format!("{original}\n[envs.production.channels]\ndb = 'other-runs'\n");
-        fs::write(&path, &edited).unwrap();
-        let error = config
-            .record_runtime_databases(
-                &path,
-                "production",
-                &network,
-                [("channels", "shop-replay")].into_iter(),
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("[envs.production.channels].db"));
-        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
-    }
-
-    #[test]
     fn remove_drops_the_resource_and_its_bindings() {
         let dir = tempfile::tempdir().unwrap();
         let path = write(
@@ -241,39 +138,5 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# Sessions and challenges"));
         assert!(!text.contains("[envs.staging]\nroute = \"staging.example.com\"\nkv"));
-    }
-
-    #[test]
-    fn deleting_in_another_network_preserves_channel_replay_backup_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write(
-            &dir,
-            r#"
-name = "shop"
-[envs.production]
-route = "shop.example.com"
-network = "0123456789abcdef0123456789abcdef"
-channels.db = "main"
-[envs.staging]
-route = "staging.example.com"
-network = "fedcba9876543210fedcba9876543210"
-db = { db = "main" }
-[db.main]
-backup = "backups"
-[storages.backups]
-bucket = "b"
-endpoint = "https://s3.example.test"
-region = "auto"
-"#,
-        );
-        TakoToml::remove_database_from_file(&path, "main", "fedcba9876543210fedcba9876543210")
-            .unwrap();
-        let config = TakoToml::load_from_file(&path).unwrap();
-        assert_eq!(
-            config.envs["production"].channels.as_ref().unwrap().db,
-            "main"
-        );
-        assert_eq!(config.databases["main"].backup.as_deref(), Some("backups"));
-        assert!(config.envs["staging"].databases.is_empty());
     }
 }

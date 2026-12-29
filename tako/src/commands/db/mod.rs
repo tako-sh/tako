@@ -280,36 +280,12 @@ fn binding_envs<'a>(config: &'a TakoToml, database: &str, engine: DatabaseEngine
 #[derive(Default)]
 struct DatabaseUsers<'a> {
     environments: BTreeSet<&'a str>,
-    channel_replay: BTreeSet<&'a str>,
 }
 
-impl DatabaseUsers<'_> {
-    fn replay_env_names(&self) -> String {
-        join_envs(&self.channel_replay)
-    }
-
-    /// The server-owned uses, for listings: "channel replay for production".
-    fn services(&self) -> Vec<String> {
-        let mut uses = Vec::new();
-        if !self.channel_replay.is_empty() {
-            uses.push(format!("channel replay for {}", self.replay_env_names()));
-        }
-        uses
-    }
-}
-
-fn join_envs(envs: &BTreeSet<&str>) -> String {
-    envs.iter().copied().collect::<Vec<_>>().join(", ")
-}
-
-/// Project uses of each database of `engine` in this network: its bindings,
-/// and for SQL databases also channel replay, which has no SQL
-/// alias.
+/// Environments using each database of this engine in the selected network.
 fn database_users<'a>(
     config: &'a TakoToml,
     network: &str,
-    records: &[DatabaseRecord],
-    needs_replay: bool,
     engine: DatabaseEngine,
 ) -> BTreeMap<String, DatabaseUsers<'a>> {
     let mut users = BTreeMap::<String, DatabaseUsers>::new();
@@ -324,16 +300,6 @@ fn database_users<'a>(
                 .environments
                 .insert(env);
         }
-        if engine != DatabaseEngine::Sql {
-            continue;
-        }
-        if let Some(name) =
-            super::project_resources::replay_database(config, env, records, needs_replay)
-        {
-            let database = users.entry(name.to_owned()).or_default();
-            database.environments.insert(env);
-            database.channel_replay.insert(env);
-        }
     }
     users
 }
@@ -346,9 +312,6 @@ pub(crate) struct Context {
     config: TakoToml,
     network: String,
     servers: ServerInventory,
-    /// Whether the project's code still uses channels, so its generated
-    /// replay databases are in use.
-    needs_replay: bool,
 }
 
 impl Context {
@@ -362,8 +325,6 @@ impl Context {
         let servers =
             crate::commands::helpers::load_management_servers(ctx.ui, Some(vec![network.clone()]))
                 .await?;
-        let needs_replay =
-            crate::commands::deploy::project_needs_channel_replay(&project.project_dir, &config);
         Ok(Self {
             ui: ctx.ui,
             project_dir: project.project_dir,
@@ -371,7 +332,6 @@ impl Context {
             config,
             network: network.id,
             servers,
-            needs_replay,
         })
     }
 
@@ -488,15 +448,9 @@ impl Context {
     ) -> Result<Vec<(String, tako_core::StorageBinding)>, Box<dyn std::error::Error>> {
         let mut storages = Vec::new();
         let name = record.name.as_str();
-        let users = database_users(
-            &self.config,
-            &self.network,
-            std::slice::from_ref(record),
-            self.needs_replay,
-            record.engine,
-        )
-        .remove(name)
-        .unwrap_or_default();
+        let users = database_users(&self.config, &self.network, record.engine)
+            .remove(name)
+            .unwrap_or_default();
         for env in users.environments {
             if crate::commands::storage::database_backup_setting(&self.config, env, name).is_none()
             {
@@ -831,14 +785,8 @@ pub(crate) async fn create(
             DatabaseEngine::Kv => "kv",
         };
         return Err(format!(
-            "The network already has a {} named '{name}'. To use it, add `{key} = {{ {name} = \"{name}\" }}` under [envs.<env>] in tako.toml{}.",
+            "The network already has a {} named '{name}'. To use it, add `{key} = {{ {name} = \"{name}\" }}` under [envs.<env>] in tako.toml.",
             existing.engine.noun(),
-            match existing.engine {
-                DatabaseEngine::Sql => format!(
-                    "; for channel replay, set `db = \"{name}\"` under [envs.<env>.channels]"
-                ),
-                DatabaseEngine::Kv => String::new(),
-            }
         )
         .into());
     }
@@ -859,7 +807,6 @@ pub(crate) async fn create(
                 &ctx.alias().map_err(|e| e.to_string())?,
                 &home,
                 name,
-                None,
                 engine,
             )
             .await
@@ -876,7 +823,7 @@ pub(crate) async fn create(
     }
     output::hint(&match engine {
         DatabaseEngine::Sql => format!(
-            "To use it for app data, add `db = {{ {name} = \"{name}\" }}` under [envs.<env>] in tako.toml (the key is the binding name the app reads as `tako.db.<binding>`). For channel replay, set `db = \"{name}\"` under [envs.<env>.channels] instead. Then deploy."
+            "To use it for app data, add `db = {{ {name} = \"{name}\" }}` under [envs.<env>] in tako.toml (the key is the binding name the app reads as `tako.db.<binding>`). Then deploy."
         ),
         DatabaseEngine::Kv => format!(
             "To use it, add `kv = {{ {name} = \"{name}\" }}` under [envs.<env>] in tako.toml (the key is the binding name the app reads as `tako.kv.<binding>`), then deploy."
@@ -891,15 +838,8 @@ pub(crate) async fn create_database(
     network: &crate::config::LocalNetwork,
     home: &Home,
     name: &str,
-    owner: Option<(crate::network::databases::ServiceOwner, &str)>,
     engine: DatabaseEngine,
 ) -> Result<DatabaseRecord, Box<dyn std::error::Error>> {
-    use crate::network::databases::ServiceOwner;
-    let owned_by = |service: ServiceOwner| {
-        owner
-            .filter(|(kind, _)| *kind == service)
-            .map(|(_, app)| app.to_owned())
-    };
     let noun = engine.noun();
     let records = || tokio::task::block_in_place(|| crate::network::databases::list(network));
     if let Some(existing) = records()?.iter().find(|record| record.name == name) {
@@ -920,7 +860,6 @@ pub(crate) async fn create_database(
         generation: hex::encode(generation),
         created_at_unix_secs: unix_now(),
         engine,
-        channel_owner: owned_by(ServiceOwner::Channels),
     };
     // Backups are configured by the deploys that bind it.
     send::<DatabaseInfo>(
@@ -1001,7 +940,7 @@ pub(crate) fn list(
     engine: DatabaseEngine,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let all = ctx.records()?;
-    let users = database_users(&ctx.config, &ctx.network, &all, ctx.needs_replay, engine);
+    let users = database_users(&ctx.config, &ctx.network, engine);
     let records: Vec<DatabaseRecord> = all
         .into_iter()
         .filter(|record| record.engine == engine)
@@ -1016,7 +955,6 @@ pub(crate) fn list(
             .unwrap_or_else(|| id.to_owned())
     };
     if ctx.ui.mode.json {
-        let empty = DatabaseUsers::default();
         let databases: Vec<_> = records
             .iter()
             .map(|record| {
@@ -1026,8 +964,6 @@ pub(crate) fn list(
                     "server_id": record.server,
                     "created_at_unix_secs": record.created_at_unix_secs,
                     "in_project": users.contains_key(&record.name),
-                    "channel_replay_envs": users.get(&record.name).unwrap_or(&empty).channel_replay,
-                    "channel_owner": record.channel_owner,
                 })
             })
             .collect();
@@ -1052,7 +988,6 @@ pub(crate) fn list(
     });
     for record in &records {
         let project = match users.get(&record.name) {
-            Some(db) if !db.services().is_empty() => format!(" · {}", db.services().join(" · ")),
             Some(_) => String::new(),
             None => " · not in this project".to_owned(),
         };
@@ -1075,13 +1010,7 @@ pub(crate) async fn status(
         tako_core::validate_database_name(name)?;
     }
     let records = ctx.records()?;
-    let project = database_users(
-        &ctx.config,
-        &ctx.network,
-        &records,
-        ctx.needs_replay,
-        engine,
-    );
+    let project = database_users(&ctx.config, &ctx.network, engine);
     let names: Vec<String> = match name {
         Some(name) => vec![name.to_owned()],
         None => project.keys().cloned().collect(),
@@ -1102,13 +1031,11 @@ pub(crate) async fn status(
         }
     }
     if ctx.ui.mode.json {
-        let empty = DatabaseUsers::default();
         let databases: Vec<_> = infos
             .iter()
             .map(|(name, server, info)| {
                 serde_json::json!({
                     "name": name, "server": server, "status": info,
-                    "channel_replay_envs": project.get(name).unwrap_or(&empty).channel_replay,
                 })
             })
             .collect();
@@ -1125,13 +1052,6 @@ pub(crate) async fn status(
             "{} on {server}",
             output::format_size(info.size_bytes)
         ));
-        if let Some(db) = project.get(name) {
-            for service in db.services() {
-                let mut chars = service.chars();
-                let first = chars.next().map(|c| c.to_ascii_uppercase());
-                output::info(&format!("{}{}", first.unwrap_or_default(), chars.as_str()));
-            }
-        }
         let users: BTreeSet<_> = info
             .bindings
             .iter()
@@ -1539,9 +1459,6 @@ pub(crate) async fn delete(
         }
     }
     let (record, home) = ctx.resource(name, engine)?;
-    if engine == DatabaseEngine::Sql {
-        check_service_delete(&ctx.config, &ctx.network, &record, ctx.needs_replay)?;
-    }
     let status: serde_json::Value = send(&home, Command::DatabaseStatus { name: None }).await?;
     // A delete whose network record could not be removed leaves the record
     // behind; deleting again finishes it.
@@ -1662,34 +1579,6 @@ fn forget_lost_store(
     TakoToml::remove_kv_from_file(&ctx.config_path, name, &ctx.network)?;
     if ctx.ui.mode.json {
         return ctx.ui.json_success(command_name(DatabaseEngine::Kv));
-    }
-    Ok(())
-}
-
-/// Refuses to delete a database the project's channels still
-/// use on the app's behalf.
-fn check_service_delete(
-    config: &TakoToml,
-    network: &str,
-    record: &DatabaseRecord,
-    needs_replay: bool,
-) -> Result<(), String> {
-    let users = database_users(
-        config,
-        network,
-        std::slice::from_ref(record),
-        needs_replay,
-        DatabaseEngine::Sql,
-    );
-    let Some(db) = users.get(&record.name) else {
-        return Ok(());
-    };
-    let envs = db.replay_env_names();
-    if !envs.is_empty() {
-        return Err(format!(
-            "{} is the channel replay database for {envs}. Select a replacement with [envs.<env>.channels].db and deploy it, or remove the retired environment from this project before deleting the database.",
-            record.name
-        ));
     }
     Ok(())
 }
@@ -2200,17 +2089,11 @@ async fn reset(
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     ctx.require_admin()?;
-    let (record, home) = ctx.database(name)?;
+    let (_, home) = ctx.database(name)?;
     if !force
-        && database_users(
-            &ctx.config,
-            &ctx.network,
-            std::slice::from_ref(&record),
-            ctx.needs_replay,
-            DatabaseEngine::Sql,
-        )
-        .get(name)
-        .is_some_and(|db| db.environments.contains("production"))
+        && database_users(&ctx.config, &ctx.network, DatabaseEngine::Sql)
+            .get(name)
+            .is_some_and(|db| db.environments.contains("production"))
     {
         return Err(format!(
             "{name} is used by the production environment. Pass --force to reset it anyway."
@@ -2562,63 +2445,5 @@ mod tests {
         );
         assert!(binding_envs(&config, "sessions", DatabaseEngine::Sql).is_empty());
         assert_eq!(command_name(DatabaseEngine::Kv), "kv");
-    }
-
-    #[test]
-    fn channel_replay_users_select_restore_homes_and_protect_deletion_in_their_network() {
-        let config = TakoToml::parse(
-            r#"
-name = "shop"
-[envs.production]
-route = "shop.example.com"
-network = "0123456789abcdef0123456789abcdef"
-channels.db = "events"
-[envs.staging]
-route = "staging.example.com"
-network = "0123456789abcdef0123456789abcdef"
-[envs.preview]
-route = "preview.example.com"
-network = "fedcba9876543210fedcba9876543210"
-channels.db = "events"
-[envs.development]
-channels.db = "local"
-"#,
-        )
-        .unwrap();
-        let network = config.envs["production"].network.as_deref().unwrap();
-        let record = |name: &str, owner: Option<&str>| DatabaseRecord {
-            name: name.into(),
-            server: "edge".into(),
-            generation: "g".into(),
-            created_at_unix_secs: 0,
-            engine: DatabaseEngine::Sql,
-            channel_owner: owner.map(str::to_owned),
-        };
-        let records = [
-            record("events", None),
-            record("generated", Some("shop/staging")),
-            record("retired", Some("shop/production")),
-        ];
-        let users = database_users(&config, network, &records, true, DatabaseEngine::Sql);
-        assert_eq!(users.len(), 2);
-        for (db, env) in [("events", "production"), ("generated", "staging")] {
-            assert_eq!(users[db].environments, BTreeSet::from([env]));
-            assert_eq!(users[db].channel_replay, BTreeSet::from([env]));
-        }
-        assert!(project_bindings(&config, DatabaseEngine::Sql).is_empty());
-        assert!(
-            check_service_delete(&config, network, &records[0], true)
-                .unwrap_err()
-                .contains("production")
-        );
-        assert!(
-            check_service_delete(&config, network, &records[1], true)
-                .unwrap_err()
-                .contains("staging")
-        );
-        assert!(check_service_delete(&config, network, &records[2], true).is_ok());
-        // Once the code drops its channels, only the explicit selection is in use.
-        assert!(check_service_delete(&config, network, &records[0], false).is_err());
-        assert!(check_service_delete(&config, network, &records[1], false).is_ok());
     }
 }

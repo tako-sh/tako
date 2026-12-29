@@ -396,17 +396,6 @@ impl TakoToml {
                     "Environment '{env_name}' binds '{name}' in both db and kv; give the KV store binding another name"
                 )));
             }
-            if let Some(channels) = &env_config.channels {
-                tako_core::validate_database_name(&channels.db).map_err(|error| {
-                    ConfigError::Validation(format!("[envs.{env_name}.channels].db: {error}"))
-                })?;
-                if env_config.kv.values().any(|store| *store == channels.db) {
-                    return Err(ConfigError::Validation(format!(
-                        "[envs.{env_name}.channels].db names '{}', which this environment binds as a KV store; channel replay needs a SQL database",
-                        channels.db
-                    )));
-                }
-            }
             if let Some(backup) = &env_config.backup {
                 validate_backup_config(self, env_name, backup)?;
             }

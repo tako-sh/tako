@@ -126,6 +126,10 @@ fn begin_write(db: &Database) -> Result<WriteTransaction, StateStoreError> {
 }
 
 impl StateStore {
+    pub(crate) fn replay_socket(&self) -> PathBuf {
+        self.path.with_file_name("replay.sock")
+    }
+
     pub fn open(path: PathBuf, encryption_key: [u8; 32]) -> Result<Self, StateStoreError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;

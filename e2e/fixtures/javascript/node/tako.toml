@@ -17,6 +17,3 @@ runtime_setup = 'test "$(node --version)" = v24.24.0 && npm --version'
 [envs.production]
 route = "node-e2e.example.com"
 storages = { uploads = "local" }
-
-[envs.production.channels]
-db = "channel-replay"

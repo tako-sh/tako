@@ -430,169 +430,57 @@ async fn restoring_releases_running_workflows_within_their_attempt_limits() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[tokio::test]
-async fn committed_replay_bindings_survive_restart_without_authorizing_application_sql() {
-    use hyper::StatusCode;
-    use tako_core::{CHANNEL_REPLAY_BINDING, DatabaseBinding, channel_replay_grant_scope};
-    use tako_db::http::{self, Access};
-
-    const APP: &str = "web/production";
+async fn replay_cannot_grant_or_use_application_sql() {
     let temp = TempDir::new().unwrap();
-    let original = state(&temp);
-    create(&original, ID, None).await;
-    let scope = channel_replay_grant_scope(APP);
-    let grant = |scope: &str| Command::GrantDatabases {
-        app: scope.into(),
-        databases: vec![ID.into()],
-        keep_existing: false,
-    };
-    for malformed in [
+    let server = state(&temp);
+    create(&server, ID, None).await;
+    for app in [
         "web#channels",
+        "web/production#channels",
         "web/production#release",
         "web/production#other#channels",
     ] {
-        assert!(!error(&original, grant(malformed)).await.is_empty());
+        let grant = Command::GrantDatabases {
+            app: app.into(),
+            databases: vec![ID.into()],
+            keep_existing: false,
+        };
+        assert!(!error(&server, grant).await.is_empty());
     }
-    let key = ok(&original, grant(&scope)).await["peer_key"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let mut config = ProjectConfig {
-        name: "web".into(),
-        environment: "production".into(),
-        version: "v1".into(),
-        stopped: true,
-        ..Default::default()
-    };
-    let release = crate::release::release_app_path(temp.path(), &config);
-    std::fs::create_dir_all(&release).unwrap();
-    write_release_manifest(&release, "container", "", &["/bin/true"], None, 300);
+    let config = ProjectConfig::default();
     let requested = HashMap::from([(
-        CHANNEL_REPLAY_BINDING.into(),
-        DatabaseBinding {
+        "@channels".into(),
+        tako_core::DatabaseBinding {
             name: ID.into(),
             server: "edge".into(),
-            peer_key: Some(key.clone()),
+            peer_key: None,
             engine: tako_core::DatabaseEngine::Sql,
         },
     )]);
-    config.databases = original
-        .databases
-        .prepare_bindings(&HashMap::new(), requested.clone(), &config)
-        .unwrap();
-    original
-        .state_store
-        .commit_deployment(&config, &[], None, None)
-        .unwrap();
-    let connection = original.channel_replay_database(APP).unwrap().unwrap();
     assert!(
-        original
+        server
             .databases
-            .begin_release(APP, &config, requested)
+            .prepare_bindings(&HashMap::new(), requested.clone(), &config)
             .is_err()
     );
-    assert!(original.databases.connections(&config.databases).is_empty());
-    let debug = format!("{config:?}");
-    assert!(!debug.contains(&key) && !debug.contains(&connection.auth_token));
-    drop(original);
-
-    let restored = state(&temp);
-    let database = &restored.databases.host;
-    restored.start_databases(None).await.unwrap();
-    // Status/delete must account for bindings even before the app has been restored.
-    let status = ok(
-        &restored,
-        Command::DatabaseStatus {
-            name: Some(ID.into()),
+    assert!(
+        server
+            .databases
+            .begin_release("web/production", &config, requested)
+            .is_err()
+    );
+    assert!(server.state_store.all_database_grants().unwrap().is_empty());
+    assert_eq!(query(&server, ID, "SELECT 1").await["rows"], json!([[1]]));
+    ok(
+        &server,
+        Command::DeleteDatabase {
+            name: ID.into(),
+            generation: None,
+            keep_snapshots: false,
         },
     )
     .await;
-    assert_eq!(status["databases"][0]["bindings"], json!([scope]));
-    assert_eq!(status["databases"][0]["remote_grants"], json!([scope]));
-    let delete = || Command::DeleteDatabase {
-        name: ID.into(),
-        generation: None,
-        keep_snapshots: false,
-    };
-    assert!(error(&restored, delete()).await.contains(&scope));
-    restored.resume_apps_from_state_store().await.unwrap();
-    assert_eq!(
-        restored.channel_replay_database(APP).unwrap().unwrap(),
-        connection
-    );
-    let sql = || hyper::Request::post("/v3/pipeline");
-    let body = || {
-        http_body_util::Full::new(bytes::Bytes::from_static(
-            br#"{"requests":[{"type":"execute","stmt":{"sql":"SELECT 1"}}]}"#,
-        ))
-    };
-    let peer = "127.0.0.1:12345".parse().unwrap();
-    let probe = || {
-        sql()
-            .header("authorization", format!("Bearer {}", connection.auth_token))
-            .body(body())
-            .unwrap()
-    };
-    assert_eq!(
-        http::handle(database, &Access::Apps, peer, probe())
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    let access = Access::Peers {
-        allow: Arc::new(|ip| ip.is_loopback()),
-    };
-    for (name, expected) in [(&*scope, StatusCode::OK), (APP, StatusCode::FORBIDDEN)] {
-        let request = sql()
-            .header(http::SCOPE_HEADER, name)
-            .header(http::DATABASE_HEADER, ID)
-            .header(http::KEY_HEADER, &key)
-            .body(body())
-            .unwrap();
-        assert_eq!(
-            http::handle(database, &access, peer, request)
-                .await
-                .status(),
-            expected
-        );
-    }
-    for app in [APP, scope.as_str()] {
-        assert!(matches!(
-            migrate(&restored, vec![], false, Some(app)).await,
-            Response::Error { .. }
-        ));
-        assert!(
-            error(
-                &restored,
-                Command::SnapshotDatabase {
-                    name: ID.into(),
-                    reason: SnapshotReason::Release,
-                    app: Some(app.into()),
-                }
-            )
-            .await
-            .contains("does not use")
-        );
-    }
-    assert_eq!(query(&restored, ID, "SELECT 1").await["rows"], json!([[1]]));
-    ok(&restored, Command::Delete { app: APP.into() }).await;
-    assert!(restored.channel_replay_database(APP).unwrap().is_none());
-    restored.refresh_database_routes();
-    assert_eq!(
-        http::handle(database, &Access::Apps, peer, probe())
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    // A grant may be all that remains on a remote home. Delete revokes it too.
-    ok(&restored, delete()).await;
-    assert!(
-        restored
-            .state_store
-            .all_database_grants()
-            .unwrap()
-            .is_empty()
-    );
-    restored.stop_databases().await;
+    server.stop_databases().await;
 }
 
 #[tokio::test]

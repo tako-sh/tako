@@ -95,18 +95,6 @@
       "required": ["run"],
       "type": "object"
     },
-    "ChannelsConfig": {
-      "additionalProperties": false,
-      "properties": {
-        "db": {
-          "description": "Hosted database name for channel replay, separate from app database bindings.",
-          "pattern": "^[a-z][a-z0-9_-]{0,62}$",
-          "type": "string"
-        }
-      },
-      "required": ["db"],
-      "type": "object"
-    },
     "ComposeConfig": {
       "additionalProperties": false,
       "description": "One deployment group. Compose owns the service processes and shared resources.",
@@ -221,10 +209,6 @@
         "backup": {
           "$ref": "#/$defs/BackupConfig",
           "description": "Default backup storage of the hosted databases and KV stores this\nenvironment binds."
-        },
-        "channels": {
-          "$ref": "#/$defs/ChannelsConfig",
-          "description": "Channel replay settings for this environment."
         },
         "db": {
           "additionalProperties": {

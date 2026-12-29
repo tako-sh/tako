@@ -39,14 +39,12 @@ pub(crate) struct StorageBinding {
 #[serde(tag = "usage", rename_all = "snake_case")]
 pub(crate) enum DatabaseUsage {
     Binding { binding: String },
-    ChannelReplay,
 }
 
 impl DatabaseUsage {
     pub(crate) fn label(&self) -> &str {
         match self {
             Self::Binding { binding } => binding,
-            Self::ChannelReplay => "channel replay",
         }
     }
 }
@@ -112,14 +110,9 @@ impl ProjectResources {
                     .iter()
                     .filter(|env| env.network_id.as_ref() == Some(network_id))
                 {
-                    for db in env.databases.iter().filter(|db| db.database == record.name) {
+                    if env.databases.iter().any(|db| db.database == record.name) {
                         let scope = tako_core::project_deployment_id(&self.name, &env.name);
-                        users.insert(match db.usage {
-                            DatabaseUsage::Binding { .. } => scope,
-                            DatabaseUsage::ChannelReplay => {
-                                tako_core::channel_replay_grant_scope(&scope)
-                            }
-                        });
+                        users.insert(scope);
                     }
                     if env.kv.iter().any(|store| store.database == record.name) {
                         users.insert(tako_core::project_deployment_id(&self.name, &env.name));
@@ -143,7 +136,6 @@ pub(crate) fn load(
     let project_name = config.name.clone().unwrap_or_else(|| "app".to_string());
     let secrets = context.load_secrets(ui).unwrap_or_default();
     let aliases = LocalNetworks::load().ok();
-    let needs_replay = super::deploy::project_needs_channel_replay(&context.project_dir, &config);
 
     let mut databases = BTreeMap::new();
     let mut envs = Vec::new();
@@ -191,7 +183,6 @@ pub(crate) fn load(
             &name,
             &config,
             &secrets,
-            needs_replay,
             access,
             servers,
             alias.map(|alias| alias.alias).or(network_id.clone()),
@@ -245,7 +236,6 @@ pub(crate) fn env_resources(
     name: &str,
     config: &TakoToml,
     secrets: &SecretsStore,
-    needs_replay: bool,
     access: Access,
     servers: Result<Vec<String>, String>,
     network: Option<String>,
@@ -303,16 +293,8 @@ pub(crate) fn env_resources(
         bindings.sort_by(|a, b| a.usage.label().cmp(b.usage.label()));
         bindings
     };
-    let mut databases = env.map(|env| bindings(&env.databases)).unwrap_or_default();
+    let databases = env.map(|env| bindings(&env.databases)).unwrap_or_default();
     let kv = env.map(|env| bindings(&env.kv)).unwrap_or_default();
-    if let Some(database) = replay_database(config, name, records, needs_replay) {
-        databases.push(ProjectDatabase {
-            usage: DatabaseUsage::ChannelReplay,
-            server: database_servers.get(database).cloned(),
-            database: database.to_owned(),
-        });
-    }
-
     let credentials = readable.then(|| {
         let mut names: Vec<String> = secrets
             .get_env_credentials(name)
@@ -337,38 +319,8 @@ pub(crate) fn env_resources(
     }
 }
 
-/// Hosted replay uses a database without creating an app SQL binding. Like
-/// deploy planning, the generated database is selected only while the
-/// project's code uses channels (`needs_replay`); otherwise it stays in the
-/// directory unused.
-pub(crate) fn replay_database<'a>(
-    config: &'a TakoToml,
-    env: &str,
-    records: &'a [DatabaseRecord],
-    needs_replay: bool,
-) -> Option<&'a str> {
-    if env == "development" {
-        return None;
-    }
-    let spec = config.envs.get(env)?;
-    let configured = spec.channels.as_ref().map(|c| c.db.as_str());
-    if configured.is_some() || !needs_replay {
-        return configured;
-    }
-    let owner = tako_core::project_deployment_id(config.name.as_deref()?, env);
-    records.iter().find_map(|record| {
-        let recorded = record.channel_owner.as_deref();
-        (recorded == Some(owner.as_str())).then_some(record.name.as_str())
-    })
-}
-
-/// Display a server-reported SQL or channel replay grant scope.
 pub(crate) fn database_user_label(scope: &str) -> String {
-    if let Some(app) = scope.strip_suffix("#channels") {
-        format!("{app} (channel replay)")
-    } else {
-        scope.to_owned()
-    }
+    scope.to_owned()
 }
 
 /// Whether the environment's routes need `ssl.cloudflare` and it isn't set.

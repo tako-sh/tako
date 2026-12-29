@@ -121,7 +121,7 @@ describe("deploy --dry-run", () => {
     expect(result.error.message).toContain("route");
   });
 
-  test("previews the workflow broker and channel and SQL databases without editing the config", async () => {
+  test("previews broker use and SQL database creation without editing the config", async () => {
     await setupProject({ servers: { solo: { host: "10.0.0.1" } } });
     const configPath = join(tempDir, "tako.toml");
     await appendFile(configPath, 'db = { main = "orders" }\n');
@@ -147,12 +147,10 @@ describe("deploy --dry-run", () => {
     ]);
     if (exitCode !== 0) throw new Error(`deploy --dry-run exited ${exitCode}\n${stderr}`);
     const result = JSON.parse(stdout);
-    expect(result.channel_database).toMatchObject({ implicit: true, server: "solo" });
+    expect(result.channel_broker).toBe(true);
+    expect(result.channel_database).toBeUndefined();
     expect(result.workflow_broker).toBe(true);
-    expect(result.create_databases).toEqual([
-      { name: result.channel_database.name, server: "solo" },
-      { name: "orders", server: "solo" },
-    ]);
+    expect(result.create_databases).toEqual([{ name: "orders", server: "solo" }]);
     expect(await readFile(configPath, "utf8")).toBe(config);
   });
 
@@ -160,15 +158,15 @@ describe("deploy --dry-run", () => {
     await setupProject({ servers: { east: { host: "10.0.0.1" }, west: { host: "10.0.0.2" } } });
     const path = join(tempDir, "tako.toml");
     const config = (await readFile(path, "utf8")).replace('["east", "west"]', '["east"]');
-    await writeFile(path, config + '[envs.production.channels]\ndb = "chat-replay"\n');
+    await writeFile(path, config + 'db = { chat = "chat-data" }\n');
     const { term, exitCode } = await run(["--dry-run", "deploy"], {
       cwd: tempDir,
       cols: 400,
       env: { HOME: tempDir, TAKO_HOME: takoHome },
     });
     expect(exitCode).toBe(1);
-    expect(term.fullText()).toContain("tako db create chat-replay --server west --network");
-    expect(term.fullText()).toContain("tako db create chat-replay --server east --network");
+    expect(term.fullText()).toContain("tako db create chat-data --server west --network");
+    expect(term.fullText()).toContain("tako db create chat-data --server east --network");
   });
 
   test("shows app summary when env is auto-resolved", async () => {

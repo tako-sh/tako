@@ -789,7 +789,9 @@ async fn wake_seam_never_reinserts_or_echoes_and_commit_dispatches_only_hint() {
             ..
         }
     ));
-    let ChannelTarget::Hosted { token } = replay.target();
+    let ChannelTarget::Hosted { token } = replay.target() else {
+        unreachable!()
+    };
     assert!(!String::from_utf8_lossy(&packet.bytes).contains(token.as_str()));
     assert!(rows(&store).await.is_empty());
 }

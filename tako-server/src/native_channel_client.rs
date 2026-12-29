@@ -175,11 +175,11 @@ impl ProxyChannelStore {
         target: ChannelTarget,
         link: Arc<dyn BrokerLink>,
     ) -> Result<Self, ChannelError> {
-        let config = target.config(&app);
+        let source = (target.clone(), app.clone());
         link.register(app.clone(), target.clone())
             .await
             .map_err(|_| unavailable())?;
-        let store = tokio::task::spawn_blocking(move || ChannelStore::open_reader_config(config))
+        let store = tokio::task::spawn_blocking(move || source.0.open_store(&source.1, true, None))
             .await
             .map_err(|_| ChannelError::Storage("channel store worker failed".into()))?
             .map_err(|error| error.or_storage("cannot open channel storage"))?;
@@ -269,6 +269,9 @@ impl ProxyChannelStore {
         channel: &str,
         auth: &ChannelAuthResponse,
     ) -> Result<(), ChannelError> {
+        if auth.ephemeral || channel.starts_with(tako_channels::PRESENCE_CHANNEL_PREFIX) {
+            return Ok(());
+        }
         self.ensure_ready().await?;
         if let Some(native) = &self.native {
             native

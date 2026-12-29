@@ -67,14 +67,6 @@ pub(crate) fn project_needs_workflows(project_dir: &Path, tako_config: &TakoToml
     )
 }
 
-/// Whether the project's code uses channels, presence or stores, which keep
-/// their history in the environment's channel replay backend.
-pub(crate) fn project_needs_channel_replay(project_dir: &Path, tako_config: &TakoToml) -> bool {
-    let adapter =
-        super::resolve_build_adapter(project_dir, tako_config).unwrap_or(BuildAdapter::Unknown);
-    needs_channel_replay(project_dir, tako_config, adapter)
-}
-
 pub(in crate::commands::deploy) fn needs_channel_replay(
     project_dir: &Path,
     tako_config: &TakoToml,
@@ -96,7 +88,7 @@ pub(in crate::commands::deploy) fn needs_channel_replay(
         }
     }
     let app_root = crate::build::js::js_app_root_dir(project_dir, tako_config.js_app_root());
-    ["channels", "presence", "stores"].iter().any(|kind| {
+    ["channels", "stores"].iter().any(|kind| {
         let entries = match std::fs::read_dir(app_root.join(kind)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,

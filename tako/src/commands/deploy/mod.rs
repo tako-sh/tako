@@ -45,7 +45,6 @@ use project::{acquire_project_deploy_lock, source_bundle_root};
 use remote::deploy_to_server;
 use task_tree::{DeployTaskTreeController, build_image_target_groups};
 
-pub(crate) use config::project_needs_channel_replay;
 pub(crate) use manifest::resolve_deploy_main;
 
 // Server placement uses inventory keys, while workflow overrides are keyed by member name.
@@ -54,14 +53,6 @@ fn workflow_server_name<'a>(servers: &'a ServerInventory, key: &'a str) -> &'a s
         .get(key)
         .and_then(|server| server.native.as_ref())
         .map_or(key, |target| target.server_name.as_str())
-}
-
-/// A deploy-only client cannot create a service's generated database.
-fn unprovisioned_service(service: databases::Service) -> String {
-    format!(
-        "Keep the servers' current {} database (creating one needs a full-access deploy)",
-        service.table()
-    )
 }
 
 /// Deployment configuration
@@ -79,7 +70,6 @@ struct DeployConfig {
     ssl: tako_core::SslBinding,
     /// Database bindings, sent with the release command and the deploy.
     databases: HashMap<String, tako_core::DatabaseBinding>,
-    channel_database: Option<tako_core::DatabaseBinding>,
     main: String,
 
     /// Configured release command, used to schedule the leader hook.
@@ -138,19 +128,8 @@ pub(super) fn resolve_release_command(config: &TakoToml, env_name: &str) -> Opti
 }
 
 impl DeployConfig {
-    /// Scoped clients assert only the runtime services' targets. The server
-    /// supplies the existing bindings' secret peer keys and preserves all app
-    /// SQL bindings.
     fn deploy_databases(&self, full: bool) -> Option<HashMap<String, tako_core::DatabaseBinding>> {
-        let mut bindings = if full {
-            self.databases.clone()
-        } else {
-            HashMap::new()
-        };
-        if let Some(replay) = &self.channel_database {
-            bindings.insert(tako_core::CHANNEL_REPLAY_BINDING.to_owned(), replay.clone());
-        }
-        (full || !bindings.is_empty()).then_some(bindings)
+        full.then(|| self.databases.clone())
     }
 
     fn release_command_payload(&self, release_dir: &str) -> Option<tako_core::Command> {
@@ -371,11 +350,8 @@ async fn run_async(
     }
     // Only deploys that bind, select, provision or revoke a database read the
     // directory, so an unreadable record cannot block unrelated apps.
-    let reads_directory = configure_bindings
-        || !environment.databases.is_empty()
-        || !environment.kv.is_empty()
-        || environment.channels.is_some()
-        || needs_replay;
+    let reads_directory =
+        configure_bindings || !environment.databases.is_empty() || !environment.kv.is_empty();
     let mut database_records = if reads_directory {
         tokio::task::block_in_place(|| {
             crate::network::databases::list_from(&network, ctx.is_dry_run())
@@ -388,20 +364,9 @@ async fn run_async(
         &servers,
         &network.id,
         &env,
-        &deployment_app_name,
         &database_records,
         configure_bindings,
-        needs_replay,
     )?;
-    {
-        let service = databases::Service::Channels;
-        if database_plan.service(service).unprovisioned && !ctx.is_dry_run() {
-            output::hint(&format!(
-                "No {} database is provisioned for {env}; the servers keep their current one. Deploy once with full access to provision it.",
-                service.table()
-            ));
-        }
-    }
     if ctx.is_dry_run() {
         for (name, home) in &database_plan.create {
             output::dry_run_skip(&format!(
@@ -409,24 +374,10 @@ async fn run_async(
                 home.name
             ));
         }
-        {
-            let service = databases::Service::Channels;
-            let planned = database_plan.service(service);
-            if let Some(binding) = &planned.binding {
-                output::dry_run_skip(&format!(
-                    "Use {} database {} on {} ({})",
-                    service.table(),
-                    binding.database_name,
-                    binding.home.name,
-                    if planned.implicit {
-                        "automatic"
-                    } else {
-                        "configured"
-                    }
-                ));
-            } else if planned.unprovisioned {
-                output::dry_run_skip(&unprovisioned_service(service));
-            }
+        if needs_replay {
+            output::dry_run_skip(
+                "Use network broker for durable channel replay and Store invalidations",
+            );
         }
         if needs_workflows {
             output::dry_run_skip("Use network broker for workflows");
@@ -444,8 +395,7 @@ async fn run_async(
                 "ok": true, "command": "deploy", "dry_run": true, "app": deployment_app_name,
                 "servers": server_names, "source": "cached_network",
                 "create_databases": database_plan.create.iter().map(|(name, home)| serde_json::json!({"name":name,"server":home.name})).collect::<Vec<_>>(),
-                "channel_database": database_plan.replay.binding.as_ref().map(|b| serde_json::json!({"name":b.database_name,"server":b.home.name,"implicit":database_plan.replay.implicit})),
-                "channel_replay_unprovisioned": database_plan.replay.unprovisioned,
+                "channel_broker": needs_replay,
                 "workflow_broker":needs_workflows,
             }));
         }
@@ -617,24 +567,7 @@ async fn run_async(
         .ok_or("no servers selected for deploy")?;
     let release_command = resolve_release_command(&tako_config, &env);
     if configure_bindings {
-        databases::provision(
-            &database_plan,
-            &network,
-            &deployment_app_name,
-            &mut database_records,
-        )
-        .await?;
-        if tako_config.record_runtime_databases(
-            &context.config_path,
-            &env,
-            &network.id,
-            database_plan.generated_bindings_to_record(),
-        )? {
-            output::hint(&format!(
-                "Recorded the database bindings for {env} in {}.",
-                context.config_path.display()
-            ));
-        }
+        databases::provision(&database_plan, &network, &mut database_records).await?;
     }
     // An administrator's deploy also revokes the grants of an environment
     // that no longer binds the network's databases.
@@ -657,12 +590,6 @@ async fn run_async(
         .await?;
         databases::apply_peer_keys(&mut database_plan.sql, &prepared.peer_keys);
         databases::apply_peer_keys(&mut database_plan.kv, &prepared.peer_keys);
-        if let Some(replay) = &mut database_plan.replay.binding {
-            replay.binding.peer_key = prepared
-                .replay_peer_keys
-                .get(&replay.home.device_id)
-                .cloned();
-        }
         granted = Some(prepared);
     }
     // Pin the environment's secret snapshot on the leader once it holds what
@@ -696,7 +623,6 @@ async fn run_async(
                 &database_plan.kv,
             ))
             .collect(),
-        channel_database: database_plan.replay.binding.map(|replay| replay.binding),
         main: manifest_main,
         release_command,
         configure_bindings,

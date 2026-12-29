@@ -21,12 +21,6 @@ fn release_command_payload_pins_the_secret_snapshot() {
                 engine: tako_core::DatabaseEngine::Sql,
             },
         )]),
-        channel_database: Some(tako_core::DatabaseBinding {
-            name: "replay".into(),
-            server: "s2".into(),
-            peer_key: None,
-            engine: tako_core::DatabaseEngine::Sql,
-        }),
         ssl: tako_core::SslBinding::default(),
         main: "index.ts".to_string(),
         release_command: Some("migrations/run.ts".to_string()),
@@ -56,10 +50,8 @@ fn release_command_payload_pins_the_secret_snapshot() {
         "release commands get only SQL bindings"
     );
     let full = cfg.deploy_databases(true).unwrap();
-    assert_eq!(full.len(), 2);
-    let scoped = cfg.deploy_databases(false).unwrap();
-    assert_eq!(scoped.len(), 1);
-    assert_eq!(scoped[tako_core::CHANNEL_REPLAY_BINDING].name, "replay");
+    assert_eq!(full, cfg.databases);
+    assert!(cfg.deploy_databases(false).is_none());
 }
 
 #[test]

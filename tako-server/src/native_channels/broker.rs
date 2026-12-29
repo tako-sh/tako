@@ -128,6 +128,7 @@ pub(super) struct Application {
     presence_queried: std::collections::BTreeSet<DeviceId>,
 }
 pub(super) struct Broker {
+    pub replay_socket: std::path::PathBuf,
     pub apps: BTreeMap<ProjectEnv, Application>,
     pub peers: live::Peers,
     live: Arc<Mutex<live::Live>>,
@@ -151,6 +152,7 @@ impl Broker {
         let live = Arc::new(Mutex::new(live::Live::default()));
         let peers = live.lock().peers.clone();
         Self {
+            replay_socket: Default::default(),
             apps: BTreeMap::new(),
             peers,
             live,
@@ -225,9 +227,11 @@ impl Broker {
             return Err(error("channel app limit reached"));
         }
         target.validate().map_err(error)?;
-        let config = target.config(&app);
+        let source = (target.clone(), app.clone(), self.replay_socket.clone());
         let open = tokio::task::spawn_blocking(move || {
-            ChannelStore::open_config(config)
+            source
+                .0
+                .open_store(&source.1, false, Some(&source.2))
                 .map(Arc::new)
                 .map_err(|_| error("cannot open channel storage"))
         });

@@ -149,10 +149,7 @@ fn replay_scope(config_path: &str) -> String {
 /// The project's replay database, as the binding the dev host serves.
 fn replay_bindings(project_dir: &str) -> HashMap<String, String> {
     let path = crate::databases::runtime_database_path(project_dir, "channels");
-    HashMap::from([(
-        tako_core::CHANNEL_REPLAY_BINDING.to_string(),
-        path.display().to_string(),
-    )])
+    HashMap::from([("@channels".to_string(), path.display().to_string())])
 }
 
 /// Serve the project's dev replay database to the app registered at
@@ -166,7 +163,7 @@ pub(crate) async fn provision(
     let scope = replay_scope(config_path);
     let connection = crate::databases::connect(&scope, &replay_bindings(project_dir))
         .await?
-        .remove(tako_core::CHANNEL_REPLAY_BINDING)
+        .remove("@channels")
         .ok_or("the channel replay binding was not served")?;
     channels.provision(&scope, app_id, connection);
     Ok(())

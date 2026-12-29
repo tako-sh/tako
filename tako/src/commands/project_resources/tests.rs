@@ -50,7 +50,6 @@ fn record(name: &str, server: &str) -> DatabaseRecord {
         generation: "g1".into(),
         created_at_unix_secs: 0,
         engine: tako_core::DatabaseEngine::Sql,
-        channel_owner: None,
     }
 }
 
@@ -60,7 +59,6 @@ fn a_full_client_sees_counts_credential_names_and_bindings() {
         "production",
         &config(),
         &secrets(),
-        true,
         Access::Full,
         Ok(vec!["edge-a".into()]),
         Some("main".into()),
@@ -107,7 +105,6 @@ fn a_deploy_client_sees_databases_and_servers_and_a_note_about_secrets() {
         "production",
         &config(),
         &SecretsStore::default(),
-        true,
         Access::Deploy,
         Ok(vec!["edge-a".into()]),
         Some("main".into()),
@@ -129,72 +126,12 @@ fn a_deploy_client_sees_databases_and_servers_and_a_note_about_secrets() {
 }
 
 #[test]
-fn channel_replay_status_names_the_database_without_an_app_binding() {
-    let config = TakoToml::parse(
-        r#"
-name = "shop"
-[envs.production]
-route = "shop.example.com"
-channels.db = "events"
-[envs.staging]
-route = "staging.example.com"
-"#,
-    )
-    .unwrap();
-    let owned = DatabaseRecord {
-        channel_owner: Some("shop/staging".into()),
-        ..record("generated", "edge-b")
-    };
-    let records = [record("events", "edge-a"), owned];
-    for (name, database, server) in [
-        ("production", "events", "edge-a"),
-        ("staging", "generated", "edge-b"),
-    ] {
-        let env = env_resources(
-            name,
-            &config,
-            &SecretsStore::default(),
-            true,
-            Access::Deploy,
-            Ok(vec![]),
-            Some("main".into()),
-            Some(NETWORK.into()),
-            &records,
-            &ServerInventory::default(),
-        );
-        assert_eq!(
-            serde_json::to_value(env.databases).unwrap(),
-            serde_json::json!([{"database":database, "server":server, "usage":"channel_replay"}]),
-        );
-    }
-    assert_eq!(
-        replay_database(&config, "production", &[], true),
-        Some("events")
-    );
-    assert_eq!(replay_database(&config, "staging", &[], true), None);
-    assert_eq!(
-        replay_database(&config, "staging", &records, true),
-        Some("generated")
-    );
-    // Code without channels leaves only an explicit selection in use.
-    assert_eq!(replay_database(&config, "staging", &records, false), None);
-    assert_eq!(
-        replay_database(&config, "production", &records, false),
-        Some("events")
-    );
-}
-
-#[test]
 fn databases_on_a_server_name_the_environments_that_bind_them() {
-    let mut config = config();
-    config.envs.get_mut("production").unwrap().channels = Some(crate::config::ChannelsConfig {
-        db: "orders".into(),
-    });
+    let config = config();
     let env = env_resources(
         "production",
         &config,
         &secrets(),
-        true,
         Access::Full,
         Ok(vec![]),
         None,
@@ -227,13 +164,7 @@ fn databases_on_a_server_name_the_environments_that_bind_them() {
         project.databases_on("dev-a"),
         vec![
             ("audit".to_string(), vec![]),
-            (
-                "orders".to_string(),
-                vec![
-                    "shop/production".to_string(),
-                    "shop/production#channels".to_string()
-                ]
-            ),
+            ("orders".to_string(), vec!["shop/production".to_string(),]),
         ]
     );
     assert_eq!(

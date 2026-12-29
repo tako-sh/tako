@@ -14,6 +14,3 @@ route = "cw-e2e.example.com"
 db = { messages = "messages" }
 # A release command gets only its app SQL bindings, including on the remote node.
 release = "release.ts"
-
-[envs.production.channels]
-db = "channel-replay"

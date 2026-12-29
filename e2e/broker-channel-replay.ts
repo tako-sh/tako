@@ -56,8 +56,8 @@ async function resume(server: string, after: string, expected: Event[]) {
   }
 }
 
-function db(...args: string[]) {
-  return JSON.parse(execFileSync(cli!, ["--ci", "--json", "db", ...args], { encoding: "utf8" }));
+function tako(...args: string[]) {
+  return JSON.parse(execFileSync(cli!, ["--ci", "--json", ...args], { encoding: "utf8" }));
 }
 
 const first = await publish(home, 1);
@@ -66,31 +66,15 @@ assert.notEqual(first.publisher, second.publisher, "both apps must commit from d
 const cursor = await resume(peer, first.event.id, [second.event]);
 const concurrent = await Promise.all([publish(home, 3), publish(peer, 4)]);
 const position = (event: Event) => Number(event.id.split(".").at(-1));
-// Acknowledgements can arrive in a different order than the database commits.
+// Acknowledgements can arrive in a different order than JetStream commits.
 const tail = concurrent.map(({ event }) => event).sort((a, b) => position(a) - position(b));
 assert.ok(position(tail[0]!) < position(tail[1]!), "writers must get distinct positions");
 
-const database = "channel-replay";
-const { rows } = db(
-  "query",
-  database,
-  `SELECT id, json_extract(data_json, '$.message') FROM tako_replay_messages
-   WHERE app = 'cw-e2e/production' AND channel = 'demo' AND type = 'message'
-     AND json_extract(data_json, '$.message') LIKE '${prefix}-%' ORDER BY id`,
-);
-// The SQL cursor's final component is its stored sequence. Match each
-// acknowledgement to exactly one row before reconnecting either reader.
-assert.deepEqual(
-  rows,
-  [first.event, second.event, ...tail].map((event) => [position(event), event.data.message]),
-);
 await resume(home, cursor, tail);
 await resume(peer, cursor, tail);
-
-const scope = "cw-e2e/production#channels";
-const [record] = db("status", database).databases;
-assert.equal(record.name, database);
-assert.equal(record.server, home);
-assert.deepEqual(record.status.bindings, [scope]);
-assert.deepEqual(record.status.remote_grants, [scope]);
-console.log(`Hosted channel replay verified through ${home}, ${peer}, and db query ${database}`);
+assert.equal(tako("broker", "status").online, true);
+assert.deepEqual(
+  tako("db", "list").databases.map((item: { name: string }) => item.name),
+  ["messages"],
+);
+console.log(`Broker channel replay verified through ${home} and ${peer}`);

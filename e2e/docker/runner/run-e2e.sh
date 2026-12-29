@@ -669,7 +669,7 @@ create_fixture_databases() {
   local -a tako=(env HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml")
   databases=$(bun -e '
     const env = Bun.TOML.parse(await Bun.file(process.argv[1]).text()).envs.production;
-    console.log([...new Set([...Object.values(env.db ?? {}), env.channels?.db].filter(Boolean))].join("\n"));
+    console.log([...new Set(Object.values(env.db ?? {}))].join("\n"));
   ' "$PROJECT_DIR/tako.toml")
   [[ -n "$databases" ]] || return 0
   while IFS= read -r database; do
@@ -679,13 +679,12 @@ create_fixture_databases() {
     "${tako[@]}" --json broker create | jq -e '.hostname == "broker.tako" and .online and (.hosts | length == 1)' >/dev/null
     "${tako[@]}" --json broker status | jq -e '.hostname == "broker.tako" and .phase == "serving"' >/dev/null
     "${tako[@]}" --json db list | jq -e --arg home "$server_host" '
-      (.databases | any(.name == "messages" and .in_project)) and
-      (.databases | any(.name == "channel-replay" and .server == $home and .channel_replay_envs == ["production"])) and
-      (.databases | length == 2)
+      (.databases | any(.name == "messages" and .server == $home and .in_project)) and
+      (.databases | length == 1)
     ' >/dev/null
-    "${tako[@]}" --dry-run --json deploy --env production | jq -e --arg home "$server_host" '
+    "${tako[@]}" --dry-run --json deploy --env production | jq -e '
       .dry_run and .create_databases == [] and
-      .channel_database == {name: "channel-replay", server: $home, implicit: false} and
+      .channel_broker == true and (.channel_database == null) and
       .workflow_broker == true
     ' >/dev/null
   fi
@@ -1624,9 +1623,6 @@ fi
 
 if [[ -f "$PROJECT_DIR/go.mod" ]]; then
   # ── Go fixture setup ─────────────────────────────────────────────
-  # Go fixtures use the SDK, which registers channels at runtime, so a
-  # multi-member network needs an explicit replay placement.
-  printf '\n[envs.production.channels]\ndb = "channel-replay"\n' >> "$PROJECT_DIR/tako.toml"
   # Copy the Go SDK module so the fixture's replace directive resolves.
   mkdir -p "$JS_WORKSPACE_DIR/sdk/go"
   cp -R "$WORKSPACE/sdk/go/." "$JS_WORKSPACE_DIR/sdk/go/"
@@ -1866,9 +1862,9 @@ if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/bun" && "${#SERVERS[@]}" -gt 1 
 fi
 
 if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
-  cp "$WORKSPACE/e2e/hosted-channel-replay.ts" "$PROJECT_DIR/check-hosted-replay.ts"
+  cp "$WORKSPACE/e2e/broker-channel-replay.ts" "$PROJECT_DIR/check-broker-replay.ts"
   (cd "$PROJECT_DIR" && HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" \
-    bun check-hosted-replay.ts "$TAKO_BIN" "$ROUTE_HOST" "$DATABASE_SERVER" "${SERVERS[1]%%:*}")
+    bun check-broker-replay.ts "$TAKO_BIN" "$ROUTE_HOST" "$DATABASE_SERVER" "${SERVERS[1]%%:*}")
 fi
 
 if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/tanstack-start" ]]; then

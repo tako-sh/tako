@@ -107,14 +107,9 @@ impl TakoProxy {
     ) -> std::result::Result<ChannelDefinitionMeta, ChannelError> {
         self.channel_registry
             .get_or_load(app_name, instance.build_version(), channel, || async {
-                let defs = fetch_channel_registry(app_name, instance).await?;
-                let store = self.channel_store_for_app(app_name).await?;
-                for definition in &defs {
-                    store
-                        .sync_channel_async(&definition.channel, &definition.lifecycle_auth())
-                        .await?;
-                }
-                Ok(defs)
+                // Looking up a live-only channel must never open replay
+                // storage for other definitions returned by the same app.
+                fetch_channel_registry(app_name, instance).await
             })
             .await
     }

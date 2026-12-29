@@ -783,20 +783,13 @@ mod tests {
                 resource: "media".into(),
                 credentials: readable.then_some(false),
             }],
-            databases: vec![
-                ProjectDatabase {
-                    usage: DatabaseUsage::Binding {
-                        binding: "main".into(),
-                    },
-                    database: "orders".into(),
-                    server: Some("edge-a".into()),
+            databases: vec![ProjectDatabase {
+                usage: DatabaseUsage::Binding {
+                    binding: "main".into(),
                 },
-                ProjectDatabase {
-                    usage: DatabaseUsage::ChannelReplay,
-                    database: "events".into(),
-                    server: Some("edge-b".into()),
-                },
-            ],
+                database: "orders".into(),
+                server: Some("edge-a".into()),
+            }],
             kv: vec![],
             note: (!readable).then(|| DEPLOY_CLIENT_NOTE.into()),
             access,
@@ -820,10 +813,10 @@ mod tests {
                 "Project shop",
                 "  production  network main  servers edge-a",
                 "    3 secrets  credentials ssl.cloudflare  storage uploads → media (no credentials)",
-                "    databases main → orders on edge-a, channel replay → events on edge-b",
+                "    databases main → orders on edge-a",
                 "  staging     network main (deploy client)  servers edge-a",
                 "    storage uploads → media",
-                "    databases main → orders on edge-a, channel replay → events on edge-b",
+                "    databases main → orders on edge-a",
                 "    Secrets and credentials need a full client.",
             ]
         );
@@ -994,10 +987,7 @@ mod tests {
         };
         let databases = vec![
             ("audit".to_string(), vec![]),
-            (
-                "orders".to_string(),
-                vec!["shop/production#channels".to_string()],
-            ),
+            ("orders".to_string(), vec!["shop/production".to_string()]),
         ];
         let lines: Vec<String> = format_server_status_lines("edge-a", None, &global, &databases)
             .into_iter()
@@ -1009,7 +999,7 @@ mod tests {
                 String::new(),
                 "  Databases".to_string(),
                 "    audit   not used by this project".to_string(),
-                "    orders  used by shop/production (channel replay)".to_string(),
+                "    orders  used by shop/production".to_string(),
             ]
         );
     }

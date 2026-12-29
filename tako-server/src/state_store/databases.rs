@@ -182,18 +182,6 @@ impl StateStore {
         }
     }
 
-    /// The app environment's channel replay binding, which a deploy of a
-    /// release that uses channels commits.
-    pub(crate) fn channel_credentials(
-        &self,
-        app: &str,
-    ) -> Result<Option<tako_core::DatabaseConnection>, StateStoreError> {
-        Ok(self
-            .get_app_databases(app)?
-            .get(tako_core::CHANNEL_REPLAY_BINDING)
-            .map(crate::databases::connection))
-    }
-
     /// Replaces an app environment's grant and returns its key, which stays
     /// the same while the environment keeps a grant. An empty set revokes
     /// the grant.

@@ -170,6 +170,12 @@ pub(crate) fn authorize_command(
         } => {
             validate_version_path(context.data_dir, &releases, version)?;
             validate_release_path(context.data_dir, scope, path)?;
+            if databases
+                .as_ref()
+                .is_some_and(|requested| requested.contains_key("@channels"))
+            {
+                return Err(DATABASES_DENIED);
+            }
             if !permissions.is_full() {
                 if let Some(storages) = storages {
                     validate_local_storages(context.data_dir, scope, storages)?;
@@ -178,7 +184,7 @@ pub(crate) fn authorize_command(
                 if let Some(requested) = databases.as_ref().filter(|set| !set.is_empty()) {
                     let current = provisioned_app(context, scope)?.databases;
                     // A deploy client asserts only its runtime services'
-                    // targets (`@channels`, `@workflows`); each must match
+                    // targets. Each must match
                     // what a full client committed.
                     let matches = if requested
                         .keys()
@@ -207,13 +213,16 @@ pub(crate) fn authorize_command(
         } => {
             validate_version_path(context.data_dir, &releases, version)?;
             validate_release_path(context.data_dir, scope, path)?;
+            if databases.contains_key("@channels") {
+                return Err(DATABASES_DENIED);
+            }
             if !permissions.is_full() && storages.is_some() {
                 return Err(Denial("Release hooks use provisioned storage bindings."));
             }
             if !permissions.is_full() && !databases.is_empty() {
                 let provisioned = provisioned_app(context, scope)?;
                 if databases.iter().any(|(name, binding)| {
-                    name == tako_core::CHANNEL_REPLAY_BINDING
+                    tako_core::is_runtime_binding(name)
                         || !provisioned
                             .databases
                             .get(name)
@@ -627,15 +636,12 @@ mod tests {
         };
         f.databases.insert("main".into(), binding("shop"));
         f.databases
-            .insert(tako_core::CHANNEL_REPLAY_BINDING.into(), binding("replay"));
-        f.databases
             .insert(tako_core::WORKFLOWS_BINDING.into(), binding("runs"));
         let deploy = |f: &Fixture, databases: Value| {
             f.decode_command(json!({"command":"deploy","databases":databases}))
         };
         let runtime = |workflows: &str| {
             json!({
-                "@channels": {"name": "replay", "server": "edge"},
                 "@workflows": {"name": workflows, "server": "edge"},
             })
         };
@@ -720,25 +726,17 @@ mod tests {
     }
 
     #[test]
-    fn scoped_replay_assertions_require_a_provisioned_target_and_never_deliver_it_to_releases() {
+    fn replay_bindings_are_forbidden_on_deploy_and_release() {
         let mut f = Fixture::new();
         let replay = json!({"@channels":{"name":"streams","server":"edge"}});
-        let mut deploy = f.decode_command(json!({"command":"deploy","databases": replay}));
+        let deploy = f.decode_command(json!({"command":"deploy","databases": replay}));
         assert_eq!(f.authorize(&deploy), Err(DATABASES_DENIED));
         f.databases = serde_json::from_value(json!({
             "@channels":{"name":"streams","server":"edge","peer_key":"service-key"},
             "main":{"name":"orders","server":"edge","peer_key":"app-key"}
         }))
         .unwrap();
-        assert_eq!(f.authorize(&deploy), Ok(()));
-        keep_database_bindings(&f.permissions, &mut deploy);
-        assert!(matches!(
-            deploy,
-            Command::Deploy {
-                databases: None,
-                ..
-            }
-        ));
+        assert_eq!(f.authorize(&deploy), Err(DATABASES_DENIED));
         for altered in [
             json!({"@channels":{"name":"other","server":"edge"}}),
             json!({"@channels":{"name":"streams","server":"edge2"}}),

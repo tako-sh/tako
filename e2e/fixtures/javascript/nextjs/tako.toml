@@ -7,6 +7,3 @@ install = "npm ci --install-links --include=dev --no-audit --no-fund"
 
 [envs.production]
 route = "nextjs-e2e.example.com"
-
-[envs.production.channels]
-db = "channel-replay"

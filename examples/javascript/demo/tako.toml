@@ -23,6 +23,3 @@ network = "53eff50e98639ef5aa6377ae50f360f0"
 db = { mission = "demo" }
 routes = ["demo.tako.sh", "*.demo.tako.sh"]
 source_ip = "direct"
-
-[envs.production.channels]
-db = "demo-channels"

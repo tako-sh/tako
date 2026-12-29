@@ -29,7 +29,8 @@ impl DirectChannelStores {
         // Opened without the lock, so one app's unreachable database does
         // not hold up every other app's requests.
         let store = std::sync::Arc::new(
-            ChannelStore::open_config(target.config(app))
+            target
+                .open_store(app, false, None)
                 .map_err(|error| error.or_storage("cannot open channel storage"))?,
         );
         let mut stores = self.0.lock();
@@ -60,12 +61,16 @@ impl DirectChannelStores {
     }
 }
 
-/// An app's channel replay database binding. A broker registration never
-/// accepts the hosted HTTP endpoint: both processes derive it from server
-/// configuration, not the IPC caller.
+/// The wire registration never chooses a file or a network endpoint. Each
+/// process supplies the protected local socket from its own server data root.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ChannelTarget {
+    Broker {
+        #[serde(skip)]
+        socket: std::path::PathBuf,
+    },
+    #[cfg(test)]
     Hosted { token: zeroize::Zeroizing<String> },
 }
 
@@ -73,18 +78,36 @@ pub(crate) type ChannelTargetResolver =
     std::sync::Arc<dyn Fn(&str) -> Result<ChannelTarget, ChannelError> + Send + Sync>;
 
 impl ChannelTarget {
-    /// The app's committed replay binding. An app none of whose deployed
-    /// releases uses channels has none, and its channels are unavailable.
     pub(crate) fn for_app(
         store: &crate::state_store::StateStore,
         app: &str,
     ) -> Result<Self, ChannelError> {
-        let hosted = store
-            .channel_credentials(app)
-            .map_err(|_| ChannelError::Storage("channel credentials unavailable".into()))?;
-        Self::resolve(hosted)
+        crate::native_channel_client::app_scope(app)?;
+        Ok(Self::Broker {
+            socket: store.replay_socket(),
+        })
     }
 
+    pub(crate) fn open_store(
+        &self,
+        app: &tako_network::ProjectEnv,
+        reader: bool,
+        agent_socket: Option<&std::path::Path>,
+    ) -> Result<ChannelStore, ChannelError> {
+        match self {
+            Self::Broker { socket } => ChannelStore::open_broker(
+                agent_socket.unwrap_or(socket).to_owned(),
+                app.as_str().to_string(),
+                reader,
+            ),
+            #[cfg(test)]
+            Self::Hosted { .. } if reader => ChannelStore::open_reader_config(self.config(app)),
+            #[cfg(test)]
+            Self::Hosted { .. } => ChannelStore::open_config(self.config(app)),
+        }
+    }
+
+    #[cfg(test)]
     fn hosted_url(token: &str) -> String {
         #[cfg(test)]
         if let Some(url) = test_replay::url(token) {
@@ -94,6 +117,7 @@ impl ChannelTarget {
         format!("http://127.0.0.1:{}", crate::databases::app_port())
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve(
         hosted: Option<tako_core::DatabaseConnection>,
     ) -> Result<Self, ChannelError> {
@@ -113,15 +137,20 @@ impl ChannelTarget {
     }
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        let Self::Hosted { token } = self;
-        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        #[cfg(test)]
+        if let Self::Hosted { token } = self
+            && (token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
             return Err("invalid hosted channel replay credential");
         }
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn config(&self, app: &tako_network::ProjectEnv) -> ChannelStoreConfig {
-        let Self::Hosted { token } = self;
+        let Self::Hosted { token } = self else {
+            unreachable!()
+        };
         ChannelStoreConfig::hosted(Self::hosted_url(token), token.as_str(), app.as_str())
     }
 }
@@ -164,7 +193,7 @@ pub(crate) mod test_replay {
         /// A replay database for `app`, bound as a deploy binds `@channels`.
         pub(crate) fn start(app: &str) -> Self {
             let server = TestServer::start();
-            let database = server.database(&tako_core::channel_replay_grant_scope(app));
+            let database = server.database(&format!("{app}#channels"));
             urls()
                 .lock()
                 .unwrap()

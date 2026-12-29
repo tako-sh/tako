@@ -4,9 +4,8 @@ use base64::Engine as _;
 use tako_compose::ComposeRuntime;
 
 const APP: &str = "sdk/production";
-/// The server stores workflow runs and channel replay in separate databases.
+/// This socket fixture exercises the local workflow backend and live-only channels.
 const WORKFLOWS: &str = "sdk-workflows";
-const CHANNELS: &str = "sdk-channels";
 
 /// A server whose database host is open, as after startup.
 async fn state(dir: &Path) -> Arc<ServerState> {
@@ -82,7 +81,7 @@ async fn socket_command(path: &Path, app: &str) -> Value {
         path,
         serde_json::json!({
             "command": "channel_publish", "app": app, "channel": "demo",
-            "payload": {"type": "m", "data": 1}
+            "payload": {"type": "m", "data": 1, "lifecycle": {"ephemeral": true}}
         }),
     )
     .await
@@ -120,8 +119,7 @@ async fn deploy(state: &ServerState, dir: &Path, secret: &str) {
                 "path":crate::release::app_release_root(dir, APP, "v1"),
                 "routes":["sdk.localhost"], "secrets_digest":digest,
                 "databases": {
-                    "@workflows": {"name": WORKFLOWS, "server": "local"},
-                    "@channels": {"name": CHANNELS, "server": "local"}
+                    "@workflows": {"name": WORKFLOWS, "server": "local"}
                 }
             }))
             .unwrap(),
@@ -237,7 +235,8 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     runtime.prepare(&release).await.unwrap();
 
     let server = state(dir.path()).await;
-    for (name, key) in [(WORKFLOWS, 7u8), (CHANNELS, 8u8)] {
+    {
+        let (name, key) = (WORKFLOWS, 7u8);
         let created = server
             .handle_command(Command::CreateDatabase {
                 name: name.into(),
@@ -422,7 +421,6 @@ async fn sdk_bootstrap_carries_sql_and_kv_but_no_server_owned_tokens() {
         ("main", DatabaseEngine::Sql),
         ("sessions", DatabaseEngine::Kv),
         (tako_core::WORKFLOWS_BINDING, DatabaseEngine::Sql),
-        (tako_core::CHANNEL_REPLAY_BINDING, DatabaseEngine::Sql),
     ] {
         config.databases.insert(
             name.into(),

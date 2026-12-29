@@ -15,17 +15,16 @@ use crate::network::databases::DatabaseRecord;
 use crate::output;
 
 mod plan;
-pub(super) use plan::{Plan, Service, plan};
+pub(super) use plan::{Plan, plan};
 
 /// Verify each physical database before changing any of them. A stale
 /// directory entry must not grant access to a replacement with the same name.
 pub(super) async fn provision(
     plan: &Plan,
     network: &crate::config::LocalNetwork,
-    app: &str,
     records: &mut Vec<DatabaseRecord>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if plan.sql.is_empty() && plan.kv.is_empty() && plan.service_bindings().next().is_none() {
+    if plan.sql.is_empty() && plan.kv.is_empty() {
         return Ok(());
     }
     // A move can leave the same generation on the old home. Verify the live
@@ -33,12 +32,7 @@ pub(super) async fn provision(
     let current = tokio::task::block_in_place(|| crate::network::databases::list(network))?;
     let mut checked = BTreeSet::new();
     let mut hosted = HashMap::new();
-    for entry in plan
-        .sql
-        .values()
-        .chain(plan.kv.values())
-        .chain(plan.service_bindings().map(|(_, planned)| planned))
-    {
+    for entry in plan.sql.values().chain(plan.kv.values()) {
         if !checked.insert(&entry.database_name) {
             continue;
         }
@@ -80,26 +74,11 @@ pub(super) async fn provision(
             }
             Ok(())
         })?;
-        // A generated database records the app it was created for.
-        let generated = |service: &plan::ServicePlan| {
-            service.implicit
-                && service
-                    .binding
-                    .as_ref()
-                    .is_some_and(|planned| planned.database_name == *name)
-        };
-        use crate::network::databases::ServiceOwner;
-        let owner = if generated(&plan.replay) {
-            Some((ServiceOwner::Channels, app))
-        } else {
-            None
-        };
         records.push(
             crate::commands::db::create_database(
                 network,
                 home,
                 name,
-                owner,
                 tako_core::DatabaseEngine::Sql,
             )
             .await?,
@@ -131,7 +110,6 @@ pub(super) struct Granted {
     /// Peer keys the databases' servers issued with grants, by server
     /// device ID.
     pub peer_keys: HashMap<String, String>,
-    pub replay_peer_keys: HashMap<String, String>,
     /// The exact grant each database server should end with. Grants are only
     /// widened before the rollout, since the previous release keeps serving
     /// until it succeeds; [`narrow_grants`] applies these afterwards.
@@ -153,7 +131,6 @@ pub(super) async fn prepare(prep: Preparation<'_>) -> Result<Granted, Box<dyn st
     }
     Ok(Granted {
         peer_keys: prepared.keys,
-        replay_peer_keys: prepared.replay_keys,
         narrow: prepared.narrow,
     })
 }
@@ -194,7 +171,6 @@ pub(super) fn apply_peer_keys(
 struct Prepared {
     /// Peer keys of the grants, by server device ID.
     keys: HashMap<String, String>,
-    replay_keys: HashMap<String, String>,
     warnings: Vec<String>,
     /// One line per binding that applied migrations.
     migrated: Vec<String>,
@@ -212,11 +188,7 @@ async fn run(prep: &Preparation<'_>) -> Result<Prepared, Box<dyn std::error::Err
     }
 
     if prep.administrator {
-        let mut backed_up = bound.clone();
-        for (_, planned) in prep.plan.service_bindings() {
-            backed_up.insert(planned.database_name.clone(), planned);
-        }
-        for planned in backed_up.values() {
+        for planned in bound.values() {
             // Without a backup storage the server stops backing up the
             // database.
             let storage = crate::commands::storage::decrypt_database_backup_storage(
@@ -241,13 +213,6 @@ async fn run(prep: &Preparation<'_>) -> Result<Prepared, Box<dyn std::error::Err
     let mut prepared = if prep.administrator {
         let mut prepared = Prepared::default();
         prepared.keys = grant(prep, prep.app, bound.values().copied(), &mut prepared).await?;
-        prepared.replay_keys = grant(
-            prep,
-            &tako_core::channel_replay_grant_scope(prep.app),
-            prep.plan.replay.binding.iter(),
-            &mut prepared,
-        )
-        .await?;
         prepared
     } else {
         Prepared::default()
