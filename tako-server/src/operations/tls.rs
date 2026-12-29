@@ -6,8 +6,7 @@ use std::time::Duration;
 
 impl crate::ServerState {
     pub async fn request_certificate(&self, domain: &str) -> Response {
-        let acme_guard = self.acme_client.read().await;
-        let acme = match acme_guard.as_ref() {
+        let acme = match self.acme_client.as_ref() {
             Some(acme) => acme,
             None => return Response::error("ACME is disabled".to_string()),
         };
@@ -93,8 +92,7 @@ impl crate::ServerState {
                 .await;
         }
 
-        let acme_guard = self.acme_client.read().await;
-        let acme = acme_guard.as_ref()?;
+        let acme = self.acme_client.as_ref()?;
         let dns = cloudflare_dns_binding_from_ssl(ssl);
 
         tracing::info!(domain = %domain, app = app_name, "Requesting certificate for route");
@@ -215,8 +213,7 @@ impl crate::ServerState {
     }
 
     pub(crate) async fn check_certificate_renewals(&self) -> Vec<Result<CertInfo, String>> {
-        let acme_guard = self.acme_client.read().await;
-        let acme = acme_guard.as_ref();
+        let acme = self.acme_client.as_ref();
 
         let certs_to_renew = self.cert_manager.get_certs_needing_renewal();
         let mut results = Vec::new();

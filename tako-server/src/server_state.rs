@@ -98,7 +98,8 @@ pub struct ServerState {
     pub(crate) project_manager: Arc<ProjectManager>,
     pub(crate) load_balancer: Arc<LoadBalancer>,
     pub(crate) cert_manager: Arc<CertManager>,
-    pub(crate) acme_client: AsyncRwLock<Option<Arc<AcmeClient>>>,
+    pub(crate) acme_client: Option<Arc<AcmeClient>>,
+    pub(crate) proxy_progress: crate::proxy_feed::Progress,
     pub(crate) challenge_tokens: ChallengeTokens,
     pub(crate) routes: Arc<SyncRwLock<RouteTable>>,
     pub(crate) management_lock: Arc<tokio::sync::Mutex<()>>,
@@ -216,10 +217,6 @@ impl ServerState {
 
     pub fn cold_start(&self) -> Arc<crate::scaling::ColdStartManager> {
         self.cold_start.clone()
-    }
-
-    pub async fn set_acme_client(&self, client: Arc<AcmeClient>) {
-        *self.acme_client.write().await = Some(client);
     }
 
     pub(crate) async fn get_deploy_lock(&self, app_name: &str) -> Arc<tokio::sync::Mutex<()>> {

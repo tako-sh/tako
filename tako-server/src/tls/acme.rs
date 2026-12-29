@@ -132,6 +132,7 @@ pub struct AcmeClient {
     cert_manager: Arc<CertManager>,
     /// HTTP-01 challenge tokens (token -> key_authorization)
     challenge_tokens: ChallengeTokens,
+    pub(crate) proxy_progress: crate::proxy_feed::Progress,
     /// Tracks which challenge tokens belong to which domain, so
     /// clear_domain_tokens only removes that domain's tokens (not all).
     domain_tokens: RwLock<HashMap<String, Vec<String>>>,
@@ -156,6 +157,7 @@ impl AcmeClient {
             config,
             cert_manager,
             challenge_tokens,
+            proxy_progress: Default::default(),
             domain_tokens: RwLock::new(HashMap::new()),
             account: RwLock::new(None),
         }
@@ -350,6 +352,12 @@ impl AcmeClient {
                             .push(token.clone());
                     }
 
+                    if let Err(error) = self.proxy_progress.wait_for_proxy().await {
+                        self.clear_domain_tokens(domain);
+                        return Err(AcmeError::ChallengeFailed(format!(
+                            "proxy not ready: {error}"
+                        )));
+                    }
                     tracing::info!(
                         domain = domain,
                         token = %token,

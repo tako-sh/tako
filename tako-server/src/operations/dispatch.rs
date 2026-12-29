@@ -524,8 +524,11 @@ impl crate::ServerState {
                 token,
                 key_authorization,
             } => {
-                let mut tokens = self.challenge_tokens.write();
-                tokens.insert(token.clone(), key_authorization);
+                self.challenge_tokens.write().insert(token.clone(), key_authorization);
+                if let Err(error) = self.proxy_progress.wait_for_proxy().await {
+                    self.challenge_tokens.write().remove(&token);
+                    return Response::error(format!("Proxy not ready: {error}"));
+                }
                 Response::ok(serde_json::json!({
                     "status": "injected",
                     "token": token

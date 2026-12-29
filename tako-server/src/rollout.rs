@@ -111,6 +111,7 @@ async fn healthy(state: &ServerState) -> bool {
         if !status.status.success() || status.stdout != b"active\nactive\nactive\n" {
             return None;
         }
+        state.proxy_progress.wait_for_proxy().await.ok()?;
         tako_oci::client::check_runtime().await.ok()?;
         let tasks = tako_oci::client::list(&["sh.tako.kind=system".into()])
             .await

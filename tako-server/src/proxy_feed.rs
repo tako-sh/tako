@@ -21,7 +21,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -33,6 +33,33 @@ const TICK: Duration = Duration::from_millis(200);
 const DEADLINE: Duration = Duration::from_secs(5);
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 const SOCKET: &str = "proxy.sock";
+
+/// A refresh on the same connection acknowledges the previous snapshot.
+/// Only the agent's monotonic clock is involved, including after a restart.
+#[derive(Clone)]
+pub(crate) struct Progress(tokio::sync::watch::Sender<Option<Instant>>);
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(None).0)
+    }
+}
+
+impl Progress {
+    /// Wait for a snapshot captured after the caller's changes to reach the
+    /// proxy. A successful write to a socket alone cannot prove publication.
+    pub(crate) async fn wait_for_proxy(&self) -> io::Result<()> {
+        let after = Instant::now();
+        let mut progress = self.0.subscribe();
+        timeout(
+            DEADLINE,
+            progress.wait_for(|at| at.is_some_and(|t| t > after)),
+        )
+        .await?
+        .map(|_| ())
+        .map_err(|_| Error::other("proxy feed stopped"))
+    }
+}
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Endpoint {
@@ -341,10 +368,15 @@ async fn handle(mut socket: UnixStream, state: Arc<ServerState>) -> io::Result<(
     check_peer(&socket)?;
     let mut session = Session::default();
     let mut previous = None;
+    let mut sent_at = None;
     loop {
         match serde_json::from_slice(&timeout(DEADLINE, read(&mut socket)).await??)? {
             Request::Refresh(activity) => {
                 session.account(&state.project_manager(), activity)?;
+                if let Some(captured) = sent_at {
+                    state.proxy_progress.0.send_replace(Some(captured));
+                }
+                sent_at = Some(Instant::now());
                 let next = Snapshot::capture(&state);
                 if previous.as_ref() == Some(&next) {
                     timeout(DEADLINE, send(&mut socket, &[])).await??;
@@ -624,6 +656,28 @@ mod tests {
         assert_eq!(instance.in_flight(), 2);
         drop(second);
         assert_eq!(instance.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn only_a_refresh_after_applying_a_new_snapshot_confirms_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path());
+        let (mut proxy, agent) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(handle(agent, state.clone()));
+        let refresh = serde_json::to_vec(&Request::Refresh(vec![])).unwrap();
+        send(&mut proxy, &refresh).await.unwrap();
+        assert!(!read(&mut proxy).await.unwrap().is_empty());
+        let wait = state.proxy_progress.wait_for_proxy();
+        tokio::pin!(wait);
+        assert!(timeout(TICK / 4, &mut wait).await.is_err());
+        // Acknowledging the frame captured before the check is insufficient.
+        send(&mut proxy, &refresh).await.unwrap();
+        assert!(read(&mut proxy).await.unwrap().is_empty());
+        assert!(timeout(TICK / 4, &mut wait).await.is_err());
+        send(&mut proxy, &refresh).await.unwrap();
+        timeout(DEADLINE, &mut wait).await.unwrap().unwrap();
+        drop(proxy);
+        let _ = server.await;
     }
 
     #[tokio::test]

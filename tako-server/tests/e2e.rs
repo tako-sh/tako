@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -133,7 +133,7 @@ Bun.serve({{
     )
 }
 
-/// E2E test environment with tako-server running.
+/// E2E test environment with independent agent and proxy processes.
 struct E2EEnvironment {
     server_process: Option<Child>,
     _proxy: proxy::Proxy,
@@ -154,21 +154,8 @@ impl E2EEnvironment {
 
         let (http_port, https_port) = pick_unused_port_pair().unwrap_or((18080, 18443));
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tako-agent"));
-        cmd.arg("--socket")
-            .arg(&server_socket)
-            .arg("--data-dir")
-            .arg(data_dir.path())
-            .arg("--http-port")
-            .arg(http_port.to_string())
-            .arg("--https-port")
-            .arg(https_port.to_string())
-            .arg("--no-acme")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        apply_coverage_env(&mut cmd);
-        let server_process = cmd.spawn().expect("Failed to start tako-server");
+        let server_process =
+            Self::start_agent(data_dir.path(), &server_socket, http_port, https_port);
 
         let mut env = E2EEnvironment {
             server_process: Some(server_process),
@@ -184,10 +171,50 @@ impl E2EEnvironment {
         env
     }
 
+    fn start_agent(
+        data_dir: &Path,
+        server_socket: &Path,
+        http_port: u16,
+        https_port: u16,
+    ) -> Child {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tako-agent"));
+        cmd.arg("--socket")
+            .arg(server_socket)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("--http-port")
+            .arg(http_port.to_string())
+            .arg("--https-port")
+            .arg(https_port.to_string())
+            .arg("--no-acme")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        apply_coverage_env(&mut cmd);
+        cmd.spawn().expect("Failed to start tako-agent")
+    }
+
+    fn stop_agent(&mut self) {
+        let mut old = self.server_process.take().unwrap();
+        old.kill().unwrap();
+        old.wait().unwrap();
+    }
+
+    fn replace_agent(&mut self) {
+        assert!(self.server_process.is_none());
+        self.server_process = Some(Self::start_agent(
+            self.data_dir.path(),
+            &self.server_socket,
+            self.http_port,
+            self.https_port,
+        ));
+        self.wait_for_ready();
+    }
+
     fn wait_for_ready(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
-            if self.server_socket.exists()
+            if UnixStream::connect(&self.server_socket).is_ok()
                 && std::net::TcpStream::connect(("127.0.0.1", self.http_port)).is_ok()
             {
                 thread::sleep(Duration::from_millis(200));
@@ -555,28 +582,14 @@ mod reload {
             .and_then(|p| p.as_u64())
             .expect("server_info should include pid") as u32;
 
-        let mut old = env.server_process.take().unwrap();
-        old.kill().unwrap();
-        old.wait().unwrap();
+        env.stop_agent();
         assert!(
             http_get_as_https(env.http_port, "/", "reload-test.localhost")
                 .unwrap()
                 .contains("reload-test-v1")
         );
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tako-agent"));
-        cmd.arg("--socket")
-            .arg(&env.server_socket)
-            .arg("--data-dir")
-            .arg(env.data_dir.path())
-            .arg("--http-port")
-            .arg(env.http_port.to_string())
-            .arg("--https-port")
-            .arg(env.https_port.to_string())
-            .arg("--no-acme");
-        apply_coverage_env(&mut cmd);
-        env.server_process = Some(cmd.spawn().unwrap());
+        env.replace_agent();
         assert_ne!(env.server_process.as_ref().unwrap().id(), old_pid);
-        env.wait_for_ready();
 
         // Verify app is still listed
         let list_resp = env.send_command(&serde_json::json!({ "command": "list" }));
@@ -690,6 +703,37 @@ mod acme_challenge {
             "Response body should contain key authorization, got: {}",
             http_response
         );
+    }
+
+    #[test]
+    fn proxy_serves_last_state_until_the_replacement_agent_publishes() {
+        if !can_bind_localhost() {
+            return;
+        }
+        let mut env = E2EEnvironment::new();
+        let publish = |env: &E2EEnvironment, value: &str| {
+            let result = env.send_command(&serde_json::json!({
+                "command": "inject_challenge_token",
+                "token": "handoff",
+                "key_authorization": value,
+            }));
+            assert_eq!(result["status"], "ok", "{result}");
+        };
+        let read = |env: &E2EEnvironment| {
+            env.http_get_with_host("/.well-known/acme-challenge/handoff", "example.com")
+                .unwrap()
+        };
+        publish(&env, "handoff.first");
+        assert!(read(&env).contains("handoff.first"));
+        env.stop_agent();
+        // Exercise multiple feed refreshes while the agent is unavailable.
+        for _ in 0..3 {
+            thread::sleep(Duration::from_millis(220));
+            assert!(read(&env).contains("handoff.first"));
+        }
+        env.replace_agent();
+        publish(&env, "handoff.second");
+        assert!(read(&env).contains("handoff.second"));
     }
 
     /// Verify that unknown challenge tokens return 404.

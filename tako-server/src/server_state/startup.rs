@@ -179,7 +179,11 @@ impl ServerState {
             load_balancer,
             native_services: Default::default(),
             cert_manager,
-            acme_client: AsyncRwLock::new(acme_client),
+            proxy_progress: acme_client
+                .as_ref()
+                .map(|c| c.proxy_progress.clone())
+                .unwrap_or_default(),
+            acme_client,
             challenge_tokens,
             routes: Arc::new(SyncRwLock::new(RouteTable::default())),
             management_lock: Arc::new(tokio::sync::Mutex::new(())),
