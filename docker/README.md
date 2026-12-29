@@ -1,8 +1,8 @@
 # Docker Assets
 
-See [Tako PostgreSQL](postgres/) for the database image, HA example and recovery tests.
+Internal Docker tooling for debugging Tako.
 
-## Internal debugging tools
+## Files
 
 - `testbed.Dockerfile`: internal debug container (Debian Bookworm + sshd) used for deploy/install debugging.
   - Bootstraps server-side dependencies through `scripts/install-tako-server.sh` so debug image deps stay aligned with installer behavior.
