@@ -19,7 +19,7 @@ impl Drop for Cleanup {
         assert!(name.starts_with("tako-pg-"));
         let runtime = saved["runtime"].as_str().unwrap();
         for args in [vec!["rm", "-f", name], vec!["volume", "rm", name]] {
-            let _ = Command::new(runtime).args(args).status();
+            let _ = Command::new(runtime).args(args).output();
         }
     }
 }
@@ -54,7 +54,15 @@ async fn native_postgres() -> anyhow::Result<()> {
     host.set_bindings("shop/production", vec![binding(Home::Local)]);
     let address = listen(&host, Access::Apps).await;
     let url = |addr| format!("postgresql://tako:{token}@{addr}/tako?sslmode=disable");
-    let migrations=vec![Migration{name:"001_orders.sql".into(),sql:"CREATE TABLE orders (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, value jsonb NOT NULL); INSERT INTO orders(value) VALUES ('{}');".into()}];
+    let migrations = vec![Migration {
+        name: "001_orders.sql".into(),
+        sql: "CREATE TABLE orders (
+                  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                  value jsonb NOT NULL
+              );
+              INSERT INTO orders(value) VALUES ('{}');"
+            .into(),
+    }];
     assert_eq!(
         host.migrate(&id, "shop".into(), migrations.clone(), true)
             .await?
@@ -96,16 +104,20 @@ async fn native_postgres() -> anyhow::Result<()> {
             .get::<_, i64>(0),
         1
     );
-    let status=Command::new("bun").env("TEST_DB",url(address)).args(["-e",r#"
+    let status = Command::new("bun")
+        .env("TEST_DB", url(address))
+        .arg("-e")
+        .arg(r#"
         import { SQL } from "bun";
         const { createDbBag } = await import("../sdk/javascript/src/db.ts");
         const url = new URL(process.env.TEST_DB);
-        const bindings = createDbBag(() => ({ main:{url:"http://"+url.host, authToken:url.password} }));
+        const bindings = createDbBag(() => ({ main: { url: "http://" + url.host, authToken: url.password } }));
         const db = new SQL(bindings.main.url);
         const [row] = await db`INSERT INTO orders(value) VALUES (${{n:42}}::jsonb) RETURNING value`;
         if (row.value.n !== 42) throw new Error("JSONB mismatch");
         await db.close();
-    "#]).status()?;
+    "#)
+        .status()?;
     assert!(status.success());
     let peer = listen(
         &host,
@@ -163,7 +175,59 @@ async fn native_postgres() -> anyhow::Result<()> {
             .len(),
         2
     );
+    // A container can be removed during an upgrade. Its volume must
+    // survive, and the next provisioning call must reuse the original data.
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.path().join("postgres/cluster.json"))?)?;
+    let runtime = saved["runtime"].as_str().unwrap();
+    let name = saved["container"].as_str().unwrap();
+    assert!(name.starts_with("tako-pg-"));
+    let discard_container = || -> anyhow::Result<()> {
+        assert!(
+            Command::new(runtime)
+                .args(["rm", "-f", name])
+                .status()?
+                .success()
+        );
+        Ok(())
+    };
+    discard_container()?;
+    let other = root.path().join("databases/other/database.pg");
+    fs::create_dir_all(other.parent().unwrap())?;
+    postgres::create(&other).map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        host.admin_query(&id, "SELECT * FROM orders".into(), 10)
+            .await?
+            .rows
+            .len(),
+        2
+    );
     host.unregister(&id).await?;
     postgres::delete(&path).map_err(anyhow::Error::msg)?;
+    postgres::delete(&other).map_err(anyhow::Error::msg)?;
+
+    // Metadata without its volume must never be treated as a fresh cluster.
+    discard_container()?;
+    assert!(
+        Command::new(runtime)
+            .args(["volume", "rm", name])
+            .status()?
+            .success()
+    );
+    let missing = root.path().join("databases/missing/database.pg");
+    fs::create_dir_all(missing.parent().unwrap())?;
+    assert!(
+        postgres::create(&missing)
+            .unwrap_err()
+            .contains("Restore the original volume")
+    );
+    assert!(!missing.exists());
+    assert!(
+        !Command::new(runtime)
+            .args(["volume", "inspect", name])
+            .output()?
+            .status
+            .success()
+    );
     Ok(())
 }

@@ -107,7 +107,7 @@ Each file and its entry in `public._tako_migrations` commit in the same transact
 
 ## Develop locally
 
-Install Docker or Podman and start the runtime before the first `tako dev` or `tako run` with a database binding. The first use pulls `ghcr.io/tako-sh/postgres:19.0-r1`. PostgreSQL listens on a random loopback port and keeps data in a persistent volume. Protect both the volume and its login metadata.
+Install Docker or Podman and start the runtime before the first `tako dev` or `tako run` with a database binding. The first use pulls `ghcr.io/tako-sh/postgres:19.0-r1`. PostgreSQL listens on a random loopback port and keeps data in a persistent volume. Protect both the volume and its login metadata. If the container is removed, Tako can recreate it from that volume on the next connection. If the volume is missing, restore it before reconnecting. Tako refuses to initialize an empty cluster under an existing identity.
 
 ```toml
 [envs.development]

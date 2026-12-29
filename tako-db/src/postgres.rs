@@ -77,7 +77,10 @@ impl Database {
         let name = identity.name();
         let admin = cluster.admin().await?;
         // Both interpolated fields are fresh hex from the OS, never user input.
-        admin.batch_execute(&format!("CREATE ROLE {name} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '{}'",identity.password)).await?;
+        admin.batch_execute(&format!(
+            "CREATE ROLE {name} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '{}'",
+            identity.password
+        )).await?;
         if let Err(e) = admin
             .batch_execute(&format!(
                 "CREATE DATABASE {name} OWNER {name} TEMPLATE template0 ENCODING 'UTF8'"
@@ -87,12 +90,22 @@ impl Database {
             let _ = admin.batch_execute(&format!("DROP ROLE {name}")).await;
             return Err(e.into());
         }
-        let result=async {
-            admin.batch_execute(&format!("REVOKE ALL ON DATABASE {name} FROM PUBLIC; GRANT CONNECT, TEMPORARY ON DATABASE {name} TO {name}")).await?;
-            let owner=cluster.connect(&cluster.user,&cluster.password,&name).await?;
-            owner.batch_execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements").await?;
-            Ok::<_,anyhow::Error>(())
-        }.await;
+        let result = async {
+            admin
+                .batch_execute(&format!(
+                    "REVOKE ALL ON DATABASE {name} FROM PUBLIC;
+                 GRANT CONNECT, TEMPORARY ON DATABASE {name} TO {name}"
+                ))
+                .await?;
+            let owner = cluster
+                .connect(&cluster.user, &cluster.password, &name)
+                .await?;
+            owner
+                .batch_execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
         let db = Self { identity, cluster };
         if let Err(e) = result {
             let _ = db.remove().await;
@@ -248,8 +261,19 @@ impl Database {
         // SPI executes a file atomically. Embedded COMMIT/ROLLBACK cannot
         // detach application DDL from the migration ledger.
         if !dry && !files.is_empty() {
-            client.batch_execute("CREATE TABLE IF NOT EXISTS public._tako_migrations(app text NOT NULL, name text NOT NULL, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(app,name));
-            CREATE FUNCTION pg_temp.apply_file(body text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN EXECUTE body; END $$").await?;
+            client
+                .batch_execute(
+                    "CREATE TABLE IF NOT EXISTS public._tako_migrations (
+                    app text NOT NULL,
+                    name text NOT NULL,
+                    sha256 text NOT NULL,
+                    applied_at timestamptz NOT NULL DEFAULT now(),
+                    PRIMARY KEY (app, name)
+                );
+                CREATE FUNCTION pg_temp.apply_file(body text) RETURNS void
+                LANGUAGE plpgsql AS $$ BEGIN EXECUTE body; END $$",
+                )
+                .await?;
         }
         let latest = applied
             .keys()
@@ -431,7 +455,7 @@ pub fn replace(
         }
         fs::File::open(path)?.sync_all()?;
         if let Err(e) = block_on(current.remove()) {
-            tracing::warn!(error=%e,"failed to retire old PostgreSQL database");
+            tracing::warn!(error = %e, "failed to retire old PostgreSQL database");
         }
         install
     })()
@@ -476,7 +500,7 @@ pub fn restore(path: &Path, source: &Path, stage: &Path) -> Result<(), String> {
         fs::File::open(path.parent().context("database parent")?)?.sync_all()?;
         fs::File::open(stage.parent().context("restore parent")?)?.sync_all()?;
         if let Err(error) = block_on(current.remove()) {
-            tracing::warn!(%error,"could not retire displaced database");
+            tracing::warn!(%error, "could not retire displaced database");
         }
         Ok(())
     })()

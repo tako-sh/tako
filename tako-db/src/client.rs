@@ -361,10 +361,10 @@ mod tests {
             let mut header_end = None;
             let mut content_length = 0;
             loop {
-                if let Some(end) = header_end {
-                    if request.len() >= end + 4 + content_length {
-                        break;
-                    }
+                if let Some(end) = header_end
+                    && request.len() >= end + 4 + content_length
+                {
+                    break;
                 }
                 let Ok(read) = stream.read(&mut buf) else {
                     break;

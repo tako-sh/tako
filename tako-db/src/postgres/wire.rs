@@ -249,9 +249,13 @@ pub(crate) async fn serve(
     tokio::pin!(relay);
     loop {
         tokio::select! {
-            _=closed.changed()=>break,
-            _=check.tick()=>if !Session::valid(route,credentials,host,access,ip){break},
-            _=&mut relay=>break
+            _ = closed.changed() => break,
+            _ = check.tick() => {
+                if !Session::valid(route, credentials, host, access, ip) {
+                    break;
+                }
+            },
+            _ = &mut relay => break,
         }
     }
 }

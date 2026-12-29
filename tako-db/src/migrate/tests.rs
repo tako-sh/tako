@@ -211,7 +211,7 @@ fn late_migrations_run_with_a_warning() {
 fn a_concurrently_recorded_migration_is_rechecked_under_the_write_transaction() {
     let (_dir, path) = database();
     let original = migration("0001_init.sql", "CREATE TABLE a (x);");
-    migrate_file(&path, "shop", &[original.clone()], false).unwrap();
+    migrate_file(&path, "shop", std::slice::from_ref(&original), false).unwrap();
     let mut conn = Connection::open(&path, &config(&EngineConfig::default())).unwrap();
     // A second runner whose history read predates another commit reaches
     // apply_one with the migration still in its pending list. A different

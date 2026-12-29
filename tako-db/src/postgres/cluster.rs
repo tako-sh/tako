@@ -48,8 +48,10 @@ fn private_dir(path: &Path) -> Result<()> {
 }
 
 fn cli(program: &str, args: &[&str]) -> Result<String> {
-    let result=Command::new(program).args(args).output()
-        .with_context(||format!("start {program} for Tako PostgreSQL. Install Docker or Podman, or set TAKO_POSTGRES_URL to a private local writer"))?;
+    let result = Command::new(program)
+        .args(args)
+        .output()
+        .with_context(|| format!("start {program} for Tako PostgreSQL"))?;
     ensure!(
         result.status.success(),
         "{}: {}",
@@ -60,7 +62,7 @@ fn cli(program: &str, args: &[&str]) -> Result<String> {
 }
 
 impl Managed {
-    fn start(&self, new: bool) -> Result<Cluster> {
+    fn start(&self, initialize: Option<&Path>) -> Result<Cluster> {
         let runtime = &self.runtime;
         let name = &self.container;
         ensure!(
@@ -70,11 +72,11 @@ impl Managed {
                     .is_some_and(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_hexdigit())),
             "invalid PostgreSQL container metadata"
         );
-        if new {
+        let volume = format!("{name}:/var/lib/postgresql");
+        let image = std::env::var("TAKO_POSTGRES_IMAGE").unwrap_or_else(|_| IMAGE.into());
+        let state = if let Some(metadata) = initialize {
             // Never put the initial password in arguments, image layers, or
             // inspectable container environment variables. Bootstrap only once.
-            let volume = format!("{name}:/var/lib/postgresql");
-            let image = std::env::var("TAKO_POSTGRES_IMAGE").unwrap_or_else(|_| IMAGE.into());
             let mut init = Command::new(runtime)
                 .args([
                     "run",
@@ -103,57 +105,83 @@ impl Managed {
                 .with_context(|| format!("start {runtime} to initialize PostgreSQL 19"))?;
             writeln!(init.stdin.take().unwrap(), "{}", self.password)?;
             ensure!(init.wait()?.success(), "PostgreSQL initialization failed");
+            // The initialized volume is durable even if starting its first
+            // container fails. Save its credentials before trying to run it.
+            write_private(metadata, self)?;
+            None
+        } else {
             cli(
                 runtime,
                 &[
-                    "run",
-                    "-d",
-                    "--name",
+                    "container",
+                    "inspect",
+                    "--format",
+                    "{{.State.Running}}",
                     name,
-                    "--restart",
-                    "unless-stopped",
-                    "--stop-timeout",
-                    "90",
-                    "--security-opt",
-                    "no-new-privileges",
-                    "--cap-drop",
-                    "ALL",
-                    "--shm-size",
-                    "256m",
-                    "-p",
-                    "127.0.0.1::5432",
-                    "-v",
-                    &volume,
-                    "--entrypoint",
-                    "/usr/bin/tini",
-                    &image,
-                    "--",
-                    "postgres",
-                    "-c",
-                    "listen_addresses=*",
-                    "-c",
-                    "shared_preload_libraries=pg_stat_statements",
-                    "-c",
-                    "shared_buffers=128MB",
-                    "-c",
-                    "jit=off",
                 ],
-            )?;
-        } else if cli(
-            runtime,
-            &["inspect", "--format", "{{.State.Running}}", name],
-        )? != "true"
-        {
-            cli(runtime, &["start", name])?;
+            )
+            .ok()
+        };
+        if state.as_deref() != Some("true") {
+            // A removed container is disposable. Its volume is not. Never
+            // initialize a replacement cluster when metadata already exists.
+            cli(runtime, &["volume", "inspect", name]).with_context(|| {
+                format!("cannot access PostgreSQL volume {name}. Restore the original volume before reconnecting")
+            })?;
+            if state.is_some() {
+                cli(runtime, &["start", name])?;
+            } else {
+                cli(
+                    runtime,
+                    &[
+                        "run",
+                        "-d",
+                        "--name",
+                        name,
+                        "--restart",
+                        "unless-stopped",
+                        "--stop-timeout",
+                        "90",
+                        "--security-opt",
+                        "no-new-privileges",
+                        "--cap-drop",
+                        "ALL",
+                        "--shm-size",
+                        "256m",
+                        "-p",
+                        "127.0.0.1::5432",
+                        "-v",
+                        &volume,
+                        "--entrypoint",
+                        "/usr/bin/tini",
+                        &image,
+                        "--",
+                        "postgres",
+                        "-c",
+                        "listen_addresses=*",
+                        "-c",
+                        "shared_preload_libraries=pg_stat_statements",
+                        "-c",
+                        "shared_buffers=128MB",
+                        "-c",
+                        "jit=off",
+                    ],
+                )?;
+            }
         }
         let address = cli(runtime, &["port", name, "5432/tcp"])?.parse::<std::net::SocketAddr>()?;
         ensure!(address.ip().is_loopback(), "PostgreSQL must be private");
-        Ok(Cluster {
+        let cluster = Cluster {
             address,
             user: "postgres".into(),
             password: self.password.clone(),
             container: Some((runtime.clone(), name.clone())),
-        })
+        };
+        if state.as_deref() != Some("true") && initialize.is_none() {
+            // Wait for crash recovery before passing a restarted writer to a driver.
+            crate::engine::block_on(cluster.admin())?;
+        }
+        Ok(cluster)
     }
 }
 
@@ -247,7 +275,7 @@ impl Cluster {
         let path = root.join("cluster.json");
         if path.try_exists()? {
             let saved: Managed = serde_json::from_slice(&fs::read(path)?)?;
-            let cluster = saved.start(false)?;
+            let cluster = saved.start(None)?;
             *LAST.lock().unwrap() = Some((root.to_owned(), Instant::now(), cluster.clone()));
             return Ok(cluster);
         }
@@ -277,8 +305,7 @@ impl Cluster {
             password: crate::generate_token(),
             runtime: runtime.into(),
         };
-        let result = saved.start(true)?;
-        write_private(&path, &saved)?;
+        let result = saved.start(Some(&path))?;
         *LAST.lock().unwrap() = Some((root.to_owned(), Instant::now(), result.clone()));
         Ok(result)
     }
