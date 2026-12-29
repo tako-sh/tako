@@ -34,7 +34,7 @@ tako network server add --network production --name edge-a
 tako network status production --json
 ```
 
-The installer’s token includes its host address and certificate pin. The client verifies the pin before sending the token. Native servers require Linux with glibc on a supported architecture. Installation generates the server's keys on that server and records its endpoint and HTTPS certificate pins in network membership. It does not copy the administrator's private keys to the server or add a legacy `[[servers]]` entry.
+The installer’s token includes its host address and certificate pin. The client verifies the pin before sending the token. Native servers require Linux with glibc on a supported architecture. Installation generates the server's keys on that server and records its endpoint and HTTPS certificate pins in network membership. The administrator's private keys stay on the client.
 
 Allow the configured HTTPS TCP port (default `443`) for management and the configured WireGuard UDP port (default `51820`) for private network traffic. The advertised endpoint must be reachable by peers. There is no hosted relay or automatic NAT traversal service; HTTPS management reachability alone does not establish WireGuard connectivity.
 

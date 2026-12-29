@@ -106,11 +106,9 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
   Node.js, Go and Rust. Use `preset = "nextjs"` with Node.js and `withTako()`
   for a standalone Next.js build. Dockerfiles, registry images and Compose
   projects are also supported.
-  Production uses Tako's rootless OCI service and tako-run. Local preview and
-  Compose development use Docker. Legacy Podman installations are not migrated;
-  back up data, pause writes and move to a fresh host or fresh installation.
-  Verify routes, workers, persistent data and rollback before reopening traffic.
-  See `deployment` and `servers`.
+  Production uses the rootless OCI runtime. Local preview and Compose
+  development use Docker. Keep registry pulls enabled for PostgreSQL, NATS
+  and on-demand image workers. See `deployment` and `servers`.
 - Keep the runtime version written by `tako init` (for example,
   `runtime = "bun@1.4.5"`). Init checks the tool in the selected project
   directory and falls back to a stable version. Custom `[build]` base images
@@ -157,9 +155,8 @@ without flags and must match any recorded network. Set `servers` in `[envs.<env>
 to a nonempty list of enrolled names or server device IDs to select placement
 for this app. Omitting the list targets every trusted server in the network; an
 interactive deploy offers to add a server when the network has none.
-External VPN integrations are removed. Re-enroll older servers in a Tako network,
-set the desired servers for each environment, and remove old global inventory
-entries. Legacy inventory files are ignored; only enrolled membership grants access.
+Enroll each server before selecting it for deployment. Only enrolled
+network members can deploy or manage services.
 
 Each machine names its networks by local aliases, unique on that machine; the
 shared network name is immutable, may repeat, and is not accepted where a

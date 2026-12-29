@@ -186,20 +186,16 @@ For a Compose group, install Docker Compose and declare the HTTP port with `expo
 
 Press Ctrl+C to stop the containers and remove temporary data volumes and locally built preview tags. Worktrees of the same app share a Docker package volume for the same daemon, architecture and container user. Switching Docker contexts keeps each daemon’s cleanup records separate. Preview installs serialize access to that volume. At most once every five minutes, they check for volumes idle for 48 hours. If Docker reports at least 4 GiB of tracked package downloads, Tako removes the oldest idle volumes until usage falls to 3 GiB. Run the command again to include source changes. For live reload, local SDK bindings and managed HTTPS routes, use `tako dev`.
 
-### Upgrade an existing application
+### Move an application to a new server
 
-Use matching CLI, server and SDK versions. Older binary releases require a new image deployment.
-
-Legacy Podman installations are not migrated in place. Back up application data, stop writes and deploy to a fresh server or a fresh installation. Verify historical rollback and data access before reopening traffic; old release bundles and container-friendly runtimes are not compatible.
-
-For a fresh host, plan a maintenance window for stateful services.
+Use matching CLI, server and SDK versions. Plan a maintenance window for stateful services.
 
 1. Record the deployed image digests, source revisions and configuration. Back up databases, app files and [Compose volumes](/docker-compose/#networking-and-persistence) separately. Keep the previous server and its release history available for rollback.
 2. [Enroll a fresh server](/servers/) and select it for the target environment. Pause writes and background jobs on the old deployment before the final backup. Keep scheduled work paused during the cutover.
 3. Redeploy from source or an immutable registry reference. Restore data, verify ownership and exercise an application read and write on the new server. Check the new routes and logs before directing users to the server.
-4. Switch traffic after verification. Run `tako status --json` and check requests, workflow processing and persistence. New rollback history starts with releases deployed to the new runtime.
+4. Switch traffic after verification. Run `tako status --json` and check requests, workflow processing and persistence. The new server can roll back to releases deployed there.
 
-**Existing Bun apps** now run from source by default. To compile the app and install its dependencies during the build, add `compile = true` beside `runtime = "bun"` before rebuilding. To switch an existing [Node.js](/fetch-handler/) or [Next.js](/nextjs/) Dockerfile project to a generated image, replace `container` and the custom `dev` command with the settings in its guide. Test either change with `tako preview`.
+Bun apps run from source by default. To compile the app and install its dependencies during the build, add `compile = true` beside `runtime = "bun"` before rebuilding. To switch an existing [Node.js](/fetch-handler/) or [Next.js](/nextjs/) Dockerfile project to a generated image, replace `container` and the custom `dev` command with the settings in its guide. Test either change with `tako preview`.
 
 ### Deploy an image built in CI
 
