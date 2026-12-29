@@ -258,6 +258,19 @@ async fn retire(tasks: &[Value], keep: &str) -> Result<()> {
     Ok(())
 }
 
+// The runtime will only mount service-owned 0700 volume directories.
+fn transfer_volume(root: &Path, instance: &str) -> Result<tempfile::TempDir> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{instance}_transfer-"))
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir.path().join("_data"))?;
+    Ok(dir)
+}
+
 // Use the tools from the pinned image. A private transfer volume avoids
 // putting large dumps through the runtime's bounded diagnostics protocol.
 pub(super) async fn transfer(
@@ -268,12 +281,8 @@ pub(super) async fn transfer(
     flags: &[&str],
 ) -> Result<()> {
     fetch().await?;
-    let dir = tempfile::Builder::new()
-        .prefix(&format!("{instance}_transfer-"))
-        .tempdir_in(tako_oci::volume_root())?;
-    let data = dir.path().join("_data");
-    fs::create_dir(&data)?;
-    let dump = data.join("dump");
+    let dir = transfer_volume(&tako_oci::volume_root(), instance)?;
+    let dump = dir.path().join("_data/dump");
     if restore {
         std::io::copy(&mut file, &mut fs::File::create(&dump)?)?;
     }
@@ -320,6 +329,19 @@ mod tests {
     use super::*;
     use serde_json::json;
     const INSTANCE: &str = "tako-pg-1234567890abcdef1234";
+
+    #[test]
+    fn dump_volume_is_private_and_removed_after_transfer() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = transfer_volume(root.path(), INSTANCE).unwrap();
+        let path = dir.path().to_path_buf();
+        for item in [&path, &path.join("_data")] {
+            assert_eq!(item.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        drop(dir);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn matching_versions_reuse_the_writer_and_staged_upgrades_keep_one_active_task() {
