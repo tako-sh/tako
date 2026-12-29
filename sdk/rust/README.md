@@ -228,8 +228,8 @@ with `clearStoreCache` on logout. Offline reads cannot learn of remote revocatio
 while disconnected. This is cached-read support; no service worker or offline
 write queue is installed.
 
-Store invalidations use the environment's channel replay database; native
-registrations are not discovered by the JS directory preflight. See the
+Store invalidations use the project environment's broker stream and require
+no SQL binding. See the
 [Stores guide](https://tako.sh/docs/stores/) for frontend examples and limits.
 
 ## Custom Servers

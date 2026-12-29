@@ -158,7 +158,7 @@ route = "app.example.com"
 servers = ["edge"]
 ```
 
-Set the network with `[envs.<env>].network` or let the first deploy record it. See [Deployment](/deployment/#configure-an-environment). On a multi-server network, choose a home for [channel replay](/channels/#deploy-replay-storage). [Workflows](/workflows/#storage-and-multiple-servers) and [KV](/kv/) use automatic [broker placement](/cli/#broker).
+Set the network with `[envs.<env>].network` or let the first deploy record it. See [Deployment](/deployment/#configure-an-environment). [Channel replay](/channels/#deploy-replay-storage), [workflows](/workflows/#storage-and-multiple-servers) and [KV](/kv/) use automatic [broker placement](/cli/#broker).
 
 ## Verify access
 

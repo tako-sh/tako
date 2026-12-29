@@ -259,7 +259,7 @@ manage leases, disconnect cleanup, and reconnects. Every authorized member of a
 scope sees its roster; permissions are checked again when the configured maximum
 connection lifetime expires. Native brokers keep server-bound presence leases
 in memory and exchange them with the network's trusted servers; they never enter
-the replay database.
+durable replay storage.
 
 Local Presence connections run the same auth callbacks as production and use
 in-memory state, so private-room rejection and trusted identities can be
@@ -324,13 +324,9 @@ External writers must invalidate explicitly; Tako does not inspect database
 dependencies. Publication errors do not roll back or retry the database write;
 use an app outbox for durable commit-and-notify. Params are capped at 16 KiB and
 read responses at 1 MiB. Invalidations use the environment's channel replay
-store alongside its PostgreSQL database, so they reach every server of the
-network. Because `Cargo.toml` depends on the `tako` crate, a deploy without
-`[envs.<env>.channels].db` uses a generated `channels-<slug>-<hash>` database,
-created automatically on a network with exactly one trusted server; on a larger
-network, create one with `tako db create <name>` and set
-`[envs.<env>.channels].db` first (see
-https://tako.sh/docs/channels/#deploy-replay-storage). See
+stream on the network broker. Check placement with `tako broker status --json`.
+Deployed replay is independent of PostgreSQL. See
+https://tako.sh/docs/channels/#deploy-replay-storage and
 https://tako.sh/docs/stores/ for the frontend lifecycle and verify scope isolation,
 reconnection, and offline expiry.
 

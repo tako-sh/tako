@@ -148,8 +148,8 @@ After deploy, it runs universal runtime checks:
   run ID, verifies the workflow-published event arrives on the same stream, and
   checks that a repeated enqueue returns the same run ID. After both servers are
   deployed, it publishes on both, resumes SSE with the other server's cursor,
-  and matches the acknowledged events to rows in the named hosted `channel-replay`
-  database. The Store uses a separate `messages` database. The harness exports
-  an unencrypted Turso `.db` file, checks its permissions, and verifies that
+  and checks concurrent acknowledgements against ordered broker replay on both
+  servers. Only the Store binds the `messages` PostgreSQL database. The harness
+  exports an unencrypted custom dump, checks its permissions, and verifies that
   importing a SQL script fails without changing any rows. It then adds a row,
   imports the exported file, and checks that the original rows are restored.

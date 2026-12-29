@@ -246,9 +246,9 @@ tako deploy --env production --dry-run --json
 
 `tako deploy` uses the environment's [network](#choosing-a-network) and records its ID in `[envs.<env>].network` in the selected project file; in an interactive terminal it offers to add a server when that network has none yet. Builds images on the client, transfers them over signed HTTPS, prepares every mapped server, runs the optional release command on the leader, rolls instances, and finalizes the release. Before a release command, Tako requests a backup of each bound [database](/databases/) and [KV store](/kv/) with backup storage configured. `--env` defaults to `production`. `development` is reserved for `tako dev`. Deploy requires the CLI, server, and release manifest to use the same protocol version; a mismatch fails before release commands, workflows, or app processes start. `--yes` skips confirmation.
 
-On a network with one trusted server, a full client's deploy creates missing app SQL databases and provisions a channel replay database when the release needs them. Deploy records generated runtime bindings in the selected project file and reports each new database's name and home. A successful `--json` deploy lists these in `created_databases` (`name`, `server`); an empty list means it created none. With several trusted servers, use `tako db create <name> --server <server>` to place a missing database; for replay, set `[envs.<env>.channels].db` to that name. A restricted deploy client needs a full client to provision database access first. See [Deploy Replay Storage](/channels/#deploy-replay-storage).
+On a network with one trusted server, a full client's deploy can create missing app SQL databases. A successful JSON deploy reports each new database in `created_databases` with its name and server. With multiple trusted servers, choose a home using `tako db create <name> --server <server>`. A restricted deploy client needs a full client to provision database access first.
 
-`--dry-run --json` previews database creations (`create_databases`) and the selected replay database (`channel_database`, with `name`, `server`, and `implicit` when present) from cached network state. `channel_replay_unprovisioned` is true when a deploy-only client finds no replay database to use. It does not create anything, grant access, build, or deploy. In particular, a cached plan is not confirmation that every server currently has the required grants or that its database is reachable.
+`--dry-run --json` previews database creation in `create_databases`. The `channel_broker` and `workflow_broker` flags indicate potential broker use detected from the project. Runtime registrations determine actual use. Planning reads cached network state and leaves resources untouched. Check readiness separately with `tako broker status`.
 
 ```bash
 tako logs [--env <env>] [--tail] [--days N]
@@ -446,7 +446,7 @@ tako db rm ...
 
 A database belongs to a network. Tako checks `--network` first, then the environment's network in the selected project file, then this machine's only network. If none applies, Tako prompts you in an interactive terminal. Pass `--network <alias-or-id>` when the environments configure several networks. A database's name identifies it within the network; `create` refuses a name the network already has. `list` and `migration` need permission to deploy some app; the others require network and server administrator permission.
 
-`create` makes the database on `--server` (optional on a one-server network) and records its home. Bind it to app code with `[envs.<env>].db` or select it for runtime replay with `[envs.<env>.channels].db`. `list --json` shows its home and the project's `channel_replay_envs`; `channel_owner` identifies an automatically owned replay database. `status` asks the home for size, users, and backup state, for every database the project uses if no name is given. In its JSON `bindings` and `remote_grants`, `<app>/<env>#channels` denotes runtime replay access. Backups require an environment `backup.storage` or `[db.<name>].backup`.
+`create` makes the database on `--server` (optional on a one-server network) and records its home. Bind it to app code with `[envs.<env>].db`. `list --json` shows its home. `status` asks the home for size, users and backup state for every database the project uses if no name is given. Backups require an environment `backup.storage` or `[db.<name>].backup`.
 
 `migration new` creates `migrations/[<binding>/]<YYYYMMDDHHMMSS>_<slug>.sql` from the current UTC time (or the next number no migration in the folder uses) and the name, lowercased with other characters replaced by `_`; `--binding` is required when the project binds several names. `migration list` reports the [migrations](/databases/#migrations) each bound database has yet to apply, and `migration apply` applies them, as deploys do; both take an optional database name, and `--local` acts on the development databases. `reset` empties a database and reapplies the project's migrations; it refuses a database the `production` environment binds without `--force`, and `--local` resets the development database.
 
@@ -460,7 +460,7 @@ Global `--json` prints `{"ok":true,"command":"db",...}`: `databases` for `list` 
 
 ## Broker
 
-Each workspace has one [network](/networks/). You can create one broker in that network and share it across all projects for [KV namespaces](/kv/) and [workflow runs](/workflows/#storage-and-multiple-servers). The first KV creation or workflow deployment starts it on demand. To provision it before deploying, use a full-access client.
+Each workspace has one [network](/networks/). One broker serves [KV namespaces](/kv/), [workflow runs](/workflows/#storage-and-multiple-servers) and [channel replay and Store invalidations](/channels/#deploy-replay-storage). Creating KV, deploying workflows or using durable replay starts the broker on demand. A full-access client can provision it in advance.
 
 ```bash
 tako broker create
@@ -477,7 +477,7 @@ Running `create` again returns the existing broker. Create separate KV namespace
 
 Tako admits new servers automatically. When two learners catch up, the control group promotes them together. During expansion, writes pause while Tako snapshots the original broker, restores the streams and checks that both replicas have caught up. Keep the original server online and allow disk space for the snapshot and restored copy. Check for `phase: serving` and three entries in `hosts` before taking a host offline. Extra servers can run workloads without hosting replicas. Permanent replacement of a failed voter is currently a manual recovery operation.
 
-There is no public broker endpoint. The server installer pins the NATS tools, and the servers communicate over WireGuard. Keep clocks synchronized across the network. Replication cannot recover a deleted namespace or a lost quorum. Configure [KV backups](/kv/#backups) separately. Workflow history currently has no off-network backup.
+There is no public broker endpoint. The server installer pins the NATS tools, and the servers communicate over WireGuard. Keep clocks synchronized across the network. Replication cannot recover a deleted namespace or a lost quorum. Configure [KV backups](/kv/#backups) separately. Workflow and replay history currently have no off-network backup.
 
 ## KV Stores
 

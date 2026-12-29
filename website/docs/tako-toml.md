@@ -280,12 +280,7 @@ backup = "private_backups"
 
 ## Channel replay
 
-```toml
-[envs.production.channels]
-db = "chat-prod-replay"
-```
-
-The table is optional. When present, `db` is the name of a hosted database used for private channel replay, not an app SQL alias. On a network with one trusted server, a full client's channel-capable deploy provisions a generated database for the app and environment and records its name here. On a larger network, create the database on the server you choose and name it here. Multiple environments can explicitly name one database without sharing rooms. `tako dev` keeps replay in the project's `.tako/data/tako/channels.limebase`. See [Deploy Replay Storage](/channels/#deploy-replay-storage) before changing a running environment's database.
+Durable replay and Store invalidations use the [network broker](/cli/#broker) automatically. Configure retention in each [channel definition](/channels/#deploy-replay-storage). Presence and ephemeral events stay in memory.
 
 ## Workflow Storage
 The server creates a [workflow stream](/workflows/#storage-and-multiple-servers) for each deployed project and environment on demand. Configure workers and history retention in `[workflows]`. Local development keeps runs in `.tako/data/tako/workflows.limebase`.

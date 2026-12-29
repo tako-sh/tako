@@ -7,6 +7,5 @@ workflows enqueued by `web` and run by `worker`, a cron schedule, `tako.dataDir`
 across deploys and a server restart, that a secret rotation replaces only the
 SDK services, and rollback.
 
-The full client creates the channel replay database on Ubuntu. Both deployments
-select it with `[envs.production.channels].db`. Workflow runs use their own
-stream on the network broker, shared by both servers.
+Channel replay and workflow runs use separate streams on the network broker.
+Both deployments can read the same committed history.

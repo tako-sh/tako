@@ -251,7 +251,7 @@ func registerChatPresence() {
 
 A React frontend uses `usePresence` from `tako.sh/react` with the same public name, params, and authorization token. The Go SDK registers backend policies; it does not create a browser or native WebSocket client. `tako.PresenceSnapshot` and `tako.PresenceMember` expose the wire shapes for consumers that manage their own connections. Member metadata is `json.RawMessage` and must be validated before use.
 
-Every browser tab has its own server-assigned connection ID. The verified `Subject` identifies the user across tabs; deduplicate subjects when counting people. Presence metadata and membership are ephemeral, have no durable replay, and are scoped to the deployed app/environment. Native brokers keep server-bound presence leases in memory and exchange them with the network's trusted servers; they never enter the replay database. Local development uses in-memory state and runs the same auth callbacks as production, so private-room rejection and trusted identities can be verified with `tako dev`.
+Every browser tab has its own server-assigned connection ID. The verified `Subject` identifies the user across tabs; deduplicate subjects when counting people. Presence metadata and membership are ephemeral, have no durable replay, and are scoped to the deployed app/environment. Native brokers keep server-bound presence leases in memory and exchange them with the network's trusted servers; they never enter durable replay storage. Local development uses in-memory state and runs the same auth callbacks as production, so private-room rejection and trusted identities can be verified with `tako dev`.
 
 ## Stores
 
@@ -307,13 +307,9 @@ writers must explicitly invalidate; no SQL dependency tracking is performed.
 Invalidation failure does not undo or retry the committed database write. Use
 an application outbox for durable commit-and-notify. Params are limited to 16 KiB
 and read responses to 1 MiB. Invalidations use the environment's channel replay
-store alongside its PostgreSQL database, so they reach every server of the
-network. Because `go.mod` depends on `tako.sh`, a deploy without
-`[envs.<env>.channels].db` uses a generated `channels-<slug>-<hash>` database,
-created automatically on a network with exactly one trusted server; on a larger
-network, create one with `tako db create <name>` and set
-`[envs.<env>.channels].db` first (see
-https://tako.sh/docs/channels/#deploy-replay-storage).
+stream on the network broker. Check placement with `tako broker status --json`.
+Deployed replay is independent of PostgreSQL. See
+https://tako.sh/docs/channels/#deploy-replay-storage.
 See https://tako.sh/docs/stores/ and verify isolation, reconnects, and cache expiry.
 
 ## Internal Protocol

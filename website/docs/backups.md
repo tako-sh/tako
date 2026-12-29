@@ -33,7 +33,7 @@ tako db backups main --json
 
 `backup` saves a full encrypted PostgreSQL dump. `backups` reports the latest confirmed snapshot. Configure pgBackRest separately for cluster-level timestamp recovery.
 
-For an independent copy use [`tako db export`](/databases/#import-and-export). Protect the unencrypted PostgreSQL dump.
+For an independent copy use [`tako db export`](/databases/#import-and-export). Protect the unencrypted PostgreSQL dump. [Channel replay and Store invalidations](/channels/#deploy-replay-storage) live in JetStream and are outside the PostgreSQL backup and restore scope.
 
 ## Configure the destination
 

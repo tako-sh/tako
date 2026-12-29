@@ -50,12 +50,11 @@ refreshed read. Store loaders are never called during type generation.
 
 `mise run e2e e2e/fixtures/javascript/channels-workflows` deploys `cw-e2e/production`
 first to Ubuntu, then to AlmaLinux in the same two-member network. The full client
-creates the channel replay database and the network broker, checks broker
-readiness, and verifies that deploy plans no SQL database for workflows.
+creates the app database and broker, checks readiness and verifies that
+deploy uses separate broker streams for replay and workflows.
 Both servers share replay and workflow runs. App
 instances and release commands see only the `messages` SQL binding. After the
 Store database round trip through a PostgreSQL `.dump` file, both nodes publish to
 `demo`. Subscribers resume
-through the other node without a reset. `tako db status` checks the
-replay-only binding and peer grant; `tako db query` matches each returned
-cursor and message to its row.
+through the other node without a reset. The test checks concurrent publish
+ordering and verifies that only `messages` appears in the database list.

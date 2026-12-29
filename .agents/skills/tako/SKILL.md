@@ -344,20 +344,10 @@ messages. Custom channels must reload authoritative application state when
 history expires. React's optional `onResync` can be async but does not delay
 reconnect. Stores reload through their authorized loader automatically after
 subscription readiness. In production, durable channel replay and Store
-invalidations use a private store alongside a hosted PostgreSQL database. Other
-servers reach it over the private network. `[envs.<env>.channels].db` names the database.
-Otherwise a channel-capable release (JS channel/presence/store definitions, a
-native app depending on a Tako SDK, `container_options.sdk`, or a Compose
-service with `x-tako.sdk: true`) gets a generated `channels-<slug>-<hash>`
-database. A full-access deploy creates a missing database only when the network
-has exactly one trusted server; on several servers it stops with the
-`tako db create <name>` command to run before setting `db`.
-Deploy-only identities cannot create databases or grants, so run that first
-deploy with full access. Ephemeral channels stay in broker memory; presence
-leases live in memory on the server that holds the connection and are exchanged
-between trusted servers. Apps selecting one database share storage, not rooms; a restore or
-import resets replay cursors and clients resync. Replay is not permanent
-history, and credential failures must not trigger a backend fallback.
+invalidations use a JetStream stream per project environment. No SQL binding is
+required. Use `tako broker create` to provision the network broker before first
+use and `tako broker status --json` to verify placement. PostgreSQL restores do
+not rewind broker history. Ephemeral channels and presence stay in memory.
 Workflow runs, steps and schedules use one JetStream stream per deployment
 on the network broker. Deploy prepares it automatically. Use `tako broker
 create` to provision early and `tako broker status` to check placement. One
@@ -377,7 +367,7 @@ external writers. Go/Rust registrations use the same browser/React client as JS.
 Offline persistence is opt-in on both backend policy and client user/tenant scope;
 never use credentials as cache scopes. Match cache versions, honor expiry, and
 clear caches on logout. Cached reads do not install an offline app shell or queue
-writes. Invalidations use the environment's hosted channel replay database.
+writes. Invalidations use the environment's broker replay stream.
 Verify private scope isolation, invalidation, reconnect catch-up, and offline
 expiry through the real app flow.
 

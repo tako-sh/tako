@@ -32,9 +32,9 @@ Each environment can bind a different database under the same name, such as `mai
 
 `tako db` commands use `--network` when given, else the network configured in the selected TOML file's environments, else this machine's only network, else they ask in an interactive terminal. When the environments configure several networks, pass `--network <alias-or-id>`.
 
-### Use a database for channel replay
+### Channel replay and backups
 
-An explicit `[envs.production.channels].db` selects a home for channel replay. Tako keeps the internal replay store separate from application tables. A channel grant cannot run application SQL. Ordinary SQL exports exclude this runtime state.
+The [network broker](/channels/#deploy-replay-storage) stores deployed channel history and Store invalidations independently of PostgreSQL. Restoring or deleting a database leaves that history untouched.
 
 ## Use it from application code
 

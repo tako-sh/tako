@@ -364,7 +364,7 @@ interface TakoStatus {
 
 ## Channels
 
-Use `defineChannel("live-progress", { ephemeral: true })` for memory-only events. Omitted or false preserves durable delivery. Ephemeral channels support local dev, single-server production, and native server networks, using broker memory rather than the replay database. Native peers forward live events without per-event database access; disconnected peers miss events, acceptance is local best-effort fanout, and ordering is per originating broker rather than global. They deliver only to connected subscribers, use a bounded 64-message buffer, skip evicted events for slow clients, and never replay on reconnect. Messages have `id: ""` and SSE omits replay IDs. Combining `ephemeral: true` with `replayWindowMs` throws. Verify two connected clients receive an event and a disconnected client does not replay it after reconnect.
+Use `defineChannel("live-progress", { ephemeral: true })` for memory-only events. Omitted or false preserves durable delivery. Ephemeral channels support local dev, single-server production, and native server networks, using live delivery in memory. Native peers forward live events without per-event database access; disconnected peers miss events, acceptance is local best-effort fanout, and ordering is per originating broker rather than global. They deliver only to connected subscribers, use a bounded 64-message buffer, skip evicted events for slow clients, and never replay on reconnect. Messages have `id: ""` and SSE omits replay IDs. Combining `ephemeral: true` with `replayWindowMs` throws. Verify two connected clients receive an event and a disconnected client does not replay it after reconnect.
 
 Pub-sub routes with SSE and WebSocket transport, durable by default with a bounded replay window. Channels are broadcast streams, not work queues: all authorized subscribers to the same channel read the same messages, and each subscriber keeps its own cursor. Production stores replay by deployed app id (`{name}/{env}`); `tako dev` keeps it in the project's `.tako/data/tako/channels.limebase`.
 
@@ -431,7 +431,7 @@ await chat({ roomId: "room1" }).publish({
 await chat({ roomId: "room1" }).close();
 ```
 
-`close()` appends a durable terminal marker: later publishes to that stream fail, closing twice returns the same marker, and the stream stays closed while `replayWindowMs` retains the marker. It throws on ephemeral channels and outside the server runtime (browser). Errors from tako-server surface as `TakoError`, like publish errors: a publish to a closed stream has `reason: "channel_closed"`, rejected params `"channel_params_invalid"`, and a channel the build does not define `"channel_unknown"`. The hosted replay database orders publishes and closes, so finish publishing before closing, even when publishers run on different servers. Close only after the last attempt that could publish: in a workflow, close on success and on final failure (for example, catch after `ctx.run` step retries, close, then `ctx.fail(error)` so run retries do not publish to the closed stream).
+`close()` appends a durable terminal marker: later publishes to that stream fail, closing twice returns the same marker, and the stream stays closed while `replayWindowMs` retains the marker. It throws on ephemeral channels and outside the server runtime (browser). Errors from tako-server surface as `TakoError`, like publish errors: a publish to a closed stream has `reason: "channel_closed"`, rejected params `"channel_params_invalid"`, and a channel the build does not define `"channel_unknown"`. JetStream orders publishes and closes, so finish publishing before closing, even when publishers run on different servers. Close only after the last attempt that could publish: in a workflow, close on success and on final failure (for example, catch after `ctx.run` step retries, close, then `ctx.fail(error)` so run retries do not publish to the closed stream).
 
 #### Resumable streams (LLM replies)
 
@@ -511,18 +511,11 @@ The terminal close (`tako.close`, code 4200) is final and never a business
 message; `tako.reset`, 4410, a 1000 `connection expired` close, and an SSE
 response that ends without `tako.close` stay reconnectable.
 
-In production, Tako keeps durable replay in a private store alongside the
-environment's PostgreSQL database. Other servers reach the store over the private network.
-`[envs.<env>.channels].db = "<name>"` binds one created with
-`tako db create <name>`; without it, a deploy to a network with exactly one
-trusted server creates a generated `channels-<slug>-<hash>` database, and a
-larger network needs the explicit setting. Ephemeral channels and presence
-leases stay in broker memory. Replay gaps, expired history, and a restore or
-import of the replay database trigger quiet SDK resync, not business reset
-messages; reload authoritative state. Credential failures stop deployment
-rather than switching backends. See
-https://tako.sh/docs/channels/#deploy-replay-storage for database selection and
-multi-server placement.
+Deployed replay and Store invalidations use one JetStream stream per project
+environment. Use `tako broker status --json` to check readiness. A full stream
+rejects new writes. Expired history requires a reload from authoritative data.
+SQL backups and restores exclude replay. Ephemeral channels and presence
+leases remain live-only. See https://tako.sh/docs/channels/#deploy-replay-storage.
 Verify replay expiry, a current-state reload, async callback failure, and clean
 shutdown as well as ordinary delivery. See https://tako.sh/docs/channels/.
 
@@ -558,7 +551,7 @@ update({ typing: true });
 
 `members` contains `{ connectionId, subject?, data }`, including the current membership. Every hook call creates a distinct member entry even when several subscriptions share a physical socket; multiple tabs belonging to the same subject remain separate. Only the server controls identity; member data is untrusted client-provided JSON (up to 16 KiB). `data` supplies initial metadata; `update()` replaces it. The hook waits for authorization, sends heartbeats every 15 seconds, reconnects with current metadata, clears stale state on disconnect, and leaves on unmount. Authorization failures stop retries until connection options change. Membership converges within approximately one second. Connections without updates expire after 45 seconds, so a reconnect can briefly overlap its old connection. Presence has no durable replay. Validated params scope membership: different `chatId` values have separate member lists. Auth must verify access to the requested chat. Channel and presence names have separate namespaces.
 
-In production, native brokers keep expiring server-bound presence leases in memory and exchange them with trusted servers; leases never enter the replay database. Database backups and restores do not include membership. Local dev uses an in-memory store and runs the same auth callbacks as production, as with channels. Use durable channels for retained events and presence for current membership.
+In production, native brokers keep expiring server-bound presence leases in memory and exchange them with trusted servers; leases never enter durable replay storage. Database backups and restores do not include membership. Local dev uses an in-memory store and runs the same auth callbacks as production, as with channels. Use durable channels for retained events and presence for current membership.
 
 ### Stores
 
@@ -644,7 +637,7 @@ write queue, or conflict-resolution engine is installed.
 
 Store names follow `^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$`; params are capped at
 16 KiB and complete read responses at 1 MiB. Invalidations use the environment's
-hosted channel replay database, so every server reads the same bounded history.
+broker replay stream, so every server reads the same bounded history.
 See https://tako.sh/docs/stores/ for the complete lifecycle. Verify scoped
 invalidation, reconnection, user switching, and offline expiry, not just the
 initial render.
