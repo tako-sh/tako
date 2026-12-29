@@ -944,20 +944,13 @@ async fn standby_borrows_primary_sdk_sockets_until_it_opens_the_stores() {
     assert_eq!(inodes(), before);
 
     let query = || async {
-        let status = reqwest::Client::builder()
-            .no_proxy()
-            .unix_socket(sql.clone())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap()
-            .post("http://localhost/v3/pipeline")
-            .bearer_auth(&config.databases["main"].token)
-            .json(&json!({"requests":[{"type":"execute","stmt":{"sql":"select 1"}}]}))
-            .send()
-            .await
-            .unwrap()
-            .status();
-        assert_eq!(status, reqwest::StatusCode::OK);
+        let granted = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::databases::postgres_query_succeeds(&sql, &config.databases["main"].token),
+        )
+        .await
+        .expect("timed out querying the deployment socket");
+        assert!(granted);
     };
     let token = &config.databases["auth"].token;
     query().await;

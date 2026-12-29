@@ -2483,24 +2483,24 @@ async fn administrator_query_results_fit_through_the_management_relay() {
     query(&state, ID, "SELECT repeat('x',1024)::bytea").await;
 }
 
+pub(super) async fn postgres_query_succeeds(socket: &Path, token: &str) -> bool {
+    let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let Ok((client, connection)) = tokio_postgres::Config::new()
+        .user("tako")
+        .dbname("tako")
+        .password(token)
+        .ssl_mode(tokio_postgres::config::SslMode::Disable)
+        .connect_raw(stream, tokio_postgres::NoTls)
+        .await
+    else {
+        return false;
+    };
+    tokio::spawn(connection);
+    client.simple_query("SELECT 1").await.is_ok()
+}
+
 #[tokio::test]
 async fn container_sql_socket_is_pinned_to_the_app_and_checks_each_grant() {
-    async fn allowed(socket: &Path, token: &str) -> bool {
-        let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        let Ok((client, connection)) = tokio_postgres::Config::new()
-            .user("tako")
-            .dbname("tako")
-            .password(token)
-            .ssl_mode(tokio_postgres::config::SslMode::Disable)
-            .connect_raw(stream, tokio_postgres::NoTls)
-            .await
-        else {
-            return false;
-        };
-        tokio::spawn(connection);
-        client.simple_query("SELECT 1").await.is_ok()
-    }
-
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, ID, None).await;
@@ -2534,19 +2534,19 @@ async fn container_sql_socket_is_pinned_to_the_app_and_checks_each_grant() {
     let connection = &connections["main"];
     assert_eq!(connection.url, "unix:///run/tako/db.sock");
     let token = &connection.auth_token;
-    assert!(allowed(&socket, token).await);
-    assert!(!allowed(&foreign, token).await);
+    assert!(postgres_query_succeeds(&socket, token).await);
+    assert!(!postgres_query_succeeds(&foreign, token).await);
     let (release, _) = state
         .databases
         .begin_release(&app, &config, requested)
         .unwrap();
     let hook = &release["main"].auth_token;
-    assert!(allowed(&socket, hook).await);
+    assert!(postgres_query_succeeds(&socket, hook).await);
     state.databases.end_release(&app);
-    assert!(!allowed(&socket, hook).await);
-    assert!(allowed(&socket, token).await);
+    assert!(!postgres_query_succeeds(&socket, hook).await);
+    assert!(postgres_query_succeeds(&socket, token).await);
     state.databases.remove_bindings(&app);
-    assert!(!allowed(&socket, token).await);
+    assert!(!postgres_query_succeeds(&socket, token).await);
     state.retire_sdk_socket(&app).await;
     assert!(!socket.exists());
 }
