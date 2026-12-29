@@ -22,6 +22,7 @@ pub(crate) use release_routing::ReleaseRouting;
 mod upgrade;
 pub(crate) use upgrade::promotion_allowed;
 
+#[cfg(test)]
 pub(crate) use app_registry::load_persisted_releases_read_only;
 pub use device_key::load_or_create_device_key;
 
@@ -35,6 +36,7 @@ pub struct PersistedApp {
     pub routes: Vec<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PersistedRelease {
     pub(crate) app_id: String,

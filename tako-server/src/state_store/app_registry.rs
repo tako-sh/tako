@@ -1,13 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::path::Path;
 
 use redb::{ReadableDatabase, ReadableTable, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use tako_core::SourceIpMode;
 
-use super::{
-    PersistedApp, PersistedRelease, ReleaseRouting, StateStore, StateStoreError, schema::*,
-};
+use super::{PersistedApp, ReleaseRouting, StateStore, StateStoreError, schema::*};
 use crate::instances::ProjectConfig;
 
 // Only the durable parts of ProjectConfig belong here. In particular, credentials
@@ -29,9 +28,10 @@ struct AppRecord {
     compose_stopped: BTreeSet<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn load_persisted_releases_read_only(
     path: &Path,
-) -> Result<Vec<PersistedRelease>, StateStoreError> {
+) -> Result<Vec<super::PersistedRelease>, StateStoreError> {
     if !path.try_exists()? {
         return Ok(Vec::new());
     }
@@ -43,7 +43,7 @@ pub(crate) fn load_persisted_releases_read_only(
             let (key, value) = entry?;
             let (name, environment) = key.value();
             let record: AppRecord = serde_json::from_slice(value.value())?;
-            Ok(PersistedRelease {
+            Ok(super::PersistedRelease {
                 app_id: tako_core::project_deployment_id(name, environment),
                 version: record.version,
             })
