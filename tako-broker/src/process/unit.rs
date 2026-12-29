@@ -38,7 +38,17 @@ fn version(root: &Path, conf: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(IMAGE);
     hash.update(root.as_os_str().as_encoded_bytes());
-    hash.update(conf);
+    // Routes are connection seeds. The set visible in a membership refresh
+    // may shrink while a peer is down. Restarting both surviving voters at
+    // that moment would turn a tolerable loss into a quorum outage. A new
+    // placement has a different generation directory and route credentials.
+    for line in conf
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("routes:"))
+    {
+        hash.update(line);
+        hash.update(b"\n");
+    }
     hex::encode(hash.finalize())
 }
 
@@ -340,6 +350,19 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_missing_route_cannot_restart_the_surviving_quorum() {
+        let root = Path::new("/generation-1");
+        let all = "listen: a\n routes: [b,c]\n";
+        let missing = "listen: a\n routes: [b]\n";
+        assert_eq!(version(root, all), version(root, missing));
+        assert_ne!(version(root, all), version(Path::new("/generation-2"), all));
+        assert_ne!(
+            version(root, all),
+            version(root, "listen: b\n routes: [a,c]\n")
+        );
     }
 
     #[test]
