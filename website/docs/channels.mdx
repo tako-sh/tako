@@ -412,7 +412,7 @@ Check for `phase: serving`. A network with one or two servers has one copy. Once
 
 Replay starts with an 8 MiB reservation per project environment and can grow to 32 MiB. A full stream rejects new writes until space is available. Choose a replay window that fits the event rate and batch frequent updates. KV and workflow streams have separate reservations.
 
-No SQL binding is required for replay. `tako db backup`, export, restore and PostgreSQL point-in-time recovery operate independently of broker history. After restoring application data, reload authoritative records before using newer notifications. For local development, the daemon keeps replay in `.tako/data/tako/channels.limebase`.
+No SQL binding is required for replay. `tako db backup`, export, restore and PostgreSQL point-in-time recovery operate independently of broker history. After restoring application data, reload authoritative records before using newer notifications. For local development, the daemon keeps replay in `.tako/data/tako/channels.sqlite`.
 
 ## Keep Canonical History In Your App Database
 

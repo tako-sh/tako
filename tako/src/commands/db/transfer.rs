@@ -47,7 +47,7 @@ pub(crate) async fn import(
     file: &Path,
     engine: DatabaseEngine,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Limebase validates SQL files on the server during import.
+    // PostgreSQL validates SQL files on the server during import.
     if engine == DatabaseEngine::Kv {
         let path = file.to_path_buf();
         tokio::task::spawn_blocking(move || {

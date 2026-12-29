@@ -1,4 +1,4 @@
-//! libSQL drivers expect a TCP URL. All bindings share a process-local
+//! PostgreSQL drivers expect a TCP URL. All bindings share a process-local
 //! listener, with each connection forwarded to the app's mounted socket.
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};

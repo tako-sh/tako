@@ -408,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn connections_use_libsql_field_names() {
+    fn connection_bootstrap_field_names() {
         let value = serde_json::to_value(DatabaseConnection {
             url: "http://127.0.0.1:9845".into(),
             auth_token: "t".into(),

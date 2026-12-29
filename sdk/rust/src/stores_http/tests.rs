@@ -198,7 +198,7 @@ async fn malformed_unknown_methods_and_private_loader_failures_are_sanitized() {
         .register(
             "fails",
             StoreDefinition::new(|_| async {
-                Err(StoreError::loader("libsql://private-password@db"))
+                Err(StoreError::loader("postgresql://private-password@db"))
             }),
         )
         .unwrap();

@@ -6,7 +6,7 @@ import (
 	"sync"
 )
 
-// libSQL drivers need a TCP URL. One loopback listener serves all the
+// PostgreSQL drivers need a TCP URL. One loopback listener serves all the
 // bindings in this process, forwarding HTTP unchanged to the pinned socket.
 var databaseURL = sync.OnceValues(func() (string, error) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")

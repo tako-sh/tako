@@ -8,7 +8,7 @@
  *    tako-server via `WorkflowsClient`.
  *
  * 2. **HTTP app process** — `enqueue` delegates to the same RPC client.
- *    tako-server owns the workflow queue in Limebase.
+ *    tako-server owns the workflow queue in JetStream.
  *
  * The same singleton supports both — callers just invoke the relevant
  * subset.
@@ -115,7 +115,7 @@ export class WorkflowEngine {
 
   /**
    * Enqueue a task. In the HTTP process this goes through the per-app
-   * enqueue socket (tako-server writes to Limebase). In the worker process
+   * enqueue socket (tako-server writes to JetStream). In the worker process
    * (where a backend is configured) it still goes through the RPC path —
    * the worker doesn't self-enqueue via its own DB handle, which keeps
    * server ownership of cron-dedup idempotent.

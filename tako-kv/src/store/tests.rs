@@ -115,22 +115,16 @@ fn exports_round_trip_into_another_store_and_skip_expired_keys() {
     let f = fixture();
     // Seed a multi-page export without thousands of separate durable commits.
     f.store
-        .owner
-        .run(|kv, runtime| {
-            runtime.block_on(async {
-                let mut write = kv.begin_write().await.map_err(storage)?;
-                for i in 0..2_500 {
-                    write
-                        .set(
-                            &format!("key:{i}"),
-                            format!("{{\"n\":{i}}}").into_bytes(),
-                            None,
-                        )
-                        .await
-                        .map_err(storage)?;
-                }
-                write.commit().await.map_err(storage)
-            })
+        .change(|db, _| {
+            for i in 0..2500 {
+                f.store.write(
+                    db,
+                    &format!("key:{i}"),
+                    format!("{{\"n\":{i}}}").as_bytes(),
+                    0,
+                )?;
+            }
+            Ok(((), true))
         })
         .unwrap();
     f.put("short", "1", Some(1_000)).unwrap();
@@ -199,8 +193,8 @@ async fn only_confirmed_backups_clear_changes_and_imports_set_them() {
     let f = fixture();
     // A store counts as changed when it opens, so a restart backs it up.
     assert!(f.store.has_changes());
-    let archive = test_archive(&f.path);
-    assert!(f.store.backup(archive.clone()).await.unwrap().is_none());
+
+    f.store.confirm(f.store.snapshot(None).unwrap().1);
     assert!(!f.store.has_changes());
     // Reads and deletes of missing keys change nothing.
     f.get("k");
@@ -212,15 +206,26 @@ async fn only_confirmed_backups_clear_changes_and_imports_set_them() {
     let snapshot = f.dir.path().join("snapshot.redb");
     f.store.export(&snapshot).unwrap();
     assert!(f.store.has_changes());
-    f.store.backup(archive).await.unwrap();
+    f.store.confirm(f.store.snapshot(None).unwrap().1);
     assert!(!f.store.has_changes());
     f.put("new", "2", None).unwrap();
 
-    f.store.backup(test_archive(&f.path)).await.unwrap();
+    f.store.confirm(f.store.snapshot(None).unwrap().1);
     assert!(!f.store.has_changes());
     let imported = f.store.import(&snapshot).unwrap();
     assert_eq!(imported.keys, 1);
     assert!(f.store.has_changes());
     assert_eq!(f.get("new"), None);
     assert_eq!(f.get("kept").as_deref(), Some("1"));
+}
+
+#[test]
+fn a_recreated_store_fences_stale_handles() {
+    let f = fixture();
+    f.put("first", "1", None).unwrap();
+    remove_hosted_directory(&f.path, &f.path).unwrap();
+    let new = Store::open(&f.path, system_clock()).unwrap();
+    assert!(matches!(f.store.get("first"), Err(StoreError::Closed)));
+    assert!(matches!(f.store.delete("first"), Err(StoreError::Closed)));
+    assert!(new.get("first").unwrap().is_none());
 }

@@ -70,15 +70,7 @@ liveness.
 
 ```sh
 cargo run -p tako-channels --example notification_bench
-cargo run -p tako-workflows --example limebase_commit_bench
+mise run test:broker --bench
 ```
 
-The Rust examples measure store operations against an in-process database host,
-including its commits and local HTTP round trips. Channel measurements include
-append, notification, and replay. They exclude TLS, the private network, and
-browser delivery. Workflow measurements cover enqueue, claim, one checkpoint, and
-completion.
-
-Both commands use temporary local databases and print JSON. Results depend on
-the filesystem, device, build profile, and host load. Compare revisions on the
-same machine.
+The channel example measures local replay. The workflow benchmark compares disk sync settings on real JetStream replicas.

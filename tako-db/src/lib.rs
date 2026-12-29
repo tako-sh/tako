@@ -14,7 +14,7 @@ mod response_budget;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use engine::{EngineConfig, create_with_key, local_path, open, reset, restore};
+pub use engine::{EngineConfig, local_path, open, reset, restore};
 pub use host::{
     AdminQuery, Binding, DatabaseHost, DatabaseId, Home, HostConfig, HostError, PauseGuard,
     TokenHash, generate_token, hash_token,

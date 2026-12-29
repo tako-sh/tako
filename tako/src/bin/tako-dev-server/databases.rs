@@ -263,7 +263,7 @@ mod tests {
 
     #[tokio::test]
     async fn relative_paths_are_rejected() {
-        let bindings = HashMap::from([("db".to_string(), "shop.limebase".to_string())]);
+        let bindings = HashMap::from([("db".to_string(), "shop.sqlite".to_string())]);
         assert!(connect("/c/tako.toml", &bindings).await.is_err());
     }
 }

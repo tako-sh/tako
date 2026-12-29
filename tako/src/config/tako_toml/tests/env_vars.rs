@@ -9,10 +9,10 @@ fn test_parse_per_env_vars() {
 API_URL = "https://api.example.com"
 
 [vars.production]
-DATABASE_URL = "libsql://prod"
+DATABASE_URL = "postgresql://prod"
 
 [vars.staging]
-DATABASE_URL = "libsql://staging"
+DATABASE_URL = "postgresql://staging"
 "#;
     let config = TakoToml::parse(toml).unwrap();
 
@@ -26,13 +26,13 @@ DATABASE_URL = "libsql://staging"
     let prod_vars = config.vars_per_env.get("production").unwrap();
     assert_eq!(
         prod_vars.get("DATABASE_URL"),
-        Some(&"libsql://prod".to_string())
+        Some(&"postgresql://prod".to_string())
     );
 
     let staging_vars = config.vars_per_env.get("staging").unwrap();
     assert_eq!(
         staging_vars.get("DATABASE_URL"),
-        Some(&"libsql://staging".to_string())
+        Some(&"postgresql://staging".to_string())
     );
 }
 
@@ -62,7 +62,7 @@ fn test_get_merged_vars() {
 API_URL = "https://api.example.com"
 
 [vars.production]
-DATABASE_URL = "libsql://prod"
+DATABASE_URL = "postgresql://prod"
 "#;
     let config = TakoToml::parse(toml).unwrap();
 
@@ -73,7 +73,7 @@ DATABASE_URL = "libsql://prod"
     );
     assert_eq!(
         merged.get("DATABASE_URL"),
-        Some(&"libsql://prod".to_string())
+        Some(&"postgresql://prod".to_string())
     );
 }
 
@@ -86,7 +86,7 @@ API_URL = "https://api.example.com"
 
 [vars.production]
 ENV = "custom-production"
-DATABASE_URL = "libsql://prod"
+DATABASE_URL = "postgresql://prod"
 "#;
     let config = TakoToml::parse(toml).unwrap();
 
@@ -98,7 +98,7 @@ DATABASE_URL = "libsql://prod"
     );
     assert_eq!(
         merged.get("DATABASE_URL"),
-        Some(&"libsql://prod".to_string())
+        Some(&"postgresql://prod".to_string())
     );
 }
 

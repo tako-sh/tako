@@ -8,7 +8,7 @@ Choose a backup plan for each kind of data.
 | Data                                                   | Protection                                         | Configure                                             |
 | ------------------------------------------------------ | -------------------------------------------------- | ----------------------------------------------------- |
 | [Hosted databases](/databases/) | Latest confirmed encrypted PostgreSQL dump | `[envs.<env>].backup.storage` or `[db.<name>].backup` |
-| [KV stores](/kv/)                                      | Latest confirmed encrypted Limebase backup         | `[envs.<env>].backup.storage` or `[kv.<name>].backup` |
+| [KV stores](/kv/)                                      | Latest confirmed encrypted snapshot         | `[envs.<env>].backup.storage` or `[kv.<name>].backup` |
 | [Workflow history](/workflows/#storage-and-multiple-servers) | Broker replication only | No off-network backup |
 | Files in `TAKO_DATA_DIR` and `TAKO_SHARED_DATA_DIR`    | Copy them yourself or use S3 [storage](/storage/). | —                                                     |
 | Compose named volumes, external databases, S3 contents | Protect separately                                 | —                                                     |

@@ -14,7 +14,6 @@
 mod hosted;
 mod journal;
 pub(crate) mod operator;
-mod replacement;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,7 +30,6 @@ use hosted::HostedRunsDb;
 pub(crate) use hosted::testing::HostedFixture;
 
 pub use hosted::schema_statements;
-pub use replacement::keep_live_schedules;
 
 /// Finished history and run IDs remain reserved for at least six calendar months.
 pub const DEFAULT_RETENTION_MS: i64 = 184 * 24 * 60 * 60 * 1000;

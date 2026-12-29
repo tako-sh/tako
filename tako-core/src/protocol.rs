@@ -389,7 +389,7 @@ pub enum Command {
         keep_existing: bool,
     },
 
-    /// Confirm a Limebase backup.
+    /// Confirm a encrypted backup.
     /// `app` names the app environment that asks (before its release
     /// command), which must use the database.
     SnapshotDatabase {
@@ -402,7 +402,7 @@ pub enum Command {
     /// List the latest confirmed backup.
     ListDatabaseSnapshots { name: String },
 
-    /// Restore the latest confirmed Limebase backup. The key is needed when
+    /// Restore the latest confirmed encrypted backup. The key is needed when
     /// a replacement server does not already have it.
     RestoreDatabase {
         name: String,
@@ -467,10 +467,10 @@ pub enum Command {
     },
 
     /// Verify a completed upload and replace the database with it.
-    /// For SQL, Limebase validates the file during import on the server.
+    /// For SQL, PostgreSQL validates the file during import on the server.
     FinishDatabaseImport { name: String, upload_id: String },
 
-    /// Prepare a consistent export for download. For SQL, Limebase dumps
+    /// Prepare a consistent export for download. For SQL, PostgreSQL dumps
     /// an unencrypted Turso database file. Keep this file private.
     BeginDatabaseExport { name: String },
 

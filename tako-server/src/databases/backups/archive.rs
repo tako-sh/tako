@@ -13,7 +13,6 @@ const CHUNK: u64 = 8 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     snapshot: DatabaseSnapshot,
-    runtime: Option<[u8; 32]>,
 }
 
 struct Archive<'a> {
@@ -39,7 +38,7 @@ impl<'a> Archive<'a> {
     // Authenticate the database generation, snapshot and part number. An
     // object from another position or previous backup must not decrypt.
     async fn write(&self, part: &str, data: &[u8]) -> Result<(), String> {
-        let path = format!("{}/postgres/{part}", self.root);
+        let path = format!("{}/snapshot/{part}", self.root);
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
         let sealed = self
@@ -68,7 +67,7 @@ impl<'a> Archive<'a> {
     }
 
     async fn read(&self, part: &str, limit: u64) -> Result<Vec<u8>, String> {
-        let path = format!("{}/postgres/{part}", self.root);
+        let path = format!("{}/snapshot/{part}", self.root);
         let key = ObjectPath::parse(&path).map_err(|e| e.to_string())?;
         let object = self
             .remote
@@ -93,7 +92,7 @@ impl<'a> Archive<'a> {
     }
 
     async fn manifest(&self) -> Result<Manifest, String> {
-        let manifest: Manifest = serde_json::from_slice(&self.read("snapshot", 65536).await?)
+        let manifest: Manifest = serde_json::from_slice(&self.read("manifest", 65536).await?)
             .map_err(|e| e.to_string())?;
         if manifest.snapshot.stored_bytes == 0 {
             return Err("empty database backup".into());
@@ -107,7 +106,7 @@ impl<'a> Archive<'a> {
             .map_err(|e| e.to_string())?;
         let bytes = file.metadata().await.map_err(|e| e.to_string())?.len();
         if bytes == 0 {
-            return Err("pg_dump returned no data".into());
+            return Err("empty database export".into());
         }
         for offset in (0..bytes).step_by(CHUNK as usize) {
             let mut data = vec![0; (bytes - offset).min(CHUNK) as usize];
@@ -183,38 +182,24 @@ pub(super) async fn save(
         .databases
         .snapshot_space
         .reserve(size, available, "the backup")?;
-    let snapshot = keeping_fresh(&work, async {
-        let source = path.clone();
+    let (snapshot, confirm) = keeping_fresh(&work, async {
         let dest = dump.clone();
-        tokio::task::spawn_blocking(move || tako_db::postgres::dump(&source, &dest))
-            .await
-            .map_err(|e| e.to_string())??;
-        let bytes = archive.upload(&dump).await?;
-        // Internal channel/workflow state is never part of an app's export.
-        let runtime = path.join("runtime.limebase");
-        let has_runtime = runtime.try_exists().map_err(|e| e.to_string())?;
-        let runtime_key = if has_runtime {
-            let key: [u8; 32] = std::fs::read(runtime.join(".key"))
-                .map_err(|e| e.to_string())?
-                .try_into()
-                .map_err(|_| "invalid runtime key")?;
-            let target = Database::new(
-                remote.clone(),
-                ObjectPath::parse(format!("{}/native", archive.root)).map_err(|e| e.to_string())?,
-                key,
-            );
-            open_database(runtime)
-                .await?
-                .backup(&target)
-                .await
-                .map_err(|e| format!("back up runtime state: {e}"))?;
-            confirmed(&target)
-                .await?
-                .ok_or("runtime backup was not confirmed")?;
-            Some(key)
+        let confirm = if stored.engine == DatabaseEngine::Kv {
+            let host = state.databases.kv.clone();
+            let id = StoreId::parse(&stored.name)?;
+            Some(
+                tokio::task::spawn_blocking(move || host.checkpoint(&id, &dest))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?,
+            )
         } else {
+            tokio::task::spawn_blocking(move || tako_db::postgres::dump(&path, &dest))
+                .await
+                .map_err(|e| e.to_string())??;
             None
         };
+        let bytes = archive.upload(&dump).await?;
         let snapshot = DatabaseSnapshot {
             id: next.owner.suffix.clone(),
             created_at_unix_secs: now_unix_secs(),
@@ -224,18 +209,20 @@ pub(super) async fn save(
         };
         let manifest = Manifest {
             snapshot: snapshot.clone(),
-            runtime: runtime_key,
         };
         archive
             .write(
-                "snapshot",
+                "manifest",
                 &serde_json::to_vec(&manifest).map_err(|e| e.to_string())?,
             )
             .await?;
-        Ok::<_, String>(snapshot)
+        Ok::<_, String>((snapshot, confirm))
     })
     .await?;
     claim.switch(remote.as_ref(), next).await?;
+    if let Some(confirm) = confirm {
+        confirm();
+    }
     // Only the winner may retire the previously published snapshot.
     if !previous.suffix.is_empty()
         && !claim
@@ -268,7 +255,7 @@ pub(super) async fn restore(
         return Err(format!("No confirmed backup of {}.", stored.name));
     }
     let archive = Archive::new(remote.as_ref(), stored, &claim.holder.owner)?;
-    let Manifest { snapshot, runtime } = archive.manifest().await?;
+    let Manifest { snapshot } = archive.manifest().await?;
     let work = fresh_work_dir(state, &stored.name, "restore")?;
     let available = crate::operations::available_bytes(&work.path)?;
     let _space =
@@ -279,55 +266,42 @@ pub(super) async fn restore(
     let dump = work.path.join("restore.dump");
     let stage = work.path.join("restored");
     super::super::create_private_dir(&stage)?;
-    let runtime_path = stage.join("runtime.limebase");
     keeping_fresh(
         &work,
-        with_deadline(TRANSFER_TIMEOUT, async {
-            archive.download(&dump, snapshot.stored_bytes).await?;
-            if let Some(key) = runtime {
-                let source = Database::new(
-                    remote.clone(),
-                    ObjectPath::parse(format!("{}/native", archive.root))
-                        .map_err(|e| e.to_string())?,
-                    key,
-                );
-                super::super::create_private_dir(&runtime_path)?;
-                write_durably(&runtime_path.join(".key"), &key).map_err(|e| e.to_string())?;
-                source
-                    .restore(&runtime_path.join("data"))
-                    .await
-                    .map_err(|e| format!("restore runtime state: {e}"))?;
-            }
-            Ok(())
-        }),
+        with_deadline(
+            TRANSFER_TIMEOUT,
+            archive.download(&dump, snapshot.stored_bytes),
+        ),
     )
     .await?;
-    let id = DatabaseId::parse(&stored.name)?;
-    let guard = state
-        .databases
-        .host
-        .pause(&id, "database is being restored")
-        .await
-        .map_err(|e| e.to_string())?;
-    let live = guard.path().join("runtime.limebase");
-    if runtime.is_some() || live.exists() {
-        for path in [&live, &runtime_path] {
-            if !path.exists() {
-                tako_db::DatabaseHost::create(path).map_err(|e| e.to_string())?;
-            }
-        }
-        let current = open_database(live).await?;
-        let recovered = open_database(runtime_path).await?;
-        prepare_runtime_state(&current, &recovered).await?;
-    }
+    let guard = if stored.engine == DatabaseEngine::Sql {
+        let id = DatabaseId::parse(&stored.name)?;
+        Some(
+            state
+                .databases
+                .host
+                .pause(&id, "database is being restored")
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     // The dump is immutable. CAS the holder to fence any concurrent upload.
     let mut next = Holder::active(claim.holder.owner.clone());
     next.previous = claim.holder.previous.clone();
     claim.switch(remote.as_ref(), next).await?;
+    let kv = state.databases.kv.clone();
+    let name = stored.name.clone();
     tokio::task::spawn_blocking(move || {
         let _work = work;
-        tako_db::postgres::restore(guard.path(), &dump, &stage)?;
-        guard.mark_changed();
+        if let Some(guard) = guard {
+            tako_db::postgres::restore(guard.path(), &dump, &stage)?;
+            guard.mark_changed();
+        } else {
+            kv.import(&StoreId::parse(&name)?, &dump)
+                .map_err(|e| e.to_string())?;
+        }
         Ok::<_, String>(())
     })
     .await

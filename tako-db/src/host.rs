@@ -236,31 +236,20 @@ impl Database {
     }
 
     pub(crate) fn acquire(&self) -> Result<engine::Connection, Error> {
-        {
-            let mut pool = self.pool.lock();
-            if let Some(conn) = pool.pop() {
-                if !conn.unavailable() {
-                    return Ok(conn);
-                }
-                pool.clear();
-            }
+        if let Some(conn) = self.pool.lock().pop() {
+            return Ok(conn);
         }
-        // Channel replay and workflow storage use their own private store.
         if crate::postgres::is_postgres(&self.path) {
-            let path = self.path.join("runtime.limebase");
-            let _lock = open_local_file(&path, true, self.engine.busy_timeout)
-                .map_err(|e| Error::new("INTERNAL", e.to_string()))?;
-            return engine::Connection::open(&path, &self.engine);
+            return Err(Error::new(
+                "SQLITE_AUTH",
+                "requires a PostgreSQL connection",
+            ));
         }
         engine::Connection::open(&self.path, &self.engine)
     }
 
     /// Returns a connection for reuse when it carries no stream state.
     pub(crate) fn release(&self, mut conn: engine::Connection) {
-        if conn.unavailable() {
-            self.pool.lock().clear();
-            return;
-        }
         conn.rollback();
         if conn.is_dirty() || !conn.is_autocommit() {
             return;
@@ -1004,9 +993,9 @@ impl DatabaseHost {
             return engine::block_on(db.size()).ok();
         }
         Some(
-            ["main.db", "main.db-wal", "main.db-log"]
+            ["runtime.db", "runtime.db-wal"]
                 .iter()
-                .filter_map(|name| std::fs::metadata(path.join("data").join(name)).ok())
+                .filter_map(|name| std::fs::metadata(path.join(name)).ok())
                 .map(|meta| meta.len())
                 .sum(),
         )
@@ -1074,11 +1063,7 @@ impl DatabaseHost {
         }
         match binding.home {
             Home::Local => Some(match self.database(&binding.database) {
-                Ok(database)
-                    if !postgres
-                        && crate::postgres::is_postgres(&database.path)
-                        && !runtime_scope(&scope) =>
-                {
+                Ok(database) if !postgres && crate::postgres::is_postgres(&database.path) => {
                     return None;
                 }
                 Ok(database) => Resolved::Serve {

@@ -17,7 +17,7 @@ fn database() -> (tempfile::TempDir, std::path::PathBuf) {
 fn tables(path: &Path) -> Vec<String> {
     let conn = TestSql::open(path).unwrap();
     conn.query(
-        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' ORDER BY name",
+        "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name",
         (),
     )
     .unwrap()

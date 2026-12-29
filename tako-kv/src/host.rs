@@ -508,49 +508,26 @@ impl KvHost {
         Ok(store.export(path)?)
     }
 
-    /// Publish a Limebase backup and track the revision the archive confirmed.
-    pub async fn backup(
+    /// Capture the revision in the same consistent read as the logical export.
+    /// The caller confirms it only once the remote holder points at the upload.
+    pub fn checkpoint(
         &self,
         id: &StoreId,
-        archive: limebase::Database,
-    ) -> Result<Option<limebase::Receipt>, HostError> {
+        path: &Path,
+    ) -> Result<impl FnOnce() + Send + use<>, HostError> {
         let store = self
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
-        if let Some(network) = self.inner.network.get() {
-            let (n, staging, namespace) = (network.clone(), store.clone(), id.clone());
-            let revision = tokio::task::spawn_blocking(move || {
-                let temp = tempfile::tempdir_in(staging.path()).map_err(crate::store::storage)?;
-                let export = temp.path().join("snapshot");
-                let (_, revision) = n.snapshot(&namespace, Some(&export))?;
-                staging.import(&export)?;
-                Ok::<_, StoreError>(revision)
-            })
-            .await
-            .map_err(crate::store::storage)??;
-            let receipt = store.backup(archive).await?;
-            network.mark(id, revision);
-            return Ok(receipt);
-        }
-        Ok(store.backup(archive).await?)
+        let confirm: Box<dyn FnOnce() + Send> = if let Some(n) = self.inner.network.get() {
+            let (_, rev) = n.snapshot(id, Some(path))?;
+            let (network, id) = (n.clone(), id.clone());
+            Box::new(move || network.mark(&id, rev))
+        } else {
+            let (_, rev) = store.snapshot(Some(path))?;
+            Box::new(move || store.confirm(rev))
+        };
+        Ok(confirm)
     }
-
-    /// Exchange the live store with a closed, restored database on the same filesystem.
-    /// On success, the displaced store remains in `staged/data`. Blocks.
-    pub fn restore(&self, id: &StoreId, staged: &Path) -> Result<(), HostError> {
-        let store = self
-            .store(id)
-            .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
-        store.restore(staged)?;
-        if let Some(n) = self.inner.network.get() {
-            let temp = tempfile::tempdir_in(store.path()).map_err(crate::store::storage)?;
-            let export = temp.path().join("snapshot");
-            store.export(&export)?;
-            n.import(id, &export)?;
-        }
-        Ok(())
-    }
-
     /// Whether a store may differ from its last backup. False for a store
     /// this server does not host.
     pub fn has_changes(&self, id: &StoreId) -> bool {
@@ -593,7 +570,7 @@ impl KvHost {
         Ok(crate::store::create_with_key(path, key)?)
     }
 
-    /// Creates an empty Limebase store at `path`, closed again before this
+    /// Creates an empty local KV store at `path`, closed again before this
     /// returns.
     pub fn create(path: &Path) -> Result<(), HostError> {
         Ok(crate::store::create(path)?)

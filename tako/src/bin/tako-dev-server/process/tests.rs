@@ -719,7 +719,7 @@ async fn spawn_app_exposes_secrets_to_subprocesses_and_preserves_readiness() {
     );
     let secrets = std::collections::HashMap::from([(
         "DATABASE_URL".to_string(),
-        "libsql://localhost/dev".to_string(),
+        "postgresql://localhost/dev".to_string(),
     )]);
     let app = RuntimeApp {
         app_namespace: "app".into(),
@@ -735,7 +735,7 @@ async fn spawn_app_exposes_secrets_to_subprocesses_and_preserves_readiness() {
         command: vec![
             "sh".to_string(),
             "-c".to_string(),
-            "sh -c 'test \"$DATABASE_URL\" = libsql://localhost/dev' || exit 1; printf %s \"$TAKO_BOOTSTRAP_DATA\" > \"$BOOTSTRAP_OUT\"; printf '54321\\n' >&4".to_string(),
+            "sh -c 'test \"$DATABASE_URL\" = postgresql://localhost/dev' || exit 1; printf %s \"$TAKO_BOOTSTRAP_DATA\" > \"$BOOTSTRAP_OUT\"; printf '54321\\n' >&4".to_string(),
         ],
         worker_command: None,
         workflow_retention_ms: Some(tako_workflows::DEFAULT_RETENTION_MS),
@@ -762,7 +762,7 @@ async fn spawn_app_exposes_secrets_to_subprocesses_and_preserves_readiness() {
     let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(parsed["token"], "dev-token");
     assert_eq!(parsed["secretNames"], serde_json::json!(["DATABASE_URL"]));
-    assert!(!raw.contains("libsql://"));
+    assert!(!raw.contains("postgresql://"));
     assert_eq!(parsed["storages"], serde_json::json!({}));
 }
 

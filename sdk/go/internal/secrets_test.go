@@ -16,10 +16,10 @@ func TestSecretStoreGetEmpty(t *testing.T) {
 
 func TestSecretStoreInjectAndGet(t *testing.T) {
 	s := NewSecretStore()
-	s.Inject(map[string]string{"DB_URL": "libsql://...", "API_KEY": "secret123"})
+	s.Inject(map[string]string{"DB_URL": "postgresql://...", "API_KEY": "secret123"})
 
-	if got := s.Get("DB_URL"); got != "libsql://..." {
-		t.Errorf("Get(DB_URL) = %q, want %q", got, "libsql://...")
+	if got := s.Get("DB_URL"); got != "postgresql://..." {
+		t.Errorf("Get(DB_URL) = %q, want %q", got, "postgresql://...")
 	}
 	if got := s.Get("API_KEY"); got != "secret123" {
 		t.Errorf("Get(API_KEY) = %q, want %q", got, "secret123")

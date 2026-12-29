@@ -283,7 +283,7 @@ backup = "private_backups"
 Durable replay and Store invalidations use the [network broker](/cli/#broker) automatically. Configure retention in each [channel definition](/channels/#deploy-replay-storage). Presence and ephemeral events stay in memory.
 
 ## Workflow Storage
-The server creates a [workflow stream](/workflows/#storage-and-multiple-servers) for each deployed project and environment on demand. Configure workers and history retention in `[workflows]`. Local development keeps runs in `.tako/data/tako/workflows.limebase`.
+The server creates a [workflow stream](/workflows/#storage-and-multiple-servers) for each deployed project and environment on demand. Configure workers and history retention in `[workflows]`. Local development keeps runs in `.tako/data/tako/workflows.sqlite`.
 
 ## KV Stores
 
@@ -304,7 +304,7 @@ backup = "private_backups"
 
 Development uses `[envs.development].kv` when it is set; otherwise it binds every `kv` name used by any environment, taking the store from the first environment in name order. `tako dev` and `tako run` serve those stores from `.tako/data/kv/<store-name>/`.
 
-`[kv.<name>]` is optional and has one field, `backup`: the private S3 storage resource that receives the store's encrypted Limebase backups, instead of the deploying environment's `backup.storage`, with the same rules as `[db.<name>].backup`. A name cannot have both a `[db.<name>]` and a `[kv.<name>]` table. `tako kv delete` removes a deleted store's bindings and `[kv.<name>]` table and preserves the rest of the file. Production KV bindings require the SDK. In Compose, enable it with `x-tako.sdk: true` on each service that needs access. See [KV stores](/kv/).
+`[kv.<name>]` is optional and has one field, `backup`: the private S3 storage resource that receives the store's encrypted snapshots, instead of the deploying environment's `backup.storage`, with the same rules as `[db.<name>].backup`. A name cannot have both a `[db.<name>]` and a `[kv.<name>]` table. `tako kv delete` removes a deleted store's bindings and `[kv.<name>]` table and preserves the rest of the file. Production KV bindings require the SDK. In Compose, enable it with `x-tako.sdk: true` on each service that needs access. See [KV stores](/kv/).
 
 ## Backups
 

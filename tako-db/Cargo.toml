@@ -11,6 +11,7 @@ client = ["dep:reqwest"]
 testing = ["client"]
 
 [dependencies]
+rusqlite = { version = "0.44", features = ["bundled", "backup", "hooks", "limits", "column_decltype"] }
 tako-oci = { path = "../tako-oci" }
 base64 = "0.23"
 bytes = "1"
@@ -29,10 +30,7 @@ reqwest = { version = "0.13", default-features = false, features = [
   "json",
   "blocking",
 ], optional = true }
-limebase.workspace = true
 rustix = { version = "1", features = ["fs"] }
-turso_ast.workspace = true
-turso_parser.workspace = true
 anyhow = "1"
 serde.workspace = true
 serde_json.workspace = true

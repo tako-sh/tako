@@ -197,7 +197,7 @@ transactions: concurrent read-modify-write of one key can lose an update.
 
 An environment's `db` and `kv` share one set of binding names, and
 store names share the network's namespace with databases. Every write is on
-disk before it is acknowledged, and stores support encrypted Limebase backups
+disk before it is acknowledged, and stores support encrypted snapshots
 (`[envs.<env>].backup.storage` or `[kv.<name>].backup`).
 `tako kv restore <store>` recovers only the latest confirmed backup. KV imports
 and exports use portable redb files. `tako dev` and `tako run`

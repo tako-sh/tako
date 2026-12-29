@@ -1,12 +1,7 @@
 //! Tako-hosted key-value stores: JSON values by key, with an optional TTL.
 //!
-//! A store is an encrypted Limebase database owned by the server that hosts it, and every
-//! app environment that binds it sees the same keys. Apps call through
-//! their server's internal socket with a binding token; a store on another
-//! server of the network is reached through that server's peer port, where
-//! the environment's grant is checked. Writes are on disk before they are
-//! acknowledged, and nothing is evicted: a full store refuses writes that
-//! would grow it.
+//! Deployed namespaces use JetStream. Local stores encrypt values in SQLite.
+//! Both paths use the same JSON and expiry rules and portable snapshots.
 
 pub mod export;
 mod host;

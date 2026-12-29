@@ -1,5 +1,5 @@
 //! Channel support for `tako dev`. Replay lives in each project's dev
-//! database, `.tako/data/tako/channels.limebase`, which the daemon serves with
+//! database, `.tako/data/tako/channels.sqlite`, which the daemon serves with
 //! its other local databases; presence stays in the daemon's memory.
 //!
 //! Subscribe and connect are authorized by the running app exactly as in
@@ -730,7 +730,7 @@ mod tests {
             replay_bindings("/p"),
             HashMap::from([(
                 "@channels".to_string(),
-                "/p/.tako/data/tako/channels.limebase".to_string()
+                "/p/.tako/data/tako/channels.sqlite".to_string()
             )])
         );
     }

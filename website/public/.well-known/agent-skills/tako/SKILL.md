@@ -304,7 +304,7 @@ validation.
   `tako::kv`): a namespace on the network broker, reachable from every server
   through each app's internal socket. `tako.cache` is per server and evicts,
   so a value cached on one server is a miss on the next. KV stores use encrypted
-  Limebase backups (`[envs.<env>].backup.storage` or `[kv.<name>].backup`).
+  encrypted snapshots (`[envs.<env>].backup.storage` or `[kv.<name>].backup`).
   `tako kv backup <name>` updates the backup. `tako kv backups <name>`
   shows the latest confirmed backup, the only one `tako kv restore <name>`
   can recover. KV imports and exports use redb files. KV stores have no
@@ -352,7 +352,7 @@ Workflow runs, steps and schedules use one JetStream stream per deployment
 on the network broker. Deploy prepares it automatically. Use `tako broker
 create` to provision early and `tako broker status` to check placement. One
 or two servers have a single replica. Three replicas tolerate one failure.
-Local dev keeps workflows and channels in project-local Limebase stores. See
+Local dev keeps workflows and channels in project-local SQLite stores. See
 https://tako.sh/docs/channels/#deploy-replay-storage and
 https://tako.sh/docs/workflows/#storage-and-multiple-servers. Test expired
 history and the resulting authoritative-state reload.

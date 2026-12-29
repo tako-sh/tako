@@ -128,7 +128,7 @@ describe("Types", () => {
           }
         }
 
-        const secrets: TakoSecretBag = { DATABASE_URL: "libsql://example" };
+        const secrets: TakoSecretBag = { DATABASE_URL: "postgresql://example" };
         const url: string = secrets.DATABASE_URL;
         void url;
       `,

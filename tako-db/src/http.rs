@@ -331,8 +331,7 @@ where
             };
             match host.resolve_remote(peer.ip(), &scope, &database, &key) {
                 Some(Resolved::Serve { ref database, .. })
-                    if crate::postgres::is_postgres(&database.path)
-                        && !crate::host::runtime_scope(&scope) =>
+                    if crate::postgres::is_postgres(&database.path) =>
                 {
                     return error(StatusCode::FORBIDDEN, "expected PostgreSQL");
                 }
@@ -826,8 +825,7 @@ fn settle(
     mut stream: Stream,
     closed: bool,
 ) -> Result<Option<String>, String> {
-    if closed || !stream.has_state() || stream.conn.as_ref().is_some_and(|conn| conn.unavailable())
-    {
+    if closed || !stream.has_state() {
         if existing {
             remove_entry(host, key);
         }

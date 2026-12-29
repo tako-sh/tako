@@ -1416,15 +1416,8 @@ fn finish_restore(
             serde_json::json!({"ok": true, "command": command_name(engine), "result": value}),
         );
     }
-    if let (Some(name), Some(revision)) = (
-        value["name"].as_str(),
-        match engine {
-            DatabaseEngine::Sql => value["restored"]["id"].as_str().map(str::to_owned),
-            DatabaseEngine::Kv => value["restored"]["transaction"]
-                .as_u64()
-                .map(|n| n.to_string()),
-        },
-    ) {
+    if let (Some(name), Some(revision)) = (value["name"].as_str(), value["restored"]["id"].as_str())
+    {
         let captured = value["restored"]["captured_at_unix_ms"]
             .as_u64()
             .filter(|at| *at > 0)

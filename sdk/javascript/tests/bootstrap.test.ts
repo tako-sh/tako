@@ -38,13 +38,13 @@ describe("initBootstrap", () => {
       },
     });
 
-    process.env.DATABASE_URL = "libsql://x";
+    process.env.DATABASE_URL = "postgresql://x";
     process.env.API_KEY = "sk-123";
     initBootstrap(envelope);
 
     expect(getInternalToken()).toBe("tok-abc");
     const secrets = loadSecrets();
-    expect(secrets["DATABASE_URL"]).toBe("libsql://x");
+    expect(secrets["DATABASE_URL"]).toBe("postgresql://x");
     expect(secrets["API_KEY"]).toBe("sk-123");
     expect(secrets["PATH"]).toBeUndefined();
     expect(JSON.stringify(secrets)).toBe('"[REDACTED]"');

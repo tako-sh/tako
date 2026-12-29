@@ -95,7 +95,7 @@ fn stream_limit_error(channel: &str) -> ChannelError {
 use crate::mesh::{DeliveryState, notify_committed};
 use crate::{ChannelEvent, ChannelPublication, RemoteIngest};
 
-/// An app's replay history in a hosted Limebase database, reached through a
+/// An app's replay history in a local SQLite database, reached through a
 /// server-issued binding.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChannelStoreConfig {

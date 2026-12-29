@@ -209,12 +209,6 @@ fn failed_registration_can_be_retried() {
     let (dir, host) = host();
     let id = StoreId::parse("retry").unwrap();
     let path = dir.path().join("retry");
-    let previous = path.with_extension("redb");
-    std::fs::write(&previous, b"old store").unwrap();
-    assert!(host.register(id.clone(), path.clone()).is_err());
-    assert!(!path.exists());
-    assert_eq!(std::fs::read(&previous).unwrap(), b"old store");
-    std::fs::remove_file(previous).unwrap();
     std::fs::write(&path, b"wrong type").unwrap();
     assert!(host.register(id.clone(), path.clone()).is_err());
     std::fs::remove_file(&path).unwrap();
@@ -224,7 +218,7 @@ fn failed_registration_can_be_retried() {
 
 #[tokio::test]
 async fn second_process_commits_and_exits_while_first_host_is_open() {
-    const CHILD_PATH: &str = "TAKO_TEST_KV_LIMEBASE_HANDOFF";
+    const CHILD_PATH: &str = "TAKO_TEST_KV_HANDOFF";
     let id = StoreId::parse("sessions").unwrap();
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let host = KvHost::new(HostConfig::default());
@@ -238,9 +232,7 @@ async fn second_process_commits_and_exits_while_first_host_is_open() {
     let path = dir.path().join("sessions");
     host.register(id.clone(), path.clone()).unwrap();
     host.admin(&id, put("k", "1")).unwrap();
-    host.backup(&id, crate::store::test_archive(&path))
-        .await
-        .unwrap();
+    host.checkpoint(&id, &dir.path().join("export")).unwrap()();
     let result = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -265,36 +257,16 @@ async fn native_backup_and_restore_preserve_ownership_and_revision_tracking() {
     host.register(id.clone(), root.clone()).unwrap();
     let other = KvHost::new(HostConfig::default());
     other.register(id.clone(), root.clone()).unwrap();
-    let archive = crate::store::test_archive(&root);
+    let archive = dir.path().join("checkpoint");
     host.admin(&id, put("k", "1")).unwrap();
-    let first = host.backup(&id, archive.clone()).await.unwrap().unwrap();
-    assert!(!host.has_changes(&id));
+    let confirm = host.checkpoint(&id, &archive).unwrap();
+    assert!(host.has_changes(&id));
     other.admin(&id, put("k", "2")).unwrap();
+    confirm();
     assert!(host.has_changes(&id));
-
-    let staged = tempfile::tempdir_in(dir.path()).unwrap();
-    drop(archive.restore(&staged.path().join("data")).await.unwrap());
-    let staged_key = staged.path().join("key");
-    std::fs::write(&staged_key, [1; 32]).unwrap();
-    assert!(host.restore(&id, staged.path()).is_err());
-    assert_eq!(host.admin(&id, get("k")).unwrap(), serde_json::json!("2"));
-    assert!(host.has_changes(&id));
-
-    std::fs::write(staged_key, key).unwrap();
-    host.restore(&id, staged.path()).unwrap();
-    assert!(!host.has_changes(&id));
+    host.import(&id, &archive).unwrap();
     assert_eq!(other.admin(&id, get("k")).unwrap(), serde_json::json!("1"));
-    let displaced = StoreId::parse("displaced").unwrap();
-    host.register(displaced.clone(), staged.path().to_owned())
-        .unwrap();
-    assert_eq!(
-        host.admin(&displaced, get("k")).unwrap(),
-        serde_json::json!("2")
-    );
-
-    host.admin(&id, put("k", "3")).unwrap();
-    let next = host.backup(&id, archive).await.unwrap().unwrap();
-    assert_eq!(next.revision, first.revision + 1);
+    host.checkpoint(&id, &dir.path().join("second")).unwrap()();
     assert!(!host.has_changes(&id));
     host.close_all();
     other.close_all();
@@ -366,15 +338,12 @@ async fn network_namespace_grants_ttl_and_recovery() {
     assert_eq!(host.admin(&id, get(key)).unwrap(), serde_json::Value::Null);
     host.import(&id, &file).unwrap();
     assert_eq!(other.call(scope, "token", get(key)).unwrap(), "null");
-    let archive = crate::store::test_archive(&root);
-    host.backup(&id, archive.clone()).await.unwrap().unwrap();
+    let archive = dir.path().join("checkpoint");
+    host.checkpoint(&id, &archive).unwrap()();
     assert!(!host.has_changes(&id));
     other.call(scope, "token", put(key, "123")).unwrap();
     assert!(host.has_changes(&id));
-    let staged = tempfile::tempdir_in(dir.path()).unwrap();
-    drop(archive.restore(&staged.path().join("data")).await.unwrap());
-    std::fs::write(staged.path().join("key"), [0x57; 32]).unwrap();
-    host.restore(&id, staged.path()).unwrap();
+    host.import(&id, &archive).unwrap();
     assert_eq!(other.call(scope, "token", get(key)).unwrap(), "null");
     host.publish_grants(scope, &BTreeSet::new(), "").unwrap();
     assert!(other.call(scope, "token", get(key)).is_err());

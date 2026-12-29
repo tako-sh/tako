@@ -29,7 +29,6 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 # Preserves live schedule registrations during a hosted database restore.
-limebase.workspace = true
 
 tempfile.workspace = true
 

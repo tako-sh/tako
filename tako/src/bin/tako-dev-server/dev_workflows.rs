@@ -1,7 +1,7 @@
 //! Workflow storage for `tako dev`.
 //!
 //! Each registered app keeps its runs in the project's
-//! `.tako/data/tako/workflows.limebase`, served by the daemon's database host
+//! `.tako/data/tako/workflows.sqlite`, served by the daemon's database host
 //! over the same protocol as on servers, so the workflow store behaves as it
 //! does in production.
 

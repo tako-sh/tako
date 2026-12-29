@@ -435,7 +435,7 @@ describe("bootstrap fixture", () => {
     const original = { API_KEY: process.env.API_KEY, DATABASE_URL: process.env.DATABASE_URL };
     try {
       process.env.API_KEY = "key-123";
-      process.env.DATABASE_URL = "libsql://db/app";
+      process.env.DATABASE_URL = "postgresql://db/app";
       initBootstrap(text);
     } finally {
       for (const [key, value] of Object.entries(original)) {
@@ -450,7 +450,7 @@ describe("bootstrap fixture", () => {
     };
     expect(getInternalToken()).toBe("tok-abc");
     const secrets = loadSecrets<Record<string, string>>();
-    expect(secrets["DATABASE_URL"]).toBe("libsql://db/app");
+    expect(secrets["DATABASE_URL"]).toBe("postgresql://db/app");
     expect(secrets["API_KEY"]).toBe("key-123");
     expect({ ...getStorageBindings() }).toEqual(envelope.storages);
     const main = loadDb()["main"];

@@ -1,9 +1,8 @@
 //! Local databases and KV stores for `tako dev` and `tako run`.
 //!
-//! SQL databases and KV stores use encrypted Limebase directories at
+//! PostgreSQL bindings and local KV stores use directories at
 //! `.tako/data/databases/<name>.pg` and `.tako/data/kv/<name>`.
-//! The local server uses the same protocols as production, with SQL over
-//! HTTP and KV over the internal socket.
+//! The local server uses the same protocols as production, with native PostgreSQL and KV over the internal socket.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

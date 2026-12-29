@@ -79,7 +79,7 @@ impl TestDb {
         .unwrap()
     }
 
-    /// Access to the same Limebase primary the test server uses.
+    /// Access to the same SQLite database the test server uses.
     pub(crate) fn sql(&self) -> TestSql {
         TestSql::open(&self.path).unwrap()
     }

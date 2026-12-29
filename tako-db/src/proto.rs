@@ -1,9 +1,4 @@
-//! Wire types of the SQL over HTTP protocol (Hrana over HTTP, JSON encoding).
-//!
-//! Version 2 (`/v2/pipeline`) is what `@libsql/client` speaks; version 3
-//! (`/v3/pipeline`, `/v3/cursor`) adds `get_autocommit`, the
-//! `is_autocommit` condition, and streaming cursors, and is what the Turso
-//! serverless drivers speak. Both share these types.
+//! Internal SQL transport for local replay and workflow development.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
@@ -184,7 +179,7 @@ pub struct Stmt {
     pub named_args: Vec<NamedArg>,
     #[serde(default)]
     pub want_rows: Option<bool>,
-    /// Sent by some libSQL clients; replication is not supported, so it is
+    /// Sent by some local clients; replication is not supported, so it is
     /// accepted and skipped while parsing, without keeping what it holds.
     #[serde(default)]
     pub replication_index: Option<serde::de::IgnoredAny>,

@@ -39,11 +39,7 @@ fn run_args(conn: &mut Connection, sql: &str, args: &[Value]) -> Result<StmtResu
 #[test]
 fn creates_a_native_primary_and_refuses_to_overwrite() {
     let fixture = fixture();
-    let db = super::open(&fixture.path).unwrap();
-    assert!(fixture.path.join("data/main.db").is_file());
-    assert_eq!(block_on(db.receipt_at(1)).unwrap(), None);
-    drop(db);
-    assert!(block_on(Database::open(fixture.path.join("data"), [0; 32])).is_err());
+    assert!(fixture.path.join("runtime.db").is_file());
     assert!(create(&fixture.path).is_err());
 }
 
@@ -442,10 +438,7 @@ fn sequences_and_migrations_give_the_last_statement_only_the_remaining_time() {
             .unwrap_err();
         assert_eq!(error.code, "SQLITE_INTERRUPT");
         assert!(now.elapsed() < Duration::from_secs(5));
-        assert_eq!(
-            conn.engine.query_limits().statement_timeout,
-            config.statement_timeout
-        );
+        assert_eq!(conn.timeout, config.statement_timeout);
         conn.rollback();
         conn.sequence("SELECT 1").unwrap();
     }
@@ -542,7 +535,7 @@ fn columns_are_charged_before_they_are_copied() {
 }
 
 #[test]
-fn returning_over_budget_is_rolled_back_by_limebase() {
+fn returning_over_budget_is_rolled_back_by_sqlite() {
     let fixture = fixture();
     let mut conn = open(&fixture);
     run(&mut conn, "CREATE TABLE t (x)").unwrap();
@@ -618,12 +611,11 @@ fn exports_are_consistent_verified_copies() {
     conn.rollback();
     let restored = fixture.path.with_file_name("restored");
     create(&restored).unwrap();
-    let copy = super::open(&restored).unwrap();
-    block_on(copy.import(&dest, None)).unwrap();
-    let count: i64 = block_on(async {
-        let mut rows = copy.query("SELECT count(*) FROM t", ()).await.unwrap();
-        rows.next().await.unwrap().unwrap().get(0).unwrap()
-    });
+    let mut copy = super::open(&restored).unwrap();
+    copy.restore("main", &dest, None::<fn(_)>).unwrap();
+    let count: i64 = copy
+        .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(count, 2, "the open transaction is not part of the snapshot");
     assert!(export(&fixture.path, &dest, Duration::from_secs(1)).is_err());
 }
@@ -633,8 +625,8 @@ fn import_rejects_files_that_are_not_databases() {
     let fixture = fixture();
     let path = fixture.path.with_file_name("junk.db");
     std::fs::write(&path, b"invalid database").unwrap();
-    let db = super::open(&fixture.path).unwrap();
-    assert!(block_on(db.import(&path, None)).is_err());
+    let mut db = super::open(&fixture.path).unwrap();
+    assert!(db.restore("main", &path, None::<fn(_)>).is_err());
 }
 
 #[test]
@@ -680,65 +672,31 @@ fn response_budget_counts_text_as_json_encodes_it() {
         assert_eq!(super::escaped_len(text), encoded.len() - 2, "{text:?}");
     }
     let controls = "\u{1}".repeat(1000);
-    let row = PendingRow(vec![to_hrana(&Value::Text(controls))]);
+    let row = PendingRow(vec![ValueRef::Text(controls.as_bytes())]);
     assert!(row.encoded_size() >= 6000);
 }
 
 #[test]
 fn result_sink_can_reserve_columns_before_copying_names_and_types() {
-    let cols = [hrana::Col {
+    let cols = [Col {
         name: Some("a".repeat(4096)),
         decltype: Some("TEXT".into()),
     }];
-    let mut output = Output {
-        sink: |event: Event<'_>| {
-            let Event::Begin(pending) = event else {
-                panic!("expected columns");
-            };
-            assert!(std::ptr::eq(pending.0, cols.as_slice()));
-            let size = pending.encoded_size();
-            let copied = pending.into_cols();
-            assert_eq!(copied[0].name, cols[0].name);
-            assert_eq!(copied[0].decltype, cols[0].decltype);
-            assert!(size >= serde_json::to_vec(&copied).unwrap().len());
-            Ok(())
-        },
-        writing_rows: false,
-        truncated: false,
-        began: false,
-        rows: 0,
-        error: None,
-    };
-    output.begin(&cols).unwrap();
+    let c = PendingColumns(&cols);
+    assert!(c.encoded_size() >= serde_json::to_vec(&c.into_cols()).unwrap().len());
 }
 
 #[test]
 fn result_sink_can_reserve_a_row_before_copying_text_and_blobs() {
-    let values = [Value::Text("a".repeat(4096)), Value::Blob(vec![1; 4096])];
-    let row = hrana::Row {
-        values: values.iter().map(to_hrana).collect(),
+    let row = PendingRow(vec![
+        ValueRef::Text(&[65; 4096]),
+        ValueRef::Blob(&[1; 4096]),
+    ]);
+    let size = row.encoded_size();
+    let entry = crate::proto::CursorEntry::Row {
+        row: row.into_values().unwrap(),
     };
-    let original = row.values.as_ptr();
-    let mut output = Output {
-        sink: |event: Event<'_>| {
-            let Event::Row(pending) = event else {
-                panic!("expected a row");
-            };
-            let size = pending.encoded_size();
-            assert_eq!(pending.0.as_ptr(), original);
-            let row = pending.into_values()?;
-            assert_eq!(row, values);
-            let entry = crate::proto::CursorEntry::Row { row };
-            assert!(size > serde_json::to_vec(&entry).unwrap().len());
-            Ok(())
-        },
-        writing_rows: false,
-        truncated: false,
-        began: false,
-        rows: 0,
-        error: None,
-    };
-    block_on(output.row(row, 0)).unwrap();
+    assert!(size > serde_json::to_vec(&entry).unwrap().len());
 }
 
 #[test]
@@ -766,7 +724,7 @@ fn reset_empties_a_database_that_others_hold_open() {
     let raw = TestSql::open(&fixture.path).unwrap();
     let left: i64 = raw
         .query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name NOT GLOB '__turso_internal_*' AND name <> 't'",
+            "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name <> 't'",
             (),
         )
         .unwrap()
@@ -869,12 +827,11 @@ fn with_updates_and_deletes_report_no_insert_rowid() {
     )
     .unwrap();
     assert_eq!(result.last_insert_rowid, Some(9));
-    let error = run(
+    run(
         &mut conn,
         "CREATE TABLE tags (name TEXT PRIMARY KEY) WITHOUT ROWID",
     )
-    .unwrap_err();
-    assert!(error.message.contains("WITHOUT ROWID"));
+    .unwrap();
 }
 
 #[test]
@@ -901,29 +858,7 @@ fn clients_cannot_change_native_cache_limits() {
 
 #[test]
 fn value_sizes_cover_their_encoding() {
-    let text = "\u{0}\"é\n".repeat(3);
-    let blob = [0u8, 255, 7];
-    let values = [
-        Value::Null,
-        Value::Integer(i64::MIN),
-        Value::Integer(i64::MAX),
-        Value::Float(-2.225_073_858_507_201_4e-308),
-        Value::Float(f64::MAX),
-        Value::Text(String::new()),
-        Value::Text(text),
-        Value::Blob(Vec::new()),
-        Value::Blob(blob.to_vec()),
-    ];
-    for value in values {
-        // With the comma after it.
-        let encoded = serde_json::to_vec(&value).unwrap().len() + 1;
-        assert!(
-            value_size(&to_hrana(&value)) >= encoded,
-            "{value:?}: {encoded}"
-        );
-    }
-    // A row of empty values, with its brackets and comma.
-    let row = PendingRow(vec![to_hrana(&Value::Text(String::new())); 2000]);
+    let row = PendingRow(vec![ValueRef::Text(b""); 2000]);
     let size = row.encoded_size();
     let encoded = serde_json::to_vec(&row.into_values().unwrap())
         .unwrap()
@@ -952,19 +887,4 @@ fn trigger_only_changes_wake_backups() {
         run(&mut conn, "SELECT x FROM audit").unwrap().rows,
         vec![vec![Value::Integer(42)]]
     );
-}
-
-#[test]
-fn a_failed_generation_is_reopened_only_after_all_sessions_drain() {
-    let fixture = fixture();
-    let first = open(&fixture);
-    let second = open(&fixture);
-    first.failed.store(true, Ordering::Release);
-    assert!(second.unavailable());
-    assert!(second.refuse_if_failed().unwrap_err().is_uncertain_commit());
-    drop(first);
-    let error = super::open(&fixture.path).err().expect("still draining");
-    assert_eq!(map_error(error).code, "COMMIT_OUTCOME_UNKNOWN");
-    drop(second);
-    assert!(!open(&fixture).unavailable());
 }

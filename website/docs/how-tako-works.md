@@ -124,7 +124,7 @@ When `[envs.<env>].backup.storage` or `[db.<name>].backup` names a destination, 
 
 ### KV stores
 
-A [KV store](/kv/) uses an encrypted Limebase database under `databases/<name>/store/` in the server data directory of one server, owned by `tako-server` like a hosted database. Apps send `get`, `put`, and `delete` requests through the internal socket with their binding's token from the bootstrap envelope, which resolves to one store for one app environment. KV stores share the databases' network records, so one name identifies a database or a store, and their grants: on other servers than the store's, the app's own server checks the token and forwards the request over the private WireGuard network to the store's server on port 9848, presenting the key of the environment's grant. The network firewall opens port 9848 to servers only. Every write is on disk before it is acknowledged. Each store can recover from its latest confirmed Limebase backup. Portable KV imports and exports use redb files.
+A [KV store](/kv/) is a namespace on the network broker. Each server validates the project binding before accessing JetStream. The administrative server manages grants and exports a consistent snapshot to encrypted object storage when backups are configured. Portable imports and exports use redb.
 
 ## Remote Management
 

@@ -1,22 +1,23 @@
-//! Each primary is an encrypted Limebase database. The host lends
-//! Hrana sessions to streams and bounds their output across all databases.
-
-use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
-use std::time::{Duration, Instant};
-
-use limebase::Database;
-use limebase::sql::{Engine, QueryLimits, ResultRows, Session, proto as hrana};
-use parking_lot::Mutex;
-use turso_ast::{Cmd, Stmt};
-use turso_parser::parser::Parser;
-
+//! Private SQLite storage for local channel replay and workflows.
+//! App databases only use PostgreSQL, including in development.
 use crate::proto::{Col, DescribeParam, DescribeResult, Error, NamedArg, StmtResult, Value};
 use crate::response_budget::{Budget, col_size, escaped_len};
+use rusqlite::{
+    Batch, Connection as Sqlite,
+    fallible_iterator::FallibleIterator,
+    hooks::{AuthAction, AuthContext, Authorization},
+    types::ValueRef,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -49,130 +50,47 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
             .thread_name("tako-sql")
             .enable_all()
             .build()
-            .expect("start Limebase runtime")
+            .expect("start database runtime")
     });
     let _guard = RUNTIME.enter();
     futures_executor::block_on(future)
 }
 
 pub fn local_path(directory: &Path, name: &str) -> PathBuf {
-    directory.join(format!("{name}.limebase"))
+    directory.join(format!("{name}.sqlite"))
 }
 
 pub fn create(path: &Path) -> Result<(), String> {
-    let mut key = [0; 32];
-    getrandom::fill(&mut key).map_err(|e| e.to_string())?;
-    create_with_key(path, key)
-}
-
-pub fn create_with_key(path: &Path, key: [u8; 32]) -> Result<(), String> {
-    fs::create_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    fs::DirBuilder::new()
+        .create(path)
+        .map_err(|e| e.to_string())?;
     let result = (|| -> anyhow::Result<()> {
-        let mut options = File::options();
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options
-            .write(true)
-            .create_new(true)
-            .open(path.join(".key"))?;
-        file.write_all(&key)?;
-        file.sync_all()?;
-        block_on(Database::open(path.join("data"), key))?;
-        File::open(path)?.sync_all()?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        let db = Sqlite::open(path.join("runtime.db"))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")?;
         Ok(())
     })();
-    if let Err(e) = result {
+    if result.is_err() {
         let _ = fs::remove_dir_all(path);
-        return Err(e.to_string());
     }
-    Ok(())
+    result.map_err(|e| e.to_string())
 }
-
-// Limebase holds an exclusive directory lock. Share the primary across all
-// streams, migrations and backups, without keeping paused databases alive.
-#[derive(Default)]
-struct Generation {
-    database: Weak<Database>,
-    failed: Arc<AtomicBool>,
+pub fn open(path: &Path) -> anyhow::Result<Sqlite> {
+    let db = Sqlite::open_with_flags(
+        path.join("runtime.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF")?;
+    Ok(db)
 }
-type Primary = Mutex<Generation>;
-static DATABASES: LazyLock<Mutex<HashMap<PathBuf, Arc<Primary>>>> = LazyLock::new(Default::default);
-
-/// Open an existing Tako database with its stored key, sharing the live writer.
-pub fn open(path: &Path) -> anyhow::Result<Arc<Database>> {
-    open_primary(path, EngineConfig::default().busy_timeout).map(|(db, _)| db)
-}
-
-fn open_primary(
-    path: &Path,
-    timeout: Duration,
-) -> anyhow::Result<(Arc<Database>, Arc<AtomicBool>)> {
-    let path = path.canonicalize()?;
-    let slot = {
-        let mut handles = DATABASES.lock();
-        if let Some(slot) = handles.get(&path) {
-            slot.clone()
-        } else {
-            handles.retain(|_, slot| {
-                Arc::strong_count(slot) > 1
-                    || slot
-                        .try_lock()
-                        .is_none_or(|g| g.database.strong_count() > 0)
-            });
-            handles.entry(path.clone()).or_default().clone()
-        }
-    };
-    let mut generation = slot.lock();
-    if let Some(db) = generation.database.upgrade() {
-        if generation.failed.load(Ordering::Acquire) {
-            return Err(anyhow::Error::new(UncertainCommit));
-        }
-        return Ok((db, generation.failed.clone()));
-    }
-    let key = fs::read(path.join(".key"))?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid database key"))?;
-    let directory = path.join("data");
-    anyhow::ensure!(
-        directory.join("main.db").is_file(),
-        "missing Limebase database"
-    );
-    let start = Instant::now();
-    let db = loop {
-        match block_on(Database::open(&directory, key)) {
-            Ok(db) => break Arc::new(db),
-            Err(limebase::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // During a graceful upgrade the previous server can still own
-                // the writer. Let workflow recovery retry without dropping routes.
-                if start.elapsed() >= timeout {
-                    return Err(limebase::sql::QueryError::WriterBusy.into());
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
-    generation.database = Arc::downgrade(&db);
-    generation.failed = Arc::default();
-    Ok((db, generation.failed.clone()))
-}
-
-/// Clear the database while retaining its key, identity and backup history.
 pub fn reset(path: &Path) -> Result<(), String> {
-    let db = open(path).map_err(|e| e.to_string())?;
-    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let key = fs::read(path.join(".key"))
-        .map_err(|e| e.to_string())?
-        .try_into()
-        .map_err(|_| "invalid database key")?;
-    block_on(async {
-        drop(Database::open(temp.path(), key).await?);
-        db.import(temp.path(), Some(key)).await
-    })
-    .map(drop)
-    .map_err(|e| e.to_string())
+    let mut dest = open(path).map_err(|e| e.to_string())?;
+    let src = Sqlite::open_in_memory().map_err(|e| e.to_string())?;
+    rusqlite::backup::Backup::new(&src, &mut dest)
+        .and_then(|b| b.run_to_completion(128, Duration::from_millis(5), None::<fn(_)>))
+        .map_err(|e| e.to_string())
 }
-
 /// Install a restored primary with all requests paused. Keep the displaced
 /// directory so a failed install can be undone without rewriting the data.
 pub fn restore(path: &Path, replacement: &Path, previous: &Path) -> Result<(), String> {
@@ -205,50 +123,111 @@ pub fn restore(path: &Path, replacement: &Path, previous: &Path) -> Result<(), S
 }
 
 pub fn export(source: &Path, dest: &Path, busy: Duration) -> Result<(), String> {
-    let (db, _) = open_primary(source, busy).map_err(|e| e.to_string())?;
-    block_on(db.dump(dest)).map(drop).map_err(|e| e.to_string())
+    let db = open(source).map_err(|e| e.to_string())?;
+    db.busy_timeout(busy).map_err(|e| e.to_string())?;
+    let file = File::create_new(dest).map_err(|e| e.to_string())?;
+    db.backup("main", dest, None::<fn(_)>)
+        .map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())
 }
 
 pub struct Connection {
-    session: Session,
-    engine: Engine,
-    // Drop after the engine and session so the registry has a live owner
-    // while either can access the underlying primary.
-    _primary: Arc<Database>,
-    failed: Arc<AtomicBool>,
-    busy_timeout: Duration,
+    inserting: Arc<AtomicBool>,
+    db: Sqlite,
+    timeout: Duration,
     dirty: bool,
     wrote: bool,
+    pending: bool,
 }
-
+fn authorize(ctx: AuthContext<'_>) -> Authorization {
+    use AuthAction::*;
+    match ctx.action {
+        Attach { .. }
+        | Detach { .. }
+        | CreateTempIndex { .. }
+        | CreateTempTable { .. }
+        | CreateTempTrigger { .. }
+        | CreateTempView { .. }
+        | CreateVtable { .. }
+        | DropVtable { .. }
+        | Unknown { .. } => Authorization::Deny,
+        Pragma { pragma_name, .. }
+            if !matches!(
+                pragma_name.to_ascii_lowercase().as_str(),
+                "user_version"
+                    | "foreign_keys"
+                    | "table_info"
+                    | "table_xinfo"
+                    | "index_list"
+                    | "index_info"
+                    | "foreign_key_check"
+                    | "foreign_key_list"
+                    | "schema_version"
+                    | "integrity_check"
+                    | "quick_check"
+                    | "database_list"
+            ) =>
+        {
+            Authorization::Deny
+        }
+        Function { function_name } if function_name.eq_ignore_ascii_case("load_extension") => {
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }
+}
+fn map_error(e: rusqlite::Error) -> Error {
+    use rusqlite::ErrorCode::*;
+    let message = e.to_string();
+    let code = match e.sqlite_error_code() {
+        Some(DatabaseBusy | DatabaseLocked) => "SQLITE_BUSY",
+        Some(OperationInterrupted) => "SQLITE_INTERRUPT",
+        Some(AuthorizationForStatementDenied | PermissionDenied) => "SQLITE_AUTH",
+        Some(TooBig) => "SQLITE_TOOBIG",
+        Some(ConstraintViolation) => "SQLITE_CONSTRAINT",
+        _ if message.contains("syntax error") || message.contains("incomplete input") => {
+            "SQL_PARSE_ERROR"
+        }
+        _ => "SQLITE_ERROR",
+    };
+    let mut err = Error::new(code, message);
+    if code == "SQLITE_CONSTRAINT" {
+        err.extended_code = ["UNIQUE", "NOT NULL", "FOREIGN KEY", "PRIMARY KEY", "CHECK"]
+            .into_iter()
+            .find(|k| err.message.contains(k))
+            .map(|k| format!("SQLITE_CONSTRAINT_{}", k.replace(' ', "")));
+    }
+    err
+}
 impl Connection {
     pub fn open(path: &Path, config: &EngineConfig) -> Result<Self, Error> {
-        let (primary, failed) = open_primary(path, config.busy_timeout).map_err(map_error)?;
-        let limits = QueryLimits {
-            statement_timeout: config.statement_timeout,
-            max_value_bytes: config.max_value_bytes,
-            max_row_bytes: config.max_value_bytes,
-            max_result_bytes: config.max_value_bytes,
-        };
-        let engine = Engine::new((*primary).clone().with_query_limits(limits));
-        let mut session = Session::default();
-        block_on(session.execute(&engine, hrana::Stmt::new("PRAGMA foreign_keys=ON", false)))
-            .map_err(map_error)?;
+        let mut db = open(path).map_err(|e| Error::new("SQLITE_CANTOPEN", e.to_string()))?;
+        db.busy_timeout(config.busy_timeout).map_err(map_error)?;
+        db.set_limit(
+            rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+            config.max_value_bytes.min(i32::MAX as usize) as i32,
+        )
+        .map_err(map_error)?;
+        let inserting = Arc::new(AtomicBool::new(false));
+        let flag = inserting.clone();
+        db.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if ctx.accessor.is_none() && matches!(ctx.action, AuthAction::Insert { .. }) {
+                flag.store(true, Ordering::Relaxed);
+            }
+            authorize(ctx)
+        }))
+        .map_err(map_error)?;
         Ok(Self {
-            session,
-            engine,
-            _primary: primary,
-            failed,
-            busy_timeout: config.busy_timeout,
+            inserting,
+            db,
+            timeout: config.statement_timeout,
             dirty: false,
             wrote: false,
+            pending: false,
         })
     }
     pub fn is_autocommit(&self) -> bool {
-        self.session.autocommit()
-    }
-    pub fn unavailable(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        self.db.is_autocommit()
     }
     pub fn is_dirty(&self) -> bool {
         self.dirty
@@ -257,14 +236,9 @@ impl Connection {
         std::mem::take(&mut self.wrote)
     }
     pub fn rollback(&mut self) {
-        if self.unavailable() {
-            return;
-        }
         if !self.is_autocommit() {
-            let _ = block_on(
-                self.session
-                    .execute(&self.engine, hrana::Stmt::new("ROLLBACK", false)),
-            );
+            let _ = self.db.execute_batch("ROLLBACK");
+            self.pending = false;
         }
     }
     pub fn execute(
@@ -332,277 +306,263 @@ impl Connection {
         self.script(sql, false, Instant::now()).map(|_| ())
     }
 
-    fn script(&mut self, sql: &str, in_migration: bool, began: Instant) -> Result<bool, Error> {
-        let mut parser = Parser::new(sql.as_bytes());
-        let mut start = 0;
-        while let Some(cmd) = parser.next_cmd().map_err(parse_error)? {
-            if in_migration
+    fn check_timeout(start: Instant, timeout: Duration) -> Result<(), Error> {
+        if !timeout.is_zero() && start.elapsed() >= timeout {
+            return Err(Error::new("SQLITE_INTERRUPT", "statement timed out"));
+        }
+        Ok(())
+    }
+    fn deadline(&mut self, start: Instant) -> Result<(), Error> {
+        let timeout = self.timeout;
+        if !timeout.is_zero() {
+            if start.elapsed() >= timeout {
+                return Err(Error::new("SQLITE_INTERRUPT", "statement timed out"));
+            }
+            self.db
+                .progress_handler(1000, Some(move || start.elapsed() >= timeout))
+                .map_err(map_error)?;
+        }
+        Ok(())
+    }
+    fn script(&mut self, sql: &str, migration: bool, began: Instant) -> Result<bool, Error> {
+        self.deadline(began)?;
+        let mut batch = Batch::new(&self.db, sql);
+        while let Some(mut stmt) = batch.next().map_err(map_error)? {
+            Self::check_timeout(began, self.timeout)?;
+            let op = command(stmt.expanded_sql().as_deref().unwrap_or(""));
+            if migration
                 && matches!(
-                    cmd.stmt(),
-                    Stmt::Begin { .. }
-                        | Stmt::Commit { .. }
-                        | Stmt::Rollback { .. }
-                        | Stmt::Savepoint { .. }
-                        | Stmt::Release { .. }
+                    op.as_str(),
+                    "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE"
                 )
             {
                 return Ok(false);
             }
-            let end = parser.offset();
-            self.run(
-                began,
-                &sql[start..end],
-                &Args::Positional(&[]),
-                false,
-                |_| Ok(()),
-            )?;
-            start = end;
+            let written = !stmt.readonly();
+            let mut rows = stmt.raw_query();
+            while rows.next().map_err(map_error)?.is_some() {}
+            track(
+                &self.db,
+                &op,
+                written,
+                &mut self.pending,
+                &mut self.wrote,
+                &mut self.dirty,
+            );
         }
         Ok(true)
     }
-
-    fn remaining_limits(&self, began: Instant) -> Result<QueryLimits, Error> {
-        let mut limits = self.engine.query_limits();
-        if !limits.statement_timeout.is_zero() {
-            // Zero disables the VM timeout. Never pass it for an expired deadline.
-            limits.statement_timeout = limits.statement_timeout.saturating_sub(began.elapsed());
-            if limits.statement_timeout.is_zero() {
-                return Err(map_error(limebase::sql::QueryError::Timeout.into()));
-            }
+    fn prepare<'a>(&'a self, sql: &str) -> Result<rusqlite::Statement<'a>, Error> {
+        let mut batch = Batch::new(&self.db, sql);
+        let stmt = batch
+            .next()
+            .map_err(map_error)?
+            .ok_or_else(|| Error::new("SQL_PARSE_ERROR", "empty SQL statement"))?;
+        if !matches!(batch.next(), Ok(None)) {
+            return Err(Error::new(
+                "SQL_MANY_STATEMENTS",
+                "expected a single SQL statement",
+            ));
         }
-        Ok(limits)
+        Ok(stmt)
     }
-
     pub fn describe(&mut self, sql: &str, budget: &mut Budget) -> Result<DescribeResult, Error> {
-        self.refuse_if_failed()?;
-        let start = Instant::now();
-        check_statement(sql)?;
-        self.remaining_limits(start)?;
-        let result =
-            block_on(self.session.describe(&self.engine, sql.into())).map_err(map_error)?;
-        let size: usize = result
-            .cols
-            .iter()
-            .map(|col| col_size(Some(&col.name), col.decltype.as_deref()))
-            .sum::<usize>()
-            + result
-                .params
-                .iter()
-                .map(|p| 18 + p.name.as_deref().map_or(4, escaped_len))
-                .sum::<usize>();
-        if !budget.charge(size) {
+        self.deadline(Instant::now())?;
+        let stmt = self.prepare(sql)?;
+        let cols = columns(&stmt);
+        let params: Vec<_> = (1..=stmt.parameter_count())
+            .map(|i| DescribeParam {
+                name: stmt
+                    .parameter_name(i)
+                    .filter(|s| !s.starts_with('?'))
+                    .map(str::to_owned),
+            })
+            .collect();
+        if !budget.charge(
+            PendingColumns(&cols).encoded_size()
+                + params
+                    .iter()
+                    .map(|p| 18 + p.name.as_deref().map_or(4, escaped_len))
+                    .sum::<usize>(),
+        ) {
             return Err(Error::new(
                 "RESPONSE_TOO_LARGE",
-                "the statement's description exceeds the response size limit",
+                "statement description exceeds budget",
             ));
         }
         Ok(DescribeResult {
-            cols: result
-                .cols
-                .into_iter()
-                .map(|col| Col {
-                    name: Some(col.name),
-                    decltype: col.decltype,
-                })
-                .collect(),
-            params: result
-                .params
-                .into_iter()
-                .map(|p| DescribeParam {
-                    name: p.name.filter(|s| !s.starts_with('?')),
-                })
-                .collect(),
-            is_explain: result.is_explain,
-            is_readonly: result.is_readonly,
+            cols,
+            params,
+            is_explain: stmt.is_explain() != 0,
+            is_readonly: stmt.readonly(),
         })
     }
-
     fn run(
         &mut self,
         began: Instant,
         sql: &str,
         args: &Args<'_>,
-        want_rows: bool,
-        sink: impl FnMut(Event<'_>) -> Result<(), Error>,
+        want: bool,
+        mut sink: impl FnMut(Event<'_>) -> Result<(), Error>,
     ) -> Result<Outcome, Error> {
-        self.refuse_if_failed()?;
-        let started = Instant::now();
-        let command = check_statement(sql)?;
-        self.dirty |= matches!(command.stmt(), Stmt::Pragma {name, body:Some(_)} if name.name.as_str().eq_ignore_ascii_case("foreign_keys"));
-        let writing_rows = matches!(
-            command.stmt(),
-            Stmt::Update(_) | Stmt::Insert { .. } | Stmt::Delete { .. }
-        );
-        let bind = || {
-            let mut stmt = hrana::Stmt::new(sql, want_rows);
-            match args {
-                Args::Positional(values) => stmt.args = values.iter().map(to_hrana).collect(),
-                Args::Named(values) => {
-                    stmt.named_args = values
-                        .iter()
-                        .map(|arg| hrana::NamedArg {
-                            name: arg.name.clone(),
-                            value: to_hrana(&arg.value),
-                        })
-                        .collect()
+        self.deadline(began)?;
+        let op = command(sql);
+        if op == "VACUUM" {
+            return Err(Error::new("SQLITE_AUTH", "statement not allowed"));
+        }
+        self.inserting.store(false, Ordering::Relaxed);
+        let mut stmt = self.prepare(sql)?;
+        Self::check_timeout(began, self.timeout)?;
+        let write = !stmt.readonly();
+        bind(&mut stmt, args)?;
+        let cols = columns(&stmt);
+        sink(Event::Begin(PendingColumns(&cols)))?;
+        let guard = write && !cols.is_empty() && op != "PRAGMA";
+        if guard {
+            self.db
+                .execute_batch("SAVEPOINT tako_result")
+                .map_err(map_error)?;
+        }
+        let mut count = 0;
+        let result = (|| {
+            let mut rows = stmt.raw_query();
+            let mut truncated = false;
+            while let Some(row) = rows.next().map_err(map_error)? {
+                if want && !truncated {
+                    let values = (0..cols.len())
+                        .map(|i| row.get_ref(i).map_err(map_error))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if let Err(e) = sink(Event::Row(PendingRow(values))) {
+                        if e.code != STOP {
+                            return Err(e);
+                        }
+                        if !write {
+                            break;
+                        }
+                        truncated = true;
+                    } else {
+                        count += 1
+                    }
                 }
             }
-            stmt
-        };
-        let mut output = Output {
-            sink,
-            writing_rows,
-            truncated: false,
-            began: false,
-            rows: 0,
-            error: None,
-        };
-        // Wait only before the first result and outside a transaction. Never
-        // replay a client's transaction, a partial cursor or an uncertain commit.
-        let autocommit = self.is_autocommit();
-        let mut delay = Duration::from_millis(1);
-        let result = loop {
-            let stmt = bind();
-            let limits = self.remaining_limits(began)?;
-            // Apply the sequence's remaining time to this VM execution only.
-            // Keep the session, transaction and engine caches across statements.
-            let db = self.engine.db.clone().with_query_limits(limits);
-            let original = std::mem::replace(&mut self.engine.db, db);
-            let result = block_on(self.session.execute_to(&self.engine, stmt, &mut output));
-            self.engine.db = original;
-            let result = result.map_err(map_error);
-            let committed = self.session.take_committed_receipt().is_some();
-            self.wrote |= committed;
-            // An ambiguous flush leaves every session on this native primary
-            // unusable. Drain this generation and check the disk on reopen.
-            if matches!(&result, Err(e) if e.is_uncertain_commit()) {
-                self.failed.store(true, Ordering::Release);
-                self.wrote = true;
-                break result;
+            Ok(())
+        })();
+        drop(stmt);
+        if guard {
+            if result.is_err() {
+                let _ = self.db.execute_batch("ROLLBACK TO tako_result");
             }
-            if !autocommit
-                || committed
-                || output.began
-                || !self.is_autocommit()
-                || !matches!(&result, Err(e) if e.code=="SQLITE_BUSY")
-                || started.elapsed() >= self.busy_timeout
-            {
-                break result;
-            }
-            let mut wait = delay.min(self.busy_timeout.saturating_sub(started.elapsed()));
-            let remaining = self.remaining_limits(began)?.statement_timeout;
-            if !remaining.is_zero() {
-                wait = wait.min(remaining);
-            }
-            std::thread::sleep(wait);
-            delay = (delay * 2).min(Duration::from_millis(25));
-        };
-        if let Some(error) = output.error {
-            if error.code == STOP {
-                return Ok(Outcome {
-                    rows: output.rows,
-                    affected: 0,
-                    last_insert_rowid: None,
-                });
-            }
-            return Err(error);
+            self.db
+                .execute_batch("RELEASE tako_result")
+                .map_err(map_error)?;
         }
-        let result = result?;
-        if !output.began {
-            (output.sink)(Event::Begin(PendingColumns(&result.cols)))?;
-        }
+        result?;
+        track(
+            &self.db,
+            &op,
+            write,
+            &mut self.pending,
+            &mut self.wrote,
+            &mut self.dirty,
+        );
+        let insert = matches!(op.as_str(), "INSERT" | "REPLACE")
+            || op == "WITH" && self.inserting.load(Ordering::Relaxed);
+        let changed = if write
+            && matches!(
+                op.as_str(),
+                "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "WITH"
+            ) {
+            self.db.changes()
+        } else {
+            0
+        };
         Ok(Outcome {
-            rows: output.rows,
-            affected: result.affected_row_count,
-            last_insert_rowid: result.last_insert_rowid,
+            rows: count,
+            affected: changed,
+            last_insert_rowid: insert.then(|| self.db.last_insert_rowid()),
         })
     }
-
-    fn refuse_if_failed(&self) -> Result<(), Error> {
-        if self.failed.load(Ordering::Acquire) {
-            return Err(Error::new(
-                crate::proto::COMMIT_OUTCOME_UNKNOWN,
-                UncertainCommit.to_string(),
-            ));
+}
+fn command(mut sql: &str) -> String {
+    loop {
+        sql = sql.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+        if let Some(s) = sql.strip_prefix("--") {
+            sql = s.split_once('\n').map_or("", |x| x.1);
+        } else if let Some(s) = sql.strip_prefix("/*") {
+            sql = s.split_once("*/").map_or("", |x| x.1);
+        } else {
+            break;
         }
-        Ok(())
+    }
+    sql.split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase()
+}
+fn track(
+    db: &Sqlite,
+    op: &str,
+    write: bool,
+    pending: &mut bool,
+    wrote: &mut bool,
+    dirty: &mut bool,
+) {
+    *dirty |= op == "PRAGMA"
+        && !write
+        && db
+            .pragma_query_value(None, "foreign_keys", |row| row.get::<_, i64>(0))
+            .ok()
+            != Some(1);
+    *pending |= write && op != "BEGIN";
+    if db.is_autocommit() {
+        *wrote |= *pending && op != "ROLLBACK";
+        *pending = false;
     }
 }
-
-#[derive(Debug, thiserror::Error)]
-#[error("database is draining after an uncertain commit")]
-struct UncertainCommit;
-
-fn parse_error(e: impl std::fmt::Display) -> Error {
-    Error::new("SQL_PARSE_ERROR", e.to_string())
-}
-
-fn check_statement(sql: &str) -> Result<Cmd, Error> {
-    let mut parser = Parser::new(sql.as_bytes());
-    let cmd = parser
-        .next_cmd()
-        .map_err(parse_error)?
-        .ok_or_else(|| parse_error("empty SQL statement"))?;
-    if parser.next_cmd().map_err(parse_error)?.is_some() {
-        return Err(Error::new(
-            "SQL_MANY_STATEMENTS",
-            "expected a single SQL statement",
-        ));
+fn bind(stmt: &mut rusqlite::Statement<'_>, args: &Args<'_>) -> Result<(), Error> {
+    let invalid = || Error::new("ARGS_INVALID", "invalid statement arguments");
+    let count = stmt.parameter_count();
+    if match args {
+        Args::Positional(a) => a.len(),
+        Args::Named(a) => a.len(),
+    } != count
+    {
+        return Err(invalid());
     }
-    match cmd.stmt() {
-        Stmt::Attach { .. } | Stmt::Detach { .. } | Stmt::Vacuum { .. } => {
-            Err(Error::new("SQLITE_AUTH", "statement not allowed"))
-        }
-        _ => Ok(cmd),
-    }
-}
-
-struct Output<F> {
-    sink: F,
-    writing_rows: bool,
-    truncated: bool,
-    began: bool,
-    rows: u64,
-    error: Option<Error>,
-}
-
-impl<F: FnMut(Event<'_>) -> Result<(), Error>> Output<F> {
-    fn emit(&mut self, event: Event<'_>) -> anyhow::Result<()> {
-        if self.truncated {
-            return Ok(());
-        }
-        if let Err(err) = (self.sink)(event) {
-            // STOP is successful truncation by an administrator. Let Limebase
-            // finish RETURNING, since an error here would roll back the write.
-            if self.writing_rows && err.code == STOP {
-                self.truncated = true;
-                return Ok(());
+    for i in 1..=count {
+        let v = match args {
+            Args::Positional(a) => &a[i - 1],
+            Args::Named(a) => {
+                let name = stmt.parameter_name(i).ok_or_else(invalid)?;
+                &a.iter()
+                    .find(|a| {
+                        a.name == name
+                            || Some(a.name.as_str()) == name.strip_prefix([':', '@', '$'])
+                    })
+                    .ok_or_else(invalid)?
+                    .value
             }
-            self.error = Some(err);
-            anyhow::bail!("result consumer stopped");
-        }
-        Ok(())
+        };
+        let v = match v {
+            Value::Null => ValueRef::Null,
+            Value::Integer(n) => ValueRef::Integer(*n),
+            Value::Float(n) => ValueRef::Real(*n),
+            Value::Text(s) => ValueRef::Text(s.as_bytes()),
+            Value::Blob(b) => ValueRef::Blob(b),
+        };
+        stmt.raw_bind_parameter(i, v).map_err(map_error)?;
     }
+    Ok(())
 }
-impl<F: FnMut(Event<'_>) -> Result<(), Error>> ResultRows for Output<F> {
-    fn streams_rows(&self) -> bool {
-        true
-    }
-    fn begin(&mut self, cols: &[hrana::Col]) -> anyhow::Result<()> {
-        self.began = true;
-        self.emit(Event::Begin(PendingColumns(cols)))
-    }
-    fn row(
-        &mut self,
-        row: hrana::Row,
-        _: usize,
-    ) -> impl Future<Output = anyhow::Result<()>> + Send {
-        self.rows += 1;
-        std::future::ready(self.emit(Event::Row(PendingRow(row.values))))
-    }
+fn columns(stmt: &rusqlite::Statement<'_>) -> Vec<Col> {
+    stmt.columns()
+        .map(|c| Col {
+            name: Some(c.name().into()),
+            decltype: c.decl_type().map(str::to_string),
+        })
+        .collect()
 }
 pub(crate) const STOP: &str = "TAKO_STOP";
-
 struct Outcome {
     rows: u64,
     affected: u64,
@@ -611,12 +571,12 @@ struct Outcome {
 
 pub enum Event<'a> {
     Begin(PendingColumns<'a>),
-    Row(PendingRow),
+    Row(PendingRow<'a>),
 }
 
 // Column names and declared types can be large. Borrow them until the
 // consumer has reserved space for the response.
-pub struct PendingColumns<'a>(&'a [hrana::Col]);
+pub struct PendingColumns<'a>(&'a [Col]);
 
 impl PendingColumns<'_> {
     pub fn encoded_size(&self) -> usize {
@@ -636,75 +596,39 @@ impl PendingColumns<'_> {
     }
 }
 
-// Keep Limebase's row intact while the consumer waits for buffer permits.
-// Only copy text and blobs once the consumer has reserved the row's bytes.
-pub struct PendingRow(Vec<hrana::Value>);
-
-impl PendingRow {
+pub struct PendingRow<'a>(Vec<ValueRef<'a>>);
+impl PendingRow<'_> {
     pub fn encoded_size(&self) -> usize {
-        // Include the cursor entry wrapper and newline.
-        24 + self.0.iter().map(value_size).sum::<usize>()
+        24 + self
+            .0
+            .iter()
+            .map(|v| {
+                32 + match v {
+                    ValueRef::Text(b) => std::str::from_utf8(b).map_or(b.len() * 6, escaped_len),
+                    ValueRef::Blob(b) => b.len().div_ceil(3) * 4,
+                    _ => 24,
+                }
+            })
+            .sum::<usize>()
     }
     pub fn into_values(self) -> Result<Vec<Value>, Error> {
         self.0
             .into_iter()
-            .map(|v| match v {
-                hrana::Value::Null => Ok(Value::Null),
-                hrana::Value::Integer { value } => Ok(Value::Integer(value)),
-                hrana::Value::Float { value } => Ok(Value::Float(value)),
-                hrana::Value::Text { value } => Ok(Value::Text(value.to_string())),
-                hrana::Value::Blob { value } => Ok(Value::Blob(value.to_vec())),
-                hrana::Value::None => Err(Error::new("SQLITE_ERROR", "missing value")),
+            .map(|v| {
+                Ok(match v {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(n) => Value::Integer(n),
+                    ValueRef::Real(n) => Value::Float(n),
+                    ValueRef::Text(b) => Value::Text(
+                        std::str::from_utf8(b)
+                            .map_err(|_| Error::new("SQLITE_ERROR", "invalid UTF-8"))?
+                            .to_owned(),
+                    ),
+                    ValueRef::Blob(b) => Value::Blob(b.to_owned()),
+                })
             })
             .collect()
     }
 }
-
-fn to_hrana(value: &Value) -> hrana::Value {
-    match value {
-        Value::Null => hrana::Value::Null,
-        Value::Integer(value) => hrana::Value::Integer { value: *value },
-        Value::Float(value) => hrana::Value::Float { value: *value },
-        Value::Text(value) => hrana::Value::Text {
-            value: value.as_str().into(),
-        },
-        Value::Blob(value) => hrana::Value::Blob {
-            value: value.clone().into(),
-        },
-    }
-}
-
-// Upper bound including the Hrana type tag, delimiters and comma.
-fn value_size(value: &hrana::Value) -> usize {
-    32 + match value {
-        hrana::Value::Text { value } => escaped_len(value),
-        hrana::Value::Blob { value } => value.len().div_ceil(3) * 4,
-        _ => 24,
-    }
-}
-
-fn map_error(err: anyhow::Error) -> Error {
-    if err.downcast_ref::<UncertainCommit>().is_some() {
-        return Error::new(crate::proto::COMMIT_OUTCOME_UNKNOWN, err.to_string());
-    }
-    let hrana::Error { message, code } = limebase::sql::hrana::sql_error(err);
-    let mut error = Error::new(
-        match code.as_str() {
-            "SQL_ERROR" if message.contains("argument") => "ARGS_INVALID",
-            "SQL_ERROR" if message.contains("unsupported by the Limebase") => "SQLITE_AUTH",
-            "SQL_ERROR" => "SQLITE_ERROR",
-            other => other,
-        },
-        message,
-    );
-    if code == "SQLITE_CONSTRAINT" {
-        error.extended_code = ["UNIQUE", "NOT NULL", "FOREIGN KEY", "PRIMARY KEY", "CHECK"]
-            .into_iter()
-            .find(|kind| error.message.contains(kind))
-            .map(|kind| format!("SQLITE_CONSTRAINT_{}", kind.replace(' ', "")));
-    }
-    error
-}
-
 #[cfg(test)]
 mod tests;

@@ -692,12 +692,12 @@ mod tests {
     fn parses_bootstrap_envelope() {
         let bootstrap = parse_with_env(
             r#"{"token":"tok","secretNames":["DATABASE_URL"],"storages":{}}"#,
-            |_| Some("libsql://db".into()),
+            |_| Some("postgresql://db".into()),
         )
         .unwrap();
 
         assert_eq!(bootstrap.token(), Some("tok"));
-        assert_eq!(bootstrap.secret("DATABASE_URL"), Some("libsql://db"));
+        assert_eq!(bootstrap.secret("DATABASE_URL"), Some("postgresql://db"));
     }
 
     #[test]

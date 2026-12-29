@@ -151,7 +151,7 @@ A TTL makes a key expire that long after the `put`. An expired key is never retu
 
 ## Backups
 
-Tako exports a consistent snapshot into an encrypted Limebase backup on private S3-compatible storage. If the namespace changes during the snapshot, the backup needs another attempt. Set the destination in the deploying environment's `backup.storage` or override it for one store.
+Tako exports a consistent snapshot into an encrypted snapshot on private S3-compatible storage. If the namespace changes during the snapshot, the backup needs another attempt. Set the destination in the deploying environment's `backup.storage` or override it for one store.
 
 ```toml
 [envs.production]
@@ -186,7 +186,7 @@ tako kv import auth-sessions sessions.redb
 
 ## Develop locally
 
-`tako dev` and `tako run` serve bound stores from local Limebase directories through their internal sockets, so code does not change between development and production:
+`tako dev` and `tako run` serve bound stores from local SQLite directories through their internal sockets, so code does not change between development and production:
 
 ```text
 .tako/data/kv/<store-name>/

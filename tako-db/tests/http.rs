@@ -296,7 +296,7 @@ async fn version_two_rejects_version_three_requests_and_close_must_be_last() {
 async fn batches_follow_their_conditions() {
     let h = harness(HostConfig::default());
     pipeline(&h, Value::Null, vec![execute("CREATE TABLE t (x UNIQUE)")]).await;
-    // The transaction pattern libSQL clients send for `client.batch()`.
+    // The transaction pattern local clients send for `client.batch()`.
     let batch = json!({"type": "batch", "batch": {"steps": [
         {"stmt": {"sql": "BEGIN"}},
         {"condition": {"type": "ok", "step": 0}, "stmt": {"sql": "INSERT INTO t VALUES (1)"}},
@@ -1071,7 +1071,7 @@ async fn oversized_requests_are_refused() {
 }
 
 #[tokio::test]
-async fn limebase_write_survives_reopen_and_snapshot_replacement() {
+async fn local_write_survives_reopen_and_snapshot_replacement() {
     let h = harness(HostConfig::default());
     let live = h._dir.path().join("db");
     let copy = h._dir.path().join("snapshot");
@@ -1105,8 +1105,7 @@ async fn limebase_write_survives_reopen_and_snapshot_replacement() {
     DatabaseHost::create(&staged).unwrap();
     tako_db::open(&staged)
         .unwrap()
-        .import(&copy, None)
-        .await
+        .restore("main", &copy, None::<fn(_)>)
         .unwrap();
     tako_db::restore(&live, &staged, &previous).unwrap();
     h.host.register(h.id.clone(), live).unwrap();

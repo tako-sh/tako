@@ -144,7 +144,7 @@ async fn kv_stores_are_created_queried_and_deleted() {
         state
             .databases
             .kv_path("sessions")
-            .join("data/main.db")
+            .join("data/kv.db")
             .is_file()
     );
     assert!(state.databases.kv_path("sessions").join("key").is_file());
@@ -308,12 +308,12 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
     assert!(
         objects
             .iter()
-            .any(|meta| meta.location.as_ref().ends_with("/latest.json"))
+            .any(|meta| meta.location.as_ref().ends_with("/snapshot/manifest"))
     );
     assert!(
         objects
             .iter()
-            .any(|meta| meta.location.as_ref().contains("/native/"))
+            .any(|meta| meta.location.as_ref().contains("/snapshot/0"))
     );
 
     put(&state, "sessions", "kept", r#""second""#, None).await;
@@ -330,12 +330,9 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
     assert_eq!(restored["warnings"], json!([]), "{restored}");
     assert_eq!(get(&state, "sessions", "kept").await, json!(r#""first""#));
     assert_eq!(get(&state, "sessions", "added").await, Value::Null);
-    assert_eq!(
-        restored["restored"]["transaction"],
-        first.parse::<u64>().unwrap()
-    );
-    // The previous contents stay on this server. The confirmed backup
-    // remains the latest, even if the operator needs to restore it again.
+    assert_eq!(restored["restored"]["id"], first);
+    assert_eq!(get(&state, "sessions", "short").await, Value::Null);
+    // Restoring is repeatable until a new snapshot is published.
     let listed = ok(
         &state,
         Command::ListDatabaseSnapshots {
@@ -347,9 +344,6 @@ async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0]["id"], first);
     assert_eq!(snapshots[0]["reason"], "release");
-    let previous = state.databases.database_dir("sessions").join("previous");
-    assert!(previous.join("key").is_file());
-    assert!(previous.join("data/main.db").is_file());
     ok(
         &state,
         Command::RestoreDatabase {
