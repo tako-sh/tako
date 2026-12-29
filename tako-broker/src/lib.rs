@@ -14,8 +14,6 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(feature = "server")]
 mod process;
-#[cfg(feature = "server")]
-pub use process::local_replicas;
 #[cfg(all(feature = "server", any(test, feature = "testing")))]
 pub use process::testing;
 #[cfg(feature = "server")]

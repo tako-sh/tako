@@ -26,6 +26,7 @@ pub struct Network {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PublishedPort {
+    pub peer_address: Option<std::net::Ipv6Addr>,
     /// Zero requests an ephemeral host port.
     pub host: u16,
     pub target: u16,

@@ -255,6 +255,17 @@ impl TryFrom<service::Service> for Spec {
                 return Err("Invalid or duplicate runtime label".into());
             }
         }
+        if let Some(ip) = service.peer_address
+            && (!ip.is_unique_local()
+                || spec.labels.get("sh.tako.kind").map(String::as_str) != Some("system")
+                || spec.labels.get("sh.tako.service").map(String::as_str) != Some("broker")
+                || !service
+                    .ports
+                    .iter()
+                    .all(|p| matches!(p.target, 9852 | 9853) && p.host == Some(p.target)))
+        {
+            return Err("Invalid private system listener".into());
+        }
         let mut host_ports = HashSet::new();
         for port in service.ports {
             if port.host == Some(0)
@@ -264,6 +275,7 @@ impl TryFrom<service::Service> for Spec {
                 return Err("Invalid or duplicate published port".into());
             }
             spec.network.ports.push(PublishedPort {
+                peer_address: service.peer_address,
                 host: port.host.unwrap_or(0),
                 target: port.target,
             });
@@ -421,6 +433,8 @@ impl TryFrom<service::Service> for Spec {
                 spec.options.insert(key.into(), value);
             }
         }
+        let reserved =
+            |name: &str| name.starts_with("tako-pg-") || name.starts_with("tako-broker-");
         for volume in spec.mounts.iter().filter(|m| m.kind == "volume") {
             let project = if spec
                 .labels
@@ -429,11 +443,11 @@ impl TryFrom<service::Service> for Spec {
             {
                 spec.labels
                     .get("sh.tako.system.instance")
-                    .filter(|name| name.starts_with("tako-pg-"))
+                    .filter(|name| reserved(name))
             } else {
                 spec.labels
                     .get("sh.tako.compose.project")
-                    .filter(|name| !name.starts_with("tako-pg-"))
+                    .filter(|name| !reserved(name))
             }
             .ok_or("Missing or reserved volume project")?;
             if !identifier(project)

@@ -1,5 +1,5 @@
-//! Only a listening IPv4 loopback socket crosses from host to network owner.
-//! No task can request a host-side connect or select a host address.
+//! Ordinary ports are confined to IPv4 loopback. Only the two private broker
+//! ports may bind a WireGuard ULA. The host helper never connects outbound.
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     io::{self, IoSlice, IoSliceMut, Read, Write},
     mem::MaybeUninit,
-    net::{Ipv4Addr, SocketAddrV4, TcpListener},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, TcpListener},
     os::{fd::AsFd, unix::net::UnixStream},
     path::Path,
     sync::Arc,
@@ -26,18 +26,28 @@ const MAX_FORWARDS: usize = 1024;
 
 type Reservations = HashMap<[u8; 32], HashMap<u16, TcpListener>>;
 
+fn listener_ip(peer: Option<Ipv6Addr>, port: u16) -> io::Result<IpAddr> {
+    match peer {
+        None => Ok(Ipv4Addr::LOCALHOST.into()),
+        Some(ip) if ip.is_unique_local() && matches!(port, 9852 | 9853) => Ok(ip.into()),
+        _ => Err(io::Error::other("Invalid private system listener")),
+    }
+}
+
 fn send(
     stream: &impl AsFd,
     reserved: &mut HashMap<u16, TcpListener>,
     slot: u16,
     port: u16,
+    peer: Option<Ipv6Addr>,
 ) -> io::Result<()> {
+    let ip = listener_ip(peer, port)?;
     if (1..1024).contains(&port) {
         return Err(io::Error::other("privileged port"));
     }
     let socket = match reserved.entry(slot) {
         std::collections::hash_map::Entry::Vacant(entry) => {
-            let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+            let socket = TcpListener::bind((ip, port))?;
             // The proxy can release an entire cold-start queue at once.
             // Linux lets listen() resize a bound listener. The standard
             // 128-entry backlog otherwise forces TCP retransmission even
@@ -49,7 +59,8 @@ fn send(
         }
         std::collections::hash_map::Entry::Occupied(entry) => {
             let socket = entry.into_mut();
-            if port != 0 && socket.local_addr()?.port() != port {
+            if socket.local_addr()?.ip() != ip || (port != 0 && socket.local_addr()?.port() != port)
+            {
                 return Err(io::Error::other("Conflicting listener lease"));
             }
             socket
@@ -70,8 +81,8 @@ fn send(
     Ok(())
 }
 
-// v0, operation, task digest, slot and requested port (network byte order).
-const FRAME: usize = 38;
+// v0, operation, task digest, slot and requested port, optional ULA.
+const FRAME: usize = 54;
 
 pub(super) async fn broker(listener: tokio::net::UnixListener) -> io::Result<()> {
     let uid = rustix::process::geteuid().as_raw();
@@ -93,11 +104,13 @@ pub(super) async fn broker(listener: tokio::net::UnixListener) -> io::Result<()>
         let mut id = [0; 32];
         id.copy_from_slice(&frame[2..34]);
         match frame[1] {
-            b'B' => {
+            b'B' | b'P' => {
+                let peer = (frame[1] == b'P')
+                    .then(|| Ipv6Addr::from(<[u8; 16]>::try_from(&frame[38..]).unwrap()));
                 let port = u16::from_be_bytes([frame[36], frame[37]]);
                 let slot = u16::from_be_bytes([frame[34], frame[35]]);
-                if let Err(e) = send(&request, bank.entry(id).or_default(), slot, port) {
-                    tracing::warn!(port, error = %e, "Cannot reserve loopback listener");
+                if let Err(e) = send(&request, bank.entry(id).or_default(), slot, port, peer) {
+                    tracing::warn!(port, error = %e, "Cannot reserve listener");
                 }
             }
             b'R' => {
@@ -109,12 +122,22 @@ pub(super) async fn broker(listener: tokio::net::UnixListener) -> io::Result<()>
     }
 }
 
-fn request(path: &Path, id: &str, op: u8, slot: u16, port: u16) -> io::Result<UnixStream> {
+fn request(
+    path: &Path,
+    id: &str,
+    op: u8,
+    slot: u16,
+    port: u16,
+    peer: Option<Ipv6Addr>,
+) -> io::Result<UnixStream> {
     let mut frame = [0; FRAME];
     frame[1] = op;
     hex::decode_to_slice(id, &mut frame[2..34]).map_err(io::Error::other)?;
     frame[34..36].copy_from_slice(&slot.to_be_bytes());
-    frame[36..].copy_from_slice(&port.to_be_bytes());
+    frame[36..38].copy_from_slice(&port.to_be_bytes());
+    if let Some(ip) = peer {
+        frame[38..].copy_from_slice(&ip.octets());
+    }
     let mut stream = UnixStream::connect(path.join(SOCKET))?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.write_all(&frame)?;
@@ -122,7 +145,7 @@ fn request(path: &Path, id: &str, op: u8, slot: u16, port: u16) -> io::Result<Un
 }
 
 pub(super) fn release(path: &Path, id: &str) -> io::Result<()> {
-    let mut stream = request(path, id, b'R', 0, 0)?;
+    let mut stream = request(path, id, b'R', 0, 0, None)?;
     let mut reply = [0];
     stream.read_exact(&mut reply)?;
     if reply != *b"R" {
@@ -131,8 +154,27 @@ pub(super) fn release(path: &Path, id: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn reserve(path: &Path, id: &str, slot: u16, port: u16) -> io::Result<TcpListener> {
-    let stream = request(path, id, b'B', slot, port)?;
+#[cfg(test)]
+fn reserve(path: &Path, id: &str, slot: u16, port: u16) -> io::Result<TcpListener> {
+    reserve_at(path, id, slot, port, None)
+}
+
+pub(super) fn reserve_at(
+    path: &Path,
+    id: &str,
+    slot: u16,
+    port: u16,
+    peer: Option<Ipv6Addr>,
+) -> io::Result<TcpListener> {
+    let ip = listener_ip(peer, port)?;
+    let stream = request(
+        path,
+        id,
+        if peer.is_some() { b'P' } else { b'B' },
+        slot,
+        port,
+        peer,
+    )?;
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut buffer = RecvAncillaryBuffer::new(&mut space);
     let mut reply = [0];
@@ -148,10 +190,10 @@ pub(super) fn reserve(path: &Path, id: &str, slot: u16, port: u16) -> io::Result
             RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
             _ => None,
         })
-        .ok_or_else(|| io::Error::other(format!("loopback listener {port} unavailable")))?;
+        .ok_or_else(|| io::Error::other(format!("listener {port} unavailable")))?;
     let socket = TcpListener::from(fd);
     let addr = socket.local_addr()?;
-    if reply != *b"L" || addr.ip() != Ipv4Addr::LOCALHOST || (port != 0 && port != addr.port()) {
+    if reply != *b"L" || addr.ip() != ip || (port != 0 && port != addr.port()) {
         return Err(io::Error::other("unexpected listener address"));
     }
     Ok(socket)
@@ -290,4 +332,16 @@ mod tests {
         assert!(reserve(root, &"d".repeat(64), 0, address.port()).is_ok());
         job.abort();
     }
+}
+
+#[test]
+fn private_listeners_are_never_wildcard_or_public() {
+    for ip in ["::", "::1", "::ffff:127.0.0.1", "2001:db8::1", "fe80::1"] {
+        assert!(listener_ip(Some(ip.parse().unwrap()), 9852).is_err());
+    }
+    let private = Some("fd00::1".parse().unwrap());
+    assert!(listener_ip(private, 9852).is_ok());
+    assert!(listener_ip(private, 9853).is_ok());
+    assert!(listener_ip(private, 0).is_err());
+    assert!(listener_ip(private, 5432).is_err());
 }

@@ -738,7 +738,11 @@ mod tcp_readiness_tests {
         let task = TcpListener::bind((ip, 0)).await.unwrap();
         let host = forwarder.local_addr().unwrap().port();
         let target = task.local_addr().unwrap().port();
-        let ports = [PublishedPort { host, target }];
+        let ports = [PublishedPort {
+            host,
+            target,
+            peer_address: None,
+        }];
         assert!(probe_published_port(ip, &ports, host).await);
         assert!(!probe_published_port(ip, &ports, target).await);
         drop(task);

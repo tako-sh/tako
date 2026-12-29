@@ -14,7 +14,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -32,16 +32,10 @@ pub(crate) const PRIMARY_PORTS: Ports = Ports {
 
 mod unit;
 
-/// One cgroup per running local replica. Missing counters do not imply
-/// an idle process. Remote replicas must be sampled on their own server.
-pub fn local_replicas() -> Result<Vec<Option<PathBuf>>> {
-    let Some(unit) = unit::Unit::installed(crate::control::PRIMARY) else {
-        return Ok(vec![]);
-    };
-    Ok(unit.running()?.into_iter().collect())
-}
-
-struct Server(Child);
+// The raw subprocess harness is built only for local multi-replica tests.
+#[cfg(any(test, feature = "testing"))]
+struct Server(std::process::Child);
+#[cfg(any(test, feature = "testing"))]
 impl Drop for Server {
     fn drop(&mut self) {
         if self.0.try_wait().ok().flatten().is_none() {
@@ -59,8 +53,9 @@ pub(crate) struct Executor {
     id: u64,
     ip: IpAddr,
     bus: Bus,
+    #[cfg(any(test, feature = "testing"))]
     host: Option<Server>,
-    unit: Option<unit::Unit>,
+    unit: unit::Unit,
     generation: u64,
     endpoints: Vec<String>,
 }
@@ -109,7 +104,7 @@ fn storage_key(root: &Path) -> Result<String> {
     Ok(hex::encode(bytes))
 }
 
-fn write_config(root: &Path, config: &str, validate: Option<&Path>) -> Result<PathBuf> {
+fn write_config(root: &Path, config: &str) -> Result<PathBuf> {
     fs::create_dir_all(root)?;
     let config = config.replace("@STORAGE_KEY@", &storage_key(root)?);
     let path = root.join("server.conf.pending");
@@ -121,25 +116,15 @@ fn write_config(root: &Path, config: &str, validate: Option<&Path>) -> Result<Pa
         .open(&path)?;
     f.write_all(config.as_bytes())?;
     f.sync_all()?;
-    if let Some(binary) = validate
-        && !Command::new(binary)
-            .args(["-t", "-c"])
-            .arg(&path)
-            .current_dir(root)
-            .output()?
-            .status
-            .success()
-    {
-        return Err("broker configuration rejected".into());
-    }
     let target = root.join("server.conf");
     fs::rename(path, &target)?;
     fs::File::open(root)?.sync_all()?;
     Ok(target)
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn start(root: &Path, config: &str) -> Result<Server> {
-    let path = write_config(root, config, None)?;
+    let path = write_config(root, config)?;
     let mut cmd = Command::new(program("nats-server"));
     cmd.arg("-c")
         .arg(path)
@@ -242,8 +227,9 @@ impl Executor {
             id,
             ip,
             bus,
+            #[cfg(any(test, feature = "testing"))]
             host: None,
-            unit: unit::Unit::installed(broker),
+            unit: unit::Unit::new(broker, ip),
             generation: 0,
             endpoints: vec![],
         }
@@ -252,10 +238,11 @@ impl Executor {
         let p = &work.plan;
         let admitted = work.peers.get(&self.id) == Some(&self.ip);
         if p.phase == Phase::Absent || !admitted || !p.hosts.contains(&self.id) {
-            self.host = None;
-            if let Some(unit) = &mut self.unit {
-                unit.withdraw()?;
+            #[cfg(any(test, feature = "testing"))]
+            {
+                self.host = None;
             }
+            self.unit.withdraw()?;
         }
         if p.phase == Phase::Absent || !admitted {
             self.bus.pause();
@@ -274,18 +261,22 @@ impl Executor {
             .collect::<Vec<_>>();
         if self.generation != p.generation {
             self.bus.pause();
-            self.host = None;
+            #[cfg(any(test, feature = "testing"))]
+            {
+                self.host = None;
+            }
             self.endpoints.clear();
             self.generation = p.generation;
         }
         if p.hosts.contains(&self.id) {
+            #[cfg(any(test, feature = "testing"))]
             if let Some(child) = &mut self.host
                 && child.0.try_wait()?.is_some()
             {
                 self.host = None;
                 return Err("nats-server exited; check the service log".into());
             }
-            if self.host.is_none() {
+            {
                 let root = self.root.join(format!("generation-{}", p.generation));
                 let mut conf = config(
                     &server_name(self.id),
@@ -304,9 +295,11 @@ impl Executor {
                             .filter_map(|id| work.peers.get(id).copied()),
                     )?);
                 }
-                if let Some(unit) = &mut self.unit {
-                    unit.ensure(&root, p.generation, &conf)?;
-                } else {
+                if self.unit.container() {
+                    self.unit.ensure(&root, &conf)?;
+                }
+                #[cfg(any(test, feature = "testing"))]
+                if !self.unit.container() && self.host.is_none() {
                     self.host = Some(start(&root, &conf)?);
                 }
             }
@@ -354,7 +347,7 @@ impl Executor {
         fs::create_dir_all(&dir)?;
         let manifest = dir.join("streams.json");
         let old = self.root.join(format!("generation-{}", p.generation - 1));
-        if !old.join("store").is_dir() {
+        if !self.unit.has_store(&old) {
             return Err("original broker data is missing".into());
         }
         if !manifest.is_file() {
@@ -363,7 +356,14 @@ impl Executor {
             let mut secret = [0u8; 32];
             getrandom::fill(&mut secret).map_err(|e| e.to_string())?;
             let key = hex::encode(secret);
-            let _source = start(&old, &config(&server_name(self.id), addr, &key))?;
+            let original = config(&server_name(self.id), addr, &key);
+            // The original writer must stay isolated even if the server dies
+            // halfway through the copy. Its random token never leaves this host.
+            let _source = self.unit.source(&old, addr, &original)?;
+            #[cfg(any(test, feature = "testing"))]
+            let _test_source = (!self.unit.container())
+                .then(|| start(&old, &original))
+                .transpose()?;
             let source = Bus::default();
             let start = Instant::now();
             while source

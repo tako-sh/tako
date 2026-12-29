@@ -23,6 +23,12 @@
   "customManagers": [
     {
       "customType": "regex",
+      "managerFilePatterns": ["/^tako-broker/nats[.]image$/"],
+      "matchStrings": ["^(?<depName>docker[.]io/library/nats):(?<currentValue>[^@]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "datasourceTemplate": "docker",
+    },
+    {
+      "customType": "regex",
       "managerFilePatterns": ["/^tako-db/postgres[.]image$/"],
       "matchStrings": ["^(?<depName>ghcr[.]io/tako-sh/postgres)@(?<currentDigest>sha256:[a-f0-9]{64})"],
       "currentValueTemplate": "19",
@@ -39,6 +45,11 @@
     {
       "matchFileNames": ["tako-db/postgres.image"],
       "groupName": "Tako PostgreSQL image",
+      "automerge": false,
+    },
+    {
+      "matchFileNames": ["tako-broker/nats.image"],
+      "groupName": "Tako NATS image",
       "automerge": false,
     },
     // refresh in-range Cargo updates with the full dependency graph

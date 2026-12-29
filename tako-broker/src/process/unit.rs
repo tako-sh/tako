@@ -1,165 +1,314 @@
-//! The installed broker belongs to the user's service manager, not to either
-//! server in a primary/standby handoff. The owner lease serializes changes.
+//! Rootless OCI replicas outlive the server that created them. The controller's
+//! owner lease serializes replacement and migration across server takeovers.
 use super::*;
 use sha2::{Digest, Sha256};
+use tako_oci::{
+    client,
+    service::{Mount, Network, PublishedPort, Secret, Service},
+};
+
+const IMAGE: &str = include_str!("../../nats.image").trim_ascii();
+const GRACE: u64 = 90;
 
 pub(super) struct Unit {
     name: String,
-    checked: Option<(u64, Instant)>,
+    ip: IpAddr,
+    checked: Option<(String, Instant)>,
     stopped: bool,
 }
 
-enum State {
-    Missing,
-    Running(String, Option<PathBuf>),
+// Called on the dedicated placement thread. OCI RPCs need asynchronous IO,
+// including while a server upgrade is waiting for ownership to transfer.
+fn run<T: Send + 'static>(future: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    tokio::runtime::Handle::current().spawn(async move {
+        let _ = tx.send(future.await);
+    });
+    rx.recv()?
 }
 
+fn volume(name: &str, root: &Path) -> String {
+    format!(
+        "{name}_{}",
+        &tako_oci::install_scope(&root.to_string_lossy())[..32]
+    )
+}
+
+fn version(root: &Path, conf: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(IMAGE);
+    hash.update(root.as_os_str().as_encoded_bytes());
+    hash.update(conf);
+    hex::encode(hash.finalize())
+}
+
+async fn fetch() -> Result<()> {
+    if client::inspect_image(IMAGE).await.is_err() {
+        let id = client::pull(IMAGE, None).await?;
+        client::image_tag(&id, IMAGE).await?;
+    }
+    Ok(())
+}
+
+fn replica(name: &str, root: &Path, addr: SocketAddr, conf: &str, source: bool) -> Result<Service> {
+    let role = if source { "broker-source" } else { "broker" };
+    let mut task = Service::new(IMAGE, Some(&format!("{name}-{role}")));
+    let clustered = conf.contains("\ncluster {");
+    let mut config = conf.replace(&format!("listen: \"{addr}\""), "listen: \"0.0.0.0:9852\"");
+    // Expansion runs both generations concurrently. Keep the old single-node
+    // network internal even after the new generation enables peer routes.
+    let mut net = Network::named(format!(
+        "{name}-{}",
+        if clustered { "cluster" } else { "isolated" }
+    ));
+    net.internal = !clustered;
+    net.ipv6 = clustered;
+    task.networks.push(net);
+    task.ports.push(PublishedPort {
+        host: Some(addr.port()),
+        target: 9852,
+    });
+    if !source {
+        let IpAddr::V6(private) = addr.ip() else {
+            return Err("broker requires a WireGuard address".into());
+        };
+        if !private.is_unique_local() || addr.port() != 9852 {
+            return Err("invalid broker listener".into());
+        }
+        task.peer_address = Some(private);
+        config.push_str(&format!("client_advertise: \"{addr}\"\n"));
+        if clustered {
+            let route = SocketAddr::new(addr.ip(), 9853);
+            config = config.replace(
+                &format!("listen: \"{route}\""),
+                &format!("listen: \"0.0.0.0:9853\"\n advertise: \"{route}\""),
+            );
+            task.ports.push(PublishedPort {
+                host: Some(9853),
+                target: 9853,
+            });
+        }
+        task.restart = Some("unless-stopped".into());
+    } else if !addr.ip().is_loopback() || clustered {
+        return Err("migration source must be isolated".into());
+    }
+    task.labels.extend([
+        ("sh.tako.kind".into(), "system".into()),
+        ("sh.tako.service".into(), role.into()),
+        ("sh.tako.system.instance".into(), name.into()),
+        ("sh.tako.version".into(), IMAGE.into()),
+        ("sh.tako.broker.revision".into(), version(root, conf)),
+    ]);
+    // Container UID 0 maps to the unprivileged runtime owner. Data is the
+    // sole writable mount. Never expose cluster credentials in argv or labels.
+    task.user = Some("0:0".into());
+    task.cap_drop.push("ALL".into());
+    task.read_only = true;
+    task.umask = Some(0o077);
+    task.workdir = Some("/data".into());
+    task.mounts.push(Mount::Volume {
+        source: volume(name, root),
+        target: "/data".into(),
+        read_only: false,
+        nocopy: true,
+    });
+    task.secrets.push(Secret {
+        target: "/run/broker.conf".into(),
+        value: config,
+        uid: 0,
+        gid: 0,
+        mode: 0o400,
+    });
+    task.program.entrypoint = Some(vec!["/usr/local/bin/nats-server".into()]);
+    task.program.command = vec!["-c".into(), "/run/broker.conf".into()];
+    task.env.push(("GOMAXPROCS".into(), "2".into()));
+    task.stop_signal = Some("SIGTERM".into());
+    task.stop_timeout = Some(GRACE);
+    Ok(task)
+}
+
+async fn tasks(name: &str, role: &str) -> Result<Vec<Value>> {
+    Ok(client::list(&[
+        "sh.tako.kind=system".into(),
+        format!("sh.tako.system.instance={name}"),
+        format!("sh.tako.service={role}"),
+    ])
+    .await?)
+}
+fn id(task: &Value) -> Result<&str> {
+    Ok(task["id"].as_str().ok_or("missing broker task ID")?)
+}
+async fn retire(tasks: &[Value]) -> Result<()> {
+    for task in tasks {
+        let id = id(task)?;
+        if task["running"] == true || task["state"] == "restarting" {
+            client::stop(id, GRACE).await?;
+        }
+        client::remove(id).await?;
+    }
+    Ok(())
+}
+async fn validate(mut task: Service) -> Result<()> {
+    task.name = Some(format!("{}-check", task.name.take().unwrap()));
+    task.labels
+        .iter_mut()
+        .find(|(k, _)| k == "sh.tako.service")
+        .unwrap()
+        .1 = "broker-check".into();
+    task.program.command.insert(0, "-t".into());
+    task.peer_address = None;
+    task.ports.clear();
+    task.networks = vec![Network {
+        internal: true,
+        ..Network::named("tako-broker-check".into())
+    }];
+    task.mounts.clear();
+    task.workdir = None;
+    task.job = true;
+    task.restart = None;
+    let id = client::create(task).await?;
+    let result = async {
+        client::start(&id).await?;
+        if client::wait(&id).await? != 0 {
+            return Err("broker image rejected configuration".into());
+        }
+        Ok(())
+    }
+    .await;
+    client::remove(&id).await?;
+    result
+}
+
+pub(super) struct Source(String);
+impl Drop for Source {
+    fn drop(&mut self) {
+        let id = self.0.clone();
+        if let Err(error) = run(async move {
+            client::stop(&id, GRACE).await?;
+            client::remove(&id).await?;
+            Ok(())
+        }) {
+            tracing::warn!(%error,"failed to stop isolated broker snapshot reader");
+        }
+    }
+}
 impl Unit {
-    pub fn installed(id: BrokerId) -> Option<Self> {
-        (std::env::var_os("TAKO_SYSTEM_SERVICES").as_deref() == Some("1".as_ref())).then(|| Self {
-            name: format!("tako-broker-{}.service", id.0),
+    pub fn new(id: BrokerId, ip: IpAddr) -> Self {
+        Self {
+            name: format!("tako-broker-{}", id.0),
+            ip,
             checked: None,
             stopped: false,
-        })
-    }
-
-    fn state(&self) -> Result<State> {
-        let output = Command::new("systemctl")
-            .args([
-                "--user",
-                "show",
-                "--property=LoadState,ActiveState,Description,ControlGroup",
-                &self.name,
-            ])
-            .output()?;
-        let report = String::from_utf8(output.stdout)?;
-        let property = |key: &str| report.lines().find_map(|line| line.strip_prefix(key));
-        if property("LoadState=") == Some("not-found") {
-            return Ok(State::Missing);
-        }
-        if !output.status.success() || property("LoadState=") != Some("loaded") {
-            return Err("cannot inspect Tako broker unit".into());
-        }
-        let description = property("Description=")
-            .filter(|s| s.starts_with("Tako broker "))
-            .ok_or("unexpected owner of broker unit")?;
-        if property("ActiveState=") != Some("active") {
-            return Err("waiting for broker unit to settle".into());
-        }
-        let scope = property("ControlGroup=")
-            .and_then(|s| s.strip_prefix('/'))
-            .map(Path::new)
-            .filter(|p| {
-                p.components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))
-                    && p.file_name().is_some_and(|name| name == self.name.as_str())
-            })
-            .map(|p| Path::new("/sys/fs/cgroup").join(p));
-        Ok(State::Running(description.into(), scope))
-    }
-
-    pub fn running(&self) -> Result<Option<Option<PathBuf>>> {
-        match self.state()? {
-            State::Missing => Ok(None),
-            State::Running(_, scope) => Ok(Some(scope)),
         }
     }
-
-    fn stop(&mut self) -> Result<()> {
-        self.checked = None;
-        if !Command::new("systemctl")
-            .args(["--user", "stop", &self.name])
-            .status()?
-            .success()
-        {
-            return Err("could not stop broker gracefully".into());
-        }
-        Ok(())
+    pub fn container(&self) -> bool {
+        !(cfg!(any(test, feature = "testing")) && self.ip.is_loopback())
     }
-
+    pub fn has_store(&self, root: &Path) -> bool {
+        if !self.container() {
+            return root.join("store").is_dir();
+        }
+        tako_oci::volume_root()
+            .join(volume(&self.name, root))
+            .join("_data/store")
+            .is_dir()
+    }
     pub fn withdraw(&mut self) -> Result<()> {
-        if !self.stopped {
-            if let State::Running(..) = self.state()? {
-                self.stop()?;
-            }
-            self.stopped = true;
-            self.checked = None;
+        if !self.container() || self.stopped {
+            return Ok(());
         }
+        let name = self.name.clone();
+        self.checked = None;
+        run(async move {
+            retire(&tasks(&name, "broker-source").await?).await?;
+            retire(&tasks(&name, "broker").await?).await
+        })?;
+        self.stopped = true;
         Ok(())
     }
-
-    pub fn ensure(&mut self, root: &Path, generation: u64, config: &str) -> Result<()> {
+    pub fn source(&self, root: &Path, addr: SocketAddr, conf: &str) -> Result<Option<Source>> {
+        if !self.container() {
+            return Ok(None);
+        }
+        // Never overwrite the original configuration or generate a fresh key.
+        let key = fs::read(root.join("storage.key"))?;
+        if key.len() != 32 {
+            return Err("invalid broker storage key".into());
+        }
+        let name = self.name.clone();
+        let task = replica(
+            &name,
+            root,
+            addr,
+            &conf.replace("@STORAGE_KEY@", &hex::encode(key)),
+            true,
+        )?;
+        let id = run(async move {
+            retire(&tasks(&name, "broker-source").await?).await?;
+            let id = client::create(task).await?;
+            client::start(&id).await?;
+            Ok(id)
+        })?;
+        Ok(Some(Source(id)))
+    }
+    pub fn ensure(&mut self, root: &Path, config: &str) -> Result<()> {
+        self.stopped = false;
+        let present = self.has_store(root);
+        if root.join("initialized").exists() && !present {
+            return Err(
+                "broker data volume is missing; refusing to bootstrap an empty writer".into(),
+            );
+        }
+        if present && !root.join("storage.key").is_file() {
+            return Err("missing broker storage key".into());
+        }
+        if present && !root.join("initialized").exists() {
+            fs::File::create(root.join("initialized"))?.sync_all()?;
+            fs::File::open(root)?.sync_all()?;
+        }
+        let desired = version(root, config);
         if self
             .checked
-            .is_some_and(|(g, at)| g == generation && at.elapsed() < Duration::from_secs(15))
+            .as_ref()
+            .is_some_and(|(v, at)| *v == desired && at.elapsed() < Duration::from_secs(15))
         {
             return Ok(());
         }
-        self.stopped = false;
-        let current = self.state()?;
-        if matches!(current, State::Running(..))
-            && self.checked.is_some_and(|(g, _)| g == generation)
-        {
-            self.checked = Some((generation, Instant::now()));
-            return Ok(());
-        }
-        let binary = PathBuf::from("/usr/local/libexec/tako/nats-server");
-        #[cfg(test)]
-        let binary = std::env::var_os("TEST_NATS")
-            .map(PathBuf::from)
-            .unwrap_or(binary);
-        let mut hash = Sha256::new();
-        use std::io::Read;
-        let mut exe = fs::File::open(&binary)?;
-        let mut buf = [0; 65536];
-        loop {
-            let n = exe.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let name = self.name.clone();
+        let addr = SocketAddr::new(self.ip, PRIMARY_PORTS.client);
+        let dir = root.to_path_buf();
+        let config = config.to_owned();
+        run(async move {
+            let current = tasks(&name, "broker").await?;
+            if current.len() > 1 {
+                return Err("multiple broker tasks for one placement".into());
             }
-            hash.update(&buf[..n]);
-        }
-        hash.update(root.as_os_str().as_encoded_bytes());
-        let desired = format!("Tako broker {}", hex::encode(hash.finalize()));
-        if !matches!(&current, State::Running(version, _) if version == &desired) {
-            // Validate the replacement before interrupting an active writer.
-            let path = write_config(root, config, Some(&binary))?;
-            if matches!(current, State::Running(..)) {
-                self.stop()?;
-            }
-            if !Command::new("systemd-run")
-                .args([
-                    "--user",
-                    "--quiet",
-                    "--collect",
-                    "--service-type=exec",
-                    "--unit",
-                    &self.name,
-                    "--description",
-                    &desired,
-                    "--working-directory",
-                ])
-                .arg(root)
-                .args([
-                    "--setenv=GOMAXPROCS=2",
-                    "--property=Restart=on-failure",
-                    "--property=RestartSec=2",
-                    "--property=NoNewPrivileges=yes",
-                    "--property=KillSignal=SIGTERM",
-                    "--property=TimeoutStopSec=90s",
-                    "--property=SendSIGKILL=no",
-                    "--",
-                ])
-                .arg(binary)
-                .arg("-c")
-                .arg(path)
-                .status()?
-                .success()
+            fs::create_dir_all(&dir)?;
+            let conf = config.replace("@STORAGE_KEY@", &storage_key(&dir)?);
+            let rev = version(&dir, &conf);
+            if let Some(t) = current.first()
+                && t["labels"]["sh.tako.broker.revision"] == rev
             {
-                return Err("could not start Tako broker unit".into());
+                if t["mounts"][0]["source"] != volume(&name, &dir) {
+                    return Err("unexpected broker volume".into());
+                }
+                if t["running"] != true && t["state"] != "restarting" {
+                    client::start(id(t)?).await?;
+                }
+                return Ok(());
             }
-        }
-        self.checked = Some((generation, Instant::now()));
+            // Failed pulls and rejected configurations leave the writer online.
+            fetch().await?;
+            let next = replica(&name, &dir, addr, &conf, false)?;
+            retire(&tasks(&name, "broker-check").await?).await?;
+            validate(next.clone()).await?;
+            retire(&current).await?;
+            write_config(&dir, &config)?;
+            let id = client::create(next).await?;
+            client::start(&id).await?;
+            Ok(())
+        })?;
+        self.checked = Some((desired, Instant::now()));
         Ok(())
     }
 }
@@ -167,70 +316,98 @@ impl Unit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::process::{cluster_config, config};
+
+    fn clustered() -> Service {
+        let ip = "fd00::1".parse().unwrap();
+        let addr = SocketAddr::new(ip, 9852);
+        let mut conf = config("first", addr, "private-password");
+        conf.push_str(
+            &cluster_config(
+                "cluster",
+                ip,
+                9853,
+                "route-password",
+                ["fd00::2".parse().unwrap()].into_iter(),
+            )
+            .unwrap(),
+        );
+        replica(
+            "tako-broker-0",
+            Path::new("/generation-1"),
+            addr,
+            &conf.replace("@STORAGE_KEY@", &"ac".repeat(32)),
+            false,
+        )
+        .unwrap()
+    }
 
     #[test]
-    fn takeover_preserves_the_writer_until_version_or_placement_changes() {
-        // Isolate the fake user manager and PATH from concurrent broker tests.
-        if let Some(dir) = std::env::var_os("TEST_MANAGER_DIR") {
-            let root = Path::new(&dir);
-            let log = || fs::read_to_string(root.join("operations")).unwrap();
-            let owner = || Unit::installed(BrokerId(1)).unwrap();
-            owner().ensure(root, 1, "valid").unwrap();
-            owner().ensure(root, 1, "valid").unwrap();
-            assert_eq!(log(), "start\n");
-            fs::OpenOptions::new()
-                .append(true)
-                .open(root.join("nats-server"))
-                .unwrap()
-                .write_all(b"# next\n")
-                .unwrap();
-            assert!(owner().ensure(root, 1, "invalid").is_err());
-            assert_eq!(log(), "start\n");
-            owner().ensure(root, 1, "valid").unwrap();
-            assert_eq!(log(), "start\nstop\nstart\n");
-            owner().withdraw().unwrap();
-            owner().withdraw().unwrap();
-            assert_eq!(log(), "start\nstop\nstart\nstop\n");
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        for (name, script) in [
-            (
-                "systemctl",
-                r#"
-cd "$TEST_MANAGER_DIR"
-case "$2" in
-show) if test -e version; then
-    printf 'LoadState=loaded\nActiveState=active\nDescription=%s\n' "$(cat version)"
-  else echo LoadState=not-found; exit 4; fi;;
-stop) mv version stopped; echo stop >>operations;;
-*) exit 1;;
-esac"#,
-            ),
-            (
-                "systemd-run",
-                r#"
-cd "$TEST_MANAGER_DIR"
-case "$*" in *KillSignal=SIGTERM*SendSIGKILL=no*) ;; *) exit 1;; esac
-while test "$1" != "--description"; do shift; done
-echo "$2" >version
-echo start >>operations"#,
-            ),
-            ("nats-server", r#"! grep -q invalid "$3""#),
-        ] {
-            let path = root.join(name);
-            fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        assert!(Command::new(std::env::current_exe().unwrap())
-            .args(["--exact","process::unit::tests::takeover_preserves_the_writer_until_version_or_placement_changes"])
-            .env("TEST_MANAGER_DIR", root)
-            .env("TEST_NATS", root.join("nats-server"))
-            .env("TAKO_SYSTEM_SERVICES","1")
-            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
-            .status().unwrap().success());
-        assert!(root.join("stopped").is_file());
+    fn peer_listener_and_secrets_are_scoped_to_the_replica() {
+        let task = clustered();
+        assert_eq!(task.ports.len(), 2);
+        assert_eq!(task.stop_signal.as_deref(), Some("SIGTERM"));
+        assert_eq!(task.stop_timeout, Some(90));
+        assert!(task.read_only);
+        let conf = &task.secrets[0].value;
+        assert!(conf.contains("client_advertise: \"[fd00::1]:9852\""));
+        assert!(conf.contains("advertise: \"[fd00::1]:9853\""));
+        assert!(conf.contains("listen: \"0.0.0.0:9853\""));
+        assert!(!task.program.command.join(" ").contains("password"));
+        assert_ne!(
+            volume("tako-broker-0", Path::new("/generation-1")),
+            volume("tako-broker-0", Path::new("/generation-2"))
+        );
+        #[cfg(target_os = "linux")]
+        tako_oci::spec::Spec::try_from(task).unwrap();
+    }
+
+    #[test]
+    fn snapshot_source_is_loopback_only_and_never_restarts() {
+        let addr = "127.0.0.1:11234".parse().unwrap();
+        let task = replica(
+            "test",
+            Path::new("/g1"),
+            addr,
+            &config("export", addr, "local"),
+            true,
+        )
+        .unwrap();
+        assert!(task.networks[0].internal);
+        assert!(task.restart.is_none() && task.peer_address.is_none());
+        assert_eq!(task.ports[0].host, Some(11234));
+        assert_eq!(task.ports[0].target, 9852);
+    }
+
+    #[test]
+    #[ignore = "requires the pinned NATS image locally"]
+    fn stock_oci_image_accepts_generated_configuration() {
+        let task = clustered();
+        let mut child = Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--pull=never",
+                "-i",
+                "--network=none",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--entrypoint",
+                "/usr/local/bin/nats-server",
+                IMAGE,
+                "-t",
+                "-c",
+                "/dev/stdin",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(task.secrets[0].value.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
     }
 }

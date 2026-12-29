@@ -5,21 +5,26 @@ if [[ "$(uname -s)" != Linux ]]; then
     echo 'The broker integration tests need Linux loopback addresses.' >&2
     exit 1
 fi
-if ! command -v nats-server >/dev/null || ! command -v nats >/dev/null; then
-    # Install the same verified tools as a native server, only for this run.
-    tools=$(mktemp -d)
-    trap 'rm -rf "$tools"' EXIT
+# The loopback harness runs the exact executable from the production image.
+image="$(cat tako-broker/nats.image)"
+docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
+tools=$(mktemp -d)
+container=$(docker create "$image")
+trap 'docker rm "$container" >/dev/null; rm -rf "$tools"' EXIT
+mkdir -p "$tools/bin"
+docker cp "$container:/usr/local/bin/nats-server" "$tools/bin/nats-server"
+if ! command -v nats >/dev/null; then
     source scripts/server-installer/51-broker.sh
     install_broker_tools "$(uname -m)" "$tools" "$tools/bin"
-    export PATH="$tools/bin:$PATH"
 fi
+export PATH="$tools/bin:$PATH"
 if [[ "${1:-}" == --bench ]]; then
     cargo test --locked --release -p tako-workflows --test jetstream -- --ignored --exact sync_interval --nocapture
     exit
 fi
 cargo test --locked -p tako-broker --lib
 cargo test --locked -p tako-broker --lib -- --ignored
-cargo test --locked -p tako-broker --test expand -- --ignored
+cargo test --locked -p tako-broker --features testing --test expand -- --ignored
 cargo test --locked -p tako-kv --lib network_namespace -- --ignored
 cargo test --locked -p tako-workflows --lib jetstream_ -- --ignored
 cargo test --locked -p tako-channels --lib --test broker -- --ignored

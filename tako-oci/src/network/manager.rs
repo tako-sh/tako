@@ -241,11 +241,12 @@ fn reserve(root: &Path, id: &str, state: &mut NetworkState) -> Result<Vec<ports:
         if port.target == 0 {
             return Err("Invalid task HTTP port".into());
         }
-        let socket = ports::reserve(
+        let socket = ports::reserve_at(
             root,
             id,
             slot.try_into().map_err(|_| "Too many published ports")?,
             port.host,
+            port.peer_address,
         )
         .map_err(err)?;
         port.host = socket.local_addr().map_err(err)?.port();

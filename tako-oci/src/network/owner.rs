@@ -142,6 +142,7 @@ async fn run(path: &Path) -> io::Result<()> {
         .args([
             "--configure",
             "--disable-host-loopback",
+            "--enable-ipv6",
             "--ready-fd=1",
             "--netns-type=path",
         ])

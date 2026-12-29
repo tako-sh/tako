@@ -203,17 +203,17 @@ runuser() {
     }
   });
 
-  test("an unverified staged broker cannot replace an installed binary", () => {
+  test("an unverified staged snapshot client cannot replace an installed binary", () => {
     const root = tempDir();
     try {
       const installer = readFile(join(SCRIPTS, "server-installer/51-broker.sh"));
-      writeFile(join(root, "stage/nats-server"), "corrupt");
-      writeExecutable(join(root, "bin/nats-server"), "old");
+      writeFile(join(root, "stage/nats"), "corrupt");
+      writeExecutable(join(root, "bin/nats"), "old");
       const result = sh(`${installer}\ninstall_broker_tools x86_64 stage bin`, [], { cwd: root });
       expect(result.status).toBe(1);
-      expect(result.stderr).toContain("invalid nats-server executable");
-      expect(readFile(join(root, "bin/nats-server"))).toBe("old");
-      expect(existsSync(join(root, "bin/nats-server.new"))).toBe(false);
+      expect(result.stderr).toContain("invalid nats executable");
+      expect(readFile(join(root, "bin/nats"))).toBe("old");
+      expect(existsSync(join(root, "bin/nats.new"))).toBe(false);
     } finally {
       removeTemp(root);
     }
@@ -228,7 +228,7 @@ runuser() {
       mkdirSync(join(root, "usr/local/bin"), { recursive: true });
       writeFile(binary, "old");
       writeFile(`${binary}.prev`, "old");
-      const companions = ["umoci", "nats-server", "nats"];
+      const companions = ["umoci", "nats"];
       for (const name of companions) writeFile(join(tools, name), "old");
       writeFile(
         join(tools, "service"),
@@ -257,7 +257,7 @@ verify_oci_subids() { :; }
 systemctl() { [ "$1" != is-active ]; }
 install_upgrade_helpers() { cp service.new usr/local/libexec/tako/service; }
 install_umoci() { echo new > "$3"; }
-install_broker_tools() { echo new > "$3/nats-server"; echo new > "$3/nats"; }
+install_broker_tools() { echo new > "$3/nats"; }
 need_cmd() { return 1; }
 install() { echo 'simulated failure copying server' >&2; return 1; }
 `;
@@ -347,7 +347,6 @@ runuser() {
         "usr/local/libexec/tako/tako-network-helper",
         "usr/local/libexec/tako/enter-runtime",
         "usr/local/libexec/tako/umoci",
-        "usr/local/libexec/tako/nats-server",
         "usr/local/libexec/tako/nats",
         "etc/systemd/system/tako-network-agent.service",
         "etc/systemd/system/tako-server-standby.service",

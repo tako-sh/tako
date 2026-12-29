@@ -494,3 +494,21 @@ fn mount_target_overlap_respects_component_boundaries() {
         assert_eq!(Spec::try_from(app).is_ok(), allowed);
     }
 }
+
+#[test]
+fn projects_cannot_request_peer_listeners() {
+    let mut service = request();
+    service.peer_address = Some("fd00::ab".parse().unwrap());
+    service.ports.push(service::PublishedPort {
+        host: Some(9852),
+        target: 9852,
+    });
+    assert!(Spec::try_from(service.clone()).is_err());
+    service.labels.extend([
+        ("sh.tako.kind".into(), "system".into()),
+        ("sh.tako.service".into(), "broker".into()),
+    ]);
+    assert!(Spec::try_from(service.clone()).is_ok());
+    service.ports[0].target = 8080;
+    assert!(Spec::try_from(service).is_err());
+}

@@ -135,6 +135,8 @@ pub struct Service {
     pub extra_hosts: Vec<String>,
     pub hostname: Option<String>,
     pub ports: Vec<PublishedPort>,
+    /// Only system replicas may request a listener on the WireGuard network.
+    pub peer_address: Option<std::net::Ipv6Addr>,
     pub mounts: Vec<Mount>,
     pub user: Option<String>,
     pub limits: Limits,

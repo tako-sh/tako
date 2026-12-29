@@ -46,6 +46,7 @@ impl Inventory {
                 let service = match labels["sh.tako.service"].as_str()? {
                     "postgres" => SystemService::Postgres,
                     "etcd" => SystemService::Etcd,
+                    "broker" => SystemService::Broker,
                     _ => return None,
                 };
                 let tasks = self.system.entry(service).or_default();
@@ -82,13 +83,7 @@ impl Inventory {
         Some(())
     }
 
-    fn sample(mut self, brokers: Option<Vec<Option<PathBuf>>>) -> ServiceInventory {
-        let complete = brokers.is_some();
-        if let Some(tasks) = brokers
-            && !tasks.is_empty()
-        {
-            self.system.insert(SystemService::Broker, tasks);
-        }
+    fn sample(self) -> ServiceInventory {
         // All services share a sampling window, independent of replica count.
         let starts: BTreeMap<_, _> = self
             .services
@@ -116,7 +111,7 @@ impl Inventory {
             });
             (tasks.len() as u32, cpu_millis, memory_bytes)
         };
-        let system = complete.then(|| {
+        let system = Some({
             self.system
                 .into_iter()
                 .map(|(name, tasks)| {
@@ -253,7 +248,7 @@ impl crate::ServerState {
             for task in tasks {
                 inventory.observe(&task);
             }
-            inventory.sample(tako_broker::local_replicas().ok())
+            inventory.sample()
         })
         .await
         {
@@ -300,7 +295,7 @@ mod tests {
             fs::write(path.join("memory.current"), memory).unwrap();
             workload.tasks.push(Some(path));
         }
-        let samples = inventory.sample(Some(vec![])).projects;
+        let samples = inventory.sample().projects;
         let web = &samples["web/dev"][0];
         assert_eq!(web.instances, 2);
         assert_eq!(web.cpu_millis, Some(0));
@@ -310,23 +305,31 @@ mod tests {
     #[test]
     fn system_only_hosts_report_local_writers_and_skip_jobs() {
         let mut inventory = Inventory::default();
-        for role in ["postgres", "initdb", "pg_dump"] {
+        for role in [
+            "postgres",
+            "initdb",
+            "pg_dump",
+            "etcd",
+            "broker",
+            "broker-source",
+        ] {
             inventory.observe(
                 &json!({"running":true,"labels":{"sh.tako.kind":"system","sh.tako.service":role}}),
             );
         }
-        let report = inventory.sample(Some(vec![None]));
+        let report = inventory.sample();
         assert!(report.projects.is_empty());
         let services = report.system.unwrap();
-        assert_eq!(services.len(), 2);
+        assert_eq!(services.len(), 3);
         assert_eq!(services[0].name, SystemService::Postgres);
-        assert_eq!(services[1].name, SystemService::Broker);
+        assert_eq!(services[1].name, SystemService::Etcd);
+        assert_eq!(services[2].name, SystemService::Broker);
         assert!(
             services
                 .iter()
                 .all(|s| s.instances == 1 && s.cpu_millis.is_none())
         );
-        assert!(Inventory::default().sample(None).system.is_none());
+        assert!(Inventory::default().sample().system.unwrap().is_empty());
     }
 
     #[test]
@@ -340,7 +343,7 @@ mod tests {
         inventory.observe(&task);
         task["labels"]["sh.tako.compose.project"] = json!("another");
         inventory.observe(&task);
-        let samples = inventory.sample(Some(vec![])).projects;
+        let samples = inventory.sample().projects;
         let services = &samples["web/dev"];
         assert_eq!(services.len(), 2);
         assert_eq!(services[0].instances, 0);
