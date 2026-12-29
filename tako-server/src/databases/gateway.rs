@@ -22,45 +22,38 @@ impl From<tako_db::SqlRoutes> for Routes {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Sockets(Mutex<HashMap<String, AbortHandle>>);
-impl Sockets {
-    /// Replace the entry atomically on takeover. Containers mount the
-    /// directory, so a new connection follows the new listener automatically.
-    pub(super) fn listen(
-        &self,
-        host: &DatabaseHost,
-        app: &str,
-        directory: &Path,
-    ) -> std::io::Result<()> {
+struct Socket {
+    directory: PathBuf,
+    task: AbortHandle,
+}
+
+impl Socket {
+    /// Replace the directory entry atomically. Existing client streams
+    /// continue independently of the listener task.
+    fn bind(host: &DatabaseHost, app: &str, directory: &Path) -> io::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
-        let mut sockets = self.0.lock();
-        if sockets.get(app).is_some_and(|task| !task.is_finished()) {
-            return Ok(());
-        }
         let temp = directory.join(format!("db-{}.tmp", std::process::id()));
         let _ = std::fs::remove_file(&temp);
         let listener = tokio::net::UnixListener::bind(&temp)?;
         std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o666))?;
         std::fs::rename(temp, directory.join("db.sock"))?;
         let task = tokio::spawn(tako_db::http::serve_app(host.clone(), listener, app.into()));
-        sockets.insert(app.into(), task.abort_handle());
-        Ok(())
+        Ok(Self {
+            directory: directory.into(),
+            task: task.abort_handle(),
+        })
     }
 }
-
-impl Drop for Sockets {
+impl Drop for Socket {
     fn drop(&mut self) {
-        for (_, task) in self.0.get_mut().drain() {
-            task.abort();
-        }
+        self.task.abort();
     }
 }
 
 pub(crate) struct Gateway {
     root: PathBuf,
     host: DatabaseHost,
-    sockets: Sockets,
+    sockets: Mutex<HashMap<String, Socket>>,
     listeners: Mutex<Vec<AbortHandle>>,
 }
 
@@ -110,22 +103,34 @@ impl Gateway {
         self.host.set_gateway(routes.gateway)?;
         self.host
             .apply_sql_routes(&self.root.join("databases"), routes.sql)?;
-        self.sockets.0.lock().retain(|app, task| {
-            if routes.sockets.contains_key(app) {
-                return true;
-            }
-            task.abort();
-            false
-        });
+        let mut sockets = self.sockets.lock();
+        sockets.retain(|app, _| routes.sockets.contains_key(app));
         for (app, dir) in routes.sockets {
-            self.sockets.listen(&self.host, &app, &dir)?;
+            if sockets.get(&app).is_some_and(|s| {
+                !s.task.is_finished() && s.directory == dir && dir.join("db.sock").exists()
+            }) {
+                continue;
+            }
+            let listener = Socket::bind(&self.host, &app, &dir)?;
+            sockets.insert(app, listener);
         }
         Ok(())
     }
 
+    /// The candidate may have published its Unix listeners before failing
+    /// HTTP readiness. Its exit does not restore the old directory entries.
+    pub(crate) fn reclaim(&self) {
+        for (app, socket) in self.sockets.lock().iter_mut() {
+            match Socket::bind(&self.host, app, &socket.directory) {
+                Ok(listener) => *socket = listener,
+                Err(error) => tracing::error!(%app,%error,"Failed to reclaim SQL listener"),
+            }
+        }
+    }
+
     pub(crate) fn activity(&self) -> io::Result<Vec<DatabaseId>> {
         if self.listeners.lock().iter().any(AbortHandle::is_finished)
-            || self.sockets.0.lock().values().any(AbortHandle::is_finished)
+            || self.sockets.lock().values().any(|s| s.task.is_finished())
         {
             return Err(io::Error::other("SQL listener stopped"));
         }

@@ -166,7 +166,9 @@ async fn replace() -> io::Result<()> {
     result
 }
 
-pub(crate) fn reload_handler() -> io::Result<()> {
+pub(crate) fn reload_handler(
+    sql: std::sync::Arc<crate::databases::gateway::Gateway>,
+) -> io::Result<()> {
     let mut events = signal(SignalKind::hangup())?;
     tokio::spawn(async move {
         while events.recv().await.is_some() {
@@ -177,6 +179,7 @@ pub(crate) fn reload_handler() -> io::Result<()> {
                     break;
                 }
                 Err(error) => {
+                    sql.reclaim();
                     tracing::error!(%error, "Proxy replacement failed, continuing to serve")
                 }
             }

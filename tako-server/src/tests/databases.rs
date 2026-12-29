@@ -2331,6 +2331,13 @@ async fn container_sql_socket_is_pinned_to_the_app_and_checks_each_grant() {
     refresh();
     assert!(postgres_query_succeeds(&socket, token).await);
     assert!(!postgres_query_succeeds(&foreign, token).await);
+    let candidate = crate::databases::gateway::Gateway::new(temp.path());
+    candidate.publish(state.databases.sql_routes()).unwrap();
+    assert!(postgres_query_succeeds(&socket, token).await);
+    drop(candidate);
+    tokio::task::yield_now().await;
+    gateway.reclaim();
+    assert!(postgres_query_succeeds(&socket, token).await);
     let (release, _) = state
         .databases
         .begin_release(&app, &config, requested)
