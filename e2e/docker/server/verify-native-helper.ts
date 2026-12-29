@@ -69,7 +69,7 @@ process.umask(0o077);
 
 // The root helper must not need a privileged engine or engine socket.
 assert(!which("docker") && !existsSync("/var/run/docker.sock"), "unexpected docker");
-assert(!which("podman"), "unexpected podman");
+assert(!existsSync("/run/podman/podman.sock"), "unexpected privileged Podman socket");
 
 const ident = "ab".repeat(16);
 const dev = "tako" + ident.slice(0, 10);

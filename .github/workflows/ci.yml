@@ -96,7 +96,7 @@ jobs:
             for tool in slirp4netns bwrap skopeo; do "$tool" --version; done
             test -x /usr/local/bin/tako-run
             /usr/local/libexec/tako/umoci --version
-            ! command -v podman
+            podman --version
           '
 
   detect-changes:

@@ -61,14 +61,16 @@ chmod 0640 /etc/tako-e2e.env
 mkdir -p /etc/systemd/user/tako-runtime.service.d
 printf '[Service]\nEnvironmentFile=/etc/tako-e2e.env\n' >/etc/systemd/user/tako-runtime.service.d/e2e.conf
 
-# A server fixture must exercise the local rootless image store only.
-for command in docker dockerd docker-compose podman podman-compose; do
+# App deployment uses the native runtime. Only PostgreSQL uses rootless Podman.
+for command in docker dockerd docker-compose podman-compose; do
   if command -v "$command" >/dev/null; then
     echo "unexpected server dependency: $command" >&2
     exit 1
   fi
 done
 test ! -S /var/run/docker.sock
+test ! -S /run/podman/podman.sock
+podman --version
 skopeo --version
 /usr/local/libexec/tako/umoci --version
 
