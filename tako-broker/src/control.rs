@@ -560,6 +560,81 @@ mod tests {
         }
     }
     #[test]
+    fn grants_require_learners_and_a_committed_majority() {
+        use rollout::{Action, Attempt, Release, Votes};
+        for size in 1..=3 {
+            let dir = tempfile::tempdir().unwrap();
+            let open = |id: u64| {
+                Controller::open(&dir.path().join(id.to_string()), "test", id, id == 1).unwrap()
+            };
+            let peers: PeerMap = (1..=size)
+                .map(|i| (i, format!("127.0.0.{i}").parse().unwrap()))
+                .collect();
+            let mut nodes: Nodes = peers.keys().map(|&id| (id, open(id))).collect();
+            for _ in 0..70 {
+                tick(&mut nodes);
+            }
+            let mut votes = Votes::default();
+            let attempt = Attempt {
+                nonce: [3; 16],
+                archive: [4; 32],
+                release: Release {
+                    version: [1, 0, 2],
+                    manifest: [5; 32],
+                },
+            };
+            let view = |n: &Controller| n.rollout_view(&peers).unwrap();
+            assert!(nodes.values().all(|n| view(n).stable));
+            let leader = nodes[&1].leader();
+            let request = view(&nodes[&size]).report(Action::Request(attempt));
+            nodes
+                .get_mut(&leader)
+                .unwrap()
+                .rollout_report(&mut votes, &peers, size, request)
+                .unwrap();
+            for _ in 0..10 {
+                tick(&mut nodes);
+            }
+            for id in 1..=size {
+                let current = view(&nodes[&id]);
+                assert_eq!(current.turn().unwrap().owner, size);
+                assert!(!current.turn().unwrap().granted);
+                nodes
+                    .get_mut(&leader)
+                    .unwrap()
+                    .rollout_report(&mut votes, &peers, id, current.report(Action::Healthy))
+                    .unwrap();
+                if id < size {
+                    for _ in 0..6 {
+                        tick(&mut nodes);
+                    }
+                    assert!(nodes.values().all(|n| !view(n).turn().unwrap().granted));
+                }
+            }
+            if size < 3 {
+                for _ in 0..12 {
+                    tick(&mut nodes);
+                }
+                assert!(nodes.values().all(|n| view(n).turn().unwrap().granted));
+            } else {
+                // All voters answered, but isolate the leader before its
+                // proposal reaches another voter. Even a restart must not
+                // make the uncommitted grant visible to the updater.
+                let mut isolated = nodes.remove(&leader).unwrap();
+                assert!(!isolated.idle());
+                for _ in 0..50 {
+                    isolated.tick();
+                    isolated.ready().unwrap();
+                    assert!(!view(&isolated).turn().unwrap().granted);
+                }
+                assert!(!isolated.is_leader());
+                drop(isolated);
+                assert!(!view(&open(leader)).turn().unwrap().granted);
+            }
+        }
+    }
+
+    #[test]
     fn single_to_three_failover_and_restart() {
         let d = tempfile::tempdir().unwrap();
         let open = |id: u64| {

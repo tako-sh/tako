@@ -62,6 +62,14 @@ impl View {
         })
     }
 
+    /// A new election requires a new round of readiness reports.
+    pub fn same_reservation(&self, other: &Self) -> bool {
+        self.term == other.term
+            && self.turn().zip(other.turn()).is_some_and(|(a, b)| {
+                a.owner == b.owner && a.membership == b.membership && a.attempt == b.attempt
+            })
+    }
+
     pub fn matches_membership(&self, turn: Turn) -> bool {
         self.stable && self.membership == turn.membership
     }
@@ -92,7 +100,7 @@ pub(crate) struct Report {
 }
 
 impl View {
-    fn report(&self, action: Action) -> Report {
+    pub(crate) fn report(&self, action: Action) -> Report {
         Report {
             term: self.term,
             revision: self.state.revision,
