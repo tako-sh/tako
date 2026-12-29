@@ -324,14 +324,13 @@ pub enum ChannelError {
         crate::store::MAX_STREAMS
     )]
     StreamLimit,
-    /// The app has no replay database binding: no deployed release of it
-    /// uses channels.
+    /// The dev daemon has no channel registration for this app.
     #[error(
         "channels are not provisioned for this app: deploy a release that uses channels, \
          stores or presence"
     )]
     NotProvisioned,
-    /// The replay database did not answer, or is busy. Worth retrying.
+    /// Replay storage did not answer or is busy. Worth retrying.
     #[error("channel storage unavailable: {0}")]
     Unavailable(String),
     #[error("storage error: {0}")]

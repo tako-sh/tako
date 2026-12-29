@@ -171,16 +171,15 @@ pub(crate) async fn serve_on(
             return write_close(session, crate::ChannelCloseCode::ReplayTooOld, true).await;
         }
         let next_presence = tokio::time::Instant::now() + Duration::from_secs(1);
-        if let Some(presence) = &mut presence {
-            if let Some(snapshot) = presence
+        if let Some(presence) = &mut presence
+            && let Some(snapshot) = presence
                 .snapshot()
                 .await
                 .map_err(|e| Error::explain(ErrorType::InternalError, e.to_string()))?
-            {
-                session
-                    .write_response_body(Some(Bytes::from(websocket_text_frame(&snapshot))), false)
-                    .await?;
-            }
+        {
+            session
+                .write_response_body(Some(Bytes::from(websocket_text_frame(&snapshot))), false)
+                .await?;
         }
         let messages = if read_replay {
             changes

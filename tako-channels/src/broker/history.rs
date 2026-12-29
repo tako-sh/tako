@@ -304,10 +304,11 @@ fn execute(bus: &Bus, req: Request) -> Result<serde_json::Value> {
             Err(e) if tako_broker::stream::conflict(&e) => continue,
             Err(e) => return Err(unavailable(e)),
         };
-        if previous > 0 && state.floor == state.head {
-            if let Err(error) = stream.trim_room(&key, previous + 1) {
-                tracing::warn!(%error,"channel prefix cleanup deferred");
-            }
+        if previous > 0
+            && state.floor == state.head
+            && let Err(error) = stream.trim_room(&key, previous + 1)
+        {
+            tracing::warn!(%error, "channel prefix cleanup deferred");
         }
         return if state.event.is_some() {
             state.head = seq;
