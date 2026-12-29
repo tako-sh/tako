@@ -11,7 +11,7 @@ use std::{
     env,
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
@@ -155,6 +155,7 @@ fn stage(root: &Path, source: &Path, id: &str) -> Result<PathBuf> {
         }
         return Ok(release);
     }
+    let previous = current(root).ok().map(|id| root.join(id));
     let temp = tempfile::Builder::new()
         .prefix("install-")
         .tempdir_in(root)?;
@@ -165,11 +166,22 @@ fn stage(root: &Path, source: &Path, id: &str) -> Result<PathBuf> {
             return Err(format!("missing regular artifact: {name}").into());
         }
         let target = temp.path().join(name);
+        let mode = if name == "version.json" { 0o444 } else { 0o555 };
+        // Releases are immutable. Keep an unchanged executable's identity so
+        // lazy image workers can stay warm across unrelated releases. Never
+        // follow a symlink or change an existing inode's permissions.
+        if let Some(path) = previous.as_ref().map(|dir| dir.join(name))
+            && let Ok(old) = path.symlink_metadata()
+            && old.is_file()
+            && old.mode() & 0o7777 == mode
+            && old.len() == meta.len()
+            && digest(&path)? == digest(&file)?
+            && fs::hard_link(path, &target).is_ok()
+        {
+            continue;
+        }
         fs::copy(file, &target)?;
-        fs::set_permissions(
-            &target,
-            fs::Permissions::from_mode(if name == "version.json" { 0o444 } else { 0o555 }),
-        )?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
         File::open(target)?.sync_all()?;
     }
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))?;
@@ -237,7 +249,14 @@ fn apply(root: &Path, id: &str, mut activate: impl FnMut(Component) -> Result<()
         return Err("invalid release identity".into());
     }
     let different = |name: &str| -> Result<bool> {
-        Ok(digest(&root.join(&old).join(name))? != digest(&root.join(id).join(name))?)
+        let before = root.join(&old).join(name);
+        let after = root.join(id).join(name);
+        let a = before.metadata()?;
+        let b = after.metadata()?;
+        if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+            return Ok(false);
+        }
+        Ok(digest(&before)? != digest(&after)?)
     };
     let mut changed = Vec::new();
     if different("tako-runtime")? || different("tako-run")? {
@@ -384,6 +403,38 @@ mod tests {
         stage(root, tmp.path(), &id).unwrap();
         id
     }
+    #[test]
+    fn unchanged_workers_stay_warm_and_a_worker_update_restarts_no_controller() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let inode = |id: &str| {
+            root.join(id)
+                .join("tako-image-worker")
+                .metadata()
+                .unwrap()
+                .ino()
+        };
+        let first = release(root, 'a', "");
+        link(root, "current", &first).unwrap();
+        let agent = release(root, 'b', "tako-agent");
+        assert_eq!(inode(&first), inode(&agent));
+        apply(root, &agent, |c| {
+            assert_eq!(c, Component::Agent);
+            Ok(())
+        })
+        .unwrap();
+        let stable = release(root, 'c', "");
+        apply(root, &stable, |c| {
+            assert_eq!(c, Component::Agent);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(inode(&agent), inode(&stable));
+        let worker = release(root, 'd', "tako-image-worker");
+        apply(root, &worker, |_| unreachable!()).unwrap();
+        assert_ne!(inode(&stable), inode(&worker));
+    }
+
     #[test]
     fn rollback_is_idempotent_and_restarts_only_changed_components() {
         let dir = tempfile::tempdir().unwrap();
