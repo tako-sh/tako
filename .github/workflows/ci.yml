@@ -448,7 +448,7 @@ jobs:
           echo "$pg_bin" >> "$GITHUB_PATH"
           password=$(openssl rand -hex 32)
           echo "::add-mask::$password"
-          printf '%s\n' "$password" | "$pg_bin/initdb" -D "$RUNNER_TEMP/pg" -U postgres --pwfile=- --auth-local=peer --auth-host=scram-sha-256
+          printf '%s\n' "$password" | "$pg_bin/initdb" -D "$RUNNER_TEMP/pg" -U postgres --pwfile=/dev/stdin --auth-local=peer --auth-host=scram-sha-256
           "$pg_bin/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-h 127.0.0.1 -p 15432 -c shared_preload_libraries=pg_stat_statements" -l "$RUNNER_TEMP/pg.log" -w start
           echo "TAKO_POSTGRES_URL=postgresql://postgres:$password@127.0.0.1:15432/postgres" >> "$GITHUB_ENV"
 
