@@ -565,7 +565,7 @@ async fn jetstream_concurrent_claim_recovery_and_signal() {
             1,
             ip,
             true,
-            std::sync::Arc::new(move || [(1, ip)].into()),
+            std::sync::Arc::new(move || tako_broker::PeerMap::from([(1, ip)]).into()),
         )
         .unwrap();
     broker.primary().ensure().await.unwrap();

@@ -285,7 +285,7 @@ async fn network_namespace_grants_ttl_and_recovery() {
             1,
             ip,
             true,
-            Arc::new(move || [(1, ip)].into()),
+            Arc::new(move || tako_broker::PeerMap::from([(1, ip)]).into()),
         )
         .unwrap();
     network.primary().ensure().await.unwrap();

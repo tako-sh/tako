@@ -48,10 +48,15 @@ impl Writer {
 
     pub fn insert(&mut self, key: &str, expires_at: u64, json: &[u8]) -> Result<()> {
         let txn = self.txn.as_ref().expect("open until finished");
-        txn.open_table(ENTRIES)
-            .map_err(storage)?
-            .insert(key, (expires_at, json))
-            .map_err(storage)?;
+        let mut table = txn.open_table(ENTRIES).map_err(storage)?;
+        if let Some(previous) = table.insert(key, (expires_at, json)).map_err(storage)? {
+            // A key overwritten after the main scan saw it is also in the
+            // before-image pass. Count its identical value exactly once.
+            if previous.value() != (expires_at, json) {
+                return Err(storage("conflicting versions in KV snapshot"));
+            }
+            return Ok(());
+        }
         self.stats.keys += 1;
         self.stats.bytes += weight(key, json.len());
         if expires_at != 0 {

@@ -421,7 +421,57 @@ impl Stream {
         expected: Option<u64>,
         ttl_ms: Option<u64>,
     ) -> Result<u64> {
+        self.publish(key, data, expected, ttl_ms, None)
+    }
+
+    /// Conditional publish across subjects in a single KV stream. Changing
+    /// the snapshot marker fences any writer that read the previous marker.
+    pub fn put_at_marker(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        ttl_ms: Option<u64>,
+        marker: u64,
+    ) -> Result<u64> {
+        if self.kind != Kind::Kv {
+            return Err("expected KV stream".into());
+        }
+        self.publish(key, data, Some(marker), ttl_ms, Some("pin"))
+    }
+
+    pub fn purge_snapshot(&self, marker: u64) -> Result<()> {
+        if self.kind != Kind::Kv || marker == 0 {
+            return Err("invalid KV checkpoint".into());
+        }
+        let c = self.bus.link(self.kind)?;
+        let op = format!("STREAM.PURGE.{}", self.name);
+        // A delayed cleanup must never erase a newer snapshot's fence.
+        for query in [
+            json!({"filter":format!("{}.pin", self.subject), "seq":marker + 1}),
+            json!({"filter":format!("{}.before.{}.*", self.subject, marker)}),
+        ] {
+            if c.api(&op, query)?["success"] != true {
+                return Err("snapshot cleanup failed".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        expected: Option<u64>,
+        ttl_ms: Option<u64>,
+        fence: Option<&str>,
+    ) -> Result<u64> {
         let mut h = HeaderMap::new();
+        if let Some(subject) = fence {
+            h.insert(
+                "Nats-Expected-Last-Subject-Sequence-Subject",
+                format!("{}.{subject}", self.subject).as_str(),
+            );
+        }
         if let Some(n) = expected {
             h.insert(
                 if self.kind == Kind::Kv {
