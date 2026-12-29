@@ -344,9 +344,9 @@ messages. Custom channels must reload authoritative application state when
 history expires. React's optional `onResync` can be async but does not delay
 reconnect. Stores reload through their authorized loader automatically after
 subscription readiness. In production, durable channel replay and Store
-invalidations use a Tako-hosted Limebase database (one home server; other servers
-reach it over the private network). `[envs.<env>.channels].db` names it;
-otherwise a channel-capable release (JS channel/presence/store definitions, a
+invalidations use a private store alongside a hosted PostgreSQL database. Other
+servers reach it over the private network. `[envs.<env>.channels].db` names the database.
+Otherwise a channel-capable release (JS channel/presence/store definitions, a
 native app depending on a Tako SDK, `container_options.sdk`, or a Compose
 service with `x-tako.sdk: true`) gets a generated `channels-<slug>-<hash>`
 database. A full-access deploy creates a missing database only when the network

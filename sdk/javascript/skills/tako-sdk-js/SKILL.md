@@ -106,7 +106,7 @@ export default function fetch(request: Request) {
 | `tako.appDir`      | Directory the app is running from (equivalent to `process.cwd()`)                                 |
 | `tako.secrets`     | Typed secret bag (interface regenerated from the local secret state and published cache)          |
 | `tako.storages`    | Typed storage bag (interface regenerated from `tako.toml`)                                        |
-| `tako.db`          | Typed database bindings, each `{ url, authToken }` for libSQL drivers                             |
+| `tako.db`          | Typed database bindings with a private PostgreSQL URL per binding                                 |
 | `tako.kv`          | Typed KV store bindings, each with `get`, `put` (optional `ttl`), and `delete` of JSON values     |
 | `tako.cache`       | Client for the server-owned, bounded JSON cache                                                   |
 | `tako.logger`      | Structured JSON logger (`tako.logger.info(...)`)                                                  |
@@ -114,9 +114,9 @@ export default function fetch(request: Request) {
 | `TakoSecrets`      | TypeScript interface of secret names                                                              |
 | `TakoStorages`     | TypeScript interface of storage names                                                             |
 | `TakoDb`           | TypeScript interface of database binding names                                                    |
-| `TakoDbConnection` | `{ readonly url: string; readonly authToken: string }`                                            |
+| `TakoDbConnection` | `{ readonly url: string }`                                                                        |
 | `TakoKv`           | TypeScript interface of KV store binding names                                                    |
-| `TakoKvStore`      | `{ readonly url: string }`                                                                        |
+| `TakoKvStore`      | JSON store with `get`, `put` and `delete`                                                         |
 | `TakoRuntime`      | TypeScript type of the exported `tako` object                                                     |
 
 ### Secrets
@@ -366,7 +366,7 @@ interface TakoStatus {
 
 Use `defineChannel("live-progress", { ephemeral: true })` for memory-only events. Omitted or false preserves durable delivery. Ephemeral channels support local dev, single-server production, and native server networks, using broker memory rather than the replay database. Native peers forward live events without per-event database access; disconnected peers miss events, acceptance is local best-effort fanout, and ordering is per originating broker rather than global. They deliver only to connected subscribers, use a bounded 64-message buffer, skip evicted events for slow clients, and never replay on reconnect. Messages have `id: ""` and SSE omits replay IDs. Combining `ephemeral: true` with `replayWindowMs` throws. Verify two connected clients receive an event and a disconnected client does not replay it after reconnect.
 
-Pub-sub routes with SSE and WebSocket transport, durable by default with a bounded replay window. Channels are broadcast streams, not work queues: all authorized subscribers to the same channel read the same messages, and each subscriber keeps its own cursor. Production stores replay by deployed app id (`{name}/{env}`); `tako dev` keeps it in the project's `.tako/data/tako/channels.limebase`, served over the same libSQL HTTP protocol as production.
+Pub-sub routes with SSE and WebSocket transport, durable by default with a bounded replay window. Channels are broadcast streams, not work queues: all authorized subscribers to the same channel read the same messages, and each subscriber keeps its own cursor. Production stores replay by deployed app id (`{name}/{env}`); `tako dev` keeps it in the project's `.tako/data/tako/channels.limebase`.
 
 ### Defining channels (file-based)
 
@@ -511,8 +511,8 @@ The terminal close (`tako.close`, code 4200) is final and never a business
 message; `tako.reset`, 4410, a 1000 `connection expired` close, and an SSE
 response that ends without `tako.close` stay reconnectable.
 
-In production, durable replay lives in the environment's Tako-hosted Limebase
-database (one home server, reached by the others over the private network).
+In production, Tako keeps durable replay in a private store alongside the
+environment's PostgreSQL database. Other servers reach the store over the private network.
 `[envs.<env>.channels].db = "<name>"` binds one created with
 `tako db create <name>`; without it, a deploy to a network with exactly one
 trusted server creates a generated `channels-<slug>-<hash>` database, and a

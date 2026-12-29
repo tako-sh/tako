@@ -324,7 +324,7 @@ External writers must invalidate explicitly; Tako does not inspect database
 dependencies. Publication errors do not roll back or retry the database write;
 use an app outbox for durable commit-and-notify. Params are capped at 16 KiB and
 read responses at 1 MiB. Invalidations use the environment's channel replay
-database (a Tako-hosted Limebase database), so they reach every server of the
+store alongside its PostgreSQL database, so they reach every server of the
 network. Because `Cargo.toml` depends on the `tako` crate, a deploy without
 `[envs.<env>.channels].db` uses a generated `channels-<slug>-<hash>` database,
 created automatically on a network with exactly one trusted server; on a larger

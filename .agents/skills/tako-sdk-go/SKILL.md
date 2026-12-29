@@ -307,7 +307,7 @@ writers must explicitly invalidate; no SQL dependency tracking is performed.
 Invalidation failure does not undo or retry the committed database write. Use
 an application outbox for durable commit-and-notify. Params are limited to 16 KiB
 and read responses to 1 MiB. Invalidations use the environment's channel replay
-database (a Tako-hosted Limebase database), so they reach every server of the
+store alongside its PostgreSQL database, so they reach every server of the
 network. Because `go.mod` depends on `tako.sh`, a deploy without
 `[envs.<env>.channels].db` uses a generated `channels-<slug>-<hash>` database,
 created automatically on a network with exactly one trusted server; on a larger

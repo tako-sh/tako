@@ -1,6 +1,6 @@
 ---
 title: Channels
-description: "Define SSE and WebSocket channels with typed messages, authorization, replay recovery, and hosted Limebase replay storage."
+description: "Define SSE and WebSocket channels with typed messages, authorization, replay recovery, and durable replay storage."
 ---
 
 Tako Channels are broadcast streams for live app events over SSE or WebSocket. Channels are durable by default: Tako stores each message before fanout and retains a bounded replay window. Set `ephemeral: true` for memory-only live delivery on one server or across native network servers.
@@ -398,7 +398,7 @@ A client written without the JavaScript SDK can use dedicated SSE/WS endpoints: 
 
 ## Deploy Replay Storage
 
-Durable channels and Store invalidations use the environment's replay database, a [hosted Limebase database](/databases/). Application publish and subscribe code stays the same. `tako dev` keeps replay in the project's dev database, `.tako/data/tako/channels.limebase`, and never connects to the production database.
+Point `channels.db` at a [hosted PostgreSQL database](/databases/). Tako keeps durable channel messages and Store invalidations in a private replay store on the same server. Scheduled database backups include this store. A `tako db export` dump contains only the PostgreSQL data. `tako dev` keeps replay in the project's dev database, `.tako/data/tako/channels.limebase`, and never connects to the production database.
 
 | Production configuration                               | What deploy does                                                                                                                                                                                                                                                                             |
 | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
