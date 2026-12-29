@@ -83,6 +83,61 @@ impl Inventory {
         Some(())
     }
 
+    // The external HA profile runs on the host's Docker engine. Never give
+    // tako-server access to the privileged Docker socket. Its root-owned
+    // timer exports only the three known role / container / PID triples.
+    fn observe_database_cluster(&mut self) {
+        if std::env::var_os("TAKO_POSTGRES_URL").is_none() {
+            return;
+        }
+        let file = Path::new("/run/tako-postgres/containers");
+        let Ok(meta) = fs::symlink_metadata(file) else {
+            return;
+        };
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_file()
+            || meta.uid() != 0
+            || meta.mode() & 0o022 != 0
+            || meta.len() > 1024
+            || !meta
+                .modified()
+                .ok()
+                .and_then(|stamp| stamp.elapsed().ok())
+                .is_some_and(|age| age < Duration::from_secs(150))
+        {
+            return;
+        }
+        let Ok(snapshot) = fs::read_to_string(file) else {
+            return;
+        };
+        for row in snapshot.lines() {
+            let mut parts = row.split_whitespace();
+            let role = match parts.next() {
+                Some("postgres") => SystemService::Postgres,
+                Some("etcd") => SystemService::Etcd,
+                Some("router") => SystemService::PostgresRouter,
+                _ => continue,
+            };
+            let Some(id) = parts.next() else { continue };
+            let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if id.len() != 64
+                || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                || parts.next().is_some()
+            {
+                continue;
+            }
+            let tasks = self.system.entry(role).or_default();
+            if pid != 0
+                && let Ok(membership) = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                && let Some(path) = docker_scope(&membership, id)
+            {
+                tasks.push(Some(path));
+            }
+        }
+    }
+
     fn sample(self) -> ServiceInventory {
         // All services share a sampling window, independent of replica count.
         let starts: BTreeMap<_, _> = self
@@ -190,19 +245,26 @@ fn task_scope(task: &Value) -> Option<PathBuf> {
     )
 }
 
+fn docker_scope(membership: &str, id: &str) -> Option<PathBuf> {
+    match_scope(membership, &[format!("docker-{id}.scope"), id.to_owned()])
+}
+
 fn scope(membership: &str, id: &str) -> Option<PathBuf> {
+    match_scope(membership, &[format!("tako-{id}.scope")])
+}
+
+fn match_scope(membership: &str, expected: &[String]) -> Option<PathBuf> {
     // A reused PID must never attribute another task's usage to this one.
     let groups = membership
         .lines()
         .find_map(|line| line.strip_prefix("0::/"))?;
-    let expected = format!("tako-{id}.scope");
     let mut path = PathBuf::from("/sys/fs/cgroup");
     for part in groups.split('/') {
         if matches!(part, "" | "." | "..") {
             return None;
         }
         path.push(part);
-        if part == expected {
+        if expected.iter().any(|scope| scope == part) {
             return Some(path);
         }
     }
@@ -248,6 +310,7 @@ impl crate::ServerState {
             for task in tasks {
                 inventory.observe(&task);
             }
+            inventory.observe_database_cluster();
             inventory.sample()
         })
         .await
@@ -270,6 +333,12 @@ mod tests {
             Some("/sys/fs/cgroup/user.slice/tako-a.scope".into())
         );
         assert!(scope("0::/tako-ab.scope", "a").is_none());
+        assert_eq!(
+            docker_scope("0::/system.slice/docker-abc.scope", "abc"),
+            Some("/sys/fs/cgroup/system.slice/docker-abc.scope".into())
+        );
+        assert!(docker_scope("0::/docker/abc", "ab").is_none());
+        assert!(docker_scope("0::/docker/abc", "abc").is_some());
         assert!(scope("0::/../tako-a.scope", "a").is_none());
         assert_eq!(
             millicores(500, 750500, Duration::from_millis(500)),

@@ -1,0 +1,91 @@
+# One copy per Linux host. Bind only the designated private interface.
+x-service: &service
+  network_mode: host
+  restart: unless-stopped
+  user: "999:999"
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  stop_grace_period: 90s
+
+services:
+  etcd:
+    <<: *service
+    image: quay.io/coreos/etcd:v3.7.5@sha256:9d4c55d4ff7ba40f5571860249f505982eedbc35e8e652bc3e986d6e2cb09275
+    labels: {sh.tako.kind: system, sh.tako.service: etcd}
+    volumes:
+      - consensus:/tmp
+      - ./etcd:/tls:ro
+    environment:
+      ETCD_NAME: etcd${NODE}
+      ETCD_DATA_DIR: /tmp/data
+      ETCD_INITIAL_CLUSTER: ${PEERS}
+      ETCD_INITIAL_CLUSTER_TOKEN: ${SCOPE}
+      ETCD_INITIAL_CLUSTER_STATE: ${ETCD_STATE:-existing}
+      ETCD_LISTEN_CLIENT_URLS: https://${ADDRESS}:2379
+      ETCD_ADVERTISE_CLIENT_URLS: https://${ADDRESS}:2379
+      ETCD_LISTEN_PEER_URLS: https://${ADDRESS}:2380
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: https://${ADDRESS}:2380
+      ETCD_TRUSTED_CA_FILE: /tls/ca.crt
+      ETCD_CERT_FILE: /tls/node.crt
+      ETCD_KEY_FILE: /tls/node.key
+      ETCD_CLIENT_CERT_AUTH: "true"
+      ETCD_PEER_TRUSTED_CA_FILE: /tls/ca.crt
+      ETCD_PEER_CERT_FILE: /tls/node.crt
+      ETCD_PEER_KEY_FILE: /tls/node.key
+      ETCD_PEER_CLIENT_CERT_AUTH: "true"
+      ETCD_AUTO_COMPACTION_RETENTION: 1h
+      ETCD_LOG_LEVEL: warn
+      NO_PROXY: "*"
+      no_proxy: "*"
+
+  postgres:
+    <<: *service
+    image: ${POSTGRES_IMAGE}
+    command: ["/etc/patroni/${PATRONI_CONFIG:-patroni.yml}"]
+    shm_size: 256m
+    labels: {sh.tako.kind: system, sh.tako.service: postgres}
+    environment:
+      NO_PROXY: "*"
+      no_proxy: "*"
+    volumes:
+      - data:/var/lib/postgresql
+      - ./postgres:/etc/patroni:ro
+      - ./postgres:/etc/pgbackrest:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          psql -XAtqw -c "SELECT pg_is_in_recovery() OR current_setting('synchronous_standby_names') <> ''
+          FROM pg_roles WHERE rolname = 'replicator' AND rolcanlogin AND rolreplication" | grep -qx t
+      interval: 4s
+      timeout: 3s
+      retries: 30
+
+  router:
+    <<: *service
+    image: haproxy:3.2-alpine@sha256:8599e41b8a250dbec0e12c70f3a824cd3e447354aacc0083c27cfbec8cd0bcf5
+    volumes: [./router:/usr/local/etc/haproxy:ro]
+    read_only: true
+
+  recovery:
+    profiles: [recovery]
+    image: ${POSTGRES_IMAGE}
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: ["/usr/bin/tini", "--", "/bin/sh", "/restore.sh"]
+    stop_grace_period: 90s
+    environment:
+      BACKUP:
+      TARGET:
+      NO_PROXY: "*"
+      no_proxy: "*"
+    volumes:
+      - restore:/var/lib/postgresql
+      - ./postgres:/etc/patroni:ro
+      - ./postgres:/etc/pgbackrest:ro
+      - ./restore.sh:/restore.sh:ro
+
+volumes:
+  data:
+  consensus:
+  restore:
