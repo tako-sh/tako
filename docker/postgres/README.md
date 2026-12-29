@@ -1,15 +1,25 @@
 # Tako PostgreSQL
 
-The image uses the PostgreSQL Global Development Group (PGDG) packages for PostgreSQL 19, Patroni 5 and pgBackRest on Ubuntu 26.04 LTS. Patroni runs as `postgres` under tini and owns initialization, replication and shutdown. Mount configuration at runtime. The Docker Official Image's `POSTGRES_*` variables and `docker-entrypoint-initdb.d` scripts have no effect.
+PostgreSQL 19 for Linux amd64 and arm64, with Patroni 5 for automatic failover, pgBackRest for S3 backups and point-in-time recovery, and pg_stat_statements for query statistics.
+
+```sh
+docker pull ghcr.io/tako-sh/postgres:19
+```
+
+Use `:19` to try the latest release. For production, [verify and pin the image digest](#release-and-upgrade). Start with the [three-member Compose example](example/compose.yml) or follow the [deployment guide](#deploy) for independent hosts.
+
+The image uses upstream PGDG packages on Ubuntu 26.04 LTS. Patroni runs as `postgres` under tini and manages the database lifecycle. Supply configuration at runtime and run etcd, routing and connection pooling separately. The Docker Official Image's `POSTGRES_*` variables and `docker-entrypoint-initdb.d` scripts have no effect.
 
 ## Try it locally
 
-Use Linux, Docker Engine 28+, Compose 2.40+ and Python 3.10+. Run from `docker/postgres`.
+Use Linux, Docker Engine 28+, Compose 2.40+ and Python 3.10+. From `docker/postgres`, test the published image.
 
 ```sh
-docker build --pull -t tako-postgres:test .
+export IMAGE=ghcr.io/tako-sh/postgres:19
 python3 integration.py
 ```
+
+To test local changes, set `export IMAGE=tako-postgres:test` and run `docker build --pull -t "$IMAGE" .` before starting the test.
 
 The test creates a disposable project with three database members, three etcd voters and a TLS S3 emulator. It tests restart, loss of a standby and then the writer with their respective voters, synchronous commit blocking, former writer rejoin and recovery across promotion. The 60-second deadline ends when a retrying multi-host client confirms a write. See `results/results.json` for timings, image size and cgroup memory including cache, and `results/packages.tsv` for the package inventory.
 
