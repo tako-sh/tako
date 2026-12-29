@@ -204,21 +204,13 @@ pub(super) async fn register_app(
     crate::dev_workflows::provision(&config_path, &project_dir, &app_name)
         .await
         .map_err(|e| format!("failed to serve the local workflow database: {e}"))?;
-    // KV stores next: if a database then fails to open, the KV bindings
-    // go back to what the running app holds, and neither changes.
-    let kv_before = crate::kv::snapshot(&config_path).await;
-    let kv = crate::kv::connect(&config_path, &kv)
+    let pending_kv = crate::kv::prepare(&config_path, kv)
         .await
         .map_err(|e| format!("failed to serve local KV stores: {e}"))?;
-    let databases = match crate::databases::connect(&config_path, &databases).await {
-        Ok(databases) => databases,
-        Err(error) => {
-            if let Err(restore) = crate::kv::restore(&config_path, kv_before).await {
-                tracing::warn!(config_path = %config_path, "Could not restore local KV bindings: {restore}");
-            }
-            return Err(format!("failed to serve local databases: {error}").into());
-        }
-    };
+    let databases = crate::databases::connect(&config_path, &databases)
+        .await
+        .map_err(|e| format!("failed to serve local databases: {e}"))?;
+    let kv = crate::kv::install(&config_path, pending_kv);
     let app_kv = kv.clone();
     let app_storages = storages.clone();
     let app_secrets = secrets.clone();
@@ -609,7 +601,7 @@ pub(super) async fn unregister_app(state: &Arc<Mutex<State>>, config_path: Strin
         workflows.stop_pinned_socket(&app_name).await;
     }
     crate::databases::release(&config_path).await;
-    crate::kv::release(&config_path).await;
+    crate::kv::release(&config_path);
     release_channels(state, &config_path).await;
     crate::dev_workflows::release(&config_path, &app_name).await;
 

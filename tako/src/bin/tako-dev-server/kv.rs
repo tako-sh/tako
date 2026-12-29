@@ -1,244 +1,79 @@
-//! Local KV stores for apps registered with the dev daemon.
-//!
-//! The daemon serves each project's store files through its internal
-//! socket, as `tako-server` does. Each registration (keyed by its config
-//! path) gets its own tokens, which stay stable across re-registration while
-//! a binding names the same file, so running processes and workflow workers
-//! keep working after a reload.
-
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
-
-use sha2::{Digest, Sha256};
+//! Dev KV bindings. Each registration has independent, revocable tokens.
+//! A project's namespace identities are shared with one-off CLI processes.
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
+use tako_cli::local::{KvBindings, scope};
 use tako_core::{KvConnection, KvRequest, Response};
-use tako_kv::{Binding, Home, HostConfig, KvHost, StoreId};
-use tokio::sync::Mutex;
+use tako_kv::{HostConfig, KvHost};
 
-struct Server {
-    host: KvHost,
-    registrations: Mutex<Registrations>,
-}
+static HOST: LazyLock<KvHost> = LazyLock::new(|| KvHost::new(HostConfig::default()));
+static SCOPES: LazyLock<Mutex<HashMap<String, KvBindings>>> = LazyLock::new(Mutex::default);
 
-#[derive(Default)]
-struct Registrations {
-    /// Served files and their IDs.
-    files: HashMap<PathBuf, StoreId>,
-    /// Config path → binding → (file, token).
-    scopes: HashMap<String, Scope>,
-}
-
-static SERVER: std::sync::LazyLock<Server> = std::sync::LazyLock::new(|| Server {
-    host: KvHost::new(HostConfig::default()),
-    registrations: Mutex::new(Registrations::default()),
-});
-
-fn server() -> &'static Server {
-    &SERVER
-}
-
-/// Serves an app's request from the internal socket. `config_path` is the
-/// registration of the calling app. Blocks.
 pub(crate) fn call(config_path: &str, token: &str, request: KvRequest) -> Response {
-    match server().host.call(&host_scope(config_path), token, request) {
+    match HOST.call(&scope(config_path), token, request) {
         Ok(value) => Response::ok(value),
         Err(error) => error.into_response(),
     }
 }
 
-/// A stable ID for a store file; it never leaves this process.
-/// The host scope of a registration. A config path may contain `#`, which
-/// scopes use for temporary bindings, so the path's digest stands for it.
-fn host_scope(config_path: &str) -> String {
-    hex::encode(Sha256::digest(config_path.as_bytes()))
-}
-
-fn local_id(path: &Path) -> StoreId {
-    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
-    StoreId::parse(&format!("local-{}", hex::encode(&digest[..16])))
-        .expect("a hex digest makes a valid name")
-}
-
-/// Serves `bindings` (binding name → store file) for the app registered at
-/// `config_path`, replacing its previous bindings, and returns the
-/// connections its processes receive.
-pub(crate) async fn connect(
+pub(crate) async fn prepare(
     config_path: &str,
-    bindings: &HashMap<String, String>,
-) -> Result<HashMap<String, KvConnection>, String> {
+    bindings: HashMap<String, String>,
+) -> Result<Option<KvBindings>, String> {
     if bindings.is_empty() {
-        release(config_path).await;
-        return Ok(HashMap::new());
+        return Ok(None);
     }
-    for (binding, file) in bindings {
-        if !Path::new(file).is_absolute() {
-            return Err(format!(
-                "KV binding {binding} must name an absolute path, got {file}"
-            ));
-        }
-    }
-    let server = server();
-    let mut registrations = server.registrations.lock().await;
-    let previous = registrations
-        .scopes
+    HOST.attach_broker(tako_cli::local::broker()?, "development".into());
+    let previous = SCOPES
+        .lock()
+        .unwrap()
         .get(config_path)
         .cloned()
         .unwrap_or_default();
-    let (scope, host_bindings) =
-        match open_bindings(server, &mut registrations, &previous, bindings).await {
-            Ok(opened) => opened,
-            Err(error) => {
-                // No scope names the files this call opened, so this closes
-                // them; the app's previous bindings stay as they were.
-                close_unused(server, &mut registrations).await;
-                return Err(error);
-            }
-        };
-    server
-        .host
-        .set_bindings(&host_scope(config_path), host_bindings);
-    let connections = scope
-        .iter()
-        .map(|(binding, (_, token))| (binding.clone(), KvConnection::new(token)))
-        .collect();
-    registrations.scopes.insert(config_path.to_owned(), scope);
-    close_unused(server, &mut registrations).await;
-    Ok(connections)
+    tokio::task::spawn_blocking(move || {
+        previous
+            .prepare(
+                &HOST,
+                bindings.into_iter().map(|(name, path)| (name, path.into())),
+            )
+            .map(Some)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-pub(crate) type Scope = BTreeMap<String, (PathBuf, String)>;
-
-/// The bindings of the app registered at `config_path`, with their tokens,
-/// for [`restore`] to put back.
-pub(crate) async fn snapshot(config_path: &str) -> Option<Scope> {
-    server()
-        .registrations
-        .lock()
-        .await
-        .scopes
-        .get(config_path)
-        .cloned()
-}
-
-/// Puts back bindings [`snapshot`] took, with the same tokens, so processes
-/// that still hold them keep working; `None` releases the registration.
-/// Fails only when a file the bindings name cannot be opened again.
-pub(crate) async fn restore(config_path: &str, scope: Option<Scope>) -> Result<(), String> {
-    let Some(previous) = scope else {
-        release(config_path).await;
-        return Ok(());
-    };
-    let server = server();
-    let mut registrations = server.registrations.lock().await;
-    let files: HashMap<String, String> = previous
-        .iter()
-        .map(|(binding, (path, _))| (binding.clone(), path.display().to_string()))
-        .collect();
-    // Every binding names the file it had, so each keeps its token.
-    let restored = open_bindings(server, &mut registrations, &previous, &files).await;
-    let result = match restored {
-        Ok((scope, host_bindings)) => {
-            server
-                .host
-                .set_bindings(&host_scope(config_path), host_bindings);
-            registrations.scopes.insert(config_path.to_owned(), scope);
-            Ok(())
+/// Called under the registration lock, after all fallible preparation.
+pub(crate) fn install(
+    config_path: &str,
+    prepared: Option<KvBindings>,
+) -> HashMap<String, KvConnection> {
+    let mut scopes = SCOPES.lock().unwrap();
+    let Some(bindings) = prepared else {
+        if scopes.remove(config_path).is_some() {
+            HOST.set_bindings(&scope(config_path), vec![]);
         }
-        Err(error) => Err(error),
+        return HashMap::new();
     };
-    close_unused(server, &mut registrations).await;
-    result
+    let connections = bindings.install(&HOST, &scope(config_path));
+    scopes.insert(config_path.to_owned(), bindings);
+    connections
 }
 
-/// Opens the files `bindings` name that are not open yet, in binding
-/// order, and returns the app's new scope with the host's bindings for it.
-/// Tokens are kept for bindings that still name the same file.
-async fn open_bindings(
-    server: &Server,
-    registrations: &mut Registrations,
-    previous: &Scope,
-    bindings: &HashMap<String, String>,
-) -> Result<(Scope, Vec<Binding>), String> {
-    let mut scope = BTreeMap::new();
-    let mut host_bindings = Vec::new();
-    let ordered: BTreeMap<&String, &String> = bindings.iter().collect();
-    for (binding, file) in ordered {
-        let path = PathBuf::from(file);
-        let id = match registrations.files.get(&path) {
-            Some(id) => id.clone(),
-            None => {
-                let id = local_id(&path);
-                let host = server.host.clone();
-                let register_path = path.clone();
-                let register_id = id.clone();
-                // Creating and opening the file blocks.
-                tokio::task::spawn_blocking(move || {
-                    if let Some(parent) = register_path.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                    host.register(register_id, register_path)
-                        .map_err(|e| e.to_string())
-                })
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| format!("open {}: {e}", path.display()))?;
-                registrations.files.insert(path.clone(), id.clone());
-                id
-            }
-        };
-        let token = match previous.get(binding) {
-            Some((previous_path, token)) if *previous_path == path => token.clone(),
-            _ => tako_kv::generate_token(),
-        };
-        host_bindings.push(Binding {
-            token_hash: tako_kv::hash_token(&token),
-            store: id,
-            home: Home::Local,
-        });
-        scope.insert(binding.clone(), (path, token));
-    }
-    Ok((scope, host_bindings))
+pub(crate) fn release(config_path: &str) {
+    install(config_path, None);
 }
 
-/// Revokes the bindings of the app registered at `config_path` and closes
-/// files no other app uses.
-pub(crate) async fn release(config_path: &str) {
-    let server = server();
-    let mut registrations = server.registrations.lock().await;
-    if registrations.scopes.remove(config_path).is_none() {
-        return;
-    }
-    server
-        .host
-        .set_bindings(&host_scope(config_path), Vec::new());
-    close_unused(server, &mut registrations).await;
-}
-
-async fn close_unused(server: &Server, registrations: &mut Registrations) {
-    let used: std::collections::HashSet<&PathBuf> = registrations
-        .scopes
-        .values()
-        .flat_map(|scope| scope.values().map(|(path, _)| path))
-        .collect();
-    let unused: Vec<(PathBuf, StoreId)> = registrations
-        .files
-        .iter()
-        .filter(|(path, _)| !used.contains(path))
-        .map(|(path, id)| (path.clone(), id.clone()))
-        .collect();
-    for (path, id) in unused {
-        let host = server.host.clone();
-        // Closing waits for the store's pending writes.
-        match tokio::task::spawn_blocking(move || host.unregister(&id)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(path = %path.display(), "Failed to close local KV store: {error}");
-            }
-            Err(error) => {
-                tracing::warn!(path = %path.display(), "Failed to close local KV store: {error}");
-            }
-        }
-        registrations.files.remove(&path);
-    }
+#[cfg(test)]
+async fn connect(
+    config_path: &str,
+    paths: &HashMap<String, String>,
+) -> Result<HashMap<String, KvConnection>, String> {
+    Ok(install(
+        config_path,
+        prepare(config_path, paths.clone()).await?,
+    ))
 }
 
 #[cfg(test)]
@@ -266,7 +101,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registrations_share_files_and_keep_tokens() {
+    async fn registrations_share_namespaces_and_keep_tokens() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("kv").join("sessions").display().to_string();
         let bindings = HashMap::from([("auth".to_string(), file.clone())]);
@@ -289,7 +124,7 @@ mod tests {
         let again = connect("/a/tako.toml", &bindings).await.unwrap();
         assert_eq!(again["auth"].token, first["auth"].token);
 
-        release("/a/tako.toml").await;
+        release("/a/tako.toml");
         assert!(
             send("/a/tako.toml", &first["auth"], get("k"))
                 .await
@@ -301,24 +136,13 @@ mod tests {
                 send("/b/tako.toml", &other["auth"], get("k")).await,
                 Response::Ok { data } if data == r#""v""#
             ),
-            "the file stays open for /b"
+            "the namespace stays bound for /b"
         );
-        release("/b/tako.toml").await;
-        assert!(!is_open(&file).await);
-    }
-
-    /// Whether the daemon has `file` open.
-    async fn is_open(file: &str) -> bool {
-        server()
-            .registrations
-            .lock()
-            .await
-            .files
-            .contains_key(Path::new(file))
+        release("/b/tako.toml");
     }
 
     #[tokio::test]
-    async fn failed_registrations_close_the_files_they_opened() {
+    async fn failed_registrations_preserve_the_running_bindings() {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name).display().to_string();
         let (kept, opened) = (path("kept"), path("opened"));
@@ -328,7 +152,6 @@ mod tests {
         let before = HashMap::from([("a".to_string(), kept.clone())]);
         let first = connect("/d/tako.toml", &before).await.unwrap();
 
-        // Bindings open in name order: `b` opens, then `c` fails.
         let after = HashMap::from([
             ("a".to_string(), kept.clone()),
             ("b".to_string(), opened.clone()),
@@ -336,19 +159,13 @@ mod tests {
         ]);
         assert!(connect("/d/tako.toml", &after).await.is_err());
         assert!(
-            !is_open(&opened).await,
-            "the file the failed call opened is closed"
-        );
-        assert!(is_open(&kept).await);
-        assert!(
             matches!(
                 send("/d/tako.toml", &first["a"], put("k")).await,
                 Response::Ok { .. }
             ),
             "the previous binding still works"
         );
-        release("/d/tako.toml").await;
-        assert!(!is_open(&kept).await);
+        release("/d/tako.toml");
     }
 
     #[tokio::test]
@@ -362,12 +179,11 @@ mod tests {
             send(config, &connected["auth"], put("k")).await,
             Response::Ok { .. }
         ));
-        release(config).await;
-        assert!(!is_open(&file).await);
+        release(config);
     }
 
     #[tokio::test]
-    async fn restores_put_back_the_previous_bindings_and_tokens() {
+    async fn prepare_only_rotates_tokens_on_commit() {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name).display().to_string();
         let (old, new) = (path("old"), path("new"));
@@ -375,29 +191,27 @@ mod tests {
         let before = connect(config, &HashMap::from([("auth".to_string(), old.clone())]))
             .await
             .unwrap();
-        let snapshot = snapshot(config).await;
-        // A re-registration that changes the binding, then has to be undone.
-        let after = connect(config, &HashMap::from([("auth".to_string(), new.clone())]))
+        // Preparation is side-effect free for the running app. A later SQL
+        // failure can discard it without re-opening the old namespaces.
+        let pending = prepare(config, HashMap::from([("auth".to_string(), new.clone())]))
             .await
             .unwrap();
-        assert_ne!(after["auth"].token, before["auth"].token);
-        restore(config, snapshot).await.unwrap();
-        // The running app's token works again, on the file it had.
         assert!(matches!(
             send(config, &before["auth"], put("k")).await,
             Response::Ok { .. }
         ));
+        let after = install(config, pending);
+        assert_ne!(after["auth"].token, before["auth"].token);
         assert!(
-            send(config, &after["auth"], get("k"))
+            send(config, &before["auth"], get("k"))
                 .await
                 .error_message()
                 .is_some()
         );
-        assert!(is_open(&old).await);
-        assert!(!is_open(&new).await);
-        // Restoring a registration that had none releases it.
-        restore(config, None).await.unwrap();
-        assert!(!is_open(&old).await);
+        assert!(
+            matches!(send(config,&after["auth"],get("k")).await,Response::Ok{data} if data.is_null())
+        );
+        release(config);
     }
 
     #[tokio::test]

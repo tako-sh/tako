@@ -788,7 +788,7 @@ pub(crate) async fn stale_app_cleanup_loop(state: Arc<Mutex<State>>) {
                 workflows.stop_pinned_socket(&app_name).await;
             }
             crate::databases::release(&config_path).await;
-            crate::kv::release(&config_path).await;
+            crate::kv::release(&config_path);
             let channels = state.lock().unwrap().channels.clone();
             crate::dev_channels::release(channels.as_ref(), &config_path).await;
             crate::dev_workflows::release(&config_path, &app_name).await;

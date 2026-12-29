@@ -1,6 +1,6 @@
 //! Local databases and KV stores for `tako dev` and `tako run`.
 //!
-//! PostgreSQL bindings and local KV stores use directories at
+//! PostgreSQL bindings and local KV store identities use directories at
 //! `.tako/data/databases/<name>.pg` and `.tako/data/kv/<name>`.
 //! The local server uses the same protocols as production, with native PostgreSQL and KV over the internal socket.
 
@@ -422,34 +422,13 @@ fn open_kv(
     if kv.is_empty() {
         return Ok((None, HashMap::new()));
     }
-    let host = tako_kv::KvHost::new(tako_kv::HostConfig::default());
-    let mut registered = BTreeMap::new();
-    let mut bindings = Vec::new();
-    let mut connections = HashMap::new();
-    for (binding, store) in kv {
-        let path = kv_path(project_dir, store);
-        let id = match registered.get(&path) {
-            Some(id) => tako_kv::StoreId::clone(id),
-            None => {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let digest = Sha256::digest(path.to_string_lossy().as_bytes());
-                let id = tako_kv::StoreId::parse(&format!("local-{}", hex::encode(&digest[..16])))?;
-                host.register(id.clone(), path.clone())?;
-                registered.insert(path.clone(), id.clone());
-                id
-            }
-        };
-        let token = tako_kv::generate_token();
-        bindings.push(tako_kv::Binding {
-            token_hash: tako_kv::hash_token(&token),
-            store: id,
-            home: tako_kv::Home::Local,
-        });
-        connections.insert(binding.clone(), KvConnection::new(&token));
-    }
-    host.set_bindings(LOCAL_KV_SCOPE, bindings);
+    let host = tako_cli::local::kv_host()?;
+    let project_dir = project_dir.canonicalize()?;
+    let paths = kv
+        .iter()
+        .map(|(name, store)| (name.clone(), kv_path(&project_dir, store)));
+    let bindings = tako_cli::local::KvBindings::default().prepare(&host, paths)?;
+    let connections = bindings.install(&host, LOCAL_KV_SCOPE);
     Ok((Some(host), connections))
 }
 
@@ -619,12 +598,15 @@ route = "empty.test"
     }
 
     #[test]
-    fn local_kv_stores_serve_their_files() {
+    fn local_kv_bindings_reopen_on_the_same_broker() {
         let dir = tempfile::tempdir().unwrap();
         let kv = BTreeMap::from([("auth".to_string(), "sessions".to_string())]);
         let local = LocalDatabases::start(dir.path(), &BTreeMap::new(), &kv).unwrap();
         assert!(local.connections().is_empty());
-        assert!(kv_path(dir.path(), "sessions").exists());
+        let metadata = kv_path(dir.path(), "sessions");
+        assert!(metadata.join("namespace").is_file());
+        assert!(!metadata.join("data").exists());
+        assert!(local.kv.as_ref().unwrap().uses_broker());
         let token = &local.kv_connections()["auth"].token;
         let host = local.kv.as_ref().unwrap();
         let put = tako_core::KvRequest::Put {
@@ -633,6 +615,10 @@ route = "empty.test"
             ttl_ms: None,
         };
         host.call(LOCAL_KV_SCOPE, token, put).unwrap();
+        drop(local);
+        let local = LocalDatabases::start(dir.path(), &BTreeMap::new(), &kv).unwrap();
+        let token = &local.kv_connections()["auth"].token;
+        let host = local.kv.as_ref().unwrap();
         let got = host
             .call(
                 LOCAL_KV_SCOPE,

@@ -90,6 +90,8 @@ impl Default for HostConfig {
 pub enum Home {
     /// On this server.
     Local,
+    /// Bound directly to this host's JetStream namespace. No staging store or peer grant.
+    Namespace,
     /// On another server of the network, reached at `upstream`. `key` is
     /// the key that server issued with its grant to this app environment.
     Remote { upstream: SocketAddr, key: String },
@@ -103,6 +105,7 @@ impl std::fmt::Debug for Home {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Local => f.write_str("Local"),
+            Self::Namespace => f.write_str("Namespace"),
             Self::Remote { upstream, .. } => f
                 .debug_struct("Remote")
                 .field("upstream", upstream)
@@ -405,6 +408,14 @@ impl KvHost {
         }
         match binding.home {
             Home::Local => self.serve(&binding.store, request),
+            Home::Namespace => {
+                let network = self
+                    .inner
+                    .network
+                    .get()
+                    .ok_or_else(|| KvError::unavailable(NOT_SERVED))?;
+                Ok(reply(network.call(&binding.store, None, request)?))
+            }
             Home::Broker { authority, key } => {
                 let n = self
                     .inner

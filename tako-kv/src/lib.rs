@@ -1,7 +1,7 @@
 //! Tako-hosted key-value stores: JSON values by key, with an optional TTL.
 //!
-//! Deployed namespaces use JetStream. Local stores encrypt values in SQLite.
-//! Both paths use the same JSON and expiry rules and portable snapshots.
+//! Deployed and development namespaces use JetStream. The host can also
+//! stage encrypted snapshots for backup and recovery.
 
 pub mod export;
 mod host;
