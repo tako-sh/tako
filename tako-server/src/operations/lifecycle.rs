@@ -272,8 +272,11 @@ impl crate::ServerState {
         app: &Arc<Project>,
         instance: &Arc<crate::instances::Instance>,
     ) -> Result<(), String> {
-        app.set_instance_state(instance, InstanceState::Draining);
-        self.proxy_progress.before_retirement().await;
+        let previous = app.set_instance_state(instance, InstanceState::Draining);
+        if let Err(error) = self.proxy_progress.wait_for_bindings().await {
+            app.set_instance_state(instance, previous);
+            return Err(format!("Proxy has not confirmed replica removal: {error}"));
+        }
         if !crate::instances::wait_for_short_requests(
             instance,
             RollingUpdateConfig::default().drain_timeout,

@@ -55,7 +55,7 @@ impl Default for Progress {
 
 impl Progress {
     #[cfg(test)]
-    fn refresh(&self, pid: i32, captured: Option<Instant>, active: usize) {
+    pub(crate) fn refresh(&self, pid: i32, captured: Option<Instant>, active: usize) {
         self.report(pid, captured, active, HashSet::new());
     }
 

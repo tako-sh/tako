@@ -140,6 +140,13 @@ pub(crate) async fn handle_idle_event(state: &ServerState, event: IdleEvent) {
                     return;
                 }
                 app_ref.set_instance_state(&instance, InstanceState::Draining);
+                // Eviction is optional. If a proxy still depends on this
+                // replica, put it back and let the next idle scan retry.
+                // Keep admission exclusive until this decision is final.
+                if state.proxy_progress.wait_for_bindings().await.is_err() {
+                    app_ref.set_instance_state(&instance, InstanceState::Healthy);
+                    return;
+                }
                 let running_count = app_ref
                     .get_instances()
                     .iter()
@@ -164,7 +171,6 @@ pub(crate) async fn handle_idle_event(state: &ServerState, event: IdleEvent) {
                 // for this instance, without blocking healthy peers for the
                 // entire process termination grace period.
                 let _lifecycle = tokio::sync::RwLockWriteGuard::downgrade(lifecycle);
-                state.proxy_progress.before_retirement().await;
                 if !crate::instances::wait_for_short_requests(
                     &instance,
                     crate::instances::RollingUpdateConfig::default().drain_timeout,

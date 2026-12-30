@@ -569,6 +569,15 @@ async fn deploy_on_demand_validates_startup_and_fails_for_unhealthy_build() {
 
 #[tokio::test]
 async fn instance_idle_event_resets_cold_start_when_app_scales_to_zero() {
+    idle_replica(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnected_proxy_cancels_eviction_and_releases_management() {
+    idle_replica(true).await;
+}
+
+async fn idle_replica(disconnected: bool) {
     let temp = TempDir::new().unwrap();
     let cert_manager = Arc::new(CertManager::new(CertManagerConfig {
         cert_dir: temp.path().join("certs"),
@@ -602,15 +611,31 @@ async fn instance_idle_event_resets_cold_start_when_app_scales_to_zero() {
 
     tokio::time::sleep(Duration::from_millis(2)).await;
 
-    handle_idle_event(
-        &state,
-        crate::scaling::IdleEvent::InstanceIdle {
-            app: "idle-app".to_string(),
-            instance_id: instance.id.clone(),
-        },
+    if disconnected {
+        state
+            .proxy_progress
+            .refresh(std::process::id() as i32, None, 0);
+    }
+    tokio::time::timeout(
+        Duration::from_secs(6),
+        handle_idle_event(
+            &state,
+            crate::scaling::IdleEvent::InstanceIdle {
+                app: "idle-app".to_string(),
+                instance_id: instance.id.clone(),
+            },
+        ),
     )
-    .await;
-
+    .await
+    .expect("idle eviction held the management lock");
+    if disconnected {
+        assert!(state.management_lock.try_lock().is_ok());
+        assert_eq!(app.state(), ProjectState::Running);
+        assert_eq!(instance.state(), InstanceState::Healthy);
+        assert_eq!(app.healthy_instances().len(), 1);
+        assert!(!state.cold_start.begin("idle-app").leader);
+        return;
+    }
     assert!(app.get_instances().is_empty());
     assert_eq!(app.state(), ProjectState::Idle);
     assert!(state.cold_start.begin("idle-app").leader);
