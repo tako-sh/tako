@@ -215,7 +215,15 @@ impl Executor {
         }
     }
     pub fn reconcile(&mut self, work: &Work) -> Result<Option<u64>> {
-        let p = &work.plan;
+        let source = work.plan.serving_source();
+        let active = source.as_ref().unwrap_or(&work.plan);
+        // Only the two new hosts start the next generation during preflight.
+        // All clients, including theirs, continue using the original writer.
+        let p = if self.id == active.source {
+            active
+        } else {
+            &work.plan
+        };
         let admitted = work.peers.get(&self.id) == Some(&self.ip);
         // An empty, expired or unreadable projection is not a committed
         // placement change. Fence clients, leaving the independent OCI task
@@ -237,7 +245,7 @@ impl Executor {
             self.endpoints.clear();
             return Ok(None);
         }
-        let endpoints = p
+        let endpoints = active
             .hosts
             .iter()
             .filter_map(|id| {
@@ -248,13 +256,17 @@ impl Executor {
             })
             .collect::<Vec<_>>();
         if self.generation != p.generation {
-            self.bus.pause();
+            if source.is_none() {
+                self.bus.pause();
+            }
             #[cfg(any(test, feature = "testing"))]
             {
                 self.host = None;
             }
-            self.endpoints.clear();
             self.generation = p.generation;
+        }
+        if source.is_some() && self.id != active.source {
+            self.serve(active, &endpoints)?;
         }
         if p.hosts.contains(&self.id) {
             #[cfg(any(test, feature = "testing"))]
@@ -292,6 +304,25 @@ impl Executor {
                     self.host = Some(start(&root, &conf)?);
                 }
             }
+        }
+        if source.is_some() {
+            if self.id != active.source {
+                return Ok(None);
+            }
+            self.serve(active, &endpoints)?;
+            // Probe each address separately. A pooled connection could
+            // succeed twice against just one of the two candidate servers.
+            for peer in work.plan.hosts.iter().filter(|&&id| id != self.id) {
+                let ip = work.peers.get(peer).ok_or("missing broker peer")?;
+                let candidate = Bus::default();
+                candidate.connect(
+                    vec![url(*ip, self.ports.client)],
+                    work.plan.token.clone(),
+                    3,
+                )?;
+                candidate.stream_names()?;
+            }
+            return Ok(Some(work.plan.revision));
         }
         if self.id == p.source && !p.retiring.is_empty() {
             for &retired in &p.retiring {
@@ -331,11 +362,7 @@ impl Executor {
                 fs::remove_dir_all(staging)?;
             }
         }
-        if self.endpoints != endpoints || !self.bus.online() {
-            self.bus
-                .connect(endpoints.clone(), p.token.clone(), p.hosts.len())?;
-            self.endpoints = endpoints;
-        }
+        self.serve(p, &endpoints)?;
         if !p.retiring.is_empty() && self.id == p.source {
             // The replacement has joined the existing cluster. Ask the
             // metadata leader to move all stream replicas off the old peer.
@@ -377,6 +404,18 @@ impl Executor {
             return Ok(Some(p.revision));
         }
         Ok(None)
+    }
+
+    fn serve(&mut self, placement: &crate::control::Placement, endpoints: &[String]) -> Result<()> {
+        if self.endpoints != endpoints || !self.bus.online() {
+            self.bus.connect(
+                endpoints.to_vec(),
+                placement.token.clone(),
+                placement.hosts.len(),
+            )?;
+            self.endpoints = endpoints.to_vec();
+        }
+        Ok(())
     }
 
     fn migrate(&self, work: &Work, target: &Bus) -> Result<()> {

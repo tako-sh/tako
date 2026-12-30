@@ -60,6 +60,24 @@ pub struct Placement {
     // Never return these through the management API.
     pub(crate) token: String,
     pub(crate) route_key: String,
+    // Until the source confirms both new JetStream peers, this is still
+    // the one writable generation, including after a controller restart.
+    pub(crate) source_token: Option<String>,
+}
+
+impl Placement {
+    pub(crate) fn serving_source(&self) -> Option<Self> {
+        let token = self.source_token.clone()?;
+        Some(Self {
+            generation: self.generation - 1,
+            phase: Phase::Serving,
+            hosts: vec![self.source],
+            token,
+            source_token: None,
+            retiring: vec![],
+            ..self.clone()
+        })
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -429,6 +447,7 @@ impl Controller {
                 revision: 1,
                 token: hex::encode(&keys[..32]),
                 route_key: hex::encode(&keys[32..]),
+                source_token: None,
             },
         )
     }
@@ -465,7 +484,7 @@ impl Controller {
         // target before every stream has been restored and verified.
         let mut token = [0u8; 32];
         getrandom::fill(&mut token).map_err(|e| e.to_string())?;
-        p.token = hex::encode(token);
+        p.source_token = Some(std::mem::replace(&mut p.token, hex::encode(token)));
         p.phase = Phase::Expanding;
         self.propose(broker, p)
     }
@@ -478,8 +497,13 @@ impl Controller {
         {
             return Ok(());
         }
-        p.retiring.clear();
-        p.phase = Phase::Serving;
+        if p.source_token.take().is_some() {
+            // A preflight acknowledgement cannot also publish the migration.
+            p.revision += 1;
+        } else {
+            p.retiring.clear();
+            p.phase = Phase::Serving;
+        }
         self.propose(broker, p)
     }
 
@@ -943,7 +967,20 @@ mod tests {
             tick(&mut group);
         }
         assert_eq!(group[&2].placement(PRIMARY).phase, Phase::Expanding);
+        assert_eq!(
+            group[&2].placement(PRIMARY).serving_source().unwrap().hosts,
+            [1]
+        );
         group.get_mut(&1).unwrap().activate(PRIMARY, 1, 2).unwrap();
+        for _ in 0..12 {
+            tick(&mut group);
+        }
+        let migrating = group[&2].placement(PRIMARY);
+        assert!(migrating.serving_source().is_none());
+        assert_eq!(migrating.phase, Phase::Expanding);
+        group.get_mut(&1).unwrap().activate(PRIMARY, 1, 2).unwrap();
+        assert!(group[&1].idle());
+        group.get_mut(&1).unwrap().activate(PRIMARY, 1, 3).unwrap();
         for _ in 0..12 {
             tick(&mut group);
         }

@@ -765,6 +765,8 @@ impl Agent {
                     broker.requested.store(false, Ordering::Release);
                 }
                 {
+                    let source = plan.serving_source();
+                    let plan = source.as_ref().unwrap_or(&plan);
                     let mut status = broker.status.write();
                     status.phase = plan.phase;
                     status.generation = plan.generation;

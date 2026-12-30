@@ -83,7 +83,31 @@ async fn grow_while_preserving_data() {
     nodes[1].primary().ensure().await.unwrap();
     assert_eq!(nodes[1].primary().status().hosts, [1]);
     assert_eq!(nodes[1].dns_placements()["broker.tako"], [1]);
+    // Raft can promote both learners even if JetStream cannot start on
+    // one of them. Leave the original generation live until it can.
+    let blocked = std::net::TcpListener::bind("127.73.0.3:9852").unwrap();
     start(3);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let status = nodes[0].primary().status();
+            if status.voters.len() == 3
+                && nodes[2]
+                    .primary()
+                    .status()
+                    .error
+                    .is_some_and(|e| e.contains("nats-server exited"))
+            {
+                assert!(status.online);
+                assert_eq!(status.hosts, [1]);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    kv.append("during", vec![42], None, None).unwrap();
+    drop(blocked);
     for i in 0..80 {
         if nodes
             .iter()
@@ -109,6 +133,16 @@ async fn grow_while_preserving_data() {
             serde_json::to_string(&n.primary().status()).unwrap()
         );
         assert_eq!(n.primary().status().hosts.len(), 3);
+        assert_eq!(
+            n.primary()
+                .bus
+                .namespace("sessions")
+                .last("during")
+                .unwrap()
+                .unwrap()
+                .bytes,
+            [42]
+        );
         for i in 0..4 {
             let stream = n.primary().bus.namespace(&format!("large{i}"));
             assert_eq!(wait_for_record(&stream, 1).await, [i]);
