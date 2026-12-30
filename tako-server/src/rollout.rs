@@ -23,6 +23,7 @@ pub const ROOT: &str = "/var/lib/tako-updater";
 
 #[derive(Serialize, Deserialize)]
 pub enum Query {
+    Manual,
     Request(Attempt),
     Verify(Attempt),
 }
@@ -199,8 +200,10 @@ async fn workloads(state: &ServerState, tasks: &[serde_json::Value]) -> Option<(
     Some(())
 }
 
-async fn healthy(state: &ServerState) -> bool {
-    if state.is_draining() || *state.server_mode.read().await != tako_core::UpgradeMode::Normal {
+async fn healthy(state: &ServerState, manual: bool) -> bool {
+    if state.is_draining()
+        || (!manual && *state.server_mode.read().await != tako_core::UpgradeMode::Normal)
+    {
         return false;
     }
     let probe = async {
@@ -242,18 +245,13 @@ async fn healthy(state: &ServerState) -> bool {
             }
         }
         workloads(state, &tasks).await?;
-        let broker = state.databases.brokers.primary().report().await;
-        match broker.phase {
-            tako_broker::Phase::Absent if broker.error.is_none() => Some(()),
-            tako_broker::Phase::Serving
-                if broker.online
-                    && broker.error.is_none()
-                    && broker.probe_replicas == Some(broker.hosts.len()) =>
-            {
-                Some(())
-            }
-            _ => None,
-        }
+        state
+            .databases
+            .brokers
+            .primary()
+            .ready_for_rollout()
+            .await
+            .then_some(())
     };
     matches!(timeout(Duration::from_secs(3), probe).await, Ok(Some(())))
 }
@@ -271,6 +269,13 @@ struct Preflight {
 
 fn decision(view: &View, query: &Query, preflight: Option<Preflight>) -> Reply {
     let attempt = match query {
+        Query::Manual => {
+            return if view.stable && view.turn().is_none() {
+                Reply::Healthy
+            } else {
+                Reply::Wait
+            };
+        }
         Query::Request(a) | Query::Verify(a) => a,
     };
     if !view.permits(attempt.release) {
@@ -296,7 +301,7 @@ fn decision(view: &View, query: &Query, preflight: Option<Preflight>) -> Reply {
             }
         }
         Query::Verify(_) if turn.granted && view.stable => Reply::Healthy,
-        Query::Verify(_) => Reply::Wait,
+        Query::Manual | Query::Verify(_) => Reply::Wait,
     }
 }
 
@@ -312,7 +317,7 @@ impl Coordinator {
         mut socket: UnixStream,
         guarded: bool,
         preflight: &mut Option<Preflight>,
-        healthy: &impl AsyncFn() -> bool,
+        healthy: &impl AsyncFn(bool) -> bool,
     ) -> io::Result<()> {
         let mut data = Vec::new();
         (&mut socket).take(2049).read_to_end(&mut data).await?;
@@ -334,7 +339,7 @@ impl Coordinator {
                         && turn.owner == view.local
                         && turn.attempt == attempt
                         && view.matches_membership(turn)
-                        && healthy().await
+                        && healthy(false).await
                     {
                         if preflight.is_none_or(|p| !p.reservation.same_reservation(&view)) {
                             *preflight = Some(Preflight {
@@ -349,7 +354,10 @@ impl Coordinator {
                 }
             }
             if matches!(reply, Reply::Granted | Reply::Healthy) {
-                reply = if guarded && healthy().await && *rolls.subscribe().borrow() == Some(view) {
+                reply = if (guarded || matches!(query, Query::Manual))
+                    && healthy(matches!(query, Query::Manual)).await
+                    && *rolls.subscribe().borrow() == Some(view)
+                {
                     decision(&view, &query, *preflight)
                 } else {
                     Reply::Wait
@@ -359,7 +367,7 @@ impl Coordinator {
         socket.write_all(&serde_json::to_vec(&reply)?).await
     }
 
-    async fn run(self, root: PathBuf, listener: UnixListener, healthy: impl AsyncFn() -> bool) {
+    async fn run(self, root: PathBuf, listener: UnixListener, healthy: impl AsyncFn(bool) -> bool) {
         let rolls = &self.rolls;
         let mut view = rolls.subscribe();
         let mut guard = None;
@@ -389,7 +397,7 @@ impl Coordinator {
                 if let Some((v, t)) = turn
                     && !t.granted
                     && v.matches_membership(t)
-                    && healthy().await
+                    && healthy(false).await
                 {
                     rolls.report(&v, Action::Healthy);
                 }
@@ -429,8 +437,8 @@ pub(crate) fn start(state: Arc<ServerState>) -> io::Result<()> {
         updater,
     };
     tokio::spawn(
-        coordinator.run(PathBuf::from(ROOT), listener, async move || {
-            healthy(&state).await
+        coordinator.run(PathBuf::from(ROOT), listener, async move |manual| {
+            healthy(&state, manual).await
         }),
     );
     Ok(())

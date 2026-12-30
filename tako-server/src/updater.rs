@@ -355,13 +355,16 @@ fn authorize(attempt: Attempt) -> Result<bool> {
     Ok(false)
 }
 
-fn verify_rollout(attempt: Attempt) -> Result<()> {
+fn verify_rollout(attempt: Option<Attempt>) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut healthy = false;
     while Instant::now() < deadline {
         // Agent replacement closes the local connection and may require
         // another leader election. Require two consecutive healthy samples.
-        let ready = matches!(rollout::consult(Query::Verify(attempt)), Ok(Reply::Healthy));
+        let ready = matches!(
+            rollout::consult(attempt.map_or(Query::Manual, Query::Verify)),
+            Ok(Reply::Healthy)
+        );
         if healthy && ready {
             return Ok(());
         }
@@ -480,9 +483,11 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         mark_attempt(&lock, attempt)?;
-        apply_checked(root, &id, systemd::activate, || verify_rollout(attempt))?;
+        apply_checked(root, &id, systemd::activate, || {
+            verify_rollout(Some(attempt))
+        })?;
     } else {
-        apply_checked(root, &id, systemd::activate, || Ok(()))?;
+        apply_checked(root, &id, systemd::activate, || verify_rollout(None))?;
     }
     println!("Tako Server {} installed", candidate.version);
     Ok(())

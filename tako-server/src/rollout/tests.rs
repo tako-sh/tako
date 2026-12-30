@@ -46,7 +46,7 @@ impl Host {
         let flag = ready.clone();
         let agent = tokio::spawn(async move {
             owner
-                .run(path, listener, async move || flag.load(Ordering::Relaxed))
+                .run(path, listener, async move |_| flag.load(Ordering::Relaxed))
                 .await;
         });
         Self {
@@ -112,6 +112,14 @@ async fn racing_updaters_wait_for_health_and_a_durable_outcome() {
     let mut locks = [Some(hosts[0].updater()), Some(hosts[1].updater())];
     let attempts = [attempt(1), attempt(2)];
     hosts[2].ready.store(false, Ordering::Relaxed);
+    timeout(Duration::from_secs(25), async {
+        while hosts[0].query(Query::Manual).await != Reply::Healthy {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(hosts[2].query(Query::Manual).await, Reply::Wait);
     let poll = async |i: usize| hosts[i].query(Query::Request(attempts[i])).await;
     timeout(Duration::from_secs(25), async {
         loop {
