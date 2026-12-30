@@ -301,8 +301,8 @@ pub(crate) async fn serve(
     access: &Access,
     ip: IpAddr,
     mut socket: impl AsyncRead + AsyncWrite + Unpin,
+    mut closed: tokio::sync::watch::Receiver<u64>,
 ) {
-    let mut closed = host.inner.closings.subscribe();
     let Ok(Ok(mut session)) =
         timeout(Duration::from_secs(15), open(host, access, ip, &mut socket)).await
     else {

@@ -55,6 +55,7 @@ pub(crate) struct Gateway {
     host: DatabaseHost,
     sockets: Mutex<HashMap<String, Socket>>,
     listeners: Mutex<Vec<AbortHandle>>,
+    retiring: std::sync::atomic::AtomicBool,
 }
 
 impl Gateway {
@@ -64,6 +65,7 @@ impl Gateway {
             host: DatabaseHost::new(HostConfig::default()),
             sockets: Default::default(),
             listeners: Default::default(),
+            retiring: Default::default(),
         }
     }
 
@@ -104,6 +106,11 @@ impl Gateway {
         self.host
             .apply_sql_routes(&self.root.join("databases"), routes.sql)?;
         let mut sockets = self.sockets.lock();
+        // Continue refreshing grants for connected clients without
+        // replacing the new proxy's Unix listeners during handoff.
+        if self.retiring.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
         sockets.retain(|app, _| routes.sockets.contains_key(app));
         for (app, dir) in routes.sockets {
             if sockets.get(&app).is_some_and(|s| {
@@ -126,6 +133,19 @@ impl Gateway {
                 Err(error) => tracing::error!(%app,%error,"Failed to reclaim SQL listener"),
             }
         }
+    }
+
+    pub(crate) fn drain(&self) -> bool {
+        if !self
+            .retiring
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.sockets.lock().clear();
+            for listener in self.listeners.lock().drain(..) {
+                listener.abort();
+            }
+        }
+        self.host.active_connections() == 0
     }
 
     pub(crate) fn activity(&self) -> io::Result<Vec<DatabaseId>> {
@@ -253,4 +273,39 @@ impl ServerState {
         .await
         .map_err(|e| e.to_string())?
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn retiring_listeners_keep_accepted_connections_until_clients_exit() {
+    use tokio::net::{TcpListener, TcpStream};
+    let gateway = Gateway::new(Path::new("."));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(tako_db::http::serve(
+        gateway.host.clone(),
+        listener,
+        tako_db::http::Access::Apps,
+    ));
+    gateway.listeners.lock().push(task.abort_handle());
+    let client = TcpStream::connect(addr).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while gateway.host.active_connections() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!gateway.drain());
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(TcpStream::connect(addr).await.is_err());
+    assert!(!gateway.drain());
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !gateway.drain() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

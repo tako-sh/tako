@@ -30,6 +30,8 @@ A drain report's `status = "draining"` means cleanup is still pending. `complete
 
 Resume restores persisted applications before clearing the drained state. Failed restoration leaves the server drained. Neither operation moves volumes or workflow state, changes public DNS, or redirects global ingress. Arrange traffic and data migration separately. See [Native network limits](/networks/#understand-replay-and-maintenance-limits).
 
+During a proxy upgrade the old process keeps serving until its replacement signals readiness. It then stops accepting connections and gives active HTTP requests, WebSockets and PostgreSQL sessions up to five minutes to finish. Clients with longer sessions must reconnect.
+
 ## Scaling
 
 ```bash

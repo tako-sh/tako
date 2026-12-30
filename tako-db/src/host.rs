@@ -535,6 +535,11 @@ impl DatabaseHost {
         }
     }
 
+    /// Every accepted TCP and Unix session holds one shutdown receiver.
+    pub fn active_connections(&self) -> usize {
+        self.inner.closings.receiver_count()
+    }
+
     pub fn config(&self) -> &HostConfig {
         &self.inner.config
     }

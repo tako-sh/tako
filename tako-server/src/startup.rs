@@ -388,10 +388,11 @@ pub(super) fn proxy(args: crate::ProxyArgs) -> Result<(), Box<dyn std::error::Er
     let replay = data_dir.join("replay.sock");
     let watchdog_routes = view.routes.clone();
     let direct = !proxy_config.trusted_proxy.proxy_protocol;
+    let requests = crate::request_drain::RequestDrain::default();
     let server = proxy::build_server_with_acme(proxy::ServerBuildConfig {
         draining: view.draining,
         spawn_gate: Default::default(),
-        proxy_requests: crate::request_drain::RequestDrain::default(),
+        proxy_requests: requests.clone(),
         native_control,
         native_channels,
         native_services,
@@ -424,9 +425,11 @@ pub(super) fn proxy(args: crate::ProxyArgs) -> Result<(), Box<dyn std::error::Er
                 !direct || probe_http(args.http_port).await.is_ok()
             }
         });
-        crate::activation::reload_handler(view.sql)
+        crate::activation::reload_handler(view.sql.clone())
     })?;
-    server.run(RunArgs::default());
+    server.run_with_drain(RunArgs::default(), || {
+        view.sql.drain() && requests.active_count() == 0
+    });
     Ok(())
 }
 

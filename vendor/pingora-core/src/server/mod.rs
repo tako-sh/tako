@@ -639,7 +639,13 @@ impl Server {
     /// never return.
     /// Instead it will either start the daemon process and exit, or panic
     /// if daemonization fails.
-    pub fn run(mut self, run_args: RunArgs) {
+    pub fn run(self, run_args: RunArgs) {
+        self.run_with_drain(run_args, || false);
+    }
+
+    /// As `run`, but let a service end the grace period once its work
+    /// has drained. The grace period is still an absolute upper bound.
+    pub fn run_with_drain(mut self, run_args: RunArgs, drained: impl Fn() -> bool) {
         info!("Server starting");
 
         let conf = self.configuration.as_ref();
@@ -808,7 +814,19 @@ impl Server {
                 .grace_period_seconds
                 .unwrap_or(EXIT_TIMEOUT);
             info!("Graceful shutdown: grace period {}s starts", exit_timeout);
-            thread::sleep(Duration::from_secs(exit_timeout));
+            let started = std::time::Instant::now();
+            let limit = Duration::from_secs(exit_timeout);
+            // Start the drain immediately after signalling the listeners.
+            // Require a second idle sample to cover the final accept race.
+            let mut idle = drained();
+            while let Some(left) = limit.checked_sub(started.elapsed()) {
+                thread::sleep(left.min(Duration::from_millis(200)));
+                let done = drained();
+                if idle && done {
+                    break;
+                }
+                idle = done;
+            }
             info!("Graceful shutdown: grace period ends");
         }
 

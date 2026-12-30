@@ -137,14 +137,16 @@ fn spawn_connection(
 ) {
     let idle_timeout = host.config().idle_connection_timeout;
     let stall_timeout = host.config().write_stall_timeout;
-    let host_closings = host.inner.closings.clone();
+    // Account for accepted sockets even while waiting for a first packet.
+    let mut closings = host.inner.closings.subscribe();
     tokio::spawn(async move {
         let _slot = slot;
         use tokio::io::AsyncBufReadExt;
         let mut socket = tokio::io::BufReader::new(socket);
         match tokio::time::timeout(idle_timeout, socket.fill_buf()).await {
             Ok(Ok([0, ..])) => {
-                return crate::postgres::wire::serve(&host, &access, peer.ip(), socket).await;
+                return crate::postgres::wire::serve(&host, &access, peer.ip(), socket, closings)
+                    .await;
             }
             Ok(Ok([_, ..])) => {}
             _ => return,
@@ -157,7 +159,6 @@ fn spawn_connection(
         // When this host stops serving its databases (a reload hands
         // them over), the connection closes after its current request,
         // so the client reconnects to the process that serves them now.
-        let mut closings = host_closings.subscribe();
         let opened = *closings.borrow_and_update();
         let mut builder = hyper::server::conn::http1::Builder::new();
         builder

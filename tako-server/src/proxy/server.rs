@@ -228,7 +228,8 @@ pub(super) fn proxy_server_conf() -> Result<ServerConf> {
     conf.max_retries = 1;
     // Pingora broadcasts shutdown to the accept loops before this grace
     // period. Tokio cancels in-flight requests when runtime shutdown begins.
-    conf.grace_period_seconds = Some(5);
+    // Exit promptly once idle. Bound long-lived WebSockets and SQL pools.
+    conf.grace_period_seconds = Some(300);
     conf.graceful_shutdown_timeout_seconds = Some(5);
     Ok(conf)
 }
