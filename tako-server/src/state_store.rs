@@ -33,6 +33,8 @@ const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct PersistedApp {
+    /// Available even when the release manifest is missing during a drain.
+    pub(crate) compose: bool,
     pub config: crate::instances::ProjectConfig,
     pub routes: Vec<String>,
 }

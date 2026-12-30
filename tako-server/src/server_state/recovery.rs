@@ -51,6 +51,26 @@ impl ServerState {
         Box::pin(self.restore_runtime(mode))
     }
 
+    pub(crate) fn drained_compose_projects(
+        &self,
+        apps: &[crate::state_store::PersistedApp],
+    ) -> Result<std::collections::BTreeSet<String>, StateStoreError> {
+        let mut projects: std::collections::BTreeSet<_> = self
+            .state_store
+            .pending_compose_deployments()?
+            .into_iter()
+            .map(|(_, project)| project)
+            .collect();
+        for row in apps.iter().filter(|row| row.compose) {
+            let paths = crate::release::app_runtime_data_paths(
+                &self.runtime.data_dir,
+                &row.config.deployment_id(),
+            );
+            projects.insert(tako_compose::production_project(&paths.app));
+        }
+        Ok(projects)
+    }
+
     async fn restore_runtime(&self, mode: Restore) -> Result<(), StateStoreError> {
         let strict = mode == Restore::Resume;
         if !strict && self.is_draining() {
@@ -62,9 +82,13 @@ impl ServerState {
                 && let Some(_exclusive) = self.state_store.try_drain_activity(true)?
                 && self.state_store.drain_requested()?
             {
-                let mut apps: std::collections::BTreeSet<_> = self
-                    .state_store
-                    .load_apps()?
+                let persisted = self.state_store.load_apps()?;
+                for project in self.drained_compose_projects(&persisted)? {
+                    tako_compose::cleanup_pending_project(&project)
+                        .await
+                        .map_err(StateStoreError::InvalidData)?;
+                }
+                let mut apps: std::collections::BTreeSet<_> = persisted
                     .into_iter()
                     .filter(|row| !row.config.http_generation.is_empty())
                     .map(|row| row.config.deployment_id())

@@ -23,6 +23,7 @@ struct AppRecord {
     max_instances: u32,
     source_ip: SourceIpMode,
     routes: Vec<String>,
+    compose: bool,
     compose_replicas: BTreeMap<String, u32>,
     stopped: bool,
     compose_stopped: BTreeSet<String>,
@@ -107,6 +108,7 @@ impl StateStore {
                     ..Default::default()
                 };
                 Ok(PersistedApp {
+                    compose: row.compose,
                     config,
                     routes: row.routes,
                 })
@@ -164,6 +166,7 @@ pub(super) fn upsert_app_on(
         max_instances: config.max_instances,
         source_ip: config.source_ip,
         routes,
+        compose: config.compose.is_some(),
         compose_replicas: config.compose_replicas.clone(),
         stopped: config.stopped,
         compose_stopped: config.compose_stopped.clone(),

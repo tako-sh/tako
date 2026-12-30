@@ -164,6 +164,43 @@ async fn failed_persistence_does_not_withdraw_instances() {
 }
 
 #[tokio::test]
+async fn interrupted_drain_finds_committed_and_pending_compose_without_release_files() {
+    let (dir, state) = fixture();
+    let mut config = app(&state, "group").config.read().clone();
+    config.compose = Some(Default::default());
+    state.state_store.upsert_app(&config, &[]).unwrap();
+    let paths = crate::release::app_runtime_data_paths(dir.path(), &config.deployment_id());
+    let committed = tako_compose::production_project(&paths.app);
+    let pending = tako_compose::production_project(&dir.path().join("candidate"));
+    state
+        .state_store
+        .begin_compose_deployment("candidate", &pending)
+        .unwrap();
+    state
+        .state_store
+        .begin_compose_deployment(&config.deployment_id(), &committed)
+        .unwrap();
+    drop(state);
+    let state = open_state(dir.path());
+    assert_eq!(
+        state
+            .drained_compose_projects(&state.state_store.load_apps().unwrap())
+            .unwrap(),
+        [committed.clone(), pending].into()
+    );
+    state
+        .state_store
+        .clear_compose_deployment(&config.deployment_id())
+        .unwrap();
+    assert!(
+        state
+            .drained_compose_projects(&state.state_store.load_apps().unwrap())
+            .unwrap()
+            .contains(&committed)
+    );
+}
+
+#[tokio::test]
 async fn restart_preserves_gate_and_resume_failure_stays_drained() {
     let (dir, state) = fixture();
     let app = app(&state, "missing-release");

@@ -390,7 +390,7 @@ pub(super) fn proxy(args: crate::ProxyArgs) -> Result<(), Box<dyn std::error::Er
     let replay = data_dir.join("replay.sock");
     let watchdog_routes = view.routes.clone();
     let direct = !proxy_config.trusted_proxy.proxy_protocol;
-    let requests = crate::request_drain::RequestDrain::default();
+    let requests = view.requests.clone();
     let server = proxy::build_server_with_acme(proxy::ServerBuildConfig {
         draining: view.draining,
         spawn_gate: Default::default(),

@@ -36,7 +36,12 @@ const SOCKET: &str = "proxy.sock";
 
 /// A refresh on the same connection acknowledges the previous snapshot.
 /// Only the agent's monotonic clock is involved, including after a restart.
-type Readers = HashMap<i32, Option<Instant>>;
+type Readers = HashMap<i32, Reader>;
+
+struct Reader {
+    captured: Option<Instant>,
+    active: usize,
+}
 
 #[derive(Clone)]
 pub(crate) struct Progress(tokio::sync::watch::Sender<Option<Readers>>);
@@ -48,7 +53,7 @@ impl Default for Progress {
 }
 
 impl Progress {
-    fn refresh(&self, pid: i32, captured: Option<Instant>) {
+    fn refresh(&self, pid: i32, captured: Option<Instant>, active: usize) {
         self.0.send_modify(|state| {
             let readers = state.get_or_insert_with(HashMap::new);
             // A disconnected proxy keeps serving. Only forget its routes
@@ -63,16 +68,31 @@ impl Progress {
                         || Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
                 }
             });
-            readers.insert(pid, captured);
+            readers.insert(pid, Reader { captured, active });
         });
     }
 
     async fn acknowledged(&self, after: Instant) -> io::Result<()> {
+        self.wait_until(after, |_| true).await
+    }
+
+    pub(crate) async fn drained(&self) -> io::Result<()> {
+        if self.0.borrow().is_none() {
+            return Ok(());
+        }
+        self.wait_until(Instant::now(), |reader| reader.active == 0)
+            .await
+    }
+
+    async fn wait_until(&self, after: Instant, ready: impl Fn(&Reader) -> bool) -> io::Result<()> {
         let mut progress = self.0.subscribe();
         progress
             .wait_for(|state| {
                 state.as_ref().is_some_and(|readers| {
-                    !readers.is_empty() && readers.values().all(|at| at.is_some_and(|t| t > after))
+                    !readers.is_empty()
+                        && readers.values().all(|reader| {
+                            reader.captured.is_some_and(|t| t > after) && ready(reader)
+                        })
                 })
             })
             .await
@@ -213,6 +233,7 @@ pub(crate) struct View {
     pub routes: Arc<RwLock<RouteTable>>,
     pub challenges: ChallengeTokens,
     pub draining: Arc<AtomicBool>,
+    pub requests: Arc<crate::request_drain::RequestDrain>,
     pub generation: Arc<AtomicU64>,
 }
 
@@ -230,6 +251,7 @@ impl View {
             routes: Default::default(),
             challenges: Default::default(),
             draining: Default::default(),
+            requests: crate::request_drain::RequestDrain::default(),
             generation: Default::default(),
         }
     }
@@ -321,7 +343,7 @@ struct Activity {
 #[derive(Serialize, Deserialize)]
 enum Request {
     Probe,
-    Refresh(Vec<Activity>, Vec<tako_db::DatabaseId>),
+    Refresh(Vec<Activity>, Vec<tako_db::DatabaseId>, usize),
     Wake(String),
 }
 
@@ -435,12 +457,12 @@ async fn handle(mut socket: UnixStream, state: Arc<ServerState>) -> io::Result<(
                 let _ = Snapshot::capture(&state);
                 return socket.write_u8(1).await;
             }
-            Request::Refresh(activity, dirty) => {
+            Request::Refresh(activity, dirty, active) => {
                 for id in dirty {
                     state.databases.host.mark_changed(&id);
                 }
                 session.account(&state.project_manager(), activity)?;
-                state.proxy_progress.refresh(pid, sent_at);
+                state.proxy_progress.refresh(pid, sent_at, active);
                 sent_at = Some(Instant::now());
                 let next = Snapshot::capture(&state);
                 // The departing agent detaches replicas and closes its
@@ -541,7 +563,11 @@ async fn refresh(
     };
     send(
         socket,
-        &serde_json::to_vec(&Request::Refresh(items, dirty))?,
+        &serde_json::to_vec(&Request::Refresh(
+            items,
+            dirty,
+            view.requests.active_count(),
+        ))?,
     )
     .await?;
     let bytes = read(socket).await?;
@@ -747,19 +773,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drain_requires_a_fresh_idle_proxy_report() {
+        let progress = Progress::default();
+        let pid = std::process::id() as i32;
+        progress.refresh(pid, Some(Instant::now()), 0);
+        let wait = progress.drained();
+        tokio::pin!(wait);
+        assert!(timeout(TICK / 10, &mut wait).await.is_err());
+        progress.refresh(pid, Some(Instant::now()), 1);
+        assert!(timeout(TICK / 10, &mut wait).await.is_err());
+        progress.refresh(pid, Some(Instant::now()), 0);
+        timeout(TICK, wait).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn retirement_requires_every_live_reader_even_after_disconnect() {
         let progress = Progress::default();
         let pid = std::process::id() as i32;
         // SAFETY: getppid has no preconditions.
         let other = unsafe { libc::getppid() };
-        progress.refresh(pid, Some(Instant::now()));
-        progress.refresh(other, None);
+        progress.refresh(pid, Some(Instant::now()), 0);
+        progress.refresh(other, None, 0);
         let wait = progress.before_retirement();
         tokio::pin!(wait);
         assert!(timeout(TICK / 10, &mut wait).await.is_err());
-        progress.refresh(pid, Some(Instant::now()));
+        progress.refresh(pid, Some(Instant::now()), 0);
         assert!(timeout(TICK / 10, &mut wait).await.is_err());
-        progress.refresh(other, Some(Instant::now()));
+        progress.refresh(other, Some(Instant::now()), 0);
         timeout(TICK, wait).await.unwrap();
     }
 
@@ -769,7 +809,7 @@ mod tests {
         let state = fixture(dir.path());
         let (mut proxy, agent) = UnixStream::pair().unwrap();
         let server = tokio::spawn(handle(agent, state.clone()));
-        let refresh = serde_json::to_vec(&Request::Refresh(vec![], vec![])).unwrap();
+        let refresh = serde_json::to_vec(&Request::Refresh(vec![], vec![], 0)).unwrap();
         send(&mut proxy, &refresh).await.unwrap();
         assert!(!read(&mut proxy).await.unwrap().is_empty());
         let wait = state.proxy_progress.wait_for_proxy();

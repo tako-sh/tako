@@ -171,6 +171,12 @@ impl crate::ServerState {
             }
         }
 
+        // The proxy can have admitted a request since its last report,
+        // including one that has yet to select a backend.
+        let proxy_idle = matches!(
+            tokio::time::timeout_at(deadline, self.proxy_progress.drained()).await,
+            Ok(Ok(()))
+        );
         loop {
             let http_done = instances
                 .iter()
@@ -210,10 +216,11 @@ impl crate::ServerState {
             local_completed: false,
             other_processes_quiescent: false,
             counts_scope: "local_process",
-            timed_out: forced_instances > 0
+            timed_out: !proxy_idle
+                || forced_instances > 0
                 || forced_proxy_requests > 0
                 || !workflows_before_stop.is_complete(),
-            http_drained: forced_instances == 0 && forced_proxy_requests == 0,
+            http_drained: proxy_idle && forced_instances == 0 && forced_proxy_requests == 0,
             forced_instances,
             forced_http_requests,
             forced_proxy_requests,
