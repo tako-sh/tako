@@ -121,6 +121,7 @@ pub struct Brokers {
     pub rollouts: crate::rollout::Rollouts,
     admitted: Arc<BTreeMap<BrokerId, Broker>>,
     stop: watch::Sender<bool>,
+    progress: Arc<RwLock<Option<std::time::Instant>>>,
 }
 
 impl Default for Brokers {
@@ -144,6 +145,7 @@ impl Brokers {
             rollouts: Default::default(),
             admitted: Arc::new(admitted),
             stop: watch::channel(false).0,
+            progress: Default::default(),
         }
     }
 
@@ -261,6 +263,44 @@ impl Broker {
         }
         status
     }
+    /// Each stream elects its own leader. Verify the entire inventory before
+    /// allowing a planned interruption, including the last replica's catch-up.
+    pub async fn ready_for_rollout(&self) -> bool {
+        let status = self.status();
+        if status.error.is_some() {
+            return false;
+        }
+        if status.phase == Phase::Absent {
+            return true;
+        }
+        if !status.online || status.phase != Phase::Serving {
+            return false;
+        }
+        let bus = self.bus.clone();
+        let replicas = status.hosts.len();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let names = bus.stream_names()?;
+            if replicas == 3
+                && !names
+                    .iter()
+                    .any(|n| n == bus.workflows("@broker/health").name())
+            {
+                return Err("missing health stream".into());
+            }
+            for name in names {
+                let info = bus.inspect(&name)?;
+                if replicas == 3 {
+                    crate::process::aligned(&info)?;
+                } else if replicas != 1 || info["config"]["num_replicas"] != 1 {
+                    return Err("unexpected replication factor".into());
+                }
+            }
+            Ok(())
+        })
+        .await
+        .is_ok_and(|result| result.is_ok())
+    }
+
     pub fn request(&self) {
         self.requested.store(true, Ordering::Release);
     }
@@ -293,6 +333,13 @@ impl Broker {
 }
 
 impl Brokers {
+    /// Independent of quorum. A partition must not restart healthy agents.
+    pub fn progressing(&self) -> bool {
+        self.progress
+            .read()
+            .is_none_or(|last| !*self.stop.borrow() && last.elapsed() < Duration::from_secs(10))
+    }
+
     pub fn stop(&self) {
         self.stop.send_replace(true);
         self.reports.clear();
@@ -338,6 +385,7 @@ impl Brokers {
             members,
         };
         self.stop.send_replace(false);
+        *self.progress.write() = Some(std::time::Instant::now());
         match lease.try_lock() {
             Ok(()) => self.start_owned(startup, lease),
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
@@ -500,6 +548,7 @@ impl Agent {
             tokio::select! {
                 _=tick.tick()=>{
                     c.tick();
+                    *service.progress.write() = Some(std::time::Instant::now());
                     rounds+=1;
                     reconcile=rounds%5==1;
                 }

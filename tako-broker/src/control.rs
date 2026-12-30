@@ -53,7 +53,8 @@ pub struct Placement {
     pub hosts: Vec<u64>,
     pub generation: u64,
     pub phase: Phase,
-    pub retiring: Option<u64>,
+    pub retiring: Vec<u64>,
+    pub revision: u64,
     // Never return these through the management API.
     pub(crate) token: String,
     pub(crate) route_key: String,
@@ -90,6 +91,13 @@ impl Controller {
     /// Only the original network seed may initialize an empty voter set.
     /// Every joiner starts without a vote and learns from the existing log.
     pub fn open(path: &Path, network: &str, id: u64, bootstrap: bool) -> Result<Self> {
+        // Eligibility to found a network is consumed once. A missing log after
+        // bootstrap must never reset the term or grant this identity a vote.
+        let seal = path.with_extension("initialized");
+        let initialized = seal.try_exists()?;
+        if initialized && !path.is_file() {
+            return Err("missing Raft state. Restore the log or replace this identity".into());
+        }
         let db = Database::create(path)?;
         let read = db.begin_read()?;
         let prior = if read
@@ -126,6 +134,8 @@ impl Controller {
                 .map(|e| Entry::parse_from_bytes(e))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             w.append(&entries)?;
+        } else if initialized {
+            return Err("missing Raft state. Restore the log or replace this identity".into());
         } else if bootstrap {
             let mut seed = Snapshot::default();
             seed.mut_metadata().index = 1;
@@ -160,6 +170,10 @@ impl Controller {
             state,
         };
         me.persist()?;
+        if !initialized {
+            std::fs::File::create_new(&seal)?.sync_all()?;
+            std::fs::File::open(path.parent().ok_or("missing Raft directory")?)?.sync_all()?;
+        }
         if me.members()?.voters == [id] {
             me.node.campaign()?;
         }
@@ -219,7 +233,7 @@ impl Controller {
                 .all(|id| peers.contains_key(id))
             && self.state.placements.values().all(|p| {
                 p.phase == Phase::Serving
-                    && p.retiring.is_none()
+                    && p.retiring.is_empty()
                     && p.hosts.iter().all(|id| peers.contains_key(id))
             });
         Ok(self
@@ -343,7 +357,13 @@ impl Controller {
                 .state
                 .placements
                 .values()
-                .all(|p| p.phase == Phase::Serving && p.retiring.is_none() && p.hosts.len() == 3)
+                // Do not retire the last authoritative copy during migration.
+                // A failed target or repair coordinator is replaceable.
+                .all(|p| {
+                    p.hosts.len() == 3
+                        && !(p.phase == Phase::Expanding && p.source == old)
+                        && p.hosts.iter().all(|host| conf.voters.contains(host))
+                })
         {
             // Joint consensus requires both old and new majorities. Never
             // shrink a live three-voter group on a reachability observation.
@@ -375,7 +395,8 @@ impl Controller {
                 hosts,
                 generation: 1,
                 phase: Phase::Starting,
-                retiring: None,
+                retiring: vec![],
+                revision: 1,
                 token: hex::encode(&keys[..32]),
                 route_key: hex::encode(&keys[32..]),
             },
@@ -384,9 +405,6 @@ impl Controller {
 
     pub(crate) fn expand(&mut self, broker: BrokerId) -> Result<()> {
         let mut p = self.placement(broker);
-        if p.phase != Phase::Serving || p.retiring.is_some() {
-            return Ok(());
-        }
         let conf = self.members()?;
         if conf.voters.len() != 3 || !conf.voters_outgoing.is_empty() {
             return Ok(());
@@ -397,18 +415,22 @@ impl Controller {
             {
                 p.hosts = conf.voters;
                 p.hosts.sort_unstable();
-                p.source = new;
-                p.retiring = Some(old);
+                if p.phase != Phase::Expanding {
+                    p.source = new;
+                }
+                p.revision += 1;
+                p.retiring.push(old);
                 return self.propose(broker, p);
             }
             return Ok(());
         }
-        if !conf.voters.contains(&p.source) {
+        if p.phase != Phase::Serving || !conf.voters.contains(&p.source) {
             return Ok(());
         }
         p.hosts = conf.voters;
         p.hosts.sort_unstable();
         p.generation += 1;
+        p.revision += 1;
         // Clients from the old generation must never reconnect to the
         // target before every stream has been restored and verified.
         let mut token = [0u8; 32];
@@ -418,20 +440,15 @@ impl Controller {
         self.propose(broker, p)
     }
 
-    pub(crate) fn activate(
-        &mut self,
-        broker: BrokerId,
-        source: u64,
-        generation: u64,
-    ) -> Result<()> {
+    pub(crate) fn activate(&mut self, broker: BrokerId, source: u64, revision: u64) -> Result<()> {
         let mut p = self.placement(broker);
-        if p.generation != generation
+        if p.revision != revision
             || p.source != source
-            || (p.retiring.is_none() && !matches!(p.phase, Phase::Starting | Phase::Expanding))
+            || (p.retiring.is_empty() && !matches!(p.phase, Phase::Starting | Phase::Expanding))
         {
             return Ok(());
         }
-        p.retiring = None;
+        p.retiring.clear();
         p.phase = Phase::Serving;
         self.propose(broker, p)
     }
@@ -676,6 +693,66 @@ mod tests {
                 assert!(!view(&open(leader)).turn().unwrap().granted);
             }
         }
+    }
+
+    #[test]
+    fn revoked_coordinator_is_replaceable_even_during_start_and_repair() {
+        let d = tempfile::tempdir().unwrap();
+        let open = |id: u64| {
+            Controller::open(&d.path().join(id.to_string()), "sample", id, id == 1).unwrap()
+        };
+        let mut nodes = Nodes::from([(1, open(1)), (2, open(2)), (3, open(3))]);
+        for _ in 0..90 {
+            tick(&mut nodes);
+        }
+        let leader = *nodes.iter().find(|(_, n)| n.is_leader()).unwrap().0;
+        nodes.get_mut(&leader).unwrap().create(PRIMARY).unwrap();
+        for _ in 0..20 {
+            tick(&mut nodes);
+        }
+        let mut revoked = std::collections::BTreeSet::new();
+        for (failed, replacement) in [(leader, 4), (4, 5)] {
+            revoked.insert(failed);
+            nodes.remove(&failed);
+            nodes.insert(replacement, open(replacement));
+            let ids: Vec<_> = nodes.keys().copied().collect();
+            for _ in 0..140 {
+                for n in nodes.values_mut().filter(|n| n.is_leader()) {
+                    n.reconcile(&ids, &revoked).unwrap();
+                    let _ = n.expand(PRIMARY);
+                }
+                tick(&mut nodes);
+            }
+            for n in nodes.values() {
+                let p = n.placement(PRIMARY);
+                assert_eq!(p.source, replacement);
+                assert_eq!(p.hosts, ids);
+                assert_eq!(p.retiring.len(), revoked.len());
+            }
+        }
+        let n = nodes.values_mut().find(|n| n.is_leader()).unwrap();
+        n.activate(PRIMARY, 4, 2).unwrap();
+        assert!(n.idle());
+        n.activate(PRIMARY, 5, 3).unwrap();
+        for _ in 0..20 {
+            tick(&mut nodes);
+        }
+        assert!(
+            nodes
+                .values()
+                .all(|n| n.placement(PRIMARY).phase == Phase::Serving)
+        );
+    }
+
+    #[test]
+    fn losing_the_seed_log_never_refounds_the_network() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("state.redb");
+        drop(Controller::open(&path, "network", 1, true).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(Controller::open(&path, "network", 1, true).is_err());
+        drop(Database::create(&path).unwrap());
+        assert!(Controller::open(&path, "network", 1, true).is_err());
     }
 
     #[test]

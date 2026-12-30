@@ -270,9 +270,11 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             tracing::warn!(%error,"Automatic updates unavailable");
         }
         let dir = state.runtime_config().data_dir.clone();
+        let brokers = state.databases.brokers.clone();
         crate::supervision::watchdog(move || {
             let dir = dir.clone();
-            async move { crate::proxy_feed::probe(&dir).await.unwrap_or(false) }
+            let progressing = brokers.progressing();
+            async move { progressing && crate::proxy_feed::probe(&dir).await.unwrap_or(false) }
         });
         crate::supervision::notify("READY=1")?;
         tokio::select! {

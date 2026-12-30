@@ -292,6 +292,15 @@ impl Executor {
                 }
             }
         }
+        if self.id == p.source && !p.retiring.is_empty() {
+            for &retired in &p.retiring {
+                crate::stream::remove_server(
+                    url(self.ip, self.ports.client),
+                    repair_key(&p.token),
+                    &server_name(retired),
+                )?;
+            }
+        }
         if p.phase != Phase::Serving {
             self.bus.pause();
             if self.id != p.source {
@@ -311,7 +320,7 @@ impl Executor {
             if p.phase == Phase::Expanding {
                 self.migrate(work, &target)?;
             }
-            return Ok(Some(p.generation));
+            return Ok(Some(p.revision));
         }
         // Only the committed Serving placement allows removal of staging
         // snapshots. Retain the encrypted original as a recovery point.
@@ -326,19 +335,12 @@ impl Executor {
                 .connect(endpoints.clone(), p.token.clone(), p.hosts.len())?;
             self.endpoints = endpoints;
         }
-        if let Some(retired) = p.retiring
-            && self.id == p.source
-        {
+        if !p.retiring.is_empty() && self.id == p.source {
             // The replacement has joined the existing cluster. Ask the
             // metadata leader to move all stream replicas off the old peer.
             // Repeat after a crash until every stream has a current quorum.
             let local = Bus::default();
             local.connect(vec![url(self.ip, self.ports.client)], p.token.clone(), 3)?;
-            crate::stream::remove_server(
-                url(self.ip, self.ports.client),
-                repair_key(&p.token),
-                &server_name(retired),
-            )?;
             for name in local.stream_names()? {
                 let info = local.inspect(&name)?;
                 aligned(&info)?;
@@ -371,7 +373,7 @@ impl Executor {
                     return Err("waiting for replacement replicas".into());
                 }
             }
-            return Ok(Some(p.generation));
+            return Ok(Some(p.revision));
         }
         Ok(None)
     }
@@ -475,8 +477,9 @@ impl Executor {
     }
 }
 
-fn aligned(info: &Value) -> Result<()> {
-    if info["config"]["num_replicas"] != 3
+pub(crate) fn aligned(info: &Value) -> Result<()> {
+    if info["cluster"]["leader"].as_str().is_none_or(str::is_empty)
+        || info["config"]["num_replicas"] != 3
         || !info["cluster"]["replicas"].as_array().is_some_and(|rs| {
             rs.len() == 2
                 && rs.iter().all(|r| {
