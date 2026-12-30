@@ -297,6 +297,7 @@ mod tests {
         );
         assert!(store.pending_compose_deployments().unwrap().is_empty());
         store.delete_app("app", "production").unwrap();
+        store.finish_delete("app/production").unwrap();
         assert_eq!(
             store.workflow_schedule_revision("app/production").unwrap(),
             None

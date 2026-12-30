@@ -18,6 +18,7 @@ pub(super) const DATABASES: TableDefinition<&str, (&str, u64, &str, &[u8])> =
     TableDefinition::new("databases");
 pub(super) const REVISIONS: TableDefinition<&str, i64> = TableDefinition::new("schedule_revisions");
 pub(super) const PENDING: TableDefinition<&str, &str> = TableDefinition::new("compose_pending");
+pub(super) const DELETING: TableDefinition<&str, ()> = TableDefinition::new("deleting");
 pub(super) const PENDING_HTTP: TableDefinition<&str, &str> = TableDefinition::new("http_pending");
 pub(super) const MODE: TableDefinition<(), &str> = TableDefinition::new("server_mode");
 pub(super) const LOCK: TableDefinition<(), (&str, i64)> = TableDefinition::new("upgrade_lock");
@@ -44,6 +45,7 @@ pub(super) fn initialize(tx: &WriteTransaction) -> Result<(), StateStoreError> {
     tx.open_table(REVISIONS)?;
     tx.open_table(PENDING)?;
     tx.open_table(PENDING_HTTP)?;
+    tx.open_table(DELETING)?;
     tx.open_table(LOCK)?;
     tx.open_table(MODE)?.insert((), "normal")?;
     tx.open_table(DRAIN)?.insert((), (false, 0))?;

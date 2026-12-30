@@ -161,6 +161,12 @@ fn delete_app_removes_only_its_own_releases() {
     store.upsert_app(&other_env, &routes).unwrap();
 
     store.delete_app("my-app", "production").unwrap();
+    assert!(store.deleting(&cfg.deployment_id()).unwrap());
+    assert!(!store.deleting(&other_env.deployment_id()).unwrap());
+    assert!(store.upsert_app(&cfg, &routes).is_err());
+    store.delete_app("my-app", "production").unwrap();
+    store.finish_delete(&cfg.deployment_id()).unwrap();
+    assert!(!store.deleting(&cfg.deployment_id()).unwrap());
 
     let apps = store.load_apps().unwrap();
     assert_eq!(apps.len(), 1);

@@ -369,21 +369,8 @@ impl crate::ServerState {
             crate::compose_runtime::socket_root(&self.runtime.data_dir).join(project),
         );
 
-        let bus = self.databases.brokers.primary().bus.clone();
-        let scope = app_name.to_owned();
-        if let Err(error) = tokio::task::spawn_blocking(move || bus.retire_project(&scope))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|result| result.map_err(|e| e.to_string()))
-        {
-            return Response::error(format!(
-                "Could not retire project history. Retry deletion: {error}"
-            ));
-        }
-
-        // Commit the durable deletion before detaching in-memory state or
-        // removing files. A failure leaves the app registered, routable and
-        // intact on disk so the operator can retry the delete.
+        // Retire shared history only once this release can no longer
+        // restart. An interrupted cleanup is retried by the same command.
         if let Err(e) = self.state_store.delete_app(&name, &environment) {
             tracing::warn!(
                 app = app_name,
@@ -409,6 +396,18 @@ impl crate::ServerState {
 
         self.channel_credentials_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let bus = self.databases.brokers.primary().bus.clone();
+        let scope = app_name.to_owned();
+        if let Err(error) = tokio::task::spawn_blocking(move || bus.retire_project(&scope))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|result| result.map_err(|e| e.to_string()))
+        {
+            return Response::error(format!(
+                "Could not retire project history. Retry deletion: {error}"
+            ));
+        }
+
         let removed = std::fs::remove_dir_all(&app_root);
         self.request_image_gc();
         if let Err(e) = removed
@@ -427,11 +426,15 @@ impl crate::ServerState {
             ));
         }
 
-        {
-            let mut locks = self.deploy_locks.write().await;
-            locks.remove(app_name);
+        if let Err(error) = self.state_store.finish_delete(app_name) {
+            return Response::error(format!("Retry deletion to finish cleanup: {error}"));
         }
 
+        // A waiting retry must share this lock with the next deployment.
+        let mut locks = self.deploy_locks.write().await;
+        if Arc::strong_count(&lock) == 2 {
+            locks.remove(app_name);
+        }
         Response::ok(serde_json::json!({
             "status": "deleted",
             "app": app_name,

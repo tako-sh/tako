@@ -61,6 +61,19 @@ impl crate::ServerState {
         if let Err(msg) = validate_app_name(app_name) {
             return Response::error(msg);
         }
+        let (name, environment) = requested_deployment_identity(app_name);
+        match self
+            .state_store
+            .deleting(&tako_core::project_deployment_id(&name, &environment))
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                return Response::error(format!("Retry deletion of {app_name} before redeploying"));
+            }
+            Err(error) => {
+                return Response::error(format!("Cannot check pending deletion: {error}"));
+            }
+        }
         if let Err(msg) = validate_release_version(version) {
             return Response::error(msg);
         }
@@ -129,15 +142,12 @@ impl crate::ServerState {
 
         let existing = self.project_manager.get_project(app_name);
         let mut config = existing.as_ref().map_or_else(
-            || {
-                let (name, environment) = requested_deployment_identity(app_name);
-                ProjectConfig {
-                    name,
-                    environment,
-                    min_instances: 1,
-                    max_instances: default_max_instances_for_host(),
-                    ..Default::default()
-                }
+            || ProjectConfig {
+                name,
+                environment,
+                min_instances: 1,
+                max_instances: default_max_instances_for_host(),
+                ..Default::default()
             },
             |app| app.config.read().clone(),
         );

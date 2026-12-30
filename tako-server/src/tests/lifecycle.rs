@@ -467,7 +467,8 @@ async fn delete_command_removes_persisted_state_for_next_boot() {
         300,
     );
     let app = state_a.project_manager.register_project(ProjectConfig {
-        name: "my-app/production".to_string(),
+        name: "my-app".to_string(),
+        environment: "production".to_string(),
         version: "v1".to_string(),
         path: release_dir.clone(),
         command: vec![
@@ -491,6 +492,28 @@ async fn delete_command_removes_persisted_state_for_next_boot() {
         .await
         .unwrap();
 
+    // Simulate a crash after removing the durable deployment, before
+    // retiring history and removing local files.
+    state_a
+        .state_store
+        .delete_app("my-app", "production")
+        .unwrap();
+    drop(state_a);
+    let state_a = ServerState::new(
+        temp.path().into(),
+        cert_manager.clone(),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    state_a.restore_from_state_store().await.unwrap();
+    assert!(
+        state_a
+            .project_manager
+            .get_project("my-app/production")
+            .is_none()
+    );
+    assert!(state_a.state_store.deleting("my-app/production").unwrap());
     let response = state_a
         .handle_command(Command::Delete {
             app: "my-app/production".to_string(),
@@ -498,6 +521,7 @@ async fn delete_command_removes_persisted_state_for_next_boot() {
         .await;
     assert!(matches!(response, Response::Ok { .. }));
 
+    assert!(!state_a.state_store.deleting("my-app/production").unwrap());
     let state_b = ServerState::new(
         temp.path().to_path_buf(),
         cert_manager,

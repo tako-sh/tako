@@ -79,7 +79,26 @@ impl StateStore {
             let next_app = format!("{app}\0");
             tx.open_table(ROUTING)?
                 .retain_in((app.as_str(), "")..(next_app.as_str(), ""), |_, _| false)?;
+            // A crash after this commit must neither resurrect the old
+            // release nor let a new generation inherit its broker history.
             tx.open_table(APPS)?.remove((name, environment))?;
+            tx.open_table(DELETING)?.insert(app.as_str(), ())?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn deleting(&self, app: &str) -> Result<bool, StateStoreError> {
+        Ok(self
+            .db
+            .begin_read()?
+            .open_table(DELETING)?
+            .get(app)?
+            .is_some())
+    }
+
+    pub(crate) fn finish_delete(&self, app: &str) -> Result<(), StateStoreError> {
+        self.write(|tx| {
+            tx.open_table(DELETING)?.remove(app)?;
             Ok(())
         })
     }
@@ -123,6 +142,11 @@ pub(super) fn upsert_app_on(
     routes: &[String],
 ) -> Result<(), StateStoreError> {
     let app = config.deployment_id();
+    if tx.open_table(DELETING)?.get(app.as_str())?.is_some() {
+        return Err(StateStoreError::InvalidData(format!(
+            "Retry deletion of {app} before redeploying"
+        )));
+    }
     let key = (config.name.as_str(), config.environment.as_str());
     let mut apps = tx.open_table(APPS)?;
     let mut routing = tx.open_table(ROUTING)?;
