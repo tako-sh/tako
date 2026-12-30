@@ -82,6 +82,14 @@ ${SERVICE_SETUP}`;
 }
 
 describe("ServerServiceTests", () => {
+  test("the proxy can serve SQL before the agent reports application readiness", () => {
+    const unit = SOURCE.split("cat > /etc/systemd/system/tako-proxy.service <<EOF")[1]!.split("\nEOF")[0]!;
+    expect(unit).toContain("Wants=tako-agent.service");
+    expect(unit).toMatch(/^After=.*tako-proxy\.socket/m);
+    expect(unit).not.toMatch(/^After=.*tako-agent\.service/m);
+    expect(unit).toContain("TimeoutStartSec=180");
+  });
+
   test("network activation failure prevents proxy handoff", () => {
     const { result, calls } = runSetup({ runtimeFails: true });
     expectFail(result);

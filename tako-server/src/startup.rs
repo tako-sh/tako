@@ -329,7 +329,9 @@ pub(super) fn proxy(args: crate::ProxyArgs) -> Result<(), Box<dyn std::error::Er
     };
     rt.block_on(async {
         view.subscribe().await?;
-        view.sql.listen(native_services.clone())
+        view.sql.listen(native_services.clone())?;
+        view.wait_for_routes().await;
+        Ok::<(), std::io::Error>(())
     })?;
     let server_config = read_server_config(&data_dir);
     let trusted_proxy_config = match server_config.trusted_proxy.as_ref() {

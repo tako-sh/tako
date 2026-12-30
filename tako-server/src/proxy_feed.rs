@@ -94,6 +94,14 @@ impl Progress {
             .await
     }
 
+    pub(crate) fn active_requests(&self) -> usize {
+        self.0.borrow().as_ref().map_or(0, |readers| {
+            readers
+                .values()
+                .fold(0usize, |n, reader| n.saturating_add(reader.active))
+        })
+    }
+
     pub(crate) async fn drained(&self) -> io::Result<()> {
         if self.0.borrow().is_none() {
             return Ok(());
@@ -249,6 +257,7 @@ impl Snapshot {
 #[derive(Clone)]
 pub(crate) struct View {
     pub sql: Arc<crate::databases::gateway::Gateway>,
+    routes_ready: Arc<tokio::sync::Notify>,
     pending: Arc<parking_lot::Mutex<BTreeSet<tako_db::DatabaseId>>>,
     pub lb: Arc<LoadBalancer>,
     pub routes: Arc<RwLock<RouteTable>>,
@@ -267,6 +276,7 @@ impl View {
         manager.agent = Some(data_dir.join(SOCKET));
         Self {
             sql: Arc::new(crate::databases::gateway::Gateway::new(data_dir)),
+            routes_ready: Default::default(),
             pending: Default::default(),
             lb: Arc::new(LoadBalancer::new(Arc::new(manager))),
             routes: Default::default(),
@@ -353,6 +363,7 @@ impl View {
         self.generation
             .store(snapshot.generation, Ordering::Release);
         self.draining.store(snapshot.draining, Ordering::Release);
+        self.routes_ready.notify_one();
         Ok(())
     }
 }
@@ -610,6 +621,12 @@ async fn refresh(
 }
 
 impl View {
+    /// A cold proxy must start SQL before waiting for app readiness, but
+    /// must not accept HTTP or replace a working proxy on a partial snapshot.
+    pub(crate) async fn wait_for_routes(&self) {
+        self.routes_ready.notified().await;
+    }
+
     pub(crate) async fn subscribe(&self) -> io::Result<()> {
         let path = self.lb.project_manager().agent.clone().unwrap();
         let mut observers = Observers::default();
@@ -899,6 +916,7 @@ mod tests {
         let view = View::new(dir.path());
         let mut observers = Observers::default();
         let id = state.project_manager().list_projects().pop().unwrap();
+        let cold = View::new(dir.path());
         view.publish(Snapshot::capture(&state), &mut observers)
             .unwrap();
         state.recovering_routes.store(true, Ordering::Release);
@@ -906,7 +924,13 @@ mod tests {
         view.publish(Snapshot::capture(&state), &mut observers)
             .unwrap();
         assert!(view.lb.get_backend(&id).is_some());
+        cold.publish(Snapshot::capture(&state), &mut Observers::default())
+            .unwrap();
+        assert!(timeout(TICK / 10, cold.wait_for_routes()).await.is_err());
         state.recovering_routes.store(false, Ordering::Release);
+        cold.publish(Snapshot::capture(&state), &mut Observers::default())
+            .unwrap();
+        timeout(TICK, cold.wait_for_routes()).await.unwrap();
         view.publish(Snapshot::capture(&state), &mut observers)
             .unwrap();
         assert!(view.lb.get_backend(&id).is_none());

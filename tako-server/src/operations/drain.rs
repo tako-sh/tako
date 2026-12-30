@@ -173,8 +173,12 @@ impl crate::ServerState {
 
         // The proxy can have admitted a request since its last report,
         // including one that has yet to select a backend.
+        // A background cleanup retry has a past request deadline. Still
+        // allow two proxy refreshes before declaring the drain complete.
+        let acknowledgement_deadline =
+            deadline.max(cleanup_deadline.min(Instant::now() + Duration::from_secs(1)));
         let proxy_idle = matches!(
-            tokio::time::timeout_at(deadline, self.proxy_progress.drained()).await,
+            tokio::time::timeout_at(acknowledgement_deadline, self.proxy_progress.drained()).await,
             Ok(Ok(()))
         );
         loop {
@@ -295,8 +299,12 @@ impl crate::ServerState {
         let workflows = self.workflows.server_drain_status();
         report.remaining_workflow_workers = workflows.workers;
         report.remaining_workflow_background_tasks = workflows.background_tasks;
-        report.remaining_proxy_requests = self.proxy_requests.active_count();
-        report.completed = report.remaining_instances == 0
+        report.remaining_proxy_requests = self
+            .proxy_requests
+            .active_count()
+            .saturating_add(self.proxy_progress.active_requests());
+        report.completed = proxy_idle
+            && report.remaining_instances == 0
             && report.remaining_proxy_requests == 0
             && workflows.is_complete()
             && report.errors.is_empty();

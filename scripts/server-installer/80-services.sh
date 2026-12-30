@@ -111,7 +111,7 @@ EOF
 Description=Tako Server HTTP and TLS proxy
 Requires=tako-proxy.socket
 Wants=tako-agent.service
-After=tako-proxy.socket
+After=tako-proxy.socket tako-network-agent.service tako-updater-recover.service
 
 [Service]
 Type=notify
