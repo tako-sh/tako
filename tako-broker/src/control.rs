@@ -29,6 +29,7 @@ type Placements = BTreeMap<BrokerId, Placement>;
 
 #[derive(Serialize, Deserialize)]
 enum Change {
+    Database(crate::database::Claim),
     Rollout(rollout::State),
     Placement {
         broker: BrokerId,
@@ -44,6 +45,7 @@ enum Change {
 struct State {
     placements: Placements,
     releases: Catalog,
+    databases: crate::database::Claims,
     rollout: rollout::State,
 }
 
@@ -201,6 +203,29 @@ impl Controller {
             .cloned()
             .unwrap_or_default()
     }
+    pub(crate) fn databases(&self) -> &crate::database::Claims {
+        &self.state.databases
+    }
+
+    pub(crate) fn reserve_database(
+        &mut self,
+        server: u64,
+        request: crate::database::Reservation,
+    ) -> Result<()> {
+        if !self.idle() {
+            return Ok(());
+        }
+        let members = self.members()?;
+        if !members.voters.contains(&server) && !members.learners.contains(&server) {
+            return Ok(());
+        }
+        if let Some(claim) = request.decide(&self.state.databases, server)? {
+            self.node
+                .propose(vec![], serde_json::to_vec(&Change::Database(claim))?)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn releases(&self) -> &Catalog {
         &self.state.releases
     }
@@ -477,6 +502,11 @@ impl Controller {
             if !e.data.is_empty() {
                 match e.get_entry_type() {
                     EntryType::EntryNormal => match serde_json::from_slice(&e.data)? {
+                        Change::Database(claim) => {
+                            self.state
+                                .databases
+                                .insert(claim.reservation.name.clone(), claim);
+                        }
                         Change::Rollout(next) => self.state.rollout.commit(next, e.index),
                         Change::Placement { broker, placement } => {
                             self.state.placements.insert(broker, placement);
@@ -625,6 +655,64 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn concurrent_database_creates_share_one_winner_across_restart_and_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |id: u64| {
+            Controller::open(&dir.path().join(id.to_string()), "test", id, id == 1).unwrap()
+        };
+        let mut nodes: Nodes = (1..=3).map(|id| (id, open(id))).collect();
+        let request = |byte: u8, vacant_revision| crate::database::Reservation {
+            name: "shop".into(),
+            generation: hex::encode([byte; 16]),
+            nonce: [byte; 16],
+            engine: tako_core::DatabaseEngine::Sql,
+            vacant_revision,
+        };
+        for _ in 0..70 {
+            tick(&mut nodes);
+        }
+        let leader = nodes[&1].leader();
+        nodes
+            .get_mut(&leader)
+            .unwrap()
+            .reserve_database(2, request(1, 0))
+            .unwrap();
+        nodes
+            .get_mut(&leader)
+            .unwrap()
+            .reserve_database(3, request(2, 0))
+            .unwrap();
+        assert!(nodes[&leader].databases().is_empty());
+        for _ in 0..20 {
+            tick(&mut nodes);
+        }
+        drop(nodes);
+        let mut nodes: Nodes = (1..=3).map(|id| (id, open(id))).collect();
+        for _ in 0..70 {
+            tick(&mut nodes);
+        }
+        for (server, byte, revision, winner) in
+            [(3, 2, 0, 1), (2, 3, 0, 1), (3, 4, 2, 4), (2, 5, 0, 4)]
+        {
+            let leader = nodes[&1].leader();
+            nodes
+                .get_mut(&leader)
+                .unwrap()
+                .reserve_database(server, request(byte, revision))
+                .unwrap();
+            for _ in 0..20 {
+                tick(&mut nodes);
+            }
+            for node in nodes.values() {
+                assert_eq!(
+                    node.databases()["shop"].reservation.generation,
+                    hex::encode([winner; 16])
+                );
+            }
+        }
+    }
+
     #[test]
     fn grants_require_learners_and_a_committed_majority() {
         use rollout::{Action, Attempt, Release, Votes};

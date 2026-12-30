@@ -45,7 +45,7 @@ pub type Members = Arc<dyn Fn() -> Membership + Send + Sync>;
 const CONTROL: u16 = 9851;
 // A compacted catalog can be larger than an individual entry. Reserve
 // enough room for base64, the control membership and placement credentials.
-const MAX_FRAME: usize = 6 * 1024 * 1024;
+const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_ORDINARY: usize = 512 * 1024;
 
 pub fn node_id(device: &str) -> Result<u64> {
@@ -118,6 +118,7 @@ impl Broker {
 #[derive(Clone)]
 pub struct Brokers {
     reports: crate::catalog::Reports,
+    directory: crate::database::Directory,
     pub rollouts: crate::rollout::Rollouts,
     admitted: Arc<BTreeMap<BrokerId, Broker>>,
     stop: watch::Sender<bool>,
@@ -142,6 +143,7 @@ impl Brokers {
             .collect();
         Self {
             reports: Default::default(),
+            directory: Default::default(),
             rollouts: Default::default(),
             admitted: Arc::new(admitted),
             stop: watch::channel(false).0,
@@ -153,6 +155,37 @@ impl Brokers {
     /// independently of whether anyone has created a JetStream broker.
     pub fn publish_releases(&self, local: crate::Inventory) -> Result<()> {
         self.reports.set(local)
+    }
+
+    pub fn take_reservation(
+        &self,
+        name: &str,
+        generation: &str,
+        engine: tako_core::DatabaseEngine,
+    ) -> bool {
+        self.directory.take_reservation(name, generation, engine)
+    }
+
+    pub async fn reserve_database(
+        &self,
+        name: String,
+        vacant_revision: u64,
+        generation: String,
+        engine: tako_core::DatabaseEngine,
+    ) -> Result<String> {
+        tako_core::validate_database_name(&name)?;
+        tako_core::validate_database_generation(&generation)?;
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+        self.directory
+            .reserve(crate::database::Reservation {
+                name,
+                vacant_revision,
+                generation,
+                engine,
+                nonce,
+            })
+            .await
     }
 
     pub fn release_replicas(&self, app: &str) -> Vec<tako_core::ReleaseReplica> {
@@ -195,6 +228,7 @@ impl Brokers {
 enum Frame {
     Raft(#[serde(with = "crate::binary")] Vec<u8>),
     Report(crate::catalog::Update),
+    Reserve(crate::database::Reservation),
     Rollout(crate::rollout::Report),
     Create(BrokerId),
     Activate(BrokerId, u64),
@@ -555,6 +589,7 @@ impl Agent {
         loop {
             let mut reconcile = false;
             let mut incoming_report = None;
+            let mut reservation = None;
             let mut rollout = None;
             let c = &mut self.controller;
             tokio::select! {
@@ -582,6 +617,9 @@ impl Agent {
                     }
                     Some(Event::Incoming(id, Frame::Rollout(report), _budget)) => {
                         rollout = Some((id, report));
+                    }
+                    Some(Event::Incoming(id, Frame::Reserve(request), _budget)) => {
+                        reservation = Some((id, request));
                     }
                     Some(Event::Incoming(id, Frame::Report(update), _budget)) => {
                         incoming_report = Some((id, update));
@@ -625,6 +663,23 @@ impl Agent {
                         }
                     }
                 }
+            }
+            if reconcile
+                && admitted
+                && c.leader() != 0
+                && let Some(request) = service.directory.pending()
+            {
+                if c.is_leader() {
+                    reservation = Some((self.id, request));
+                } else {
+                    outbound.push((c.leader(), Frame::Reserve(request), false));
+                }
+            }
+            if let Some((from, request)) = reservation
+                && peers.contains_key(&from)
+                && let Err(error) = c.reserve_database(from, request)
+            {
+                tracing::warn!(%error, "Rejected database reservation");
             }
             if c.is_leader()
                 && let Some((from, update)) = incoming_report
@@ -672,6 +727,9 @@ impl Agent {
             }
             // ready() has durably persisted the committed state before
             // anything becomes visible to management clients.
+            if admitted {
+                service.directory.resolve(c.databases(), self.id);
+            }
             service.reports.refresh(c.releases(), &peers);
             if reconcile {
                 service.rollouts.publish(if admitted {

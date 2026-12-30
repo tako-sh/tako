@@ -4,6 +4,8 @@
 mod catalog;
 #[cfg(any(feature = "server", feature = "local"))]
 mod config;
+#[cfg(feature = "server")]
+mod database;
 #[cfg(feature = "local")]
 mod local;
 #[cfg(feature = "server")]
