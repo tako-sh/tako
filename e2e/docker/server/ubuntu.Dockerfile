@@ -57,6 +57,7 @@ RUN --mount=type=bind,source=scripts/install-bun.sh,target=/tmp/install-bun.sh \
 # Start Ubuntu with no Tako binaries, units, or enrollment state.
 COPY e2e/docker/server/entrypoint.sh /usr/local/bin/tako-e2e-entrypoint.sh
 RUN --mount=type=bind,source=scripts,target=/source/scripts \
+    --mount=type=tmpfs,target=/tmp \
     --mount=type=secret,id=proxy_ca,mode=0444 \
   if [ -s /run/secrets/proxy_ca ]; then \
     export SSL_CERT_FILE=/run/secrets/proxy_ca CURL_CA_BUNDLE=/run/secrets/proxy_ca NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; \
@@ -65,7 +66,9 @@ RUN --mount=type=bind,source=scripts,target=/source/scripts \
     trap 'rm -f /tmp/e2e-apt.conf' EXIT; \
   fi; \
   set -eu; . /source/scripts/server-installer/50-dependencies.sh; \
+  . /source/scripts/server-installer/51-broker.sh; \
   install_umoci "$(uname -m)" /tmp/umoci /usr/local/libexec/tako/umoci; \
+  install_broker_tools "$(uname -m)" /tmp /usr/local/libexec/tako; \
   chmod +x /usr/local/bin/tako-e2e-entrypoint.sh
 
 EXPOSE 22
