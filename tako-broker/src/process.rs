@@ -344,9 +344,11 @@ impl Executor {
                 p.token.clone(),
                 p.hosts.len(),
             )?;
+            // Reserve the probe on the first server too. Expansion must fit
+            // even when applications have reserved every remaining byte.
+            let probe = target.workflows("@broker/health");
+            probe.ensure()?;
             if p.hosts.len() == 3 {
-                let probe = target.workflows("@broker/health");
-                probe.ensure()?;
                 aligned(&target.inspect(probe.name())?)?;
             }
             if p.phase == Phase::Expanding {
@@ -453,7 +455,11 @@ impl Executor {
                 thread::sleep(Duration::from_millis(100));
             }
             let mut streams = Vec::new();
+            let probe = source.workflows("@broker/health");
             for name in source.stream_names()? {
+                if name == probe.name() {
+                    continue; // The target has its own health stream.
+                }
                 if !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
                     return Err("invalid snapshot name".into());
                 }

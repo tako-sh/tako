@@ -355,4 +355,4 @@ Server drain records maintenance intent and rejects new app traffic while retain
 
 ### Broker storage limits
 
-KV, workflows and channel replay use separate JetStream accounts. Their file storage budgets are 6 GiB, 8 GiB and 2 GiB respectively. Stream reservations count against the relevant account. A full KV account rejects writes and keeps previously acknowledged values. It cannot consume the workflow reservation. All three accounts still share a process, CPU and disk. Monitor free space on each host and leave room for the operating system, backups and stream migration.
+KV, workflows and channel replay use separate JetStream accounts. Their file storage budgets are 6 GiB, 8 GiB and 2 GiB respectively. Stream reservations count against the relevant account. The workflow budget includes 8 MiB for broker health checks from the first server. A full KV account rejects writes and keeps previously acknowledged values. It cannot consume the workflow reservation. All three accounts still share a process, CPU and disk. Monitor free space on each host and leave room for the operating system, backups and stream migration.

@@ -463,9 +463,8 @@ impl Stream {
             .collect())
     }
     #[cfg(feature = "testing")]
-    pub fn reserve_max_kv_for_test(&self) -> Result<()> {
-        assert!(self.kind == Kind::Kv);
-        for _ in 0..6 {
+    pub fn grow_for_test(&self, doublings: u8) -> Result<()> {
+        for _ in 0..doublings {
             self.grow()?;
         }
         Ok(())

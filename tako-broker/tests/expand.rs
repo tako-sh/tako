@@ -55,7 +55,7 @@ async fn grow_while_preserving_data() {
     for i in 0..4 {
         let stream = nodes[0].primary().bus.namespace(&format!("large{i}"));
         stream.ensure().unwrap();
-        stream.reserve_max_kv_for_test().unwrap();
+        stream.grow_for_test(6).unwrap();
         stream.append("key", vec![i], None, None).unwrap();
     }
     let wf = nodes[0].primary().bus.workflows("deploy");
@@ -63,6 +63,16 @@ async fn grow_while_preserving_data() {
     assert_eq!(wf.append("tx", vec![1], Some(0), None).unwrap(), 1);
     let err = wf.append("tx", vec![2], Some(0), None).unwrap_err();
     assert!(tako_broker::stream::conflict(&err));
+    // Fill the 8 GiB workflow account. The deployment and health stream
+    // each reserve 8 MiB, then 16 .. 1024 MiB and three 2 GiB streams.
+    let bus = &nodes[0].primary().bus;
+    for i in 1..=10 {
+        let stream = bus.workflows(&format!("reserved{i}"));
+        stream.ensure().unwrap();
+        stream.grow_for_test(i.min(8)).unwrap();
+        stream.append("tx", vec![i], Some(0), None).unwrap();
+    }
+    assert!(bus.workflows("overflow").ensure().is_err());
     // A transient failure to read the network projection must fence the
     // agent, without terminating the already serving database process.
     let saved = std::mem::take(&mut *peers.write());
@@ -288,7 +298,7 @@ async fn many_small_apps_and_restart() {
     drop(broker);
     let broker = successor;
     broker.primary().ensure().await.unwrap();
-    assert_eq!(broker.primary().bus.stream_names().unwrap().len(), 128);
+    assert_eq!(broker.primary().bus.stream_names().unwrap().len(), 129);
     let wf = broker.primary().bus.workflows("project0/prod");
     assert_eq!(wf.next(10).unwrap().unwrap().bytes, vec![9; 1024 * 1024]);
     broker.stop();
