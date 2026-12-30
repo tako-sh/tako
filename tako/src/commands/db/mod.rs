@@ -2072,7 +2072,7 @@ async fn reset(
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     ctx.require_admin()?;
-    let (_, home) = ctx.database(name)?;
+    let (record, home) = ctx.database(name)?;
     if !force
         && database_users(&ctx.config, &ctx.network, DatabaseEngine::Sql)
             .get(name)
@@ -2120,6 +2120,8 @@ async fn reset(
                 &home,
                 Command::ResetDatabase {
                     name: name.to_owned(),
+                    generation: record.generation,
+                    force,
                     owner: Some(owner),
                     migrations: crate::database_migrations::to_wire(migrations),
                 },

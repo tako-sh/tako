@@ -460,6 +460,8 @@ pub enum Command {
     /// leaves the old one in place.
     ResetDatabase {
         name: String,
+        generation: String,
+        force: bool,
         #[serde(default)]
         owner: Option<String>,
         #[serde(default)]

@@ -1022,9 +1022,14 @@ impl ServerState {
             }
             Command::ResetDatabase {
                 name,
+                generation,
+                force,
                 owner,
                 migrations,
-            } => self.reset_database(&name, owner, migrations).await,
+            } => {
+                self.reset_database(&name, &generation, force, owner, migrations)
+                    .await
+            }
             Command::BeginDatabaseImport {
                 name,
                 size_bytes,
@@ -1675,10 +1680,40 @@ impl ServerState {
     async fn reset_database(
         &self,
         id: &str,
+        generation: &str,
+        force: bool,
         owner: Option<String>,
         migrations: Vec<tako_core::DatabaseMigration>,
     ) -> Result<serde_json::Value, String> {
+        let lock = self.databases.lock(id);
+        let _operation = lock.lock().await;
         let stored = self.hosted_database(id)?;
+        if stored.generation != generation {
+            return Err(format!(
+                "Database {id} was replaced. Refresh the network before resetting it."
+            ));
+        }
+        // Block new deployments and remote grants through the replacement.
+        // The caller's project file can't see other projects sharing this DB.
+        let _exclusive = self.databases.start_deleting(id)?;
+        if !force {
+            let info = self.database_info(&stored)?;
+            if info
+                .bindings
+                .iter()
+                .chain(&info.remote_grants)
+                .any(|scope| {
+                    scope
+                        .split('#')
+                        .next()
+                        .is_some_and(|app| app.ends_with("/production"))
+                })
+            {
+                return Err(format!(
+                    "{id} is used by a production environment. Pass --force to reset it anyway."
+                ));
+            }
+        }
         if !migrations.is_empty() && owner.as_deref().is_none_or(str::is_empty) {
             return Err("A reset with migrations must name the app they belong to.".into());
         }
@@ -1692,8 +1727,6 @@ impl ServerState {
                 sql: m.sql,
             })
             .collect();
-        let lock = self.databases.lock(id);
-        let _operation = lock.lock().await;
         let (result, mut warnings) = backups::replace_postgres(
             self,
             &stored,

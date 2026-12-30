@@ -701,6 +701,8 @@ async fn a_reset_waits_for_its_safety_backup() {
     crate::databases::backups::back_up(&state, ID).await;
     crate::databases::backups::set_down(BUCKET, true);
     let reset = || Command::ResetDatabase {
+        generation: GENERATION.into(),
+        force: false,
         name: ID.into(),
         owner: None,
         migrations: vec![],
@@ -1128,6 +1130,42 @@ async fn deployers_migrate_only_their_own_apps_databases() {
 }
 
 #[tokio::test]
+async fn reset_checks_all_production_grants_and_the_confirmed_generation() {
+    let temp = TempDir::new().unwrap();
+    let state = state(&temp);
+    create(&state, ID, None).await;
+    query(&state, ID, "CREATE TABLE items (name TEXT)").await;
+    ok(
+        &state,
+        Command::GrantDatabases {
+            app: "other/production".into(),
+            databases: vec![ID.into()],
+            keep_existing: false,
+        },
+    )
+    .await;
+    let reset = |generation: &str, force| Command::ResetDatabase {
+        name: ID.into(),
+        generation: generation.into(),
+        force,
+        owner: None,
+        migrations: vec![],
+    };
+    assert!(
+        error(&state, reset(GENERATION, false))
+            .await
+            .contains("--force")
+    );
+    assert!(
+        error(&state, reset("previous", true))
+            .await
+            .contains("replaced")
+    );
+    assert_eq!(count(&state, ID).await, 0);
+    ok(&state, reset(GENERATION, true)).await;
+}
+
+#[tokio::test]
 async fn reset_empties_a_database_after_a_safety_copy() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
@@ -1137,6 +1175,8 @@ async fn reset_empties_a_database_after_a_safety_copy() {
     ok(
         &state,
         Command::ResetDatabase {
+            generation: GENERATION.into(),
+            force: false,
             name: ID.into(),
             owner: None,
             migrations: Vec::new(),
@@ -1184,6 +1224,8 @@ async fn resets_apply_migrations_before_the_new_file_is_served() {
     let failed = error(
         &state,
         Command::ResetDatabase {
+            generation: GENERATION.into(),
+            force: false,
             name: ID.into(),
             owner: Some("shop".into()),
             migrations: vec![migration("0001_bad.sql", "CREATE TABLE")],
@@ -1199,6 +1241,8 @@ async fn resets_apply_migrations_before_the_new_file_is_served() {
     let reset = ok(
         &state,
         Command::ResetDatabase {
+            generation: GENERATION.into(),
+            force: false,
             name: ID.into(),
             owner: Some("shop".into()),
             migrations: vec![migration(
