@@ -143,6 +143,21 @@ fn upsert_and_load_round_trip() {
 }
 
 #[test]
+fn only_uncommitted_projects_can_abandon_history() {
+    let (_temp, store) = temp_store();
+    let cfg = sample_config();
+    let app = cfg.deployment_id();
+    assert!(store.history_unowned(&app).unwrap());
+    store.upsert_app(&cfg, &[]).unwrap();
+    assert!(!store.history_unowned(&app).unwrap());
+    assert!(store.history_unowned("my-app/staging").unwrap());
+    store.delete_app(&cfg.name, &cfg.environment).unwrap();
+    assert!(!store.history_unowned(&app).unwrap());
+    store.finish_delete(&app).unwrap();
+    assert!(store.history_unowned(&app).unwrap());
+}
+
+#[test]
 fn delete_app_removes_only_its_own_releases() {
     let (_temp, store) = temp_store();
 

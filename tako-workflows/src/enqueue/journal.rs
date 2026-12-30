@@ -314,10 +314,17 @@ fn frames<'a>(
 
 impl Journal {
     pub(super) fn open(bus: &Bus, app: &str, create: bool) -> Result<Self> {
-        let log = bus.workflows(&bus.project_scope(app).map_err(unavailable)?);
-        if create {
+        let log = if create {
+            let log = bus.workflows(&bus.project_scope(app).map_err(unavailable)?);
             log.ensure().map_err(unavailable)?;
-        }
+            log
+        } else {
+            let scope = bus
+                .history_scope(app)
+                .map_err(unavailable)?
+                .ok_or_else(|| unavailable("project has no registered history"))?;
+            bus.workflows(&scope)
+        };
         let mut index = Index::new()?;
         let (first, last) = log.bounds().map_err(unavailable)?;
         index.refresh(&log, first, last)?;
@@ -393,6 +400,26 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires nats-server"]
+    fn operator_open_never_creates_or_revives_a_workflow_stream() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cluster = tako_broker::testing::Cluster::new(root.path(), 92, 1);
+        cluster.start();
+        let owner = cluster.connect(0);
+        let observer = cluster.connect(0);
+        let app = "shop/production";
+        let log = owner.workflows(app);
+        assert!(Journal::open(&observer, app, false).is_err());
+        assert!(log.info(false).unwrap().is_none());
+        Journal::open(&owner, app, true).unwrap();
+        Journal::open(&observer, app, false).unwrap();
+        log.delete().unwrap();
+        assert!(Journal::open(&observer, app, false).is_err());
+        assert!(log.info(false).unwrap().is_none());
+    }
 
     #[test]
     fn compact_checkpoint_replays_over_a_thousand_frames_as_one_commit() {

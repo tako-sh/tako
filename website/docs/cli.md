@@ -286,7 +286,7 @@ tako destroy ...
 
 Deletes one deployment target, drains and stops the app, removes runtime state and its database and KV store bindings, and removes the server-side app data tree for that app/environment on the selected server. Hosted databases and KV stores are not deleted; use `tako db delete` or `tako kv delete`.
 
-**Deleting the last server copy using the environment’s broker history permanently removes workflow runs and channel replay.** Revoking a failed server preserves that history for its replacement. Recreating a deleted project and environment starts fresh. If the broker is unavailable, retry deletion when it recovers. To keep the history for a later restart, use `tako stop`.
+**Deleting the last server copy using the environment’s broker history permanently removes workflow runs and channel replay.** An idle copy that has never opened durable history does not retain it. Inspecting runs from a different server does not create a copy. Revoking a failed server preserves that history for its replacement. Recreating a deleted project and environment starts fresh. If the broker is unavailable, retry deletion when it recovers. To keep the history for a later restart, use `tako stop`.
 
 For Compose, `tako delete` removes the entire group on the selected server and preserves named volumes. To remove one service, edit the Compose file and redeploy.
 

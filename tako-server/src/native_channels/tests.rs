@@ -252,6 +252,30 @@ fn signatures_bind_both_identities_challenges_network_and_direction() {
         .is_err()
     );
 }
+#[tokio::test]
+async fn unregister_drops_channel_writer_and_live_registration() {
+    let mut broker = Broker::new(Budget::new(8 * MAX_FRAME), local_id());
+    let target = ChannelTarget::Broker {
+        socket: Default::default(),
+    };
+    broker
+        .local(Request::Register { app: app(), target })
+        .await
+        .unwrap();
+    let store = Arc::downgrade(&broker.apps[&app()].store);
+    for _ in 0..2 {
+        assert!(matches!(
+            broker
+                .local(Request::Unregister { app: app() })
+                .await
+                .unwrap(),
+            Reply::Response(Response::Ok)
+        ));
+    }
+    assert!(broker.apps.is_empty());
+    assert!(store.upgrade().is_none());
+}
+
 async fn new_broker() -> (TestReplay, Broker) {
     let replay = TestReplay::start(app().as_str());
     let broker = broker_for(&replay, local_id(), Budget::new(8 * MAX_FRAME)).await;

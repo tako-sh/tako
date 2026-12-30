@@ -327,6 +327,12 @@ impl Broker {
                     Response::Rejected
                 }
             }
+            Request::Unregister { app } => {
+                self.notify(&app, Notification::BackendChanged);
+                self.live.lock().apps.remove(&app);
+                self.apps.remove(&app);
+                Response::Ok
+            }
             Request::Register { app, target } => {
                 if self.register(app, target, deadline).await.is_ok() {
                     Response::Ok

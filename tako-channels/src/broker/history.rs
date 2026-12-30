@@ -201,10 +201,30 @@ fn prune(stream: &Stream, now: i64, offset: usize) -> Result<usize> {
 }
 
 pub(super) fn execute(bus: &Bus, req: Request) -> Result<serde_json::Value> {
-    let stream = bus.channels(&bus.project_scope(&req.app).map_err(unavailable)?);
-    stream.ensure().map_err(unavailable)?;
-    for _ in 0..16 {
-        let info = bus.inspect(stream.name()).map_err(unavailable)?;
+    // A proxy may still be polling or pruning as the agent deletes the
+    // project. Background work must never reopen a retired generation.
+    let background = matches!(&req.op, Operation::Prune(_) | Operation::Heads(..));
+    let absent = || match &req.op {
+        Operation::Prune(_) => Ok(serde_json::json!(0)),
+        Operation::Heads(..) => Ok(serde_json::json!([[], 0])),
+        _ => Err(unavailable("stream removed")),
+    };
+    let scope = if background {
+        let Some(scope) = bus.registered_scope(&req.app).map_err(unavailable)? else {
+            return absent();
+        };
+        scope
+    } else {
+        bus.project_scope(&req.app).map_err(unavailable)?
+    };
+    let stream = bus.channels(&scope);
+    for attempt in 0..16 {
+        let Some(info) = stream
+            .info(!background && attempt == 0)
+            .map_err(unavailable)?
+        else {
+            return absent();
+        };
         let last = info["state"]["last_seq"]
             .as_u64()
             .ok_or_else(|| invalid("sequence"))?;
@@ -384,6 +404,57 @@ fn prune_removes_only_the_expired_prefix() {
     assert_eq!(oldest(), first);
     prune(&stream, 4_001, 0).unwrap();
     assert_eq!(oldest(), second);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires nats-server"]
+fn polling_and_pruning_never_recreate_retired_streams() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cluster = tako_broker::testing::Cluster::new(root.path(), 14, 1);
+    cluster.start();
+    let bus = cluster.connect(0);
+    let app = "shop/production";
+    let stream = bus.channels(app);
+    let client = Client::new(Endpoint::Direct(bus), app.into());
+    let _ = client.replay_cursor("orders", None).unwrap();
+    let keys = ["orders".to_string()];
+    client.latest_ids(&keys).unwrap();
+    stream.delete().unwrap();
+    client.prune().unwrap();
+    assert_eq!(client.latest_ids(&keys).unwrap(), (Vec::new(), true));
+    assert!(stream.info(false).unwrap().is_none());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires nats-server"]
+fn full_stream_after_restart_prunes_even_if_first_publish_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cluster = tako_broker::testing::Cluster::new(root.path(), 87, 1);
+    cluster.start();
+    let bus = cluster.connect(0);
+    let app = "shop/production";
+    let stream = bus.channels(app);
+    stream.ensure().unwrap();
+    let key = subject("retention");
+    let mut entry = Entry::empty(1_000).unwrap();
+    entry.lifecycle.inactivity_ttl_ms = 1;
+    // Leave room for record headers, but not for another event.
+    let payload = ChannelPublishPayload {
+        r#type: "message".into(),
+        data: serde_json::json!("x".repeat(tako_broker::stream::REPLAY_LIMIT as usize / 41 + 2048)),
+    };
+    entry.event = Some(payload.clone());
+    let bytes = serde_json::to_vec(&entry).unwrap();
+    for _ in 0..40 {
+        stream.append(&key, bytes.clone(), None, None).unwrap();
+    }
+    let client = Client::new(Endpoint::Direct(bus), app.into());
+    assert!(client.publish("new", &payload, None).is_err());
+    client.prune().unwrap();
+    assert!(stream.last(&key).unwrap().is_none());
+    client.publish("new", &payload, None).unwrap();
 }
 
 #[test]

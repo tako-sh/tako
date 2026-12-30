@@ -224,15 +224,45 @@ impl Bus {
         #[cfg(feature = "server")]
         if let Some(projects) = self.projects.get() {
             return projects
-                .scope(self, app, false)?
+                .scope(self, app, crate::projects::Access::Open)?
                 .ok_or_else(|| "missing project scope".into());
         }
         Ok(app.to_owned())
     }
+    /// Resolve existing history on any server without registering an owner.
+    pub fn history_scope(&self, app: &str) -> Result<Option<String>> {
+        #[cfg(feature = "server")]
+        if let Some(projects) = self.projects.get() {
+            return projects.history_scope(self, app);
+        }
+        Ok(Some(app.to_owned()))
+    }
+    /// Local maintenance must only touch this server's registered history.
+    pub fn registered_scope(&self, app: &str) -> Result<Option<String>> {
+        #[cfg(feature = "server")]
+        if let Some(projects) = self.projects.get() {
+            return projects.scope(self, app, crate::projects::Access::Lookup);
+        }
+        Ok(Some(app.to_owned()))
+    }
+    #[cfg(feature = "server")]
+    pub fn registered_projects(&self) -> Result<Vec<String>> {
+        match self.projects.get() {
+            Some(projects) => projects.registered(),
+            None => Ok(Vec::new()),
+        }
+    }
+    #[cfg(feature = "server")]
+    pub fn abandon_project(&self, app: &str) -> Result<()> {
+        if let Some(projects) = self.projects.get() {
+            projects.scope(self, app, crate::projects::Access::Abandon)?;
+        }
+        Ok(())
+    }
     #[cfg(feature = "server")]
     pub fn retire_project(&self, app: &str) -> Result<()> {
         if let Some(projects) = self.projects.get() {
-            projects.scope(self, app, true)?;
+            projects.scope(self, app, crate::projects::Access::Retire)?;
         }
         Ok(())
     }
@@ -305,10 +335,18 @@ impl Stream {
         &self.name
     }
     pub fn ensure(&self) -> Result<()> {
+        self.info(true).map(|_| ())
+    }
+    /// Validate the stream and return its metadata. Read-only maintenance
+    /// must leave a missing stream absent, even if deletion just raced it.
+    pub fn info(&self, create: bool) -> Result<Option<Value>> {
         let c = self.bus.link(self.kind)?;
         let info = match self.bus.inspect(&self.name) {
             Ok(info) => info,
             Err(e) if matches!(e.downcast_ref::<Rejected>(), Some(Rejected(10059))) => {
+                if !create {
+                    return Ok(None);
+                }
                 let mut cfg = json!({
                     "name": self.name,
                     "storage": "file",
@@ -354,7 +392,7 @@ impl Stream {
         {
             return Err("incompatible JetStream resource settings".into());
         }
-        Ok(())
+        Ok(Some(info))
     }
     pub fn delete(&self) -> Result<()> {
         match self

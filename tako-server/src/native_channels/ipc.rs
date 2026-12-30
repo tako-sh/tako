@@ -35,6 +35,9 @@ pub(super) enum Request {
         target: ProjectEnv,
         invocation: tako_core::network::NetworkInvocation,
     },
+    Unregister {
+        app: ProjectEnv,
+    },
     Register {
         app: ProjectEnv,
         target: ChannelTarget,
@@ -238,6 +241,10 @@ impl Client {
             Ok((stream, response))
         })
         .await?
+    }
+    pub(crate) async fn unregister(&self, app: ProjectEnv) -> io::Result<()> {
+        self.request(Request::Unregister { app }).await?;
+        Ok(())
     }
     pub(crate) async fn register(&self, app: ProjectEnv, target: ChannelTarget) -> io::Result<()> {
         // A disconnected proxy may still hold a reader from before a rollout.

@@ -300,6 +300,20 @@ impl crate::ServerState {
         Ok(())
     }
 
+    pub(super) async fn drop_channel_writers(&self, app_name: &str) {
+        let Ok(scope) = crate::native_channel_client::app_scope(app_name) else {
+            return;
+        };
+        self.direct_channel_stores.remove(&scope);
+        if let Ok(Some(client)) = crate::server_state::native_channel_client(&self.runtime.data_dir)
+            && let Err(error) = client.unregister(scope).await
+        {
+            // An offline native broker holds no writers. Even a draining
+            // writer cannot recreate ownership from a maintenance tick.
+            tracing::warn!(%app_name, %error, "Could not unregister native channel writer");
+        }
+    }
+
     pub(crate) async fn delete_app(&self, app_name: &str) -> Response {
         if let Some(message) = self.compose_child_delete_error(app_name) {
             return Response::error(message);
@@ -381,9 +395,7 @@ impl crate::ServerState {
         }
         self.project_manager.remove_project(app_name);
         self.databases.remove_bindings(app_name);
-        if let Ok(scope) = crate::native_channel_client::app_scope(app_name) {
-            self.direct_channel_stores.remove(&scope);
-        }
+        self.drop_channel_writers(app_name).await;
 
         self.load_balancer.unregister_app(app_name);
         self.cold_start.reset(app_name);

@@ -86,6 +86,7 @@ pub(super) fn spawn_instance_reconcile(rt: &Runtime, state: Arc<ServerState>) {
             let disk = crate::host_stats::disk_stats(&cleanup_state.runtime_config().data_dir);
             pressure = crate::operations::release_disk_pressure(disk, pressure);
             cleanup_state.compact_inactive_releases(pressure).await;
+            cleanup_state.reconcile_project_history().await;
         }
     });
     rt.spawn(async move {

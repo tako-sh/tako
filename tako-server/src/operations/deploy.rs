@@ -39,7 +39,62 @@ impl crate::ServerState {
         &self,
         request: DeployRequest<'_>,
     ) -> impl Future<Output = Response> {
-        Box::pin(self.perform_deployment(request))
+        Box::pin(async move {
+            let app = request.app_name;
+            let mut response = self.perform_deployment(request).await;
+            if let Response::Error { message, .. } = &mut response
+                && validate_app_name(app).is_ok()
+                && let Err(error) = self.abandon_failed_deployment(app).await
+            {
+                message.push_str(&format!(
+                    ". Could not release project history. Retry deletion: {error}"
+                ));
+            }
+            response
+        })
+    }
+
+    // Workflow preparation can register a replica before the release commits.
+    // Check durable state under the deploy lock: a failed rollout can also be
+    // reported *after* committing, or while an earlier version is still live.
+    async fn abandon_failed_deployment(&self, app: &str) -> Result<(), String> {
+        if !self
+            .state_store
+            .history_unowned(app)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
+        self.drop_channel_writers(app).await;
+        let bus = self.databases.brokers.primary().bus.clone();
+        let app = app.to_owned();
+        tokio::task::spawn_blocking(move || bus.abandon_project(&app))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    // Recover interrupted deployments and retry cleanup when quorum returns.
+    pub(crate) async fn reconcile_project_history(&self) {
+        let bus = self.databases.brokers.primary().bus.clone();
+        if !bus.online() {
+            return;
+        }
+        let apps = match tokio::task::spawn_blocking(move || bus.registered_projects()).await {
+            Ok(Ok(apps)) => apps,
+            error => {
+                tracing::warn!(?error, "Could not list local project histories");
+                return;
+            }
+        };
+        for app in apps {
+            let lock = self.get_deploy_lock(&app).await;
+            if let Ok(_guard) = lock.try_lock()
+                && let Err(error) = self.abandon_failed_deployment(&app).await
+            {
+                tracing::warn!(%app, %error, "Could not release uncommitted project history");
+            }
+        }
     }
 
     async fn perform_deployment(&self, request: DeployRequest<'_>) -> Response {

@@ -75,14 +75,15 @@ impl Client {
             app: self.app.clone(),
             op,
         };
-        let value = match &self.endpoint {
-            Endpoint::Direct(bus) => {
-                serde_json::from_value(history::execute(bus, request)?).map_err(invalid)?
-            }
-            Endpoint::Socket(path) => Self::send(path, request)?,
-        };
+        // The first publish after restart can be rejected by a full stream.
+        // It still needs the maintenance loop to reclaim expired records.
         self.used.store(true, Ordering::Relaxed);
-        Ok(value)
+        match &self.endpoint {
+            Endpoint::Direct(bus) => {
+                serde_json::from_value(history::execute(bus, request)?).map_err(invalid)
+            }
+            Endpoint::Socket(path) => Self::send(path, request),
+        }
     }
     fn send<T: DeserializeOwned>(path: &std::path::Path, request: Request) -> Result<T> {
         let req = serde_json::to_vec(&request).map_err(invalid)?;

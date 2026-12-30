@@ -87,6 +87,16 @@ impl StateStore {
         })
     }
 
+    pub(crate) fn history_unowned(&self, app: &str) -> Result<bool, StateStoreError> {
+        let key = tako_core::split_project_deployment_id(app).unwrap_or((app, "production"));
+        let tx = self.db.begin_read()?;
+        // A pending deletion owns the cleanup, including revoked replicas.
+        Ok(
+            tx.open_table(APPS)?.get(key)?.is_none()
+                && tx.open_table(DELETING)?.get(app)?.is_none(),
+        )
+    }
+
     pub(crate) fn deleting(&self, app: &str) -> Result<bool, StateStoreError> {
         Ok(self
             .db
