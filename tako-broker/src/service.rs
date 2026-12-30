@@ -188,6 +188,12 @@ impl Brokers {
         self.reports.deployment(app)
     }
 
+    /// Committed sources for locally built images on this platform. A missing
+    /// view means the cache must wait before dropping any retained images.
+    pub fn active_images(&self, platform: &str) -> Option<Vec<crate::ActiveImage>> {
+        self.reports.active_images(platform)
+    }
+
     pub fn primary(&self) -> &Broker {
         &self.admitted[&PRIMARY]
     }
@@ -762,7 +768,16 @@ impl Agent {
                     .directory
                     .resolve(c.databases(), self.id, c.applied());
             }
-            service.reports.refresh(c.releases(), &peers, self.id);
+            // A joining server can be in the network before it has applied
+            // its Raft membership. Its empty catalog is not a withdrawal.
+            let members = c.members()?;
+            if admitted
+                && (members.voters.contains(&self.id) || members.learners.contains(&self.id))
+            {
+                service.reports.refresh(c.releases(), &peers, self.id);
+            } else {
+                service.reports.clear();
+            }
             if reconcile {
                 service.rollouts.publish(if admitted {
                     Some(c.rollout_view(&peers)?)
@@ -790,7 +805,6 @@ impl Agent {
                     }
                 });
             }
-            let members = c.members()?;
             for (&id, broker) in service.admitted.iter() {
                 let plan = c.placement(id);
                 if plan.phase != Phase::Absent {

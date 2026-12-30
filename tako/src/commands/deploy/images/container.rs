@@ -33,6 +33,15 @@ fn stage() -> Result<TempDir, String> {
         .map_err(|e| e.to_string())
 }
 
+fn cache_platform(config: &TakoToml, env: &str, platform: &str, staging: &Path) -> Option<String> {
+    // Explicit placement must stay restricted, even when the selectors happen
+    // to include every server today. Configured pulls have no staged images.
+    (config.envs.get(env)?.servers.is_empty()
+        && matches!(platform, "linux/amd64" | "linux/arm64")
+        && staging.join("images").is_dir())
+    .then(|| platform.to_owned())
+}
+
 async fn build_native_image(
     context: &Path,
     file: &str,
@@ -169,6 +178,7 @@ pub(super) async fn build_images(
                 };
                 target.container_image_id = Some(image?);
             }
+            target.cache_platform = cache_platform(config, &target.environment, platform, stage.path());
             // Hash image identities and effective launch configuration, never tar metadata.
             let mut identity =
                 serde_json::to_value((&target, compose_digest)).map_err(|e| e.to_string())?;
@@ -253,6 +263,30 @@ pub(super) fn staging_workspace(source_root: &Path) -> Result<TempDir, String> {
 mod tests {
     use super::*;
     use crate::build::BuildAdapter;
+
+    #[test]
+    fn network_cache_requires_unrestricted_placement_and_staged_images() {
+        let mut config = TakoToml::default();
+        config.envs.entry("production".into()).or_default();
+        config
+            .envs
+            .entry("staging".into())
+            .or_default()
+            .servers
+            .push("west".into());
+        let stage = tempfile::tempdir().unwrap();
+        let eligible =
+            |env: &str, platform: &str| cache_platform(&config, env, platform, stage.path());
+        // A configured registry pull stages metadata only.
+        assert_eq!(eligible("production", "linux/amd64"), None);
+        std::fs::create_dir(stage.path().join("images")).unwrap();
+        for platform in ["linux/amd64", "linux/arm64"] {
+            assert_eq!(eligible("production", platform).as_deref(), Some(platform));
+            assert_eq!(eligible("staging", platform), None);
+            assert_eq!(eligible("unknown", platform), None);
+        }
+        assert_eq!(eligible("production", "linux/386"), None);
+    }
 
     #[test]
     fn generated_context_preserves_selected_ignored_input_but_never_credentials() {

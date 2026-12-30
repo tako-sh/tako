@@ -12,12 +12,22 @@ use tako_core::{ReleaseArtifact, ReleaseInfo, SharedRelease};
 #[derive(serde::Deserialize, Default)]
 struct Source {
     git_commit: Option<String>,
+    cache_platform: Option<String>,
     container_image_id: Option<String>,
     container_image: Option<String>,
     compose: Option<tako_core::compose::ComposeConfig>,
 }
 
 impl Source {
+    fn cache_platform(&self, artifact: Option<&ReleaseArtifact>) -> Option<String> {
+        let platform = self.cache_platform.as_deref()?;
+        if platform != tako_compose::image_bundle::host_platform().ok()? {
+            return None;
+        }
+        artifact?.local_digests().next()?;
+        Some(platform.to_owned())
+    }
+
     fn artifact(&self, root: &Path) -> Option<ReleaseArtifact> {
         let artifact = if let Some(compose) = &self.compose {
             compose.validate().ok()?;
@@ -132,8 +142,10 @@ fn inventory(store: &StateStore, root: &Path) -> Result<tako_broker::Inventory, 
         let sdk = meta
             .sdk
             .filter(|sdk| sdk.language.len() + sdk.name.len() + sdk.version.len() <= 256);
+        let artifact = source.artifact(&entry.path);
         local.entry(entry.app).or_default().push(SharedRelease {
-            artifact: source.artifact(&entry.path),
+            cache_platform: source.cache_platform(artifact.as_ref()),
+            artifact,
             git_commit: source.git_commit.filter(|s| {
                 matches!(s.len(), 40 | 64)
                     && s.bytes()
@@ -180,6 +192,47 @@ mod tests {
     use std::fs;
 
     const APP: &str = "shop/production";
+
+    #[test]
+    fn network_cache_only_reports_local_bundles_for_the_host() {
+        let host = tako_compose::image_bundle::host_platform().unwrap();
+        let other = if host == "linux/amd64" {
+            "linux/arm64"
+        } else {
+            "linux/amd64"
+        };
+        let root = tempfile::tempdir().unwrap();
+        let mut source = Source {
+            container_image_id: Some(format!("sha256:{}", "a".repeat(64))),
+            ..Default::default()
+        };
+        let local = source.artifact(root.path()).unwrap();
+        assert!(source.cache_platform(Some(&local)).is_none());
+        source.cache_platform = Some(other.into());
+        assert!(source.cache_platform(Some(&local)).is_none());
+        source.cache_platform = Some(host.into());
+        assert_eq!(source.cache_platform(Some(&local)).as_deref(), Some(host));
+        assert!(source.cache_platform(None).is_none());
+        let registry =
+            ReleaseArtifact::registry(&format!("registry.example/db@sha256:{}", "b".repeat(64)))
+                .unwrap();
+        assert!(source.cache_platform(Some(&registry)).is_none());
+        let mut services = std::collections::BTreeMap::from([("db".into(), registry)]);
+        assert!(
+            source
+                .cache_platform(Some(&ReleaseArtifact::Compose {
+                    services: services.clone()
+                }))
+                .is_none()
+        );
+        services.insert("api".into(), local);
+        assert_eq!(
+            source
+                .cache_platform(Some(&ReleaseArtifact::Compose { services }))
+                .as_deref(),
+            Some(host)
+        );
+    }
 
     #[test]
     fn immutable_sources_only_include_pins_from_the_retained_release() {

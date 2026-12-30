@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::database::{DatabaseBinding, DatabaseMigration, SnapshotReason};
 use crate::storage::StorageBinding;
@@ -1730,6 +1730,23 @@ fn lower_hex(value: &str) -> bool {
 }
 
 impl ReleaseArtifact {
+    /// Unique configuration digests of the image bundles produced by this build.
+    /// A Compose project can reuse a bundle across multiple services.
+    pub fn local_digests(&self) -> impl Iterator<Item = &str> {
+        let services = match self {
+            Self::Compose { services } => Some(services),
+            _ => None,
+        };
+        std::iter::once(self)
+            .chain(services.into_iter().flat_map(BTreeMap::values))
+            .filter_map(|image| match image {
+                Self::Local { digest } if image.valid_image() => Some(digest.as_str()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+    }
+
     pub fn registry(reference: &str) -> Option<Self> {
         let reference = reference.strip_prefix("docker://").unwrap_or(reference);
         let artifact = Self::Registry {
@@ -1788,6 +1805,9 @@ pub struct SharedRelease {
     pub secrets_digest: Option<String>,
     pub git_commit: Option<String>,
     pub artifact: Option<ReleaseArtifact>,
+    /// Only unscoped deployments can offer local bundles to matching network peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_platform: Option<String>,
 }
 
 impl SharedRelease {
@@ -1796,6 +1816,13 @@ impl SharedRelease {
             .as_deref()
             .is_none_or(|id| matches!(id.len(), 40 | 64) && lower_hex(id))
             && self.artifact.as_ref().is_none_or(ReleaseArtifact::valid)
+            && self.cache_platform.as_deref().is_none_or(|platform| {
+                matches!(platform, "linux/amd64" | "linux/arm64")
+                    && self
+                        .artifact
+                        .as_ref()
+                        .is_some_and(|a| a.local_digests().next().is_some())
+            })
     }
 }
 

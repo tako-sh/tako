@@ -42,6 +42,9 @@ pub(super) struct ImageReleaseManifest {
     pub(super) app_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) container_image_id: Option<String>,
+    /// Offer local image bundles to network peers of this architecture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cache_platform: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) container_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +252,7 @@ pub(super) fn build_image_manifest(
         git_dirty,
         app_dir,
         container_image_id: None,
+        cache_platform: None,
         container_image: None,
         compose: None,
         container_options: Default::default(),
