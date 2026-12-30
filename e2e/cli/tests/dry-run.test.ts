@@ -209,24 +209,6 @@ describe("deploy --dry-run", () => {
     expect(screen).toContain("prod");
   });
 
-  test("registry planning works offline and Platform never falls back to local targets", async () => {
-    await setupProject({ servers: { east: { host: "192.0.2.11" }, west: { host: "192.0.2.12" } } });
-    const options = { cwd: tempDir, env: { HOME: tempDir, TAKO_HOME: takoHome } };
-    const registry = await run(
-      ["--dry-run", "deploy", "--registry", "images.example.com/org/store"],
-      options,
-    );
-    expect(registry.exitCode).toBe(0);
-    expect(registry.screen).toContain("Build and publish to images.example.com/org/store");
-    expect(registry.screen).toContain("east");
-    expect(registry.screen).toContain("west");
-
-    const platform = await run(["--dry-run", "deploy", "--platform", "--artifact", "v1"], options);
-    expect(platform.exitCode).not.toBe(0);
-    expect(platform.screen).toContain("tako auth login --workspace");
-    expect(platform.screen).not.toContain("Deploy to");
-  }, 15000);
-
   test("shows app name and URL summary", async () => {
     await setupProject({ servers: { prod: { host: "10.0.0.1" } } });
 

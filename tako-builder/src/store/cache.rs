@@ -195,7 +195,7 @@ impl Store {
     }
 
     // An export needs the final image only. Release build intermediates,
-    // mounts and extracted trees before the potentially long push starts.
+    // mounts and extracted trees before writing the bundle.
     pub(crate) fn retain_output(&self, layers: &[Layer]) -> Result<()> {
         let lease = self.lease.as_ref().expect("active build");
         let _guard = self.guard_gc()?;

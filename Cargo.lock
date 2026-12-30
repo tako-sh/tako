@@ -6648,7 +6648,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
- "tokio-util",
  "tracing",
  "zstd 0.14.0",
 ]

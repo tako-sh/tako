@@ -109,9 +109,13 @@ The CLI counts release metadata and the compressed archives of all distinct imag
 
 ### Retained image layers
 
+For builds from source, run `tako deploy` from your checkout or CI runner. The CLI sends the build directly to each selected server. You can deploy without an image registry, an object storage bucket or a Tako Platform account.
+
 Each server stores identical layer bytes once in a private, content-addressed store. Different apps can share those bytes on disk. Uploads can only reuse layers from the authorized app and environment. A new app still uploads its layers even when another app has the same base image.
 
 Each retained release keeps its own image index and hard links to its layers. Rollback can reconstruct an uploaded image after the runtime cache is cleared. Removing an old release frees a layer for garbage collection only after the last release using it is gone. Keep the image store and app archives on the same filesystem with hard link support.
+
+The network shares release IDs, image digests and server locations through Raft. Each server keeps the image bytes locally. If a server fails, another target that already received the release can use its own copy. A new server needs a deployment from the project or a configured image. Losing the only copy of a local build requires a rebuild or restoration from backup.
 
 ### Generated images
 
@@ -196,51 +200,6 @@ Use matching CLI, server and SDK versions. Plan a maintenance window for statefu
 4. Switch traffic after verification. Run `tako status --json` and check requests, workflow processing and persistence. The new server can roll back to releases deployed there.
 
 Bun apps run from source by default. To compile the app and install its dependencies during the build, add `compile = true` beside `runtime = "bun"` before rebuilding. To switch an existing [Node.js](/fetch-handler/) or [Next.js](/nextjs/) Dockerfile project to a generated image, replace `container` and the custom `dev` command with the settings in its guide. Test either change with `tako preview`.
-
-### Share a build across servers
-
-By default, `tako deploy` sends images directly to the selected servers. You can deploy without a registry, an S3 bucket or a Platform account.
-
-To publish during deployment, give Tako a repository without a tag. Configure push access on the build machine and pull access on each server. Tako builds for the selected servers' architectures, pushes under a unique tag, and sends each server the immutable digest. Save the `images` map from the JSON result to reuse these images later. Manage retention in the registry and keep the digests you need for recovery.
-
-```bash
-tako deploy --registry ghcr.io/example/store --env production --json
-```
-
-For Compose, each built service gets a repository such as `ghcr.io/example/store-api`. Pin every external service image by digest so a later pull gets the same dependency.
-
-### Deploy to a Platform assignment
-
-With [delegated deploy access](/networks/#delegate-cli-access-with-tako-platform), use `--platform` to look up the registry and server assignments for the environment. The Console operator configures a registry. Under **Servers**, assign linked servers to the environment. Preview the targets from your project checkout.
-
-```bash
-tako deploy --platform --env production --dry-run --json
-tako deploy --platform --env production --json
-```
-
-The second command records the published image references in Console before rollout. Console keeps the ten most recent publications per environment. A publication alone does not confirm a successful rollout. Check `tako release list --platform --env production` for server status.
-
-To deploy the same images to a newly assigned server, use `artifact_version` from the deploy result or choose a version from `artifact_versions` in `tako release list --platform --json`. The registry must still have images for every target architecture.
-
-```bash
-tako deploy --platform --env production --artifact <version>
-```
-
-This skips the build and uses the current checkout's launch configuration, external Compose dependencies and environment bindings. Use the original project revision for a repeatable deployment. The resulting release ID (`version`) can change while the published `artifact_version` stays the same. For a rollback to a locally retained release, use `tako release rollback <release-id> --platform --env production`. Changing a server assignment alone never starts or removes workloads.
-
-### Deploy an image built in CI
-
-A build job can publish images without access to production servers. `tako build --push` uses the native builder on capable Linux hosts and the Docker Buildx fallback elsewhere, and publishes OCI images with Zstandard-compressed layers. Configure destination registry credentials and, for the Docker fallback, a Buildx builder with registry output support. Check that your registry supports this format. For a standalone app, capture the reference in the CI job output. For Compose, capture the `images` map instead.
-
-```bash
-tako build --env production --push "ghcr.io/org/app:$GIT_SHA" --json
-```
-
-The default target is a multi-platform index for Linux AMD64 and ARM64. Use `--platform linux/amd64` to select one platform. Standalone output has an `image` field. Compose appends the service name to the repository, for example `ghcr.io/org/app-api`, and publishes only services with a build context. Use the same environment and project file in both jobs.
-
-Pass a digest to promote a published image without rebuilding it. Use `tako deploy --env production --image "$IMAGE_REF"` for a standalone deployment. Generated JavaScript images carry the selected hook and the install command in effect at build time. Use the same `--env` and hook path in both jobs. Rebuild the image if the hook, install command or dependency inputs change. Promoting the digest keeps the install command and working directory from the build.
-
-For a Compose group, use `--service-image "api=$API_REF"` and repeat the flag for each service you want to replace. Each reference must contain the repository name and a full `@sha256:` digest. Unspecified services keep their Compose settings. These flags apply to one deploy.
 
 ## Compose Releases
 

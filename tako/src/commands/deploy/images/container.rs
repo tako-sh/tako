@@ -17,11 +17,7 @@ pub(super) enum Plan<'a> {
     Generated(ImageRecipe),
     Dockerfile(&'a str),
     Registry,
-    Compose(
-        &'a tako_core::compose::ComposeConfig,
-        BTreeMap<String, String>,
-        bool,
-    ),
+    Compose(&'a tako_core::compose::ComposeConfig),
 }
 
 pub(super) struct BuiltImages {
@@ -136,16 +132,14 @@ pub(super) async fn build_images(
             let stage = stage()?;
             let mut target = manifest.clone();
             let mut compose_digest = None;
-            if let Plan::Compose(compose, overrides, require_published) = &plan {
-                tako_compose::package_compose_images_with_overrides(
+            if let Plan::Compose(compose) = &plan {
+                tako_compose::package_compose_images(
                     project,
                     source_root,
                     compose,
                     platform,
                     &target.env_vars,
                     stage.path(),
-                    overrides,
-                    *require_published,
                 )
                 .await?;
                 let runtime = std::fs::read(stage.path().join("app").join(&compose.file))

@@ -206,18 +206,17 @@ It cannot recover old values. Releasing the same version again updates its pin.
 The artifact has a `kind`. A `local` artifact identifies an image configuration
 by its `sha256:` digest on that server. A `registry` artifact gives a pullable
 `reference` pinned by manifest or index digest. A `compose` artifact maps
-`services` to local or registry images and fits in 8 KiB. Direct deployments
-can omit services with mutable tags. Shared publication requires all pins.
-The replicated
-catalog shares identical build metadata across owners. Deployment time,
+`services` to local or registry images and fits in 8 KiB. Services without
+immutable references are omitted from the map. The replicated catalog
+shares identical build metadata across owners. Deployment time,
 active status, ordering and secrets digest belong to each copy.
 
 Servers rebuild the inventory after a local commit, pruning, deletion or
 restart. Each report covers the ten newest retained versions of one deployment
 plus an older active version, with up to 768 UTF-8 bytes each of description
-and commit message. A server
-proposes only its own inventory. The leader authenticates the reporting peer
-and checks its base revision before proposing a change. An empty replacement
+and commit message. A server proposes only its own inventory. The leader
+authenticates the reporting peer and checks its base revision before
+proposing a change. An empty replacement
 withdraws a deployment and advances the owner's revision. The catalog is
 bounded at 4 MiB, with a 256 KiB limit per update. Local deployment success
 does not wait for a control quorum. Reports can lag until quorum returns.
@@ -226,8 +225,9 @@ The CLI prefers a live response, even an empty one. On connection failure or
 timeout, it selects the highest observed revision from the same network for
 that owner, including empty withdrawals. Only live responses contribute to
 the aggregate `current` flag. Neither rollback readiness nor authorization
-uses these reports. Image archives stay on their target servers. A shared
-registry stores published layers independently of Raft.
+uses these reports. Each target retains the images it receives from the CLI.
+Servers pull externally built images from the references in the project file
+or Compose model. Raft carries no image layers.
 
 Standalone releases use the same image for HTTP, workflow workers and the
 release hook. The `hook` and worker `command` fields carry argument arrays for

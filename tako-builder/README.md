@@ -6,7 +6,7 @@ daemon, Docker, containerd, or BuildKit.
 
 Leave `TAKO_BUILDER` unset to use the native builder on capable Linux hosts
 and Docker/Buildx elsewhere. Automatic mode retries unsupported features with
-Docker before publishing. Build failures and registry errors stop the build.
+Docker. Build failures and registry errors stop the build.
 Set `TAKO_BUILDER=native` to require native support or `TAKO_BUILDER=docker`
 to skip the native builder entirely. Other values are rejected.
 
@@ -23,11 +23,10 @@ to skip the native builder entirely. Other values are rejected.
   `ENTRYPOINT`, `ONBUILD`, `HEALTHCHECK`, and `RUN`/`COPY`/`ADD`
   heredocs.
 - `.dockerignore` and `<Dockerfile>.dockerignore` with negation, `**`, globs.
-- OCI registry pull and push: Docker Hub shorthand, other registries,
+- OCI registry pulls: Docker Hub shorthand, other registries,
   multi-arch manifest lists, digest pins, bearer/basic auth, Docker config
-  auths/credential helpers, concurrent verified blob downloads,
-  content-addressed cache, bounded-memory OCI blob uploads, multi-platform
-  index publication.
+  auths/credential helpers, concurrent verified blob downloads and a
+  content-addressed cache.
 - Linux execution: user/mount/PID/UTS/IPC/network namespaces, pivot_root,
   proc/dev/hosts/resolv, overlayfs lower-layer cache, plain-extraction
   fallback, read-only bind mounts, per-id flocked cache mounts, file mounts
@@ -37,14 +36,12 @@ to skip the native builder entirely. Other values are rejected.
   and secret content hashes. Cache hits skip rootfs materialization.
 - Outputs: OCI layout, Docker-save archive, and Tako release bundle
   (`images/<config-id>.tar`) written directly without recompressing base layers.
-- Tako production Compose builds and publication (native path):
+- Tako production Compose builds (native path):
   Compose build interpolation (`${VAR}`, `${VAR:-default}`, `${VAR:?err}`, `$$`),
   per-service build contexts/Dockerfiles/args/target/labels/platforms,
   `dockerfile_inline`, local `additional_contexts`, service build contexts,
   build secrets, shared-build deduplication, dependency ordering, multi-image
-  Tako bundle packaging and multi-platform service repository publication.
-- `tako build --push` uses the native builder when selected; Docker/Buildx
-  remains the fallback host path.
+  Tako bundle packaging.
 - Linux rootless: non-root CLI/helper automatically re-execs under
   `unshare --map-auto --map-root-user --mount --propagation private` when
   util-linux `unshare` and subuid/subgid ranges are available.
@@ -112,11 +109,6 @@ to skip the native builder entirely. Other values are rejected.
 TAKO_BUILDER_STORE=/tmp/tako-store cargo run -p tako-builder -- \
   build path/to/context --platform linux/arm64 \
   --docker-tar /tmp/image.tar --tag app:dev
-
-# build and push
-TAKO_BUILDER_STORE=/tmp/tako-store cargo run -p tako-builder -- \
-  build path/to/context --platform linux/arm64 \
-  --push ghcr.io/org/app:dev
 
 # native builder is the default on capable Linux hosts; force either path with:
 TAKO_BUILDER=native tako deploy

@@ -119,8 +119,9 @@ not instructions. Avoid printing secrets into logs or copying them into reports.
   Top-level `install` accepts a literal argument array or `false`.
   `[build].install` accepts a shell command or `false`. Omit both for defaults.
   Compiled Bun (`compile = true`) and Next.js standalone install at build time.
-- Use the same `--env` and hook path for `tako build` and `tako deploy --image`.
-  Rebuild when the hook or dependency inputs change.
+- Run `tako deploy` to build and send images directly to the selected servers.
+  For prebuilt images, set `image` in `tako.toml` or on each Compose service
+  that needs one. Pin the digest for reproducible pulls.
 
 - Read `deployment` and the target environment in `tako.toml`. Check the configured
   servers, production routes, required credentials, and storage bindings.

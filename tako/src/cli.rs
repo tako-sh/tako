@@ -231,14 +231,8 @@ pub enum Commands {
     /// Run the production container locally without deploying
     Preview(commands::deploy::PreviewOptions),
 
-    /// Build production images locally and push them to a registry
-    Build(commands::deploy::BuildOptions),
-
-    /// Build or promote a container image or Compose application
+    /// Deploy the configured project or Compose group
     Deploy {
-        #[command(flatten)]
-        images: commands::deploy::ImageOverrides,
-
         /// Release description (defaults to the commit subject or source snapshot)
         #[arg(long, value_parser = parse_release_description)]
         description: Option<String>,
@@ -477,14 +471,12 @@ impl Cli {
                 commands::run::run(ctx, env.as_deref(), eval.as_deref(), command)?
             }
             Commands::Preview(options) => options.run(ctx)?,
-            Commands::Build(options) => options.run(ctx)?,
             Commands::Deploy {
-                images,
                 env,
                 yes,
                 description,
             } => {
-                commands::deploy::run(ctx, images, env.as_deref(), yes, description.as_deref())?;
+                commands::deploy::run(ctx, env.as_deref(), yes, description.as_deref())?;
             }
             Commands::Delete { env, server, yes } => {
                 delete::run(ctx, env.as_deref(), server.as_deref(), yes)?;

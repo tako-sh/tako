@@ -3,8 +3,6 @@ mod databases;
 mod format;
 mod images;
 mod manifest;
-mod overrides;
-pub(crate) use overrides::ImageOverrides;
 mod preflight;
 mod project;
 mod remote;
@@ -36,8 +34,8 @@ use format::{
     format_server_deploy_failure, format_server_not_found_error, format_server_targets_summary,
     format_servers_summary, print_deploy_summary_with_https_port,
 };
+pub(crate) use images::PreviewOptions;
 use images::prepare_build_phase;
-pub(crate) use images::{BuildOptions, PreviewOptions};
 use preflight::run_server_preflight_checks;
 #[cfg(test)]
 use project::deploy_lock_path;
@@ -98,7 +96,6 @@ struct BuildPhaseResult {
     deploy_storages: HashMap<String, tako_core::StorageBinding>,
     deploy_ssl: tako_core::SslBinding,
     images_by_platform: HashMap<String, PathBuf>,
-    published: std::collections::BTreeMap<String, String>,
 }
 
 struct ValidationResult {
@@ -149,18 +146,16 @@ impl DeployConfig {
 
 pub fn run(
     ctx: &Ctx,
-    images: ImageOverrides,
     env: Option<&str>,
     assume_yes: bool,
     description: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_async(ctx, images, env, assume_yes, description))
+    rt.block_on(run_async(ctx, env, assume_yes, description))
 }
 
 async fn run_async(
     ctx: &Ctx,
-    mut images: ImageOverrides,
     requested_env: Option<&str>,
     assume_yes: bool,
     description: Option<&str>,
@@ -222,7 +217,6 @@ async fn run_async(
         env,
         warnings,
     } = validation;
-    let mut tako_config = tako_config;
     let mut servers =
         super::helpers::load_management_servers(ctx.ui, Some(vec![network.clone()])).await?;
 
@@ -281,21 +275,6 @@ async fn run_async(
         .into());
     }
     let configure_bindings = permissions.is_full();
-    let placement = if images.platform {
-        let placement =
-            super::auth::platform::placement(&network, &app_name, &env, images.artifact.as_deref())
-                .await?;
-        images.use_placement(
-            &placement.repository,
-            &placement.images,
-            tako_config.compose.is_some(),
-        )?;
-        Some(placement)
-    } else {
-        None
-    };
-    // Resolve the runtime before promoting an image to preserve its hooks and worker lanes.
-    let deployment_images = images.apply(&mut tako_config)?;
     if configure_bindings && !ctx.is_dry_run() {
         secrets = tokio::task::block_in_place(|| {
             crate::network::secrets::sync_environment(&project_dir, &app_name, &env, false, false)
@@ -325,9 +304,7 @@ async fn run_async(
         }
     }
 
-    let server_names = if let Some(placement) = &placement {
-        placement.targets(&servers)?
-    } else if ctx.is_dry_run() {
+    let server_names = if ctx.is_dry_run() {
         resolve_deploy_server_names(&tako_config, &servers, &env)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
     } else {
@@ -398,15 +375,7 @@ async fn run_async(
             output::dry_run_skip("Use network broker for workflows");
         }
         output::dry_run_skip("Server checks");
-        if let Some(repository) = &deployment_images.registry {
-            output::dry_run_skip(&format!("Build and publish to {repository}"));
-        } else if let Some(placement) = &placement {
-            for (service, image) in &placement.images {
-                output::dry_run_skip(&format!("Use published image {service}={image}"));
-            }
-        } else {
-            output::dry_run_skip("Build");
-        }
+        output::dry_run_skip("Build");
         for name in &server_names {
             output::dry_run_skip(&format!("Deploy to {}", output::strong(name)));
         }
@@ -416,9 +385,7 @@ async fn run_async(
         if ctx.is_json() {
             return ctx.ui.json_result(serde_json::json!({
                 "ok": true, "command": "deploy", "dry_run": true, "app": deployment_app_name,
-                "servers": server_names, "source": if placement.is_some() { "platform" } else { "cached_network" },
-                "registry": deployment_images.registry,
-                "images": placement.as_ref().map(|p| &p.images),
+                "servers": server_names, "source": "cached_network",
                 "create_databases": database_plan.create.iter().map(|(name, home)| serde_json::json!({"name":name,"server":home.name})).collect::<Vec<_>>(),
                 "channel_broker": needs_replay,
                 "workflow_broker":needs_workflows,
@@ -443,8 +410,7 @@ async fn run_async(
         }
     }
 
-    let publish = deployment_images.registry.is_some();
-    let share_image = tako_config.image.is_some() || deployment_images.require_published;
+    let share_image = tako_config.image.is_some();
     if let Some(server_targets_summary) =
         format_server_targets_summary(&server_targets, share_image)
     {
@@ -504,7 +470,6 @@ async fn run_async(
         tako_config.clone(),
         preflight_preset_ref.clone(),
         preflight_runtime_adapter,
-        deployment_images,
         build_groups.clone(),
         Some(deploy_task_tree.clone()),
         description.map(str::to_owned),
@@ -525,17 +490,15 @@ async fn run_async(
     // The build runs project code. A client identity signs the server checks
     // first, then keeps its keys off disk until the build finishes.
     let mut suspended_keys = None;
-    if publish || crate::network::identity::is_active() {
+    if crate::network::identity::is_active() {
         let result = (&mut preflight_handle)
             .await
             .map_err(|e| format!("Server checks task failed: {}", e))
             .and_then(|result| result);
         result.map_err(fail_phase)?;
         preflight_done = true;
-        if crate::network::identity::is_active() {
-            suspended_keys = crate::network::identity::suspend_keys()
-                .inspect_err(|_| deploy_task_tree.abort_incomplete())?;
-        }
+        suspended_keys = crate::network::identity::suspend_keys()
+            .inspect_err(|_| deploy_task_tree.abort_incomplete())?;
     }
     let mut build_handle = tokio::spawn(build);
 
@@ -585,19 +548,7 @@ async fn run_async(
         deploy_storages,
         deploy_ssl,
         images_by_platform,
-        published,
     } = build_result.expect("build result should be present");
-
-    if let Some(placement) = &placement {
-        placement.confirm_deploy(&version, &published).await?;
-        if !ctx.is_json() {
-            let action = if publish { "Published" } else { "Reusing" };
-            output::info(&format!(
-                "{action} Platform artifact {}",
-                placement.artifact_version(&version)
-            ));
-        }
-    }
 
     // ===== Deploy =====
 
@@ -775,8 +726,6 @@ async fn run_async(
             return ctx.ui.json_result(serde_json::json!({
                 "ok": true, "command": "deploy",
                 "version": version,
-                "artifact_version": placement.as_ref().map(|p| p.artifact_version(&version)),
-                "images": placement.as_ref().filter(|_| !publish).map_or(&published, |p| &p.images),
                 "created_databases": database_plan.create.iter().map(|(name, home)| serde_json::json!({"name":name, "server":home.name})).collect::<Vec<_>>()
             }));
         }

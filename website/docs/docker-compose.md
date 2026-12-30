@@ -84,7 +84,7 @@ Production skips implicit `.env` files. Declare runtime variables in `environmen
 
 The release keeps the service definition and image identities. Move runtime files into the image. Bind mounts, `env_file`, and file-backed runtime configs and secrets are rejected. Use named volumes or tmpfs for writable paths, and environment-backed secrets or inline configs for runtime configuration.
 
-If the runtime cache loses a built service image, Tako restores it from retained image files. Tako can also recover a missing registry image from a pinned digest. It refuses to resolve a mutable tag again during rollback. To promote a CI image, pass `--service-image "api=$API_REF"` to `tako deploy` with a full `repository@sha256:digest` reference. Repeat the flag to override multiple services for one deploy.
+If the runtime cache loses a built service image, Tako restores it from retained image files. Tako can also recover a missing registry image from a pinned digest. It refuses to resolve a mutable tag again during rollback. To use a prebuilt service, set `image` on that service in the Compose file and omit `build`. Use a full `repository@sha256:digest` reference for repeatable pulls. Other services can still build from source in the same deployment.
 
 Tako keeps the unexpanded service template in private release storage. The runtime receives environment values, secrets and configs through a private socket. Restrict access to the service account and its runtime files. Mounted files travel separately from environment variables. Rotating an environment-backed Compose secret or config replaces its consuming services so their mounted files receive the new value.
 
@@ -154,14 +154,14 @@ volumes:
 
 Compose stays in charge of images, commands, environment, replicas and health checks. Tako adds its runtime only to services with `sdk: true`:
 
-| Variable or mount      | Value                                                                                                         |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `TAKO_APP_NAME`        | The group's deployment ID (`<name>/<env>`); in `tako dev`, the dev app name                                   |
-| `TAKO_INTERNAL_SOCKET` | `/run/tako/internal.sock`. The group's socket directory is mounted read-only at `/run/tako`.                  |
+| Variable or mount      | Value                                                                                                              |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `TAKO_APP_NAME`        | The group's deployment ID (`<name>/<env>`); in `tako dev`, the dev app name                                        |
+| `TAKO_INTERNAL_SOCKET` | `/run/tako/internal.sock`. The group's socket directory is mounted read-only at `/run/tako`.                       |
 | `TAKO_BOOTSTRAP_DATA`  | SDK bootstrap data or a reference to its read-only file. The SDK loads the group token, secret names and bindings. |
-| `TAKO_DATA_DIR`        | `/tako/data`. The group's app data directory is mounted read-write. The runtime preserves group access.       |
-| `TAKO_BUILD`, `ENV`    | Release version and environment                                                                               |
-| `HOST`, `PORT`         | HTTP apps only: `0.0.0.0` and the selected port                                                               |
+| `TAKO_DATA_DIR`        | `/tako/data`. The group's app data directory is mounted read-write. The runtime preserves group access.            |
+| `TAKO_BUILD`, `ENV`    | Release version and environment                                                                                    |
+| `HOST`, `PORT`         | HTTP apps only: `0.0.0.0` and the selected port                                                                    |
 
 Every `x-tako` service, plain ones included, also gets `TAKO_COMPOSE_SERVICE=<service>`. When a service without `sdk: true` uses secrets, channels or workflows, the JavaScript, Go and Rust SDKs fail on first use with an error that names the missing setting. Importing the SDK for utilities still works. `NODE_ENV` is not set; Compose and the image decide it.
 

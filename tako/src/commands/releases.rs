@@ -27,9 +27,6 @@ pub enum ReleaseCommands {
         /// Environment to query (defaults to production)
         #[arg(long)]
         env: Option<String>,
-        /// Query servers assigned to this environment in Tako Console
-        #[arg(long)]
-        platform: bool,
     },
 
     /// Roll back the current app/environment to a previous release/build id
@@ -44,9 +41,6 @@ pub enum ReleaseCommands {
         /// Skip confirmation prompt
         #[arg(short = 'y', long = "yes")]
         yes: bool,
-        /// Roll back on servers assigned to this environment in Tako Console
-        #[arg(long)]
-        platform: bool,
     },
 }
 
@@ -61,41 +55,29 @@ async fn run_async(ctx: &Ctx, cmd: ReleaseCommands) -> Result<(), Box<dyn std::e
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let tako_config = TakoToml::load_from_file(&context.config_path)?;
 
-    let (requested_env, platform) = match &cmd {
-        ReleaseCommands::List { env, platform }
-        | ReleaseCommands::Rollback { env, platform, .. } => (env, *platform),
-    };
-    let env = resolve_env_name(requested_env.as_deref(), &tako_config)?;
-    let network = super::env_network::resolve(
-        ctx.ui,
-        &context.config_path,
-        &env,
-        super::env_network::Purpose::Use,
-    )?;
-    let servers =
-        super::helpers::load_management_servers(ctx.ui, Some(vec![network.clone()])).await?;
-    let (server_names, artifact_versions) = if platform {
-        let assignment = super::auth::platform::placement(&network, &app_name, &env, None).await?;
-        (assignment.targets(&servers)?, assignment.artifact_versions)
-    } else {
-        (
-            resolve_server_names_for_env(&tako_config, &servers, &env)?,
-            vec![],
-        )
-    };
     match cmd {
-        ReleaseCommands::List { .. } => {
-            list_releases(
+        ReleaseCommands::List { env } => {
+            let env = resolve_env_name(env.as_deref(), &tako_config)?;
+            let servers = super::env_network::servers(
                 ctx.ui,
-                &app_name,
+                &context.config_path,
                 &env,
-                &server_names,
-                &servers,
-                &artifact_versions,
+                super::env_network::Purpose::Use,
             )
-            .await
+            .await?;
+            let server_names = resolve_server_names_for_env(&tako_config, &servers, &env)?;
+            list_releases(ctx.ui, &app_name, &env, &server_names, &servers).await
         }
-        ReleaseCommands::Rollback { release, yes, .. } => {
+        ReleaseCommands::Rollback { release, env, yes } => {
+            let env = resolve_env_name(env.as_deref(), &tako_config)?;
+            let servers = super::env_network::servers(
+                ctx.ui,
+                &context.config_path,
+                &env,
+                super::env_network::Purpose::Use,
+            )
+            .await?;
+            let server_names = resolve_server_names_for_env(&tako_config, &servers, &env)?;
             rollback_release(
                 ctx.ui,
                 &app_name,
@@ -146,7 +128,6 @@ async fn list_releases(
     env: &str,
     server_names: &[String],
     servers: &ServerInventory,
-    artifact_versions: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let remote_app_name = tako_core::project_deployment_id(app_name, env);
     output::section("Releases");
@@ -157,12 +138,6 @@ async fn list_releases(
     ));
 
     let deployment = remote_app_name.as_str();
-    if !artifact_versions.is_empty() && !ui.mode.json {
-        output::info(&format!(
-            "Platform artifacts available for reuse: {}",
-            artifact_versions.join(", ")
-        ));
-    }
     let targets = server_names.iter().map(|name| async move {
         let Some(server) = servers.get(name) else {
             return (
@@ -311,7 +286,6 @@ async fn list_releases(
             "app": app_name,
             "environment": env,
             "releases": releases,
-            "artifact_versions": artifact_versions,
             "servers": origins,
         }));
     }

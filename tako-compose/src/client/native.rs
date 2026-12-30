@@ -37,7 +37,7 @@ fn prepare_native_plan(
     source_root: &Path,
     attempt: &tempfile::TempDir,
     build: &Value,
-    platforms: &[String],
+    platform: &str,
     vars: &BTreeMap<String, String>,
 ) -> tako_builder::Result<NativePlan> {
     let mut interpolation_vars = vars.clone();
@@ -73,9 +73,7 @@ fn prepare_native_plan(
         .ok_or("Compose build model has no services")?;
     let mut specs = BTreeMap::new();
     for (name, service) in services {
-        for platform in platforms {
-            validate_platform(name, service, platform)?;
-        }
+        validate_platform(name, service, platform)?;
         let build_value = service
             .get("build")
             .ok_or_else(|| format!("Compose service '{name}' has no build configuration"))?;
@@ -212,8 +210,7 @@ pub(super) async fn package_native_compose(
     vars: &BTreeMap<String, String>,
     staging: &Path,
 ) -> tako_builder::Result<()> {
-    let platforms = [platform.to_string()];
-    let plan = prepare_native_plan(project_dir, source_root, attempt, build, &platforms, vars)?;
+    let plan = prepare_native_plan(project_dir, source_root, attempt, build, platform, vars)?;
     let target_platform =
         tako_builder::Platform::parse(platform).map_err(|e| format!("Build platform: {e}"))?;
     let parallel = plan.order.len() > 1
@@ -342,117 +339,6 @@ pub(super) async fn package_native_compose(
     Ok(())
 }
 
-pub(super) async fn push_native_compose(
-    project_dir: &Path,
-    source_root: &Path,
-    build: &Value,
-    services: &BTreeMap<String, String>,
-    vars: &BTreeMap<String, String>,
-    platforms: &[String],
-    repository: &str,
-) -> tako_builder::Result<BTreeMap<String, String>> {
-    let (base, tag) = repository
-        .rsplit_once(':')
-        .filter(|(name, tag)| !name.is_empty() && !tag.is_empty() && !tag.contains('/'))
-        .ok_or("Specify a tagged repository for --push")?;
-    for service in services.keys() {
-        if service != &service.to_ascii_lowercase() {
-            return Err(BuildError::new(format!(
-                "Compose service '{service}' must be lowercase to publish an image"
-            )));
-        }
-    }
-    if platforms.is_empty() {
-        return Err("Select at least one target platform".into());
-    }
-    let attempt = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let plan = prepare_native_plan(project_dir, source_root, &attempt, build, platforms, vars)?;
-    let mut images_by_service: BTreeMap<String, Vec<tako_builder::BuiltImage>> = services
-        .keys()
-        .map(|name| (name.clone(), Vec::new()))
-        .collect();
-    for (platform_index, platform) in platforms.iter().enumerate() {
-        let target_platform =
-            tako_builder::Platform::parse(platform).map_err(|e| format!("Build platform: {e}"))?;
-        let platform_dir = attempt.path().join(format!("platform-{platform_index}"));
-        std::fs::create_dir_all(&platform_dir).map_err(|e| e.to_string())?;
-        let mut service_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
-        let mut service_bases: BTreeMap<String, tako_builder::NamedBaseImage> = BTreeMap::new();
-        for index in plan.order.clone() {
-            let (spec, names) = &plan.groups[index];
-            let representative = names.first().cloned().unwrap_or_default();
-            let mut named_contexts = spec.named_contexts.clone();
-            let mut named_bases = BTreeMap::new();
-            for (context_name, target_service) in &spec.service_contexts {
-                let root = service_roots.get(target_service).ok_or_else(|| {
-                    format!(
-                        "Compose service '{representative}' context service '{target_service}' has not been built"
-                    )
-                })?;
-                named_contexts.insert(context_name.clone(), root.clone());
-                if let Some(base) = service_bases.get(target_service) {
-                    named_bases.insert(context_name.clone(), base.clone());
-                }
-            }
-            let mut options = build_group_options(spec, &target_platform, named_contexts);
-            options.named_context_bases = named_bases;
-            options.dockerfile = write_inline_dockerfile(&platform_dir, &index.to_string(), spec)
-                .map_err(|e| format!("Compose service '{representative}': {e}"))?;
-            let image = tako_builder::build(options)
-                .await
-                .map_err(|e| e.context(format!("Build Compose service '{representative}'")))?;
-            if names
-                .iter()
-                .any(|name| plan.referenced_targets.contains(name))
-            {
-                let dest = platform_dir.join(format!("service-context-{index}"));
-                image.materialize_rootfs(&dest).map_err(|e| {
-                    format!("Materialize Compose service '{representative}' build context: {e}")
-                })?;
-                let base = tako_builder::NamedBaseImage {
-                    config: image.config.clone(),
-                    layers: image.layers.clone(),
-                };
-                for name in names {
-                    service_roots.insert(name.clone(), dest.clone());
-                    service_bases.insert(name.clone(), base.clone());
-                }
-            }
-            for name in names {
-                images_by_service
-                    .get_mut(name)
-                    .ok_or_else(|| format!("Unexpected Compose build service '{name}'"))?
-                    .push(image.clone());
-            }
-        }
-    }
-    // All native builds have finished. Publication failures are terminal, even
-    // if a registry response describes an unsupported feature.
-    let mut published = BTreeMap::<String, String>::new();
-    for service in services.keys() {
-        let images = images_by_service.remove(service).unwrap_or_default();
-        if images.is_empty() {
-            return Err(BuildError::new(format!(
-                "No images were built for Compose service '{service}'"
-            )));
-        }
-        let name = format!("{base}-{service}");
-        let publish_failed = |error: BuildError| {
-            let mut message = format!("Publish {name}:{tag}: {error}");
-            for (service, reference) in &published {
-                message.push_str(&format!("\nAlready published {service}: {reference}"));
-            }
-            BuildError::new(message)
-        };
-        let reference =
-            tako_builder::ImageRef::parse(&format!("{name}:{tag}")).map_err(publish_failed)?;
-        let digest = tako_builder::push_images(&images, &reference)
-            .await
-            .map_err(publish_failed)?;
-        published.insert(service.clone(), format!("{name}@{digest}"));
-    }
-    Ok(published)
-}
 fn visit_group(
     index: usize,
     dependencies: &[Vec<usize>],
@@ -1036,30 +922,6 @@ mod tests {
         .unwrap_err();
         assert!(!error.is_unsupported(), "{error}");
         assert!(error.to_string().contains("service 'api'"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn publish_preserves_unsupported_features_before_any_push() {
-        let project = tempfile::tempdir().unwrap();
-        for spec in [
-            serde_json::json!({"dockerfile_inline": "FROM scratch\nCOPY --link marker /marker\n"}),
-            serde_json::json!({"dockerfile_inline": "FROM scratch\n", "shm_size": "1gb"}),
-        ] {
-            let build = serde_json::json!({"services": {"web": {"build": spec}}});
-            let error = push_native_compose(
-                project.path(),
-                project.path(),
-                &build,
-                &BTreeMap::from([("web".to_string(), "unused".to_string())]),
-                &BTreeMap::new(),
-                &["linux/amd64".to_string()],
-                "localhost:1/org/app:ci",
-            )
-            .await
-            .unwrap_err();
-            assert!(error.is_unsupported(), "{error}");
-            assert!(error.to_string().contains("service 'web'"), "{error}");
-        }
     }
 
     #[test]

@@ -1,10 +1,8 @@
 mod buildkit;
 mod container;
 mod preview;
-mod publish;
 mod roles;
 pub(crate) use preview::PreviewOptions;
-pub(crate) use publish::BuildOptions;
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -41,8 +39,6 @@ fn deployment_bindings(config: &TakoToml, env: &str) -> Result<DeploymentBinding
     })
 }
 
-// Both publication and promotion need the same asset roots. Promotion can
-// resolve these without locating an entrypoint or creating a build context.
 async fn generated_preset(
     tako_config: &TakoToml,
     eff_app_dir: &Path,
@@ -141,7 +137,7 @@ struct StagedImage {
 }
 
 // Generated builds carry the resolved command (including workspace cwd) in
-// the image. Promotion by digest must keep that exact command.
+// the image. Only explicit images need an install override.
 fn install_override(config: &TakoToml, runtime: BuildAdapter) -> Option<Vec<String>> {
     if runtime != BuildAdapter::Unknown {
         return None;
@@ -152,7 +148,7 @@ fn install_override(config: &TakoToml, runtime: BuildAdapter) -> Option<Vec<Stri
     })
 }
 
-/// Keep preview and publication on the same filtered production inputs.
+/// Stage the same production inputs for local preview.
 async fn stage_image(project: &Path, config: &TakoToml, env: &str) -> Result<StagedImage, String> {
     let (plan, runtime) = if let Some(file) = &config.container {
         (container::Plan::Dockerfile(file), BuildAdapter::Unknown)
@@ -163,19 +159,10 @@ async fn stage_image(project: &Path, config: &TakoToml, env: &str) -> Result<Sta
         let recipe = generated_recipe(config, project, &preset, runtime, &roles).await?;
         (container::Plan::Generated(recipe), runtime)
     };
-    stage_plan(project, config, runtime, &plan)
-}
-
-fn stage_plan(
-    project: &Path,
-    config: &TakoToml,
-    runtime: BuildAdapter,
-    plan: &container::Plan<'_>,
-) -> Result<StagedImage, String> {
     let source = super::project::source_bundle_root(project, runtime.id());
     let workspace = container::staging_workspace(&source)?;
     let context = workspace.path().join("context");
-    let file = container::prepare_context(project, &source, &context, config, plan)?
+    let file = container::prepare_context(project, &source, &context, config, &plan)?
         .ok_or("Expected a Dockerfile or generated image")?;
     Ok(StagedImage {
         workspace,
@@ -195,7 +182,6 @@ pub(super) async fn prepare_build_phase(
     tako_config: TakoToml,
     preset_ref: String,
     runtime_adapter: BuildAdapter,
-    deployment_images: super::overrides::DeployImages,
     build_groups: Vec<ImageBuildGroup>,
     task_tree: Option<DeployTaskTreeController>,
     description: Option<String>,
@@ -240,25 +226,12 @@ pub(super) async fn prepare_build_phase(
             runtime_adapter.id(),
         );
     }
-    let mut plan = if let Some(compose) = &tako_config.compose {
+    let plan = if let Some(compose) = &tako_config.compose {
         manifest.release_kind = super::manifest::DeployReleaseKind::Compose;
         manifest.app_dir = "app".into();
         manifest.compose = Some(compose.clone());
-        container::Plan::Compose(
-            compose,
-            deployment_images.services,
-            deployment_images.require_published,
-        )
+        container::Plan::Compose(compose)
     } else if let Some(image) = &tako_config.image {
-        // The adapter was resolved before --image replaced the build.
-        // An explicit registry image or Dockerfile has no generated asset contract.
-        if runtime_adapter != BuildAdapter::Unknown {
-            let preset =
-                generated_preset(&tako_config, &eff_app_dir, &preset_ref, runtime_adapter).await?;
-            if !preset.assets.is_empty() {
-                manifest.public_dir = Some("/tako-public".into());
-            }
-        }
         manifest.container_image = Some(image.clone());
         container::Plan::Registry
     } else if let Some(file) = &tako_config.container {
@@ -293,22 +266,6 @@ pub(super) async fn prepare_build_phase(
         storages: deploy_storages,
         ssl: deploy_ssl,
     } = deployment_bindings(&tako_config, &env)?;
-    let mut published = std::collections::BTreeMap::new();
-    if let Some(repository) = &deployment_images.registry {
-        let publisher = BuildOptions::for_deploy(repository, &env, &build_groups)?;
-        if let container::Plan::Compose(compose, services, _) = &mut plan {
-            published = publisher
-                .publish_compose(&project_dir, &tako_config, compose, true)
-                .await?;
-            services.clone_from(&published);
-        } else {
-            let staged = stage_plan(&project_dir, &tako_config, runtime_adapter, &plan)?;
-            let image = publisher.publish_image(&tako_config, staged).await?;
-            published.insert("app".to_owned(), image.clone());
-            manifest.container_image = Some(image);
-            plan = container::Plan::Registry;
-        }
-    }
     let built = container::build_images(
         &project_dir,
         &source_root,
@@ -324,7 +281,6 @@ pub(super) async fn prepare_build_phase(
         phase.finish("Built");
     }
     Ok(BuildPhaseResult {
-        published,
         version: built.version,
         manifest_main,
         deploy_storages,

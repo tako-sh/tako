@@ -56,8 +56,8 @@ timing. Record deployment costs separately.
   The multi-stage build uses the same Go source and compiler flags. Compare
   the executable hash before attributing differences to runtime overhead.
 - **Registry** — Reuse the same published image by immutable registry digest.
-  From `go/` run `tako deploy --env production --image "$IMAGE_REF"`, with
-  `IMAGE_REF` set to the registry repository and `@sha256:…` manifest digest.
+  Set `image` to the repository and `@sha256:…` manifest digest in a standalone
+  Tako project file. Run `tako deploy --env production` in that project.
   Measure uncached pulls and warm starts separately.
 - **Compose** — The web service forwards to `http://api:3000/` over the private
   network. Run `docker compose -f compose/compose.yaml up --build` for a

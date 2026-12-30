@@ -13,8 +13,6 @@ use tako_network::{
     platform::{Access, Claims, Grant, Trust},
 };
 use tokio::runtime::Runtime;
-mod artifacts;
-pub(crate) use artifacts::placement;
 
 #[derive(clap::Args)]
 pub struct Enable {

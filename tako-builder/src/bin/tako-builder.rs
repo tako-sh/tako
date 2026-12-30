@@ -86,10 +86,6 @@ struct BuildArgs {
     /// Per-RUN timeout in seconds (default 1800; 0 disables)
     #[arg(long = "run-timeout")]
     run_timeout_secs: Option<u64>,
-
-    /// Push the built image to a tagged registry repository
-    #[arg(long, value_name = "REGISTRY/NAME:TAG")]
-    push: Option<String>,
 }
 
 fn main() {
@@ -163,21 +159,6 @@ fn run() -> Result<()> {
     if let Some(dir) = &args.tako_bundle {
         export_tako_bundle(&image, dir)?;
     }
-    let mut output_id = image.config_id.clone();
-    if let Some(repository) = &args.push {
-        let reference = tako_builder::ImageRef::parse(repository)?;
-        output_id = runtime.block_on(tako_builder::push_images(
-            std::slice::from_ref(&image),
-            &reference,
-        ))?;
-        eprintln!(
-            "pushed {}@{}",
-            repository
-                .rsplit_once(':')
-                .map_or(repository.as_str(), |(name, _)| name),
-            output_id
-        );
-    }
     eprintln!(
         "built {} ({} layers, {} bytes) in {:.2}s",
         image.config_id,
@@ -185,6 +166,6 @@ fn run() -> Result<()> {
         image.layers.iter().map(|l| l.size).sum::<u64>(),
         elapsed.as_secs_f64()
     );
-    println!("{output_id}");
+    println!("{}", image.config_id);
     Ok(())
 }

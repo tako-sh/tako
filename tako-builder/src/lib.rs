@@ -28,5 +28,4 @@ pub use error::{BuildError, Result};
 pub use output::{export_docker_archive, export_oci_layout, export_tako_bundle};
 pub use platform::Platform;
 pub use reference::ImageRef;
-pub use registry::push_images;
 pub use store::{Layer, Store};

@@ -89,11 +89,7 @@ fn deploy_parses_yes_short_flag() {
 #[test]
 fn releases_list_parses() {
     let cli = Cli::try_parse_from(["tako", "release", "list"]).unwrap();
-    let Some(Commands::Release(releases::ReleaseCommands::List {
-        env,
-        platform: false,
-    })) = cli.command
-    else {
+    let Some(Commands::Release(releases::ReleaseCommands::List { env })) = cli.command else {
         panic!("expected Releases::List");
     };
     assert!(env.is_none());
@@ -101,13 +97,8 @@ fn releases_list_parses() {
 
 #[test]
 fn releases_list_parses_with_env() {
-    let cli =
-        Cli::try_parse_from(["tako", "release", "list", "--env", "staging", "--platform"]).unwrap();
-    let Some(Commands::Release(releases::ReleaseCommands::List {
-        env,
-        platform: true,
-    })) = cli.command
-    else {
+    let cli = Cli::try_parse_from(["tako", "release", "list", "--env", "staging"]).unwrap();
+    let Some(Commands::Release(releases::ReleaseCommands::List { env })) = cli.command else {
         panic!("expected Releases::List");
     };
     assert_eq!(env.as_deref(), Some("staging"));
@@ -116,11 +107,7 @@ fn releases_list_parses_with_env() {
 #[test]
 fn releases_ls_alias_parses() {
     let cli = Cli::try_parse_from(["tako", "release", "ls"]).unwrap();
-    let Some(Commands::Release(releases::ReleaseCommands::List {
-        env,
-        platform: false,
-    })) = cli.command
-    else {
+    let Some(Commands::Release(releases::ReleaseCommands::List { env })) = cli.command else {
         panic!("expected Releases::List");
     };
     assert!(env.is_none());
@@ -128,21 +115,9 @@ fn releases_ls_alias_parses() {
 
 #[test]
 fn releases_rollback_parses_release_id_and_yes_flag() {
-    let cli = Cli::try_parse_from([
-        "tako",
-        "release",
-        "rollback",
-        "abc1234",
-        "--yes",
-        "--platform",
-    ])
-    .unwrap();
-    let Some(Commands::Release(releases::ReleaseCommands::Rollback {
-        release,
-        env,
-        yes,
-        platform: true,
-    })) = cli.command
+    let cli = Cli::try_parse_from(["tako", "release", "rollback", "abc1234", "--yes"]).unwrap();
+    let Some(Commands::Release(releases::ReleaseCommands::Rollback { release, env, yes })) =
+        cli.command
     else {
         panic!("expected Releases::Rollback");
     };
@@ -279,25 +254,26 @@ fn scale_compose_service_and_reset_arguments() {
 }
 
 #[test]
-fn deploy_promotes_only_digest_pinned_images() {
-    let image = format!("ghcr.io/team/project@sha256:{}", "a".repeat(64));
-    let web = format!("web={image}");
-    let worker = format!("worker={image}");
-    assert!(Cli::try_parse_from(["tako", "deploy", "--image", &image]).is_ok());
-    assert!(Cli::try_parse_from(["tako", "deploy", "--image", "app:latest"]).is_err());
-    assert!(
-        Cli::try_parse_from([
-            "tako",
-            "deploy",
-            "--service-image",
-            &web,
-            "--service-image",
-            &worker
-        ])
-        .is_ok()
-    );
-    assert!(
-        Cli::try_parse_from(["tako", "deploy", "--service-image", &web, "--image", &image])
-            .is_err()
-    );
+fn deployment_uses_the_project_as_the_only_image_source() {
+    for args in [
+        &["tako", "build"][..],
+        &["tako", "deploy", "--registry", "ghcr.io/org/app"],
+        &["tako", "deploy", "--platform"],
+        &["tako", "deploy", "--artifact", "v1"],
+        &["tako", "deploy", "--image", "example/app:1"],
+        &["tako", "deploy", "--service-image", "web=example/app:1"],
+        &["tako", "release", "list", "--platform"],
+        &["tako", "release", "rollback", "v1", "--platform"],
+    ] {
+        let err = Cli::try_parse_from(args)
+            .err()
+            .expect("unexpected command or option");
+        assert!(
+            matches!(
+                err.kind(),
+                clap::error::ErrorKind::InvalidSubcommand | clap::error::ErrorKind::UnknownArgument
+            ),
+            "{args:?} {err}"
+        );
+    }
 }

@@ -133,7 +133,6 @@ async fn benchmark_release_images() {
                 TakoToml::load_from_dir(app).unwrap(),
                 adapter.id().into(),
                 adapter,
-                Default::default(),
                 groups,
                 None,
                 None,

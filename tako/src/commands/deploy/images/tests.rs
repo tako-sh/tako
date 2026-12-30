@@ -91,7 +91,6 @@ run = ["./custom"]
         config,
         "container".into(),
         BuildAdapter::Unknown,
-        Default::default(),
         groups,
         None,
         None,
@@ -117,42 +116,27 @@ run = ["./custom"]
 }
 
 #[tokio::test]
-async fn platform_artifact_packages_pinned_compose_without_building() {
-    use crate::cli::{Cli, Commands};
-    use clap::Parser;
+async fn compose_keeps_configured_images_without_a_builder() {
     let project = TempDir::new().unwrap();
     let app = project.path();
+    let web = format!("registry.example/web@sha256:{}", "a".repeat(64));
     std::fs::write(
         app.join("compose.yaml"),
-        "services:\n  web:\n    build: ./unavailable\n    x-tako: {http: true}\n",
+        format!("services:\n  web:\n    image: {web}\n    x-tako: {{http: true}}\n  cache:\n    image: valkey/valkey:9\n"),
     )
     .unwrap();
-    let mut config = TakoToml {
+    let config = TakoToml {
         compose: Some(tako_compose::load_config(app, "compose.yaml").unwrap()),
         ..Default::default()
     };
-    let repo = "ghcr.io/team/project";
-    let digest = format!("{repo}-web@sha256:{}", "a".repeat(64));
-    let cli = Cli::try_parse_from(["tako", "deploy", "--platform", "--artifact", "v1"]).unwrap();
-    let Some(Commands::Deploy { mut images, .. }) = cli.command else {
-        panic!("Expected deploy")
-    };
-    images
-        .use_placement(
-            repo,
-            &std::collections::BTreeMap::from([("web".into(), digest.clone())]),
-            true,
-        )
-        .unwrap();
-    let overrides = images.apply(&mut config).unwrap();
     let groups = super::super::task_tree::build_image_target_groups(
         &[
             ("lax".into(), "linux/amd64".into()),
             ("fra".into(), "linux/arm64".into()),
         ],
-        true,
+        false,
     );
-    let result = prepare_build_phase(
+    let build = prepare_build_phase(
         app.into(),
         app.into(),
         app.into(),
@@ -161,84 +145,20 @@ async fn platform_artifact_packages_pinned_compose_without_building() {
         config,
         "container".into(),
         BuildAdapter::Unknown,
-        overrides,
         groups,
         None,
         None,
     )
     .await
     .unwrap();
-    assert!(result.published.is_empty());
-    let path = &result.images_by_platform["linux/amd64"];
-    assert_eq!(path, &result.images_by_platform["linux/arm64"]);
-    let model: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("app/compose.yaml")).unwrap()).unwrap();
-    let web = &model["services"]["web"];
-    assert_eq!(web["image"], digest);
-    assert!(web.get("build").is_none());
-    assert!(!path.join("images").exists());
-}
-
-#[test]
-fn promoted_generated_image_retains_preset_only_assets() {
-    use crate::cli::{Cli, Commands};
-    use clap::Parser;
-
-    let _home = crate::network::tests::TestHome::new();
-    // Pin the real preset locally so this test needs neither GitHub nor a builder.
-    crate::build::preset_cache::write_cached(
-        env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://github.com/"),
-        "abc1234",
-        "presets/javascript.toml",
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../presets/javascript.toml"
-        )),
-    )
-    .unwrap();
-    let project = TempDir::new().unwrap();
-    let app = project.path();
-    let mut config = TakoToml::parse(
-        "runtime='bun'\ncompile=true\npreset='tanstack-start@abc1234'\nrelease='migrate.ts example'",
-    )
-    .unwrap();
-    let preset = super::super::config::resolve_build_preset_ref(app, &config).unwrap();
-    let adapter =
-        super::super::config::resolve_effective_build_adapter(app, &config, &preset).unwrap();
-    let digest = format!("registry.example/demo@sha256:{}", "a".repeat(64));
-    let cli = Cli::try_parse_from(["tako", "deploy", "--image", &digest]).unwrap();
-    let Some(Commands::Deploy { images, .. }) = cli.command else {
-        panic!("Expected deploy")
-    };
-    let overrides = images.apply(&mut config).unwrap();
-    let groups = super::super::task_tree::build_image_target_groups(
-        &[("lax".into(), "linux/amd64".into())],
-        true,
-    );
-    let result = tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(prepare_build_phase(
-            app.into(),
-            app.into(),
-            app.into(),
-            "demo".into(),
-            "production".into(),
-            config,
-            preset,
-            adapter,
-            overrides,
-            groups,
-            None,
-            None,
-        ))
-        .unwrap();
-    let manifest: super::super::manifest::ImageReleaseManifest = serde_json::from_slice(
-        &std::fs::read(result.images_by_platform["linux/amd64"].join("app.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(manifest.container_image.as_deref(), Some(digest.as_str()));
-    assert_eq!(manifest.public_dir.as_deref(), Some("/tako-public"));
-    assert_eq!(manifest.hook.unwrap(), [BUN_APP, "example"]);
+    for platform in ["linux/amd64", "linux/arm64"] {
+        let dir = &build.images_by_platform[platform];
+        let model: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("app/compose.yaml")).unwrap()).unwrap();
+        assert_eq!(model["services"]["web"]["image"], web);
+        assert_eq!(model["services"]["cache"]["image"], "valkey/valkey:9");
+        assert!(!dir.join("images").exists());
+    }
 }
 
 #[tokio::test]
@@ -322,7 +242,7 @@ fn generated_source_images_dispatch_hooks_and_workers_using_the_runtime() {
 }
 
 #[test]
-fn generated_images_keep_the_built_install_command_on_promotion() {
+fn generated_images_use_the_install_command_from_the_build() {
     let config = TakoToml::parse("install=false").unwrap();
     assert_eq!(
         install_override(&config, BuildAdapter::Unknown),
@@ -370,7 +290,6 @@ async fn generated_go_image_exports_a_real_platform_image() {
         config,
         "go".into(),
         BuildAdapter::Go,
-        Default::default(),
         groups,
         None,
         None,
@@ -420,7 +339,6 @@ async fn dockerfile_archives_use_each_target_image_and_omit_the_context() {
         TakoToml::parse("container = 'Dockerfile'").unwrap(),
         "container".into(),
         BuildAdapter::Unknown,
-        Default::default(),
         groups,
         None,
         None,

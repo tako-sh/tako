@@ -18,10 +18,7 @@ pub mod build_context;
 mod builder_choice;
 mod client;
 pub use builder_choice::BuilderChoice;
-pub use client::{
-    package_compose_images, package_compose_images_with_overrides, preview_model,
-    push_compose_images,
-};
+pub use client::{package_compose_images, preview_model};
 mod config;
 pub mod detached;
 mod engine;
@@ -105,11 +102,6 @@ fn reserved_client_variable(key: &str) -> bool {
         || CLIENT_ENV.contains(&key)
         || matches!(key, "EXPERIMENTAL_BUILDKIT_SOURCE_POLICY")
 }
-
-/// Use the same OCI registry exporter for single-image builds and Compose
-/// Bake targets. Recompress existing layers too, including cached base layers.
-pub const REGISTRY_OUTPUT: &str =
-    "type=registry,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true";
 
 /// Run a client-side build with the Docker environment and bounded command output.
 pub async fn buildx(context: &Path, builder: Option<&str>, args: &[&str]) -> Result<(), String> {
