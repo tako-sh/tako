@@ -15,7 +15,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
@@ -40,7 +40,35 @@ struct Inventory {
     names: HashMap<String, String>,
     // Do not recycle a task slot or collect any image while its ownership
     // is uncertain. Other verified tasks can still be inspected and stopped.
-    quarantine: std::collections::HashSet<String>,
+    quarantine: HashMap<String, Option<BTreeMap<String, String>>>,
+}
+
+fn matches_labels(labels: &BTreeMap<String, String>, filters: &[String]) -> bool {
+    filters.iter().all(|filter| {
+        filter
+            .split_once('=')
+            .is_some_and(|(key, value)| labels.get(key).is_some_and(|v| v == value))
+    })
+}
+
+impl Inventory {
+    // Reconciliation treats an empty list as permission to start a writer.
+    // An unreadable record could own any of the requested volumes.
+    fn matching(&self, filters: &[String]) -> Result<Vec<Arc<Instance>>> {
+        if self.quarantine.values().any(|labels| {
+            labels
+                .as_ref()
+                .is_none_or(|known| matches_labels(known, filters))
+        }) {
+            return Err("Task inventory incomplete: reconcile quarantined tasks first".into());
+        }
+        Ok(self
+            .tasks
+            .values()
+            .filter(|item| matches_labels(&item.record.spec.labels, filters))
+            .cloned()
+            .collect())
+    }
 }
 
 struct Runtime {
@@ -254,6 +282,10 @@ impl Runtime {
     }
 
     fn quarantine(&self, id: &str, bundle: &Path, name: Option<&str>) {
+        let labels = fs::read(bundle.join("record.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+            .map(|record| record.spec.labels);
         let mut inv = self.inventory.lock().unwrap();
         let name = name
             .map(str::to_owned)
@@ -261,7 +293,7 @@ impl Runtime {
         if let Some(name) = name {
             inv.names.entry(name).or_insert_with(|| id.to_owned());
         }
-        inv.quarantine.insert(id.to_owned());
+        inv.quarantine.insert(id.to_owned(), labels);
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
@@ -510,7 +542,7 @@ impl Runtime {
                     return Err("Image collection suspended for unreconciled tasks".into());
                 }
                 Request::Inspect(id) | Request::Remove(id) | Request::Stop(id, _)
-                    if inventory.quarantine.contains(id) =>
+                    if inventory.quarantine.contains_key(id) =>
                 {
                     return Err("Task recovery incomplete".into());
                 }
@@ -578,18 +610,9 @@ impl Runtime {
                 ));
             }
             Request::List(labels) => {
+                let tasks = self.inventory.lock().unwrap().matching(&labels)?;
                 return Ok(Value::Array(
-                    self.snapshot()
-                        .iter()
-                        .filter(|item| {
-                            labels.iter().all(|label| {
-                                label.split_once('=').is_some_and(|(key, value)| {
-                                    item.record.spec.labels.get(key).is_some_and(|v| v == value)
-                                })
-                            })
-                        })
-                        .map(|item| item.inspect())
-                        .collect(),
+                    tasks.iter().map(|item| item.inspect()).collect(),
                 ));
             }
             Request::Import(path, id) => {
@@ -730,6 +753,30 @@ pub async fn serve() -> Result<()> {
             let _ = runtime.connection(stream).await;
         });
     }
+}
+
+#[test]
+fn quarantined_writer_is_never_reported_as_absent() {
+    let mut inv = Inventory::default();
+    let writer = [
+        "sh.tako.kind=system".into(),
+        "sh.tako.service=postgres".into(),
+    ];
+    let unrelated = ["sh.tako.service=broker".into()];
+    inv.quarantine.insert(
+        "writer".into(),
+        Some(BTreeMap::from([
+            ("sh.tako.kind".into(), "system".into()),
+            ("sh.tako.service".into(), "postgres".into()),
+        ])),
+    );
+    assert!(inv.matching(&writer).is_err());
+    assert!(inv.matching(&[]).is_err());
+    assert!(inv.matching(&unrelated).unwrap().is_empty());
+    inv.quarantine.insert("unknown".into(), None);
+    assert!(inv.matching(&unrelated).is_err());
+    inv.quarantine.clear();
+    assert!(inv.matching(&writer).unwrap().is_empty());
 }
 
 #[cfg(test)]
