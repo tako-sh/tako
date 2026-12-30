@@ -1149,6 +1149,21 @@ impl ServerState {
         Ok(serde_json::json!({"deleted": name}))
     }
 
+    // Recording the database and publishing its broker namespace cannot be
+    // atomic. Complete publication on retry without replacing a live bucket.
+    async fn resume_kv_namespace(&self, stored: &StoredDatabase) -> Result<(), String> {
+        let kv = self.databases.kv.clone();
+        if stored.engine != DatabaseEngine::Kv || !kv.uses_broker() {
+            return Ok(());
+        }
+        let store = tako_kv::StoreId::parse(&stored.name)?;
+        let generation = stored.generation.clone();
+        tokio::task::spawn_blocking(move || kv.create_namespace(&store, &generation))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
     async fn create_database(
         &self,
         id: String,
@@ -1199,16 +1214,7 @@ impl ServerState {
                 && existing.secrets.backup_key_base64 == backup_key_base64
                 && !backups::fenced(&self.databases, &id)?
             {
-                // A restart between recording and provisioning registers
-                // the local files but leaves the broker catalog unfinished.
-                if engine == DatabaseEngine::Kv && self.databases.kv.uses_broker() {
-                    let kv = self.databases.kv.clone();
-                    let store = tako_kv::StoreId::parse(&id)?;
-                    tokio::task::spawn_blocking(move || kv.create_namespace(&store, &generation))
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .map_err(|e| e.to_string())?;
-                }
+                self.resume_kv_namespace(&existing).await?;
                 if !self.databases.is_registered(&id, engine) {
                     return Err(format!("Database {id} is not open on this server."));
                 }
@@ -1575,6 +1581,9 @@ impl ServerState {
             let info = self.database_info(&stored)?;
             if !info.bindings.is_empty() || !info.remote_grants.is_empty() {
                 return Err("Cannot stage a move over a bound database.".into());
+            }
+            if backups::awaiting_namespace(&self.databases, id)? {
+                self.resume_kv_namespace(&stored).await?;
             }
             backups::mark_unrestored(self, &stored, true, false).await?;
         }

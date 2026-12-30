@@ -263,6 +263,32 @@ impl Network {
             .map_err(storage)?;
         Ok(())
     }
+    // A move can pass through several revoked destinations. Reclaim only
+    // copies of this generation, and only from an active imported primary.
+    pub fn retire_revoked(&self, id: &StoreId, generation: &str, revoked: &[String]) -> Result<()> {
+        let (_, current) = self.read(&self.home, id)?;
+        if current.generation != generation
+            || current.fenced
+            || !current.imported
+            || revoked.contains(&self.home)
+        {
+            return Err(StoreError::Closed);
+        }
+        for home in revoked {
+            match self.pointer(home, id) {
+                Ok((_, p))
+                    if p.generation == generation
+                        && (!p.bucket.is_empty() || p.cleanup.is_some()) =>
+                {
+                    self.delete_orphan(home, id, generation)?;
+                }
+                Ok(_) | Err(StoreError::Closed) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     pub fn delete_orphan(&self, home: &str, id: &StoreId, generation: &str) -> Result<()> {
         if home == self.home {
             return Err(storage("cannot retire a local namespace as an orphan"));
@@ -523,6 +549,38 @@ mod tests {
                 .is_none()
         );
         peer.call(&id, None, put()).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires nats-server in PATH"]
+    fn revoked_move_copies_require_an_active_replacement_of_the_same_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cluster = Cluster::new(dir.path(), 49, 1);
+        cluster.start();
+        let bus = cluster.connect(0);
+        let home = |name: &str| Network::new(bus.clone(), name.into(), crate::system_clock());
+        let id = StoreId::parse("sessions").unwrap();
+        let current = home("current");
+        for source in ["old", "redirect", "current"] {
+            home(source).create(&id, "moved").unwrap();
+        }
+        home("other").create(&id, "different").unwrap();
+        let revoked = ["old", "redirect", "other"].map(String::from);
+        assert!(current.retire_revoked(&id, "moved", &revoked).is_err());
+        let file = dir.path().join("snapshot");
+        home("old").snapshot(&id, Some(&file)).unwrap();
+        current.import(&id, &file).unwrap();
+        // A prior cleanup may have crashed after its pointer CAS.
+        let old = home("old");
+        let (seq, mut p) = old.read("old", &id).unwrap();
+        p.cleanup = Some(std::mem::take(&mut p.bucket));
+        old.publish(&id, seq, &p).unwrap();
+        current.retire_revoked(&id, "moved", &revoked).unwrap();
+        assert!(old.pointer("old", &id).unwrap().1.cleanup.is_none());
+        assert!(current.read("redirect", &id).is_err());
+        assert!(current.read("other", &id).is_ok());
+        current.fence("current", &id, "moved").unwrap();
+        assert!(current.retire_revoked(&id, "moved", &revoked).is_err());
     }
 
     #[test]

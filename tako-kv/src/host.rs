@@ -300,6 +300,19 @@ impl KvHost {
         }
         Ok(())
     }
+    pub fn retire_revoked_namespaces(
+        &self,
+        id: &StoreId,
+        generation: &str,
+        revoked: &[String],
+    ) -> Result<(), HostError> {
+        let network = self
+            .inner
+            .network
+            .get()
+            .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
+        Ok(network.retire_revoked(id, generation, revoked)?)
+    }
     pub fn delete_orphaned_namespace(
         &self,
         home: &str,

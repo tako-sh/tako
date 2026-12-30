@@ -363,6 +363,14 @@ impl NativeProxy {
         self.directory.read().server_address_by_id(server, now())
     }
 
+    pub(crate) fn revoked_servers(&self) -> Vec<String> {
+        self.directory
+            .read()
+            .revoked_servers(now())
+            .map(ToString::to_string)
+            .collect()
+    }
+
     /// Only an explicit revocation of the complete device ID authorizes
     /// recovery without a handoff from the original server.
     pub(crate) fn server_revoked(&self, server: &str) -> bool {

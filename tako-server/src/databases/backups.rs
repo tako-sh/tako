@@ -39,6 +39,9 @@ pub(crate) struct BackupState {
     pub replicated_at_unix_secs: Option<u64>,
     pub last_attempt_unix_secs: Option<u64>,
     pub last_error: Option<String>,
+    // Shared by all databases checked on one tick. A restart or changed
+    // membership triggers another sweep, independent of activation retries.
+    checked_revocations: Arc<Vec<String>>,
 }
 
 /// A database's prefix in its backup storage. The generation keeps a
@@ -295,8 +298,8 @@ struct InitialPrimary {
     recovery: bool,
 }
 
-fn unrestored_marker(state: &ServerState, name: &str) -> PathBuf {
-    state.databases.database_dir(name).join("unrestored")
+fn unrestored_marker(db: &super::Databases, name: &str) -> PathBuf {
+    db.database_dir(name).join("unrestored")
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -344,8 +347,29 @@ pub(super) async fn mark_unrestored(
         recovery,
     };
     let bytes = serde_json::to_vec(&primary).map_err(|e| e.to_string())?;
-    write_durably(&unrestored_marker(state, &stored.name), &bytes)
+    write_durably(&unrestored_marker(&state.databases, &stored.name), &bytes)
         .map_err(|e| format!("mark the new copy of {}: {e}", stored.name))
+}
+
+fn read_unrestored(db: &super::Databases, name: &str) -> Result<Option<InitialPrimary>, String> {
+    let bytes = match std::fs::read(unrestored_marker(db, name)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("read the restore marker of {name}: {error}")),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| format!("invalid restore marker of {name}: {error}"))
+}
+
+pub(super) fn awaiting_namespace(db: &super::Databases, name: &str) -> Result<bool, String> {
+    Ok(matches!(
+        read_unrestored(db, name)?,
+        Some(InitialPrimary {
+            identity: Primary::Broker(None),
+            recovery: true
+        })
+    ))
 }
 
 async fn initial_primary(
@@ -353,13 +377,9 @@ async fn initial_primary(
     stored: &StoredDatabase,
 ) -> Result<Option<InitialPrimary>, String> {
     let name = &stored.name;
-    let bytes = match std::fs::read(unrestored_marker(state, name)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("read the restore marker of {name}: {error}")),
+    let Some(primary) = read_unrestored(&state.databases, name)? else {
+        return Ok(None);
     };
-    let primary: InitialPrimary = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("invalid restore marker of {name}: {error}"))?;
     if primary.identity != self::primary(state, stored).await? {
         // A restore swapped the directory but stopped before clearing its marker.
         clear_unrestored(state, name)?;
@@ -384,7 +404,7 @@ fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn clear_unrestored(state: &ServerState, name: &str) -> Result<(), String> {
-    let marker = unrestored_marker(state, name);
+    let marker = unrestored_marker(&state.databases, name);
     let removed = match std::fs::remove_file(&marker) {
         Ok(()) => marker
             .parent()
@@ -555,6 +575,7 @@ pub(crate) async fn housekeeping(state: &Arc<ServerState>) {
             return;
         }
     };
+    let revoked = revoked_servers(state);
     for stored in databases {
         // A database whose registration failed at startup (or later) is
         // retried, so a transient error does not keep it unavailable until
@@ -569,6 +590,10 @@ pub(crate) async fn housekeeping(state: &Arc<ServerState>) {
                 tokio::task::spawn_blocking(move || host.reconcile_namespace(&id)).await
             {
                 tracing::warn!(%error,"Failed to reconcile staged KV bucket");
+            }
+            let lock = state.databases.lock(&stored.name);
+            if let Ok(_guard) = lock.try_lock() {
+                retire_revoked_copies(state, &stored, &revoked).await;
             }
         }
         let work = state.databases.work_dir(&stored.name);
@@ -983,13 +1008,7 @@ async fn fence_namespace(
 /// While recovery is in progress only the installer may use this copy.
 /// This guard is durable across a process restart and a database swap.
 fn recovering(db: &super::Databases, id: &str) -> Result<bool, String> {
-    match std::fs::read(db.database_dir(id).join("unrestored")) {
-        Ok(bytes) => serde_json::from_slice::<InitialPrimary>(&bytes)
-            .map(|marker| marker.recovery)
-            .map_err(|e| e.to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.to_string()),
-    }
+    Ok(read_unrestored(db, id)?.is_some_and(|marker| marker.recovery))
 }
 
 pub(super) fn unavailable(db: &super::Databases, id: &str) -> Result<bool, String> {
@@ -1013,6 +1032,59 @@ pub(super) fn source_revoked(state: &ServerState, source: &str) -> bool {
         .read()
         .as_ref()
         .is_some_and(|proxy| proxy.server_revoked(source))
+}
+
+fn revoked_servers(state: &ServerState) -> Arc<Vec<String>> {
+    Arc::new(
+        state
+            .databases
+            .proxy
+            .read()
+            .as_ref()
+            .map(|proxy| proxy.revoked_servers())
+            .unwrap_or_default(),
+    )
+}
+
+// Called under the database lock. A prepared receipt is durable before
+// handoff, but only activation clears the recovery guard. A fenced source
+// must never retire its successor, even if the latter is later revoked.
+pub(crate) async fn retire_revoked_copies(
+    state: &ServerState,
+    stored: &StoredDatabase,
+    revoked: &Arc<Vec<String>>,
+) {
+    let db = &state.databases;
+    let name = &stored.name;
+    if revoked.is_empty()
+        || db
+            .backups
+            .lock()
+            .get(name)
+            .is_some_and(|b| b.checked_revocations == *revoked)
+        || !db.database_dir(name).join("prepared-move").is_file()
+        || !matches!(unavailable(db, name), Ok(false))
+    {
+        return;
+    }
+    let Ok(id) = StoreId::parse(name) else { return };
+    let kv = db.kv.clone();
+    let generation = stored.generation.clone();
+    let homes = revoked.clone();
+    match tokio::task::spawn_blocking(move || {
+        kv.retire_revoked_namespaces(&id, &generation, &homes)
+    })
+    .await
+    {
+        Ok(Ok(())) => {
+            db.backups
+                .lock()
+                .entry(name.clone())
+                .or_default()
+                .checked_revocations = revoked.clone()
+        }
+        error => tracing::warn!(?error, %name, "Revoked KV copy cleanup will retry"),
+    }
 }
 
 /// Prepare the actual database, including pg_restore or the broker import,
@@ -1100,7 +1172,11 @@ pub(super) async fn move_copy(
             next.previous = claim.holder.previous.clone();
             claim.switch(remote.as_ref(), next).await?;
         }
-        return archive::finish(state, &stored, receipt.snapshot).await;
+        let restored = archive::finish(state, &stored, receipt.snapshot).await?;
+        if stored.engine == DatabaseEngine::Kv && state.databases.kv.uses_broker() {
+            retire_revoked_copies(state, &stored, &revoked_servers(state)).await;
+        }
+        return Ok(restored);
     }
     let redirect = claim
         .holder
@@ -1354,6 +1430,27 @@ pub(super) async fn replace_postgres(
 mod tests {
     use super::*;
     use base64::Engine as _;
+
+    #[test]
+    fn only_unpopulated_recovery_targets_can_resume_namespace_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::databases::Databases::new(root.path());
+        let path = unrestored_marker(&db, "main");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(!awaiting_namespace(&db, "main").unwrap());
+        for (identity, recovery, expected) in [
+            (Primary::Local(1), true, false),
+            (Primary::Broker(Some("imported".into())), true, false),
+            (Primary::Broker(None), false, false),
+            (Primary::Broker(None), true, true),
+        ] {
+            let marker = InitialPrimary { identity, recovery };
+            std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+            assert_eq!(awaiting_namespace(&db, "main").unwrap(), expected);
+        }
+        std::fs::write(path, b"invalid").unwrap();
+        assert!(awaiting_namespace(&db, "main").is_err());
+    }
 
     fn fixture() -> StoredDatabase {
         StoredDatabase {

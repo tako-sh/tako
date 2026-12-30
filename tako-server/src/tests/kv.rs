@@ -335,13 +335,15 @@ async fn live_namespace_move_only_serves_the_prepared_copy_after_fencing() {
     };
     ok(old, create(false)).await;
     // Model a restart with local registration but no published namespace.
-    let host = old.databases.kv.clone();
-    tokio::task::spawn_blocking(move || {
-        host.delete_namespace(&tako_kv::StoreId::parse(name).unwrap())
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let interrupt_publication = |host: tako_kv::KvHost| {
+        tokio::task::spawn_blocking(move || {
+            host.delete_namespace(&tako_kv::StoreId::parse(name).unwrap())
+                .unwrap();
+        })
+    };
+    interrupt_publication(old.databases.kv.clone())
+        .await
+        .unwrap();
     assert_eq!(ok(old, reserve()).await, GENERATION);
     ok(old, create(false)).await;
     put(old, name, "key", "1", None).await;
@@ -359,6 +361,17 @@ async fn live_namespace_move_only_serves_the_prepared_copy_after_fencing() {
     )
     .await;
     ok(next, create(true)).await;
+    // The CLI resumes an interrupted move by configuring the existing
+    // database, not by issuing a second create.
+    interrupt_publication(next.databases.kv.clone())
+        .await
+        .unwrap();
+    let resume = || Command::ConfigureDatabaseBackup {
+        name: name.into(),
+        backup: Some(backup("live-kv-move")),
+        recovery_generation: Some(GENERATION.into()),
+    };
+    ok(next, resume()).await;
     let restore = |target| Command::RestoreDatabase {
         name: name.into(),
         target,
@@ -384,6 +397,7 @@ async fn live_namespace_move_only_serves_the_prepared_copy_after_fencing() {
     )
     .await;
     assert!(!query(old, name, read()).await.is_ok());
+    ok(next, resume()).await;
     assert_eq!(ok(next, prepare()).await["needs_fence"], false);
     let activate = || {
         restore(DatabaseRestoreTarget::ActivateMove {
@@ -397,6 +411,35 @@ async fn live_namespace_move_only_serves_the_prepared_copy_after_fencing() {
     assert_eq!(ok(next, prepare()).await["needs_fence"], false);
     ok(next, activate()).await;
     assert_eq!(get(next, name, "key").await, json!("2"));
+    // A source revoked *after* the move will never see another activation.
+    // The housekeeping pass must reclaim it without affecting the new owner.
+    let previous = || {
+        let host = old.databases.kv.clone();
+        tokio::task::spawn_blocking(move || {
+            host.primary_bucket(&tako_kv::StoreId::parse(name).unwrap())
+        })
+    };
+    let stored = next.hosted_database(name).unwrap();
+    let revoked = Arc::new(vec!["home-1".to_owned()]);
+    ok(next, resume()).await;
+    crate::databases::backups::retire_revoked_copies(next, &stored, &revoked).await;
+    assert!(
+        previous().await.unwrap().is_ok(),
+        "preparation must not retire the source"
+    );
+    ok(next, activate()).await;
+    assert!(
+        previous().await.unwrap().is_ok(),
+        "an ordinary move leaves a fenced copy"
+    );
+    for _ in 0..2 {
+        crate::databases::backups::retire_revoked_copies(next, &stored, &revoked).await;
+        assert!(matches!(
+            previous().await.unwrap(),
+            Err(tako_kv::HostError::Store(tako_kv::StoreError::Closed))
+        ));
+        assert_eq!(get(next, name, "key").await, json!("2"));
+    }
     for node in nodes {
         node.databases.brokers.stop();
     }
