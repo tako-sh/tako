@@ -318,7 +318,21 @@ async fn live_namespace_move_only_serves_the_prepared_copy_after_fencing() {
         recovery,
     };
     ok(old, create(false)).await;
+    // Model a restart with local registration but no published namespace.
+    let host = old.databases.kv.clone();
+    tokio::task::spawn_blocking(move || {
+        host.delete_namespace(&tako_kv::StoreId::parse(name).unwrap())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ok(old, reserve()).await, GENERATION);
+    ok(old, create(false)).await;
     put(old, name, "key", "1", None).await;
+    // A lost create reply must also be safe to retry after a write.
+    assert_eq!(ok(old, reserve()).await, GENERATION);
+    ok(old, create(false)).await;
+    assert_eq!(get(old, name, "key").await, json!("1"));
     ok(
         old,
         Command::SnapshotDatabase {

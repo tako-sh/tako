@@ -1175,6 +1175,19 @@ impl ServerState {
                 && existing.secrets.backup_key_base64 == backup_key_base64
                 && !backups::fenced(&self.databases, &id)?
             {
+                // A restart between recording and provisioning registers
+                // the local files but leaves the broker catalog unfinished.
+                if engine == DatabaseEngine::Kv && self.databases.kv.uses_broker() {
+                    let kv = self.databases.kv.clone();
+                    let store = tako_kv::StoreId::parse(&id)?;
+                    tokio::task::spawn_blocking(move || kv.create_namespace(&store, &generation))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?;
+                }
+                if !self.databases.is_registered(&id, engine) {
+                    return Err(format!("Database {id} is not open on this server."));
+                }
                 return Ok(
                     serde_json::to_value(self.database_info(&existing)?).expect("info serializes")
                 );
@@ -1297,6 +1310,13 @@ impl ServerState {
         // From here, deploys cannot start binding the database; one already
         // binding it makes the delete wait for it to finish.
         let _deleting = self.databases.start_deleting(id)?;
+        // An activation can commit before the directory update. Never
+        // infer that a copy is stale from the client's directory alone.
+        if keep_snapshots && !backups::unavailable(&self.databases, id)? {
+            return Err(
+                "Cannot remove an active database as an old copy. Finish the move first.".into(),
+            );
+        }
         if backups::unavailable(&self.databases, id)?
             && !backups::fenced(&self.databases, id)?
             && self
@@ -1414,17 +1434,10 @@ impl ServerState {
         tracing::info!(database = %stored.name, "Deleted database");
         // Without the database's records its snapshots cannot be decrypted;
         // they go with it, unless another copy lives on and shares them.
-        let mut warnings = Vec::new();
         if keep_snapshots {
-            // A copy left by an unfinished move may still hold the
-            // snapshots, which would keep the database's own copy from
-            // taking any.
-            let released = backups::release_holder(self, &stored).await;
-            if let Err(error) = released {
-                warnings.push(error);
-            }
-            return Ok(serde_json::json!({"deleted": id, "warnings": warnings}));
+            return Ok(serde_json::json!({"deleted": id, "warnings": []}));
         }
+        let mut warnings = Vec::new();
         // Deleting the snapshots deletes them for every copy of this
         // generation, also one that a move left holding them, and fences the
         // prefix so none publishes again; removing only a copy keeps them.

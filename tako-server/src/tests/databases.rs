@@ -1320,6 +1320,7 @@ async fn deleting_a_database_deletes_its_snapshots() {
 async fn deleting_a_copy_can_keep_the_snapshots_it_shares() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
+    state.open_databases(Some("server-a".into())).await.unwrap();
     create(&state, ID, Some("keep-bucket")).await;
     query(&state, ID, "CREATE TABLE items (name TEXT)").await;
     ok(
@@ -1331,8 +1332,13 @@ async fn deleting_a_copy_can_keep_the_snapshots_it_shares() {
         },
     )
     .await;
-    // A copy left behind by a move shares its snapshots with the copy that
-    // replaced it, so deleting it must leave them.
+    let next_dir = TempDir::new().unwrap();
+    let next = self::state(&next_dir);
+    next.open_databases(Some("server-b".into())).await.unwrap();
+    create_recovery_target(&next, "keep-bucket").await;
+    ok(&next, move_command(false)).await;
+    handoff(&state).await;
+    ok(&next, move_command(true)).await;
     ok(
         &state,
         Command::DeleteDatabase {
@@ -1873,7 +1879,7 @@ async fn a_copy_the_delete_could_not_reach_publishes_nothing_afterwards() {
 }
 
 #[tokio::test]
-async fn abandoning_a_move_does_not_reactivate_stale_credentials() {
+async fn stale_directory_cannot_delete_the_activated_writer_as_an_old_copy() {
     let (old_dir, new_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let old = state(&old_dir);
     old.open_databases(Some("server-a".into())).await.unwrap();
@@ -1917,15 +1923,21 @@ async fn abandoning_a_move_does_not_reactivate_stale_credentials() {
             .await
             .contains("was moved to another server")
     );
-    ok(
+    let refused = error(
         &new,
         Command::DeleteDatabase {
-            generation: None,
+            generation: Some(GENERATION.into()),
             name: ID.into(),
             keep_snapshots: true,
         },
     )
     .await;
+    assert!(refused.contains("active database"));
+    assert_eq!(
+        query(&new, ID, "SELECT id FROM after_move").await["rows"],
+        json!([[42]])
+    );
+    ok(&new, snapshot()).await;
     reject_old_write(&old).await;
 }
 

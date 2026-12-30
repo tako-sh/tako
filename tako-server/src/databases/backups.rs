@@ -100,6 +100,17 @@ impl Holder {
         }
     }
 
+    // Pending means the source was already fenced. Only a permanently
+    // removed destination can be replaced without contacting it.
+    fn can_redirect(&self, source: &str, revoked: impl FnOnce(&str) -> bool) -> bool {
+        self.pending
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|old| old.server == source)
+            && revoked(&self.owner.server)
+    }
+
     fn check_writer(&self, stored: &StoredDatabase, own: Option<&str>) -> Result<(), String> {
         match self.owner.server.as_str() {
             DELETED_HOLDER => Err(format!(
@@ -372,24 +383,6 @@ fn clear_unrestored(state: &ServerState, name: &str) -> Result<(), String> {
         Err(error) => Err(error),
     };
     removed.map_err(|error| format!("clear the restore marker of {name}: {error}"))
-}
-
-/// Gives up this server's claim on the database's backups, when it holds
-/// it: removing a copy that an unfinished move left here lets the copy the
-/// network names back up again.
-pub(crate) async fn release_holder(
-    state: &ServerState,
-    stored: &StoredDatabase,
-) -> Result<(), String> {
-    let (Some(backup), Some(own)) = (&stored.secrets.backup, state.databases.server_id()) else {
-        return Ok(());
-    };
-    let remote = store(backup)?;
-    let mut claim = Claim::read(remote.as_ref(), stored).await?;
-    if claim.holder.owner.server != own {
-        return Ok(());
-    }
-    claim.release(remote.as_ref()).await
 }
 
 #[cfg(not(test))]
@@ -1099,9 +1092,11 @@ pub(super) async fn move_copy(
         }
         return archive::finish(state, &stored, receipt.snapshot).await;
     }
+    let redirect = claim
+        .holder
+        .can_redirect(source, |target| source_revoked(state, target));
     if activate
-        || owner.server != source
-        || claim.holder.pending
+        || (!redirect && (owner.server != source || claim.holder.pending))
         || !recovering(&state.databases, id)?
     {
         return Err("Move requires an isolated destination and an active source.".into());
@@ -1124,6 +1119,12 @@ pub(super) async fn move_copy(
         &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    if redirect {
+        // Publish only after the replacement has its own durable receipt.
+        // The CAS rejects a concurrent activation or a second replacement.
+        claim.reserve(remote.as_ref(), Some(&own)).await?;
+        return Ok(serde_json::json!({"needs_fence": false}));
+    }
     let mut prepared = claim.holder.clone();
     prepared.epoch = nanoid::nanoid!();
     prepared.prepared_for = Some(own);
@@ -1167,6 +1168,7 @@ pub(super) async fn fence_for_move(
     if let Ok(destination) =
         std::fs::read_to_string(state.databases.database_dir(id).join("fenced"))
         && destination != target
+        && !source_revoked(state, &destination)
     {
         return Err("The existing move must be completed on its original destination.".into());
     }
@@ -1351,6 +1353,39 @@ mod tests {
                 backup_key_base64: base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn replacing_a_revoked_pending_destination_preserves_the_fence_and_archive() {
+        let remote = object_store::memory::InMemory::new();
+        let stored = fixture();
+        let mut claim = Claim::read(&remote, &stored).await.unwrap();
+        claim
+            .switch(
+                &remote,
+                Holder::active(Owner {
+                    server: "a".into(),
+                    suffix: "verified".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        claim.reserve(&remote, Some("b")).await.unwrap();
+        let mut late = Claim::read(&remote, &stored).await.unwrap();
+        assert!(!claim.holder.can_redirect("a", |_| false));
+        assert!(!claim.holder.can_redirect("other", |_| true));
+        assert!(claim.holder.can_redirect("a", |id| id == "b"));
+        claim.reserve(&remote, Some("c")).await.unwrap();
+        assert!(
+            late.switch(&remote, Holder::active(late.holder.owner.clone()))
+                .await
+                .is_err()
+        );
+        let current = Claim::read(&remote, &stored).await.unwrap().holder;
+        assert_eq!(current.owner.server, "c");
+        assert_eq!(current.owner.suffix, "verified");
+        assert_eq!(current.previous.unwrap().server, "a");
+        assert!(current.pending);
     }
 
     #[tokio::test]
