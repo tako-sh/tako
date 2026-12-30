@@ -150,15 +150,33 @@ impl Index {
             if record.seq > last {
                 return Err(unavailable("journal compacted during refresh"));
             }
-            let data = zstd::bulk::decompress(&record.bytes, 128 * 1024 * 1024).map_err(invalid)?;
+            if record.seq < next {
+                return Err(invalid("journal sequence"));
+            }
+            self.apply(record.seq, &record.bytes)?;
+            next = record.seq + 1;
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, seq: u64, mut bytes: &[u8]) -> Result<()> {
+        let tx = self.db.transaction().map_err(sql)?;
+        let mut first = true;
+        loop {
+            let len = zstd::zstd_safe::find_frame_compressed_size(bytes).map_err(invalid)?;
+            let (block, tail) = bytes.split_at(len);
+            let size = zstd::zstd_safe::get_frame_content_size(block)
+                .map_err(invalid)?
+                .filter(|&n| n <= MAX_FRAME_BYTES as u64)
+                .ok_or_else(|| invalid("frame size"))?;
+            let data = zstd::bulk::decompress(block, size as usize).map_err(invalid)?;
             let frame: Frame = serde_json::from_slice(&data).map_err(invalid)?;
             if frame.version != 0
-                || record.seq < next
-                || (!frame.full && record.seq != self.applied + 1)
+                || (frame.full && !first)
+                || (first && !frame.full && seq != self.applied + 1)
             {
                 return Err(invalid("journal sequence"));
             }
-            let tx = self.db.transaction().map_err(sql)?;
             if frame.full {
                 for t in &self.tables {
                     tx.execute(&format!("DELETE FROM {}", t.name), [])
@@ -185,10 +203,14 @@ impl Index {
                 }
             }
             tx.execute("DELETE FROM delta", []).map_err(sql)?;
-            tx.commit().map_err(sql)?;
-            self.applied = record.seq;
-            next = record.seq + 1;
+            if tail.is_empty() {
+                break;
+            }
+            bytes = tail;
+            first = false;
         }
+        tx.commit().map_err(sql)?;
+        self.applied = seq;
         Ok(())
     }
 }
@@ -226,12 +248,26 @@ fn run(db: &Connection, s: &Statement, now: i64) -> Result<Rows> {
     Ok(results)
 }
 
-fn encode(frame: &Frame) -> Result<Vec<u8>> {
+const MAX_FRAME_BYTES: usize = 128 << 20;
+const MESSAGE_BYTES: usize = 4 << 20;
+
+// JetStream counts messages, not raw rows. Concatenate independent zstd
+// frames so the 1 GiB checkpoint budget fits in the 1,000-message batch
+// even for highly compressible data. Replay decodes one frame at a time.
+fn pack(messages: &mut Vec<Vec<u8>>, frame: &Frame) -> Result<()> {
     let bytes = serde_json::to_vec(frame).map_err(invalid)?;
-    if bytes.len() > 128 * 1024 * 1024 {
+    if bytes.len() > MAX_FRAME_BYTES {
         return Err(invalid("transaction too large"));
     }
-    zstd::bulk::compress(&bytes, 1).map_err(invalid)
+    let block = zstd::bulk::compress(&bytes, 1).map_err(invalid)?;
+    if let Some(last) = messages.last_mut()
+        && last.len() + block.len() <= MESSAGE_BYTES
+    {
+        last.extend_from_slice(&block);
+    } else {
+        messages.push(block);
+    }
+    Ok(())
 }
 
 // Limit memory and wire size for both checkpoint images and bulk updates.
@@ -255,7 +291,7 @@ fn frames<'a>(
             let record: Option<String> = row.get(2).map_err(sql)?;
             let len = record.as_ref().map_or(0, String::len) + 48;
             if size + len > 4 * 1024 * 1024 && !frame.changes.is_empty() {
-                frames.push(encode(&frame)?);
+                pack(&mut frames, &frame)?;
                 frame.full = false;
                 frame.changes.clear();
                 size = 0;
@@ -272,7 +308,7 @@ fn frames<'a>(
             ));
         }
     }
-    frames.push(encode(&frame)?);
+    pack(&mut frames, &frame)?;
     Ok(frames)
 }
 
@@ -351,5 +387,52 @@ impl Journal {
             return Ok(results);
         }
         Err(unavailable("concurrent workflow commits"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_checkpoint_replays_over_a_thousand_frames_as_one_commit() {
+        let mut index = Index::new().unwrap();
+        let table = index
+            .tables
+            .iter()
+            .position(|t| t.name == "tako_workflow_meta")
+            .unwrap();
+        let mut messages = vec![];
+        for id in 1..=1001_i64 {
+            let frame = Frame {
+                version: 0,
+                full: id == 1,
+                changes: vec![Change(
+                    table,
+                    id,
+                    Some(vec![id.to_string().into(), id.into()]),
+                )],
+            };
+            pack(&mut messages, &frame).unwrap();
+        }
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        let count = |index: &Index| {
+            index
+                .db
+                .query_row("SELECT count(*) FROM tako_workflow_meta", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        // A truncated final frame must not advance the cursor or expose a
+        // partially applied image.
+        let initial = count(&index);
+        assert!(index.apply(51, &message[..message.len() - 1]).is_err());
+        assert_eq!(index.applied, 0);
+        assert_eq!(count(&index), initial);
+        index.apply(51, message).unwrap();
+        assert_eq!(index.applied, 51);
+        assert_eq!(count(&index), 1001);
     }
 }
