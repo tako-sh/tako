@@ -46,7 +46,7 @@ impl ServerState {
         if !self.drain_requested.load(Ordering::Acquire) {
             return Ok(());
         }
-        let _management = self.management_lock.lock().await;
+        let _management = crate::management_rpc::exclusive(&self.management_lock).await;
         let requested = self
             .state_store
             .drain_requested()

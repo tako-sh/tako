@@ -1,10 +1,11 @@
-use std::sync::Arc;
+use std::{cell::Cell, collections::BTreeMap, sync::Arc};
 
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::StatusCode;
 use hyper::{Response, header};
 use tako_core::Command;
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 
 use crate::ServerState;
 
@@ -16,23 +17,124 @@ const HEADER_LOG_TRUNCATED: &str = "x-tako-log-truncated";
 
 type ResponseBody = Full<Bytes>;
 
-pub(crate) async fn management_guard<'a>(
-    state: &'a ServerState,
+type Deployment = (String, String);
+pub(crate) type ManagementGate = Mutex<Cutovers>;
+type Guard = OwnedMutexGuard<Cutovers>;
+
+/// A stalled cutover keeps the deployment lock. The command owns the only
+/// receiver until it reacquires the global lock or its task is dropped.
+#[derive(Default)]
+pub(crate) struct Cutovers {
+    waiting: BTreeMap<Deployment, watch::Sender<()>>,
+}
+
+impl Cutovers {
+    fn pending(&mut self) -> Option<&watch::Sender<()>> {
+        self.waiting.retain(|_, done| !done.is_closed());
+        self.waiting.values().next()
+    }
+
+    pub(crate) fn idle(&mut self) -> bool {
+        self.pending().is_none()
+    }
+}
+
+/// Drain must wait for all admitted deployments without blocking their cleanup.
+pub(crate) async fn exclusive(gate: &Arc<ManagementGate>) -> Guard {
+    loop {
+        let mut guard = gate.clone().lock_owned().await;
+        let Some(done) = guard.pending().cloned() else {
+            return guard;
+        };
+        drop(guard);
+        done.closed().await;
+    }
+}
+
+tokio::task_local! {
+    // Scope the guard to this dispatch so only its own post-commit proxy
+    // wait can yield it. Other tasks cannot release a command's lock.
+    static DEPLOYMENT: Cell<Option<(Deployment, Guard)>>;
+}
+
+pub(crate) async fn guarded<T>(
+    guard: Option<Guard>,
+    command: Command,
+    run: impl AsyncFnOnce(Command) -> T,
+) -> T {
+    if let Command::Deploy { app, .. }
+    | Command::Rollback { app, .. }
+    | Command::StageRollback { app, .. } = &command
+        && let Some(guard) = guard
+    {
+        let key = crate::release::requested_deployment_identity(app);
+        return DEPLOYMENT
+            .scope(Cell::new(Some((key, guard))), run(command))
+            .await;
+    }
+    run(command).await
+}
+
+pub(crate) async fn wait_for_cutover(ack: impl Future<Output = std::io::Result<()>>) {
+    let Ok(Some((key, mut guard))) = DEPLOYMENT.try_with(Cell::take) else {
+        let _ = ack.await;
+        return;
+    };
+    let gate = OwnedMutexGuard::mutex(&guard).clone();
+    let (wait, done) = watch::channel(());
+    guard.waiting.insert(key.clone(), wait);
+    drop(guard);
+    let _ = ack.await;
+    let mut guard = gate.lock_owned().await;
+    guard.waiting.remove(&key);
+    drop(done);
+    DEPLOYMENT.with(|slot| slot.set(Some((key, guard))));
+}
+
+pub(crate) async fn management_guard(
+    state: &ServerState,
     command: &Command,
-) -> Result<Option<tokio::sync::MutexGuard<'a, ()>>, tako_core::Response> {
+) -> Result<Option<Guard>, tako_core::Response> {
     use crate::operations::{ManagementLock, command_policy};
     let (lock, _) = command_policy(command);
-    match lock {
-        ManagementLock::Skip => Ok(None),
-        ManagementLock::Wait => Ok(Some(state.management_lock.lock().await)),
+    let mut guard = match lock {
+        ManagementLock::Skip => return Ok(None),
+        ManagementLock::Wait => state.management_lock.clone().lock_owned().await,
         // An accepted task outlives its socket. Never queue upgrade entry
         // behind a release hook that can outlast the caller's deadline.
-        ManagementLock::Try => state.management_lock.try_lock().map(Some).map_err(|_| {
-            tako_core::Response::error(
-                "Server is busy with a management operation. Retry the upgrade later.",
-            )
-        }),
+        ManagementLock::Try => state
+            .management_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| {
+                tako_core::Response::error(
+                    "Server is busy with a management operation. Retry the upgrade later.",
+                )
+            })?,
+    };
+    if !guard.idle() {
+        if matches!(
+            command,
+            Command::EnterUpgrading { .. } | Command::ResumeServer
+        ) {
+            return Err(tako_core::Response::error(
+                "Server is busy waiting for proxy cutover.",
+            ));
+        }
+        if let tako_core::CommandClass::Project {
+            app,
+            allow_internal: false,
+        } = command.class()
+            && guard
+                .waiting
+                .contains_key(&crate::release::requested_deployment_identity(app))
+        {
+            return Err(tako_core::Response::error(
+                "Deployment is waiting for proxy cutover.",
+            ));
+        }
     }
+    Ok(Some(guard))
 }
 
 pub(crate) async fn handle_rpc_command(
@@ -43,11 +145,11 @@ pub(crate) async fn handle_rpc_command(
         if let Command::DrainServer { timeout_seconds } = &command {
             return state.drain_server_before_management(*timeout_seconds).await;
         }
-        let _guard = match management_guard(&state, &command).await {
+        let guard = match management_guard(&state, &command).await {
             Ok(guard) => guard,
             Err(response) => return response,
         };
-        state.handle_command(command).await
+        guarded(guard, command, async |cmd| state.handle_command(cmd).await).await
     })
     .await
     {
@@ -137,6 +239,84 @@ mod tests {
         })
         .join()
         .expect("state fixture thread")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_proxy_does_not_block_other_projects_or_allow_early_retirement() {
+        use futures_util::FutureExt;
+        let state = test_state();
+        let pid = std::process::id() as i32;
+        state.proxy_progress.refresh(pid, None, 0);
+        let command = Command::Rollback {
+            app: "shop/production".into(),
+            version: "1".into(),
+        };
+        let guard = management_guard(&state, &command).await.unwrap();
+        let cutover = guarded(guard, command, async |_| {
+            state.proxy_progress.before_retirement().await;
+            assert!(
+                state.management_lock.try_lock().is_err(),
+                "cleanup needs the lock"
+            );
+        });
+        tokio::pin!(cutover);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(6), &mut cutover)
+                .await
+                .is_err()
+        );
+        let stop = |app: &str| Command::Stop {
+            app: app.into(),
+            service: None,
+        };
+        assert!(management_guard(&state, &stop("shop")).await.is_err());
+        assert!(
+            management_guard(
+                &state,
+                &Command::EnterUpgrading {
+                    owner: "test".into()
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(exclusive(&state.management_lock).now_or_never().is_none());
+        let other = management_guard(&state, &stop("shop/staging"))
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .proxy_progress
+            .refresh(pid, Some(std::time::Instant::now()), 0);
+        assert!(cutover.as_mut().now_or_never().is_none());
+        drop(other);
+        cutover.await;
+        assert!(state.management_lock.try_lock().unwrap().idle());
+    }
+
+    #[tokio::test]
+    async fn interrupted_cutover_releases_waiting_drain() {
+        use futures_util::FutureExt;
+        let state = test_state();
+        let command = Command::Rollback {
+            app: "shop".into(),
+            version: "1".into(),
+        };
+        let guard = management_guard(&state, &command).await.unwrap();
+        let mut cutover = Box::pin(guarded(guard, command, async |_| {
+            wait_for_cutover(std::future::pending()).await
+        }));
+        assert!(cutover.as_mut().now_or_never().is_none());
+        let drain = exclusive(&state.management_lock);
+        tokio::pin!(drain);
+        assert!(drain.as_mut().now_or_never().is_none());
+        drop(cutover);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), drain)
+                .await
+                .unwrap()
+                .idle()
+        );
     }
 
     #[tokio::test]

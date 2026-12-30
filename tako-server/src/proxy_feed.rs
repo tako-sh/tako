@@ -148,7 +148,7 @@ impl Progress {
         tokio::pin!(ack);
         if timeout(DEADLINE, &mut ack).await.is_err() {
             tracing::warn!("Keeping previous replicas until all proxies confirm cutover");
-            let _ = ack.await;
+            crate::management_rpc::wait_for_cutover(ack).await;
         }
     }
 }

@@ -319,7 +319,7 @@ fn decision(view: &View, query: &Query, preflight: Option<Preflight>) -> Reply {
 
 struct Coordinator {
     rolls: Rollouts,
-    management: Arc<tokio::sync::Mutex<()>>,
+    management: Arc<crate::management_rpc::ManagementGate>,
     updater: u32,
 }
 
@@ -398,8 +398,12 @@ impl Coordinator {
                     Ok(None) => {
                         // Wait for in-flight management work to finish. Never
                         // block deploys just because another voter is offline.
-                        if t.granted && guard.is_none() {
-                            guard = self.management.clone().try_lock_owned().ok();
+                        if t.granted
+                            && guard.is_none()
+                            && let Ok(mut lock) = self.management.clone().try_lock_owned()
+                            && lock.idle()
+                        {
+                            guard = Some(lock);
                         }
                     }
                     Err(error) => tracing::warn!(%error,"Cannot confirm local update outcome"),

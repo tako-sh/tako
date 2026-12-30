@@ -67,7 +67,11 @@ impl crate::ServerState {
             Ok(prepared) => prepared,
             Err(response) => return response,
         };
-        let _management = match tokio::time::timeout_at(deadline, self.management_lock.lock()).await
+        let _management = match tokio::time::timeout_at(
+            deadline,
+            crate::management_rpc::exclusive(&self.management_lock),
+        )
+        .await
         {
             Ok(guard) => guard,
             Err(_) => {

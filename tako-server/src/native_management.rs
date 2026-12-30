@@ -209,7 +209,7 @@ where
                     return error(StatusCode::FORBIDDEN, &message);
                 }
                 policy::keep_database_bindings(&permissions, &mut command);
-                let _guard = match guard {
+                let guard = match guard {
                     Ok(guard) => guard,
                     Err(response) => return rpc_response(response),
                 };
@@ -218,7 +218,12 @@ where
                 } else {
                     crate::operations::Caller::Deploy
                 };
-                rpc_response(state.handle_command_as(command, caller).await)
+                rpc_response(
+                    crate::management_rpc::guarded(guard, command, async |cmd| {
+                        state.handle_command_as(cmd, caller).await
+                    })
+                    .await,
+                )
             })
             .await
             {

@@ -187,7 +187,7 @@ impl ServerState {
             acme_client,
             challenge_tokens,
             routes: Arc::new(SyncRwLock::new(RouteTable::default())),
-            management_lock: Arc::new(tokio::sync::Mutex::new(())),
+            management_lock: Arc::default(),
             spawn_gate,
             channel_credentials_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             channel_registry,

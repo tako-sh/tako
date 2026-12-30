@@ -50,7 +50,7 @@ struct Host {
     node: Brokers,
     agent: tokio::task::JoinHandle<()>,
     ready: Arc<AtomicBool>,
-    management: Arc<tokio::sync::Mutex<()>>,
+    management: Arc<crate::management_rpc::ManagementGate>,
 }
 
 impl Host {
@@ -69,7 +69,7 @@ impl Host {
             Arc::new(move || members.clone().into()),
         )
         .unwrap();
-        let management = Arc::new(tokio::sync::Mutex::new(()));
+        let management = Arc::<crate::management_rpc::ManagementGate>::default();
         let owner = Coordinator {
             rolls: node.rollouts.clone(),
             management: management.clone(),

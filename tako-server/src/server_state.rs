@@ -103,7 +103,7 @@ pub struct ServerState {
     pub(crate) recovering_routes: AtomicBool,
     pub(crate) challenge_tokens: ChallengeTokens,
     pub(crate) routes: Arc<SyncRwLock<RouteTable>>,
-    pub(crate) management_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) management_lock: Arc<crate::management_rpc::ManagementGate>,
     /// Drain holds this for writing while it stops instances. Cold starts and
     /// health replacements hold it for reading while they spawn, so an instance
     /// started concurrently with a drain is still stopped by it. Deployments do
