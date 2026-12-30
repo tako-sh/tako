@@ -522,6 +522,11 @@ impl Controller {
                             if member.get_change_type() == ConfChangeType::RemoveNode {
                                 self.state.rollout.removed(member.node_id, e.index);
                                 self.state.releases.remove(&member.node_id);
+                                // Never expire a create on a timeout. A committed
+                                // removal permanently retires this identity.
+                                self.state
+                                    .databases
+                                    .retain(|_, claim| claim.server != member.node_id);
                             }
                         }
                         self.node.store().wl().set_conf_state(conf);
@@ -711,6 +716,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_committed_removal_releases_an_unpublished_database_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut nodes: Nodes = (1..=2)
+            .map(|id| {
+                (
+                    id,
+                    Controller::open(&dir.path().join(id.to_string()), "test", id, id == 1)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        for _ in 0..70 {
+            tick(&mut nodes);
+        }
+        let request = |byte| crate::database::Reservation {
+            name: "shop".into(),
+            generation: hex::encode([byte; 16]),
+            nonce: [byte; 16],
+            engine: tako_core::DatabaseEngine::Sql,
+            vacant_revision: 0,
+        };
+        nodes
+            .get_mut(&1)
+            .unwrap()
+            .reserve_database(2, request(1))
+            .unwrap();
+        for _ in 0..10 {
+            tick(&mut nodes);
+        }
+        nodes.remove(&2);
+        for _ in 0..70 {
+            tick(&mut nodes);
+        }
+        assert_eq!(nodes[&1].databases()["shop"].server, 2);
+        nodes
+            .get_mut(&1)
+            .unwrap()
+            .reconcile(&[1], &[2].into())
+            .unwrap();
+        for _ in 0..10 {
+            tick(&mut nodes);
+        }
+        nodes
+            .get_mut(&1)
+            .unwrap()
+            .reserve_database(1, request(2))
+            .unwrap();
+        for _ in 0..10 {
+            tick(&mut nodes);
+        }
+        assert_eq!(nodes[&1].databases()["shop"].server, 1);
     }
 
     #[test]
