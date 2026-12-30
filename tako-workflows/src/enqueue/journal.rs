@@ -193,22 +193,6 @@ impl Index {
     }
 }
 
-fn collect(db: &Connection, query: &str, out: &mut Vec<Change>) -> Result<()> {
-    let mut stmt = db.prepare(query).map_err(sql)?;
-    let mut rows = stmt.query([]).map_err(sql)?;
-    while let Some(row) = rows.next().map_err(sql)? {
-        let data: Option<String> = row.get(2).map_err(sql)?;
-        out.push(Change(
-            row.get::<_, u32>(0).map_err(sql)? as usize,
-            row.get(1).map_err(sql)?,
-            data.as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(invalid)?,
-        ));
-    }
-    Ok(())
-}
 fn run(db: &Connection, s: &Statement, now: i64) -> Result<Rows> {
     let mut params = s.args.iter().map(arg).collect::<Result<Vec<_>>>()?;
     // All executors evaluate lease deadlines against the same stream leader's
@@ -250,30 +234,41 @@ fn encode(frame: &Frame) -> Result<Vec<u8>> {
     zstd::bulk::compress(&bytes, 1).map_err(invalid)
 }
 
-fn checkpoint(db: &Connection, tables: &[Table]) -> Result<Vec<Vec<u8>>> {
+// Limit memory and wire size for both checkpoint images and bulk updates.
+// Only the first frame of a full image is allowed to reset the index.
+fn frames<'a>(
+    db: &Connection,
+    queries: impl IntoIterator<Item = &'a str>,
+    full: bool,
+) -> Result<Vec<Vec<u8>>> {
     let mut frames = vec![];
     let mut frame = Frame {
         version: 0,
-        full: true,
+        full,
         changes: vec![],
     };
     let mut size = 0;
-    for t in tables {
-        let mut stmt = db.prepare(&t.dump).map_err(sql)?;
+    for query in queries {
+        let mut stmt = db.prepare(query).map_err(sql)?;
         let mut rows = stmt.query([]).map_err(sql)?;
         while let Some(row) = rows.next().map_err(sql)? {
-            let record: String = row.get(2).map_err(sql)?;
-            if size + record.len() > 4 * 1024 * 1024 && !frame.changes.is_empty() {
+            let record: Option<String> = row.get(2).map_err(sql)?;
+            let len = record.as_ref().map_or(0, String::len) + 48;
+            if size + len > 4 * 1024 * 1024 && !frame.changes.is_empty() {
                 frames.push(encode(&frame)?);
                 frame.full = false;
                 frame.changes.clear();
                 size = 0;
             }
-            size += record.len() + 48;
+            size += len;
             frame.changes.push(Change(
                 row.get::<_, u32>(0).map_err(sql)? as usize,
                 row.get(1).map_err(sql)?,
-                Some(serde_json::from_str(&record).map_err(invalid)?),
+                record
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(invalid)?,
             ));
         }
     }
@@ -314,13 +309,12 @@ impl Journal {
                 .iter()
                 .map(|s| run(&tx, s, now))
                 .collect::<Result<Vec<_>>>()?;
-            let mut changes = Vec::new();
-            collect(
-                &tx,
-                "SELECT t,id,record FROM delta ORDER BY rowid",
-                &mut changes,
-            )?;
-            if changes.is_empty() {
+            if !tx
+                .query_row("SELECT EXISTS(SELECT 1 FROM delta)", [], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .map_err(sql)?
+            {
                 return Ok(results);
             }
             // A full image may exceed a single NATS message. Its first
@@ -329,7 +323,7 @@ impl Journal {
             let due = last.is_multiple_of(128)
                 && (last.saturating_sub(first) >= 1023 || usage >= 256 << 20);
             let snapshot = if due {
-                let frames = checkpoint(&tx, tables)?;
+                let frames = frames(&tx, tables.iter().map(|t| t.dump.as_str()), true)?;
                 match self.log.reserve_checkpoint(&frames) {
                     Ok(()) => Some(frames),
                     Err(error) => {
@@ -346,11 +340,14 @@ impl Journal {
             let full = snapshot.is_some();
             let frames = match snapshot {
                 Some(frames) => frames,
-                None => vec![encode(&Frame {
-                    version: 0,
-                    full: false,
-                    changes,
-                })?],
+                None => {
+                    let parts =
+                        frames(&tx, ["SELECT t,id,record FROM delta ORDER BY rowid"], false)?;
+                    if parts.len() > 1 {
+                        self.log.reserve_checkpoint(&parts).map_err(unavailable)?;
+                    }
+                    parts
+                }
             };
             tx.execute("DELETE FROM delta", []).map_err(sql)?;
             let seq = match self.log.checkpoint(*applied, frames) {

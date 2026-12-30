@@ -592,7 +592,11 @@ impl HostedRunsDb {
         let mut statements = vec![stmt(
             format!(
                 "UPDATE tako_workflow_runs SET lease_until = ?2
-                 WHERE app = ?1 AND status = 'running' AND lease_until < {DB_NOW_MS}
+                 WHERE rowid IN (
+                    SELECT rowid FROM tako_workflow_runs
+                    WHERE app = ?1 AND status = 'running' AND lease_until < {DB_NOW_MS}
+                    ORDER BY lease_until, rowid LIMIT 32
+                 )
                  RETURNING id, worker_id, attempts >= max_attempts"
             ),
             &args,

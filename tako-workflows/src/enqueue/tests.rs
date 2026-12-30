@@ -634,7 +634,7 @@ async fn jetstream_concurrent_claim_recovery_and_signal() {
         broker
             .primary()
             .bus
-            .workflows("shop/prod")
+            .workflows(&broker.primary().bus.project_scope("shop/prod").unwrap())
             .bounds()
             .unwrap()
             .0
@@ -648,6 +648,31 @@ async fn jetstream_concurrent_claim_recovery_and_signal() {
     assert_eq!(
         open().result(name, "order").unwrap().unwrap().result,
         json!("ok")
+    );
+    // Reclaim once across several NATS messages. A fresh reader must
+    // see both the completed run and every reclaimed claim.
+    for _ in 0..32 {
+        c.enqueue(
+            "bulk",
+            &json!(nanoid::nanoid!(400_000)),
+            &Default::default(),
+        )
+        .unwrap();
+        c.claim("lost", &["bulk".into()], 1).unwrap().unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert_eq!(c.reclaim_expired().unwrap(), 32);
+    let fresh = open();
+    assert_eq!(
+        fresh.result(name, "order").unwrap().unwrap().result,
+        json!("ok")
+    );
+    assert_eq!(fresh.reclaim_expired().unwrap(), 0);
+    assert!(
+        fresh
+            .claim("replacement", &["bulk".into()], 60_000)
+            .unwrap()
+            .is_some()
     );
     broker.stop();
 }
