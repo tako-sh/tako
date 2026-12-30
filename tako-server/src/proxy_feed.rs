@@ -41,6 +41,7 @@ type Readers = HashMap<i32, Reader>;
 struct Reader {
     captured: Option<Instant>,
     active: usize,
+    busy: HashSet<Key>,
 }
 
 #[derive(Clone)]
@@ -53,7 +54,12 @@ impl Default for Progress {
 }
 
 impl Progress {
+    #[cfg(test)]
     fn refresh(&self, pid: i32, captured: Option<Instant>, active: usize) {
+        self.report(pid, captured, active, HashSet::new());
+    }
+
+    fn report(&self, pid: i32, captured: Option<Instant>, active: usize, busy: HashSet<Key>) {
         self.0.send_modify(|state| {
             let readers = state.get_or_insert_with(HashMap::new);
             // A disconnected proxy keeps serving. Only forget its routes
@@ -68,12 +74,24 @@ impl Progress {
                         || Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
                 }
             });
-            readers.insert(pid, Reader { captured, active });
+            readers.insert(
+                pid,
+                Reader {
+                    captured,
+                    active,
+                    busy,
+                },
+            );
         });
     }
 
     async fn acknowledged(&self, after: Instant) -> io::Result<()> {
         self.wait_until(after, |_| true).await
+    }
+
+    pub(crate) async fn detached_idle(&self, key: &Key) -> io::Result<()> {
+        self.wait_until(Instant::now(), |reader| !reader.busy.contains(key))
+            .await
     }
 
     pub(crate) async fn drained(&self) -> io::Result<()> {
@@ -467,8 +485,15 @@ async fn handle(mut socket: UnixStream, state: Arc<ServerState>) -> io::Result<(
                 for id in dirty {
                     state.databases.host.mark_changed(&id);
                 }
+                // A predecessor from before an agent restart is absent from
+                // the new manager. Its proxy may still have active streams.
+                let busy = activity
+                    .iter()
+                    .filter(|a| a.active != 0)
+                    .map(|a| a.key.clone())
+                    .collect();
                 session.account(&state.project_manager(), activity)?;
-                state.proxy_progress.refresh(pid, sent_at, active);
+                state.proxy_progress.report(pid, sent_at, active, busy);
                 sent_at = Some(Instant::now());
                 let next = Snapshot::capture(&state);
                 // The departing agent detaches replicas and closes its
@@ -777,6 +802,26 @@ mod tests {
         assert_eq!(instance.in_flight(), 2);
         drop(second);
         assert_eq!(instance.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_detached_predecessor_waits_for_new_routes_and_its_last_request() {
+        let progress = Progress::default();
+        let pid = std::process::id() as i32;
+        let old = ("shop/production".to_string(), "previous".to_string());
+        progress.refresh(pid, Some(Instant::now()), 0);
+        let wait = progress.detached_idle(&old);
+        tokio::pin!(wait);
+        assert!(timeout(TICK / 10, &mut wait).await.is_err());
+        progress.report(pid, Some(Instant::now()), 1, [old.clone()].into());
+        assert!(timeout(TICK / 10, &mut wait).await.is_err());
+        progress.report(
+            pid,
+            Some(Instant::now()),
+            1,
+            [(old.0.clone(), "current".into())].into(),
+        );
+        timeout(TICK, wait).await.unwrap().unwrap();
     }
 
     #[tokio::test]

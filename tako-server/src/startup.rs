@@ -244,10 +244,13 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         {
             tracing::warn!(%error, "Proxy has not confirmed restored SQL bindings");
         }
+        let spawner = state.project_manager().spawner();
+        spawner.begin_recovery();
         state.start_prepared_apps(prepared, false).await?;
         state
             .recovering_routes
             .store(false, std::sync::atomic::Ordering::Release);
+        spawner.finish_recovery(&state.proxy_progress);
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
 

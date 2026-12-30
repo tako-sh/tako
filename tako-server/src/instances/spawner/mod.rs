@@ -26,6 +26,7 @@ pub struct Spawner {
     /// Server data directory used to derive app cgroup paths.
     data_dir: PathBuf,
     pub(crate) readiness: tako_compose::ReadinessGate,
+    predecessors: parking_lot::Mutex<Option<Vec<detached::Predecessor>>>,
 }
 
 impl Spawner {
@@ -33,6 +34,7 @@ impl Spawner {
         Self {
             data_dir: PathBuf::new(),
             readiness: tako_compose::ReadinessGate::default(),
+            predecessors: Default::default(),
         }
     }
 

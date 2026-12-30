@@ -24,7 +24,46 @@ fn adoptable(replica: &DetachedContainer, config: &ProjectConfig) -> bool {
                 .is_some_and(|token| valid_id(token, 32)))
 }
 
+pub(super) struct Predecessor {
+    key: (String, String),
+    container: String,
+}
+
 impl Spawner {
+    pub(crate) fn begin_recovery(&self) {
+        *self.predecessors.lock() = Some(Vec::new());
+    }
+
+    fn defer_removal(&self, app: &Project, replica: &DetachedContainer) -> bool {
+        let mut guard = self.predecessors.lock();
+        let Some(pending) = guard.as_mut() else {
+            return false;
+        };
+        if !replica.running {
+            return false;
+        }
+        pending.push(Predecessor {
+            key: (app.name(), replica.instance_id.clone()),
+            container: replica.id.clone(),
+        });
+        true
+    }
+
+    /// Only reap exact IDs found while holding the exclusive startup lease.
+    /// Never rescan by project after another deployment could have started.
+    pub(crate) fn finish_recovery(&self, progress: &crate::proxy_feed::Progress) {
+        for old in self.predecessors.lock().take().unwrap_or_default() {
+            let progress = progress.clone();
+            tokio::spawn(async move {
+                if progress.detached_idle(&old.key).await.is_ok()
+                    && let Err(error) = container_runtime::remove_container(&old.container).await
+                {
+                    tracing::warn!(%error, project = %old.key.0, "Could not remove retired HTTP replica");
+                }
+            });
+        }
+    }
+
     pub(super) async fn attach_http(
         app: &Project,
         instance: &Arc<Instance>,
@@ -57,10 +96,11 @@ impl Spawner {
         let replicas = container_runtime::http_containers(data)
             .await
             .map_err(InstanceError::HealthCheckFailed)?;
-        Self::adopt_replicas(app, config, cold_start, replicas).await
+        self.adopt_replicas(app, config, cold_start, replicas).await
     }
 
     async fn adopt_replicas(
+        &self,
         app: &Project,
         config: &ProjectConfig,
         cold_start: bool,
@@ -74,7 +114,7 @@ impl Spawner {
                 || accepted >= limit
                 || app.get_instance(&replica.instance_id).is_some()
             {
-                if cold_start && !config.observe_http {
+                if cold_start && !config.observe_http && !self.defer_removal(app, &replica) {
                     container_runtime::remove_container(&replica.id)
                         .await
                         .map_err(InstanceError::StopError)?;
@@ -102,7 +142,9 @@ impl Spawner {
                 accepted += 1;
             } else {
                 tracing::warn!(id = %replica.id, "Could not confirm HTTP readiness during adoption");
-                instance.own_http_container(cold_start && !config.observe_http);
+                instance.own_http_container(
+                    cold_start && !config.observe_http && !self.defer_removal(app, &replica),
+                );
                 instance.kill().await.map_err(InstanceError::StopError)?;
                 app.remove_instance(&instance.id);
             }
@@ -137,6 +179,23 @@ mod tests {
             token: Some("a".repeat(32)),
         };
         (cfg, replica)
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_the_previous_generation_until_proxy_cutover() {
+        let (config, app, _, _listener) = awaiting_sdk().await;
+        let (_, mut replica) = committed();
+        replica.fingerprint = "previous".into();
+        replica.id = "original".into();
+        let spawner = Spawner::new();
+        spawner.begin_recovery();
+        spawner
+            .adopt_replicas(&app, &config, true, vec![replica])
+            .await
+            .unwrap();
+        let pending = spawner.predecessors.lock().take().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].container, "original");
     }
 
     #[test]
@@ -344,7 +403,8 @@ mod tests {
             tx,
             crate::instances::logger::noop_log_handle(),
         );
-        Spawner::adopt_replicas(&app, &config, false, vec![replica])
+        Spawner::new()
+            .adopt_replicas(&app, &config, false, vec![replica])
             .await
             .unwrap();
         server.await.unwrap();
