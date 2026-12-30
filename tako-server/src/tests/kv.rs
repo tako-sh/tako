@@ -268,6 +268,22 @@ fn backup(bucket: &str) -> tako_core::StorageBinding {
     }
 }
 
+#[tokio::test]
+async fn unreachable_kv_home_is_not_proof_of_removal() {
+    let temp = TempDir::new().unwrap();
+    let state = state(&temp);
+    let message = error(
+        &state,
+        Command::DeleteOrphanedKv {
+            name: "sessions".into(),
+            generation: GENERATION.into(),
+            home: "offline".into(),
+        },
+    )
+    .await;
+    assert!(message.contains("not been revoked"), "{message}");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires nats-server in PATH"]

@@ -709,6 +709,8 @@ The server validates an SDK binding locally. For a remote binding it also verifi
 
 The administrative server owns grants, configuration and the backup schedule. SDK requests use the network broker directly through the local server. Capture walks the live namespace and verifies its generation and sequence before publishing an export. Concurrent mutations can require another capture. The server encrypts the export in authenticated chunks and publishes the manifest with a conditional holder update.
 
+`DeleteOrphanedKv { home, name, generation }` requires a confirmed revocation of the administrative server. A surviving server retires that generation in the broker catalog and confirms stream deletion before the client removes the network record and bindings. A lost reply is safe to retry.
+
 SQL and KV share a snapshot envelope. SQL uses a PostgreSQL dump and KV uses a portable export. `RestoreDatabase` replaces the entire store with its latest confirmed revision. A key's absolute expiry survives recovery.
 
 `BeginDatabaseExport` and `BeginDatabaseImport` use a portable redb file for KV transfers. It contains tables `entries` (`&str` → `(u64 expires_at_ms, &[u8] json)`) and `meta` (`format` = 0, `created_at_ms`, `keys`). The exporter writes to `<path>.partial` and renames it into place. `FinishDatabaseImport` verifies the entries and replaces the store's contents by atomically switching the catalog pointer to a new bucket after loading its contents.

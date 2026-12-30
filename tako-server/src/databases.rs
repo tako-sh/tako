@@ -1000,6 +1000,11 @@ impl ServerState {
                     .await
             }
             Command::DatabaseStatus { name } => self.database_status(name.as_deref()),
+            Command::DeleteOrphanedKv {
+                name,
+                generation,
+                home,
+            } => self.delete_orphaned_kv(name, generation, home).await,
             Command::FenceDatabase {
                 name,
                 generation,
@@ -1123,6 +1128,25 @@ impl ServerState {
             .get_database(id)
             .map_err(|e| format!("read database: {e}"))?
             .ok_or_else(|| format!("Database {id} is not hosted on this server."))
+    }
+
+    async fn delete_orphaned_kv(
+        &self,
+        name: String,
+        generation: String,
+        home: String,
+    ) -> Result<serde_json::Value, String> {
+        let id = tako_kv::StoreId::parse(&name)?;
+        tako_core::validate_database_generation(&generation)?;
+        if !backups::source_revoked(self, &home) {
+            return Err("The previous KV server has not been revoked.".into());
+        }
+        let kv = self.databases.kv.clone();
+        tokio::task::spawn_blocking(move || kv.delete_orphaned_namespace(&home, &id, &generation))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({"deleted": name}))
     }
 
     async fn create_database(

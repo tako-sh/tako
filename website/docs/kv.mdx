@@ -218,7 +218,9 @@ Existing remote bindings can keep working during an outage of the administrative
 tako kv delete auth-sessions
 ```
 
-`delete` (alias `rm`) removes the store and all its keys, its backup, its record in the network state, and the store's bindings and `[kv.<name>]` table from `tako.toml`. It asks for confirmation; `--yes` skips it. Apps on the store's server that still bind it block the delete; grants to app environments on other servers are revoked. Remove the code that uses the binding and deploy first: a deploy that still binds a deleted store fails. When the store's server is no longer a member of the network, `delete` removes only its record and bindings, so the name can be created again; restore it onto another server instead when it has a confirmed backup.
+`delete` (alias `rm`) removes the store and all its keys, its backup, its record in the network state, and the store's bindings and `[kv.<name>]` table from `tako.toml`. It asks for confirmation; `--yes` skips it. Apps on the store's server that still bind it block the delete; grants to app environments on other servers are revoked. Remove the code that uses the binding and deploy first: a deploy that still binds a deleted store fails.
+
+After the administrative server is revoked, a surviving server must confirm deletion of the replicated namespace before the name can be reused. If the broker has no quorum, the name stays reserved. Remote backup files may remain in object storage. To recover a confirmed backup, use `tako kv restore --server` before deleting the store.
 
 ## Limits and security
 

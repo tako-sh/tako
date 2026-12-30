@@ -377,6 +377,14 @@ pub enum Command {
         keep_snapshots: bool,
     },
 
+    /// Retire an exact broker namespace after its administrative server
+    /// has been revoked. Any remaining server can confirm the deletion.
+    DeleteOrphanedKv {
+        name: String,
+        generation: String,
+        home: String,
+    },
+
     /// Describe databases hosted on this server: one, or all when `None`.
     DatabaseStatus {
         #[serde(default)]
@@ -866,6 +874,7 @@ impl Command {
             | Command::ReserveDatabase { .. }
             | Command::CreateDatabase { .. }
             | Command::DeleteDatabase { .. }
+            | Command::DeleteOrphanedKv { .. }
             | Command::DatabaseStatus { .. }
             | Command::FenceDatabase { .. }
             | Command::ConfigureDatabaseBackup { .. }

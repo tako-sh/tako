@@ -1006,7 +1006,7 @@ struct PreparedCopy {
 }
 
 // An expired directory entry or an unreachable host is not proof of revocation.
-fn source_revoked(state: &ServerState, source: &str) -> bool {
+pub(super) fn source_revoked(state: &ServerState, source: &str) -> bool {
     state
         .databases
         .proxy

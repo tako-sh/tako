@@ -177,22 +177,32 @@ impl Network {
     // Only the namespace authority may run lifecycle operations, serialized
     // with imports. Read committed state even after a lost publication ack.
     pub fn reconcile(&self, id: &StoreId) -> Result<()> {
-        let (seq, mut p) = match self.pointer(&self.home, id) {
+        self.reconciled_pointer(id, None).map(|_| ())
+    }
+    fn reconciled_pointer(
+        &self,
+        id: &StoreId,
+        generation: Option<&str>,
+    ) -> Result<Option<(u64, Pointer)>> {
+        let (mut seq, mut p) = match self.pointer(&self.home, id) {
             Ok(row) => row,
-            Err(StoreError::Closed) => return Ok(()),
+            Err(StoreError::Closed) => return Ok(None),
             Err(e) => return Err(e),
         };
+        if generation.is_some_and(|expected| p.generation != expected) {
+            return Err(storage("namespace generation changed"));
+        }
         if let Some(bucket) = p.cleanup.clone() {
             if bucket == p.bucket {
                 return Err(storage("refusing to delete live namespace"));
             }
             // Invalidate any outstanding candidate CAS before reclaiming it.
-            let seq = self.publish(id, seq, &p)?;
+            seq = self.publish(id, seq, &p)?;
             self.stream(&bucket).delete().map_err(storage)?;
             p.cleanup = None;
-            self.publish(id, seq, &p)?;
+            seq = self.publish(id, seq, &p)?;
         }
-        Ok(())
+        Ok(Some((seq, p)))
     }
     pub fn primary(&self, id: &StoreId) -> Result<Option<String>> {
         let (_, p) = self.read(&self.home, id)?;
@@ -253,17 +263,26 @@ impl Network {
             .map_err(storage)?;
         Ok(())
     }
-    pub fn delete(&self, id: &StoreId) -> Result<()> {
-        self.reconcile(id)?;
-        let (seq, mut p) = match self.read(&self.home, id) {
-            Ok(row) => row,
-            Err(StoreError::Closed) => return Ok(()),
-            Err(e) => return Err(e),
+    pub fn delete_orphan(&self, home: &str, id: &StoreId, generation: &str) -> Result<()> {
+        if home == self.home {
+            return Err(storage("cannot retire a local namespace as an orphan"));
+        }
+        // Reuse the ordinary two-phase deletion, including recovery of a
+        // bucket whose deletion was interrupted after the pointer changed.
+        Self::new(self.bus.clone(), home.to_owned(), self.clock.clone())
+            .delete(id, Some(generation))
+    }
+    pub fn delete(&self, id: &StoreId, generation: Option<&str>) -> Result<()> {
+        let Some((seq, mut p)) = self.reconciled_pointer(id, generation)? else {
+            return Ok(());
         };
+        if p.bucket.is_empty() {
+            return Ok(());
+        }
         p.cleanup = Some(std::mem::take(&mut p.bucket));
         self.publish(id, seq, &p)?;
         self.changed(id);
-        self.reconcile(id)
+        self.reconciled_pointer(id, generation).map(|_| ())
     }
     pub fn grant(&self, scope: &str, ids: &BTreeSet<String>, token: &str) -> Result<()> {
         let mut names = BTreeMap::new();
@@ -464,6 +483,47 @@ impl Network {
 mod tests {
     use super::*;
     use tako_broker::testing::Cluster;
+
+    #[test]
+    #[ignore = "requires nats-server in PATH"]
+    fn network_namespace_retires_after_home_loss_before_reusing_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cluster = Cluster::new(dir.path(), 48, 1);
+        cluster.start();
+        let old = Network::new(cluster.connect(0), "old".into(), crate::system_clock());
+        let peer = Network::new(cluster.connect(0), "peer".into(), crate::system_clock());
+        let id = StoreId::parse("sessions").unwrap();
+        old.create(&id, "original").unwrap();
+        old.grant("app/prod", &["sessions".into()].into(), "grant")
+            .unwrap();
+        let binding = Some(("old", "app/prod", "grant"));
+        let put = || KvRequest::Put {
+            key: "key".into(),
+            json: "1".into(),
+            ttl_ms: None,
+        };
+        let bucket = old.read("old", &id).unwrap().1.bucket;
+        drop(old);
+        assert!(peer.delete_orphan("old", &id, "wrong").is_err());
+        peer.call(&id, binding, put()).unwrap();
+        peer.delete_orphan("old", &id, "original").unwrap();
+        peer.delete_orphan("old", &id, "original").unwrap();
+        assert!(
+            !peer
+                .bus
+                .stream_names()
+                .unwrap()
+                .contains(&peer.stream(&bucket).name().to_owned())
+        );
+        peer.create(&id, "replacement").unwrap();
+        assert!(peer.call(&id, binding, put()).is_err());
+        assert!(
+            peer.call(&id, None, KvRequest::Get { key: "key".into() })
+                .unwrap()
+                .is_none()
+        );
+        peer.call(&id, None, put()).unwrap();
+    }
 
     #[test]
     #[ignore = "requires nats-server in PATH"]

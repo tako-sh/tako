@@ -41,6 +41,7 @@ pub(crate) fn upgrading_blocked_operation(command: &Command) -> Option<&'static 
         ReserveDatabase { .. }
         | CreateDatabase { .. }
         | DeleteDatabase { .. }
+        | DeleteOrphanedKv { .. }
         | FenceDatabase { .. }
         | ConfigureDatabaseBackup { .. }
         | GrantDatabases { .. }
@@ -112,6 +113,7 @@ pub(crate) fn command_policy(command: &Command) -> (ManagementLock, DuringDrain)
         | Command::ReserveDatabase { .. }
         | Command::CreateDatabase { .. }
         | Command::DeleteDatabase { .. }
+        | Command::DeleteOrphanedKv { .. }
         | Command::FenceDatabase { .. }
         | Command::ConfigureDatabaseBackup { .. }
         | Command::GrantDatabases { .. } => (Wait, Allow),
@@ -421,6 +423,7 @@ impl crate::ServerState {
             Command::BrokerStatus => Response::ok(self.databases.brokers.primary().report().await),
             command @ (Command::ReserveDatabase { .. } | Command::CreateDatabase { .. }
             | Command::DeleteDatabase { .. }
+            | Command::DeleteOrphanedKv { .. }
             | Command::DatabaseStatus { .. }
             | Command::FenceDatabase { .. }
             | Command::ConfigureDatabaseBackup { .. }

@@ -208,6 +208,7 @@ pub(super) fn rpc_action(
         | Command::ReserveDatabase { .. }
         | Command::CreateDatabase { .. }
         | Command::DeleteDatabase { .. }
+        | Command::DeleteOrphanedKv { .. }
         | Command::DatabaseStatus { .. }
         | Command::FenceDatabase { .. }
         | Command::ConfigureDatabaseBackup { .. }

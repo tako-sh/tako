@@ -296,8 +296,22 @@ impl KvHost {
     pub fn delete_namespace(&self, id: &StoreId) -> Result<(), HostError> {
         if let Some(n) = self.inner.network.get() {
             let _guard = self.inner.lifecycle.lock();
-            n.delete(id)?;
+            n.delete(id, None)?;
         }
+        Ok(())
+    }
+    pub fn delete_orphaned_namespace(
+        &self,
+        home: &str,
+        id: &StoreId,
+        generation: &str,
+    ) -> Result<(), HostError> {
+        let network = self
+            .inner
+            .network
+            .get()
+            .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
+        network.delete_orphan(home, id, generation)?;
         Ok(())
     }
     pub fn publish_grants(

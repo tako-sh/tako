@@ -256,6 +256,7 @@ fn management_rpc_timeout_for_command(command: &Command) -> Duration {
         // Snapshots, restores, transfers, and queries can outlast a probe.
         | Command::CreateBroker | Command::BrokerStatus | Command::ReserveDatabase { .. } | Command::CreateDatabase { .. }
         | Command::DeleteDatabase { .. }
+        | Command::DeleteOrphanedKv { .. }
         | Command::FenceDatabase { .. }
         | Command::ConfigureDatabaseBackup { .. }
         | Command::GrantDatabases { .. }

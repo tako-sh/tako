@@ -1387,8 +1387,7 @@ pub(crate) async fn delete(
 ) -> Result<(), Box<dyn std::error::Error>> {
     ctx.require_admin()?;
     let noun = engine.noun();
-    // A KV store whose server left the network can be forgotten: without
-    // backups to restore it from, its record would hold the name forever.
+    // The replicated namespace can outlive its administrative server.
     if engine == DatabaseEngine::Kv {
         let record = ctx.record_of(name, engine)?;
         let member = ctx.servers.servers.values().any(|entry| {
@@ -1397,7 +1396,7 @@ pub(crate) async fn delete(
             })
         });
         if !member {
-            return forget_lost_store(ctx, &record, yes);
+            return delete_orphaned_kv(ctx, &record, yes).await;
         }
     }
     let (record, home) = ctx.resource(name, engine)?;
@@ -1492,37 +1491,50 @@ pub(crate) async fn delete(
     Ok(())
 }
 
-/// Removes the record and bindings of a KV store whose server is no longer
-/// a member of the network, which took the store's data with it.
-fn forget_lost_store(
+/// Confirm retirement through a surviving member before allowing name reuse.
+async fn delete_orphaned_kv(
     ctx: &Context,
     record: &DatabaseRecord,
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let name = &record.name;
     output::warning(&format!(
-        "KV store {name} lived on a server that is no longer in this network. If it has a backup, recover it with `tako kv restore {name} --server <server>`."
+        "The administrative server for {name} is gone. Applications may still be using its replicated keys."
     ));
     confirm(
         ctx.ui,
-        &format!("Forget KV store {name}?"),
-        "Its network record and this project's bindings to it are removed, so the name can be created again.",
+        &format!("Delete the remaining keys of {name}?"),
+        "This permanently deletes the broker namespace, its network record and this project's bindings.",
         yes,
     )?;
     if ctx.ui.mode.dry_run {
         return dry_run(
             ctx.ui,
-            &format!("Forget KV store {name}"),
+            &format!("Delete KV store {name}"),
             serde_json::json!({"database": name, "engine": DatabaseEngine::Kv}),
         );
     }
     let alias = ctx.alias()?;
-    tokio::task::block_in_place(|| crate::network::databases::remove(&alias, record))?;
-    TakoToml::remove_kv_from_file(&ctx.config_path, name, &ctx.network)?;
-    if ctx.ui.mode.json {
-        return ctx.ui.json_success(command_name(DatabaseEngine::Kv));
+    let mut failure = "no remaining server".to_owned();
+    for home in ctx.network_homes()? {
+        let command = Command::DeleteOrphanedKv {
+            name: name.clone(),
+            generation: record.generation.clone(),
+            home: record.server.clone(),
+        };
+        if let Err(error) = send::<serde_json::Value>(&home, command).await {
+            failure = error.to_string();
+            continue;
+        }
+        tokio::task::block_in_place(|| crate::network::databases::remove(&alias, record))?;
+        TakoToml::remove_kv_from_file(&ctx.config_path, name, &ctx.network)?;
+        if ctx.ui.mode.json {
+            return ctx.ui.json_success(command_name(DatabaseEngine::Kv));
+        }
+        output::success(&format!("Deleted KV store {name}"));
+        return Ok(());
     }
-    Ok(())
+    Err(format!("Cannot confirm deletion of {name}. Its name stays reserved. {failure}").into())
 }
 
 /// Removes copies of the database (same generation) from the network's
