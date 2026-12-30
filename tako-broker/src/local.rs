@@ -148,7 +148,7 @@ fn start(root: &Path, bus: &Bus) -> Result<()> {
     let instance = instance(&root)?;
     let runtime = &instance.runtime;
     let name = format!("tako-nats-{}", &instance.id[..20]);
-    let conf = config(&name, "0.0.0.0:9852".parse()?, &instance.token)
+    let conf = config(&name, "0.0.0.0:9852".parse()?, &instance.token, 1)
         .replace("@STORAGE_KEY@", &instance.key);
     let version = hex::encode(Sha256::digest(format!("{IMAGE}\n{conf}")));
     let status = cli(

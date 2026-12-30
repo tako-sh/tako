@@ -50,6 +50,14 @@ async fn grow_while_preserving_data() {
     let kv = nodes[0].primary().bus.namespace("sessions");
     kv.ensure().unwrap();
     kv.append("hello", b"world".to_vec(), None, None).unwrap();
+    // Four 512 MiB reservations plus sessions exceed 6 GiB once
+    // replicated. Keep the payloads small to exercise quotas, not disk IO.
+    for i in 0..4 {
+        let stream = nodes[0].primary().bus.namespace(&format!("large{i}"));
+        stream.ensure().unwrap();
+        stream.reserve_max_kv_for_test().unwrap();
+        stream.append("key", vec![i], None, None).unwrap();
+    }
     let wf = nodes[0].primary().bus.workflows("deploy");
     wf.ensure().unwrap();
     assert_eq!(wf.append("tx", vec![1], Some(0), None).unwrap(), 1);
@@ -101,6 +109,10 @@ async fn grow_while_preserving_data() {
             serde_json::to_string(&n.primary().status()).unwrap()
         );
         assert_eq!(n.primary().status().hosts.len(), 3);
+        for i in 0..4 {
+            let stream = n.primary().bus.namespace(&format!("large{i}"));
+            assert_eq!(wait_for_record(&stream, 1).await, [i]);
+        }
         assert_eq!(n.dns_placements()["broker.tako"], [1, 2, 3]);
         assert_eq!(
             n.primary()

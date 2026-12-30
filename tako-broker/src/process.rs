@@ -270,6 +270,7 @@ impl Executor {
                     &server_name(self.id),
                     SocketAddr::new(self.ip, self.ports.client),
                     &p.token,
+                    p.hosts.len(),
                 );
                 if p.hosts.len() > 1 {
                     conf.push_str(&cluster_config(
@@ -393,7 +394,7 @@ impl Executor {
             let mut secret = [0u8; 32];
             getrandom::fill(&mut secret).map_err(|e| e.to_string())?;
             let key = hex::encode(secret);
-            let original = config(&server_name(self.id), addr, &key);
+            let original = config(&server_name(self.id), addr, &key, 1);
             // The original writer must stay isolated even if the server dies
             // halfway through the copy. Its random token never leaves this host.
             let _source = self.unit.source(&old, addr, &original)?;

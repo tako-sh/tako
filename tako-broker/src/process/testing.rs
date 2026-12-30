@@ -25,6 +25,7 @@ impl Cluster {
                     &format!("test-{}", ip),
                     SocketAddr::new(ip, PRIMARY_PORTS.client),
                     &token,
+                    replicas.into(),
                 );
                 assert!(conf.contains("    sync_interval: always\n"));
                 if replicas > 1 {

@@ -345,7 +345,7 @@ mod tests {
     fn clustered() -> Service {
         let ip = "fd00::1".parse().unwrap();
         let addr = SocketAddr::new(ip, 9852);
-        let mut conf = config("first", addr, "private-password");
+        let mut conf = config("first", addr, "private-password", 3);
         conf.push_str(
             &cluster_config(
                 "cluster",
@@ -406,7 +406,7 @@ mod tests {
             "test",
             Path::new("/g1"),
             addr,
-            &config("export", addr, "local"),
+            &config("export", addr, "local", 1),
             true,
         )
         .unwrap();

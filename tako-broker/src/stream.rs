@@ -438,6 +438,15 @@ impl Stream {
             .filter_map(|name| name.strip_prefix(&prefix).map(str::to_owned))
             .collect())
     }
+    #[cfg(feature = "testing")]
+    pub fn reserve_max_kv_for_test(&self) -> Result<()> {
+        assert!(self.kind == Kind::Kv);
+        for _ in 0..6 {
+            self.grow()?;
+        }
+        Ok(())
+    }
+
     // MaxBytes is a disk *reservation*. Reserve 8 MiB for each new stream
     // and increase it only on a definitive maximum-bytes rejection. An
     // existing stream keeps its reservation even if another stream fills.
