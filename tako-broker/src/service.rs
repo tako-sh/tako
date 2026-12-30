@@ -440,7 +440,7 @@ impl Brokers {
         if *self.stop.borrow() {
             return Ok(());
         }
-        let controller = Controller::open(&root.join("state.redb"), &network, id, seed)?;
+        let controller = Controller::open(&root, &network, id, seed)?;
         let (tx, rx) = mpsc::channel(512);
         let service = self.clone();
         let mut stop = self.stop.subscribe();
@@ -847,7 +847,7 @@ mod tests {
             ]);
             brokers
                 .start(
-                    root.path().to_owned(),
+                    root.path().join("broker"),
                     "multi".into(),
                     1,
                     ip,

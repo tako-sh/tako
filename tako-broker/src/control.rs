@@ -90,15 +90,19 @@ pub struct Controller {
 impl Controller {
     /// Only the original network seed may initialize an empty voter set.
     /// Every joiner starts without a vote and learns from the existing log.
-    pub fn open(path: &Path, network: &str, id: u64, bootstrap: bool) -> Result<Self> {
+    pub fn open(root: &Path, network: &str, id: u64, bootstrap: bool) -> Result<Self> {
+        let path = root.join("state.redb");
         // Eligibility to found a network is consumed once. A missing log after
         // bootstrap must never reset the term or grant this identity a vote.
-        let seal = path.with_extension("initialized");
+        // The seal belongs to the network identity, outside the broker's
+        // replaceable storage directory.
+        let seal = root.with_added_extension("initialized");
         let initialized = seal.try_exists()?;
         if initialized && !path.is_file() {
             return Err("missing Raft state. Restore the log or replace this identity".into());
         }
-        let db = Database::create(path)?;
+        std::fs::create_dir_all(root)?;
+        let db = Database::create(&path)?;
         let read = db.begin_read()?;
         let prior = if read
             .list_tables()?
@@ -171,8 +175,9 @@ impl Controller {
         };
         me.persist()?;
         if !initialized {
+            std::fs::File::open(root)?.sync_all()?;
             std::fs::File::create_new(&seal)?.sync_all()?;
-            std::fs::File::open(path.parent().ok_or("missing Raft directory")?)?.sync_all()?;
+            std::fs::File::open(seal.parent().ok_or("missing network directory")?)?.sync_all()?;
         }
         if me.members()?.voters == [id] {
             me.node.campaign()?;
@@ -747,12 +752,15 @@ mod tests {
     #[test]
     fn losing_the_seed_log_never_refounds_the_network() {
         let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("state.redb");
-        drop(Controller::open(&path, "network", 1, true).unwrap());
-        std::fs::remove_file(&path).unwrap();
-        assert!(Controller::open(&path, "network", 1, true).is_err());
-        drop(Database::create(&path).unwrap());
-        assert!(Controller::open(&path, "network", 1, true).is_err());
+        let root = d.path().join("broker");
+        let open = || Controller::open(&root, "network", 1, true);
+        drop(open().unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(open().is_err());
+        std::fs::create_dir(&root).unwrap();
+        assert!(open().is_err());
+        drop(Database::create(root.join("state.redb")).unwrap());
+        assert!(open().is_err());
     }
 
     #[test]
