@@ -8,11 +8,11 @@
 package workflow
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -173,29 +173,22 @@ type Run struct {
 // Claim atomically claims the oldest eligible run and bumps attempts.
 // Returns nil when nothing is due.
 func (c *Client) Claim(ctx context.Context, workerID string, names []string, leaseMs uint64) (*Run, error) {
-	data, err := c.call(ctx, map[string]any{
+	// A claim contains all previously accepted steps. Decode it directly into
+	// the run without imposing an additional aggregate reply limit on resume.
+	t, err := exchange[*Run](ctx, c, map[string]any{
 		"command":   "claim_run",
 		"app":       c.app,
 		"worker_id": workerID,
 		"names":     names,
 		"lease_ms":  leaseMs,
-	})
-	if err != nil {
+	}, 0)
+	if err != nil || t == nil {
 		return nil, err
-	}
-	if len(data) == 0 || string(data) == "null" {
-		return nil, nil
-	}
-	var t Run
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	if err := decoder.Decode(&t); err != nil {
-		return nil, fmt.Errorf("tako: parse run: %w", err)
 	}
 	if t.StepState == nil {
 		t.StepState = map[string]any{}
 	}
-	return &t, nil
+	return t, nil
 }
 
 // Heartbeat extends the lease on a running run. `workerId` must match the
@@ -471,40 +464,46 @@ func optsToWire(o EnqueueOpts) map[string]any {
 	return w
 }
 
-type wireResponse struct {
-	Status  string          `json:"status"`
-	Data    json.RawMessage `json:"data,omitempty"`
-	Message string          `json:"message,omitempty"`
-	Code    string          `json:"code,omitempty"`
+type wireResponse[T any] struct {
+	Status  string `json:"status"`
+	Data    T      `json:"data,omitempty"`
+	Message string `json:"message,omitempty"`
+	Code    string `json:"code,omitempty"`
 }
 
 func (c *Client) call(ctx context.Context, cmd map[string]any) (json.RawMessage, error) {
+	return exchange[json.RawMessage](ctx, c, cmd, 64<<20)
+}
+
+func exchange[T any](ctx context.Context, c *Client, cmd map[string]any, replyLimit int64) (T, error) {
+	var zero T
 	body, err := json.Marshal(cmd)
 	if err != nil {
-		return nil, fmt.Errorf("tako: marshal: %w", err)
+		return zero, fmt.Errorf("tako: marshal: %w", err)
 	}
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 	}
-	// A claim includes the accumulated results of many steps. The smaller
-	// operator reply limit only applies to list and inspection commands.
-	const maxWorkflowReply = 64 << 20
-	line, err := internal.SocketRequest(ctx, c.socketPath, body, maxWorkflowReply)
+	var resp wireResponse[T]
+	err = internal.SocketExchange(ctx, c.socketPath, body, func(r io.Reader) error {
+		if replyLimit > 0 {
+			r = io.LimitReader(r, replyLimit)
+		}
+		decoder := json.NewDecoder(r)
+		decoder.UseNumber()
+		return decoder.Decode(&resp)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("tako: workflow socket: %w", err)
-	}
-	var resp wireResponse
-	if err := json.Unmarshal(line, &resp); err != nil {
-		return nil, fmt.Errorf("tako: parse response: %w", err)
+		return zero, fmt.Errorf("tako: workflow socket: %w", err)
 	}
 	if resp.Status != "ok" {
 		msg := resp.Message
 		if msg == "" {
 			msg = "rpc failed"
 		}
-		return nil, &ServerError{Code: resp.Code, Message: msg}
+		return zero, &ServerError{Code: resp.Code, Message: msg}
 	}
 	return resp.Data, nil
 }

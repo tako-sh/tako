@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -920,12 +921,27 @@ func TestClaimCancellationAfterWrite(t *testing.T) {
 
 func TestClaimWithAccumulatedSteps(t *testing.T) {
 	s := startMockServer(t)
+	client := NewClient(s.path, "app")
 	id := s.seed("job", 1)
+	saved := s.find(id)
 	for i := range 8 {
-		s.find(id).StepState[itoa(i)] = strings.Repeat("x", 256<<10)
+		saved.StepState[itoa(i)] = strings.Repeat("x", 256<<10)
 	}
-	task, err := NewClient(s.path, "app").Claim(context.Background(), "worker", []string{"job"}, 1000)
-	if err != nil || task == nil || len(task.StepState) != 8 {
+	saved.StepState["cursor"] = json.Number("9007199254740993")
+	// Exercise the reply ceiling at a smaller size than production. The
+	// same data must hydrate on resume, including exact JSON numbers.
+	s.reply("claim_run", map[string]any{"status": "ok", "data": saved})
+	_, err := exchange[*Run](context.Background(), client, map[string]any{"command": "claim_run"}, 1<<20)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("bounded reply: %v", err)
+	}
+	task, err := client.Claim(context.Background(), "worker", []string{"job"}, 1000)
+	if err != nil || task == nil || len(task.StepState) != len(saved.StepState) {
 		t.Fatalf("large claim failed: %v", err)
+	}
+	for name, result := range saved.StepState {
+		if task.StepState[name] != result {
+			t.Fatalf("step %s changed on resume", name)
+		}
 	}
 }
