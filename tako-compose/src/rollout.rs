@@ -249,6 +249,25 @@ impl Rollout {
             .collect()
     }
 
+    /// Recover only healthy ingresses belonging to the committed plan.
+    /// Do not apply the rollout or start workers during broker election.
+    pub fn running_ingresses(&self) -> impl Iterator<Item = &ServiceContainer> {
+        self.plan
+            .services
+            .iter()
+            .filter(|s| !s.stopped && self.runtime.is_ingress(&s.name))
+            .flat_map(move |service| {
+                (0..service.replicas).filter_map(move |slot| {
+                    self.before.iter().find(|c| {
+                        c.service == service.name
+                            && c.slot == slot
+                            && c.fingerprint == service.fingerprint
+                            && c.healthy()
+                    })
+                })
+            })
+    }
+
     pub fn ingresses(&self) -> impl Iterator<Item = &ServiceContainer> {
         self.selected
             .iter()

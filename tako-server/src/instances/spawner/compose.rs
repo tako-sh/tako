@@ -13,6 +13,26 @@ impl Spawner {
             .await
     }
 
+    /// Reattach independent HTTP services while the worker store is unavailable.
+    /// The normal reconcile reuses these observers once the broker is ready.
+    pub(crate) async fn adopt_compose_ingresses(&self, app: &Project) -> Result<(), String> {
+        let runtime = crate::compose_runtime::for_config(&app.config.read())?;
+        let rollout = runtime.begin_rollout().await?;
+        for web in rollout.running_ingresses() {
+            let instance = app.allocate_compose_instance(&runtime, &web.service);
+            if let Err(error) = self
+                .attach_compose(app, instance.clone(), &runtime, web)
+                .await
+            {
+                app.remove_instance(&instance.id);
+                tracing::warn!(app = %app.name(), service = %web.service, %error, "Could not reattach Compose ingress");
+            } else {
+                instance.own_compose_container(true);
+            }
+        }
+        Ok(())
+    }
+
     /// Reconcile the committed stack once, adopting every HTTP replica. Used
     /// at startup, after health failures, and to restore a failed deployment.
     pub(crate) async fn reconcile_compose(

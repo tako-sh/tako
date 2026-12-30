@@ -411,6 +411,14 @@ impl ServerState {
                     );
                     if defer {
                         app.set_state(ProjectState::Deploying);
+                        if let Err(error) = self
+                            .project_manager
+                            .spawner()
+                            .adopt_compose_ingresses(&app)
+                            .await
+                        {
+                            tracing::warn!(app = %app_name, %error, "Waiting for full Compose recovery");
+                        }
                         continue;
                     }
                 } else {

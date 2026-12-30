@@ -1221,6 +1221,16 @@ volumes:
     let mut rollout = first.begin_rollout().await.unwrap();
     rollout.apply().await.unwrap();
     assert_eq!(rollout.ingresses().count(), 2);
+    // A restarting agent can reattach both HTTP services without
+    // applying the plan or touching the background worker.
+    let recovering = first.begin_rollout().await.unwrap();
+    assert_eq!(
+        recovering
+            .running_ingresses()
+            .map(|c| &c.id)
+            .collect::<Vec<_>>(),
+        rollout.ingresses().map(|c| &c.id).collect::<Vec<_>>(),
+    );
     let before = rollout.containers().to_vec();
     let web = service(&before, "web");
     let api = service(&before, "api");
