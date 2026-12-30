@@ -40,6 +40,7 @@ pub(crate) fn upgrading_blocked_operation(command: &Command) -> Option<&'static 
         CreateBroker => Some("create-broker"),
         CreateDatabase { .. }
         | DeleteDatabase { .. }
+        | FenceDatabase { .. }
         | ConfigureDatabaseBackup { .. }
         | GrantDatabases { .. }
         | SnapshotDatabase { .. }
@@ -109,6 +110,7 @@ pub(crate) fn command_policy(command: &Command) -> (ManagementLock, DuringDrain)
         | Command::ChannelClose { .. }
         | Command::CreateDatabase { .. }
         | Command::DeleteDatabase { .. }
+        | Command::FenceDatabase { .. }
         | Command::ConfigureDatabaseBackup { .. }
         | Command::GrantDatabases { .. } => (Wait, Allow),
         Command::Hello { .. }
@@ -418,6 +420,7 @@ impl crate::ServerState {
             command @ (Command::CreateDatabase { .. }
             | Command::DeleteDatabase { .. }
             | Command::DatabaseStatus { .. }
+            | Command::FenceDatabase { .. }
             | Command::ConfigureDatabaseBackup { .. }
             | Command::GrantDatabases { .. }
             | Command::SnapshotDatabase { .. }

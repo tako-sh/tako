@@ -1197,7 +1197,7 @@ pub(crate) async fn restore(
         .map_or("its removed server", |home| home.name.as_str());
     if moving {
         output::warning(&format!(
-            "{name} moves to {}. Deploy every app that binds it afterwards.",
+            "{name} moves to {}. This permanently stops writes on its old copy. Deploy every app that binds it afterwards.",
             target.name
         ));
     }
@@ -1254,7 +1254,19 @@ pub(crate) async fn restore(
                     .unwrap_or_default()
                     .to_owned()
             });
-        match move_start(name, &target.name, existing.as_deref(), &record.generation)? {
+        let start = move_start(name, &target.name, existing.as_deref(), &record.generation)?;
+        if let Some(home) = home.as_ref() {
+            send::<serde_json::Value>(
+                home,
+                Command::FenceDatabase {
+                    name: name.to_owned(),
+                    generation: record.generation.clone(),
+                    target: target.device_id.clone(),
+                },
+            )
+            .await?;
+        }
+        match start {
             MoveStart::Create => {
                 send::<DatabaseInfo>(
                     &target,
@@ -1330,8 +1342,8 @@ pub(crate) async fn restore(
             }
             if moving && !created {
                 return Err(format!(
-                    "{error}\nThe copy of {name} on {} is kept. Run the same command again to finish the move, or remove the copy with `tako {command} delete {name} --server {}` to abandon it.",
-                    target.name, target.name
+                    "{error}\nThe copy of {name} on {} is kept. Run the same command again to finish the move. The previous copy stays fenced.",
+                    target.name
                 )
                 .into());
             }
@@ -1343,42 +1355,20 @@ pub(crate) async fn restore(
             server: target.device_id.clone(),
             ..record
         };
-        // The target now holds the backups, so the old copy uploads none;
-        // running the command again finishes the move.
         if let Err(error) = ctx.publish(&moved, None) {
             return Err(format!(
-                "{name} was restored on {}, but the network still names {home_name} as its server: {error}. Run the same command again to finish the move, or remove the new copy with `tako {command} delete {name} --server {}` to abandon it; until then the copy on {} uploads no backups.",
-                target.name, target.name, target.name
-            )
-            .into());
-        }
-        let Some(home) = home else {
-            output::hint(&format!(
-                "{name} now lives on {}. Deploy every app that binds it.",
+                "{name} was restored on {}, but the network still names {home_name} as its server: {error}. Run the same command again to finish the move. The previous copy stays fenced.",
                 target.name
-            ));
-            return finish_restore(ctx.ui, &value, engine);
-        };
-        // The old copy, when its server is still up, would keep backing up
-        // to the same destination and overwriting the new copy's backup.
-        let stopped = send::<DatabaseInfo>(
-            &home,
-            Command::ConfigureDatabaseBackup {
-                name: name.to_owned(),
-                backup: None,
-                recovery_generation: None,
-            },
-        )
-        .await;
-        if stopped.is_ok() {
+            ).into());
+        }
+        output::hint(&format!(
+            "{name} now lives on {}. Deploy every app that binds it.",
+            target.name
+        ));
+        if let Some(home) = home {
             output::hint(&format!(
-                "The old copy of {name} stays on {} and no longer backs up. Once every app that binds {name} is deployed, remove it with `tako {command} delete {name} --server {}`.",
-                home.name, home.name
-            ));
-        } else {
-            output::hint(&format!(
-                "{} could not be reached. Its old copy of {name} stops uploading backups once it sees the move; remove it later with `tako {command} delete {name} --server {}`.",
-                home.name, home.name
+                "Remove the fenced copy with `tako {command} delete {name} --server {}` once those deployments finish.",
+                home.name
             ));
         }
     }

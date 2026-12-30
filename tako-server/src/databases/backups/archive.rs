@@ -168,7 +168,10 @@ pub(super) async fn save(
     }
     let previous = claim.holder.owner.clone();
     let mut next = Holder::active(Owner {
-        server: previous.server.clone(),
+        server: state
+            .databases
+            .server_id()
+            .unwrap_or_else(|| previous.server.clone()),
         suffix: nanoid::nanoid!(),
     });
     next.previous = claim.holder.previous.clone();

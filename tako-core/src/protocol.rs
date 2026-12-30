@@ -375,6 +375,13 @@ pub enum Command {
         name: Option<String>,
     },
 
+    /// Permanently stop writes here before transferring the backup to another home.
+    FenceDatabase {
+        name: String,
+        generation: String,
+        target: String,
+    },
+
     /// Set or clear where a database's snapshots are uploaded.
     ConfigureDatabaseBackup {
         name: String,
@@ -849,6 +856,7 @@ impl Command {
             | Command::CreateDatabase { .. }
             | Command::DeleteDatabase { .. }
             | Command::DatabaseStatus { .. }
+            | Command::FenceDatabase { .. }
             | Command::ConfigureDatabaseBackup { .. }
             | Command::GrantDatabases { .. }
             | Command::SnapshotDatabase { app: None, .. }

@@ -947,6 +947,13 @@ impl ServerState {
                     .await
             }
             Command::DatabaseStatus { name } => self.database_status(name.as_deref()),
+            Command::FenceDatabase {
+                name,
+                generation,
+                target,
+            } => backups::fence_for_move(self, &name, &generation, &target)
+                .await
+                .map(|()| serde_json::json!({"fenced":true})),
             Command::ConfigureDatabaseBackup {
                 name,
                 backup,

@@ -163,9 +163,24 @@ impl Gateway {
 /// The owner has withdrawn this database's grants. Terminate sessions admitted
 /// before the withdrawal and wait for shutdown before taking a safety dump.
 pub async fn disconnect(path: PathBuf) -> Result<()> {
+    drain(path, false).await
+}
+
+/// Fence the physical database on the writer. This survives gateway or agent
+/// restarts, including connections using previously issued credentials.
+pub async fn disable(path: PathBuf) -> Result<()> {
+    drain(path, true).await
+}
+
+async fn drain(path: PathBuf, disable: bool) -> Result<()> {
     let db = tokio::task::spawn_blocking(move || super::Database::open(&path)).await??;
     let admin = db.cluster.admin().await?;
     let name = db.identity.name();
+    if disable {
+        admin
+            .batch_execute(&format!("ALTER DATABASE {name} ALLOW_CONNECTIONS false"))
+            .await?;
+    }
     let rows = admin.query(
         "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = $1 AND datname = $1",
         &[&name],

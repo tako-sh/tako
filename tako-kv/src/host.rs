@@ -279,6 +279,20 @@ impl KvHost {
         }
         Ok(())
     }
+    pub fn fence_namespace(
+        &self,
+        home: &str,
+        id: &StoreId,
+        generation: &str,
+    ) -> Result<(), HostError> {
+        let network = self
+            .inner
+            .network
+            .get()
+            .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
+        let _guard = self.inner.lifecycle.lock();
+        Ok(network.fence(home, id, generation)?)
+    }
     pub fn delete_namespace(&self, id: &StoreId) -> Result<(), HostError> {
         if let Some(n) = self.inner.network.get() {
             let _guard = self.inner.lifecycle.lock();

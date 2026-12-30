@@ -208,6 +208,7 @@ pub(super) fn rpc_action(
         | Command::CreateDatabase { .. }
         | Command::DeleteDatabase { .. }
         | Command::DatabaseStatus { .. }
+        | Command::FenceDatabase { .. }
         | Command::ConfigureDatabaseBackup { .. }
         | Command::GrantDatabases { .. }
         | Command::SnapshotDatabase { app: None, .. }

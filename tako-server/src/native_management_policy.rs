@@ -303,6 +303,7 @@ pub(crate) fn authorize_command(
         | Command::CreateDatabase { .. }
         | Command::DeleteDatabase { .. }
         | Command::DatabaseStatus { .. }
+        | Command::FenceDatabase { .. }
         | Command::ConfigureDatabaseBackup { .. }
         | Command::GrantDatabases { .. }
         | Command::ListDatabaseSnapshots { .. }

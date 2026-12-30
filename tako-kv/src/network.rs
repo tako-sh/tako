@@ -30,6 +30,7 @@ struct Pointer {
     // installs it transfers cleanup responsibility to the displaced bucket.
     cleanup: Option<String>,
     imported: bool,
+    fenced: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Grant {
@@ -68,6 +69,7 @@ fn unpack(data: &[u8], now: u64) -> Result<Option<(&str, u64, &[u8])>> {
 }
 // The broker expires abandoned pins and their bounded copy-on-write data.
 // If a pin expires before the scan finishes, the export fails closed.
+const FENCE: &[u8] = b"closed";
 const PIN_MS: u64 = 15 * 60 * 1000;
 
 fn write(stream: &Stream, key: &str, bytes: Vec<u8>, ttl: Option<u64>) -> Result<()> {
@@ -88,7 +90,11 @@ fn write(stream: &Stream, key: &str, bytes: Vec<u8>, ttl: Option<u64>) -> Result
         match stream.put_at_marker(key, bytes.clone(), ttl, pin) {
             Ok(_) => return Ok(()),
             Err(e) if tako_broker::stream::conflict(&e) => {
-                pin = stream.last("pin").map_err(storage)?.map_or(0, |r| r.seq);
+                pin = match stream.last("pin").map_err(storage)? {
+                    Some(row) if row.bytes == FENCE => return Err(StoreError::Closed),
+                    Some(row) => row.seq,
+                    None => 0,
+                };
             }
             Err(e) => return Err(storage(e)),
         }
@@ -208,12 +214,43 @@ impl Network {
             bucket: String::new(),
             cleanup: Some(bucket.clone()),
             imported: false,
+            fenced: false,
         };
         let stage = self.publish(id, seq, &p)?;
         self.stream(&bucket).ensure().map_err(storage)?;
         p.bucket = bucket;
         p.cleanup = None;
         self.publish(id, stage, &p)?;
+        Ok(())
+    }
+    pub fn fence(&self, home: &str, id: &StoreId, generation: &str) -> Result<()> {
+        let (seq, mut p) = self.read(home, id)?;
+        if p.generation != generation {
+            return Err(storage("namespace generation changed"));
+        }
+        if p.fenced {
+            return Ok(());
+        }
+        // Writers with a cached bucket also compare this subject on every
+        // write. Never overwrite an export pin that may still be cleared.
+        let stream = self.stream(&p.bucket);
+        if let Err(e) = stream.append("pin", FENCE.to_vec(), Some(0), None)
+            && !stream
+                .last("pin")
+                .map_err(storage)?
+                .is_some_and(|r| r.bytes == FENCE)
+        {
+            return Err(storage(e));
+        }
+        p.fenced = true;
+        self.catalog()
+            .append(
+                &address(home, id),
+                serde_json::to_vec(&p).map_err(storage)?,
+                Some(seq),
+                None,
+            )
+            .map_err(storage)?;
         Ok(())
     }
     pub fn delete(&self, id: &StoreId) -> Result<()> {
@@ -256,6 +293,9 @@ impl Network {
     ) -> Result<Option<Vec<u8>>> {
         let home = peer.map_or(self.home.as_str(), |(host, _, _)| host);
         let (_, p) = self.read(home, id)?;
+        if p.fenced {
+            return Err(StoreError::Closed);
+        }
         if let Some((_, scope, key)) = peer {
             let row = self
                 .catalog()
@@ -387,6 +427,9 @@ impl Network {
         let reader = export::Reader::open(path)?;
         reader.check()?;
         let (seq, mut p) = self.read(&self.home, id)?;
+        if p.fenced {
+            return Err(StoreError::Closed);
+        }
         let bucket = generate_token();
         p.cleanup = Some(bucket.clone());
         let stage = self.publish(id, seq, &p)?;
@@ -479,5 +522,19 @@ mod tests {
         assert!(n.bus.inspect(n.stream(&bucket).name()).is_err());
         n.mark(&id, rev);
         assert!(n.dirty(&id));
+        let active = n.stream(&n.primary(&id).unwrap().unwrap());
+        assert!(n.fence("host", &id, "wrong").is_err());
+        n.fence("host", &id, "initial").unwrap();
+        restarted.fence("host", &id, "initial").unwrap();
+        assert!(matches!(
+            write(&active, &hash("hot"), vec![], None),
+            Err(StoreError::Closed)
+        ));
+        assert!(restarted.import(&id, &dest).is_err());
+        assert!(
+            restarted
+                .call(&id, None, KvRequest::Get { key: "hot".into() })
+                .is_err()
+        );
     }
 }

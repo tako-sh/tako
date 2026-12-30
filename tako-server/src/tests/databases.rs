@@ -85,6 +85,29 @@ async fn create(state: &ServerState, id: &str, bucket: Option<&str>) {
     create_sql(state, id, bucket, false).await;
 }
 
+async fn handoff(state: &ServerState) {
+    ok(
+        state,
+        Command::FenceDatabase {
+            name: ID.into(),
+            generation: GENERATION.into(),
+            target: "server-b".into(),
+        },
+    )
+    .await;
+}
+
+async fn reject_old_write(state: &ServerState) {
+    error(
+        state,
+        Command::QueryDatabase {
+            name: ID.into(),
+            sql: "INSERT INTO items VALUES ('stale')".into(),
+        },
+    )
+    .await;
+}
+
 async fn create_recovery_target(state: &ServerState, bucket: &str) {
     create_sql(state, ID, Some(bucket), true).await;
 }
@@ -1285,11 +1308,23 @@ async fn a_copy_left_by_a_move_stops_publishing_snapshots() {
     };
     ok(&old, snapshot(SnapshotReason::Manual)).await;
 
-    // The database moves while its old server is unreachable, so nobody
-    // tells the old copy to stop.
+    // A destination cannot take over while the source is still writable.
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
     create_recovery_target(&new, "fence-bucket").await;
+    let denied = error(
+        &new,
+        Command::RestoreDatabase {
+            name: ID.into(),
+            target: DatabaseRestoreTarget::Latest,
+            backup_key_base64: Some(key()),
+        },
+    )
+    .await;
+    assert!(denied.contains("Fence the current"));
+    handoff(&old).await;
+    handoff(&old).await;
+    reject_old_write(&old).await;
     ok(
         &new,
         Command::RestoreDatabase {
@@ -1301,8 +1336,7 @@ async fn a_copy_left_by_a_move_stops_publishing_snapshots() {
     .await;
     assert_eq!(count(&new, ID).await, 1);
 
-    // Back online, the old copy diverges but publishes nothing.
-    query(&old, ID, "INSERT INTO items VALUES ('stale')").await;
+    reject_old_write(&old).await;
     let refused = error(&old, snapshot(SnapshotReason::Manual)).await;
     // CodeQL[rust/cleartext-logging]: test-only assertion on a command error
     // string; these commands carry no secrets.
@@ -1466,6 +1500,7 @@ async fn a_new_copy_backs_up_nothing_until_it_is_restored() {
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
     create_recovery_target(&new, "move-target-bucket").await;
+    handoff(&old).await;
     crate::databases::backups::back_up(&new, ID).await;
     let status = ok(
         &new,
@@ -1479,7 +1514,7 @@ async fn a_new_copy_backs_up_nothing_until_it_is_restored() {
     assert!(
         status["databases"][0]["backup"]["last_error"]
             .as_str()
-            .is_some_and(|error| error.contains("until it is restored")),
+            .is_some_and(|error| error.contains("being moved")),
         "{status}"
     );
     // Its empty database was not uploaded, so the archive still has the old copy.
@@ -1525,6 +1560,7 @@ async fn a_copy_that_lost_the_database_cannot_change_the_confirmed_archive() {
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
     create_recovery_target(&new, "lost-bucket").await;
+    handoff(&old).await;
     ok(
         &new,
         Command::RestoreDatabase {
@@ -1534,8 +1570,10 @@ async fn a_copy_that_lost_the_database_cannot_change_the_confirmed_archive() {
         },
     )
     .await;
-    // The old copy, unreachable during the move, keeps taking writes.
-    query(&old, ID, "INSERT INTO items VALUES ('stale')").await;
+    reject_old_write(&old).await;
+    old.databases
+        .host
+        .mark_changed(&tako_db::DatabaseId::parse(ID).unwrap());
     crate::databases::backups::back_up(&old, ID).await;
     let status = ok(
         &old,
@@ -1564,13 +1602,8 @@ async fn a_copy_that_lost_the_database_cannot_change_the_confirmed_archive() {
             .unwrap()
     };
     let held = contents().await;
-    for round in 0..3 {
-        query(
-            &old,
-            ID,
-            &format!("INSERT INTO items VALUES ('stale {round}')"),
-        )
-        .await;
+    for _ in 0..3 {
+        reject_old_write(&old).await;
         crate::databases::backups::back_up(&old, ID).await;
     }
     assert_eq!(contents().await, held);
@@ -1580,6 +1613,7 @@ async fn a_copy_that_lost_the_database_cannot_change_the_confirmed_archive() {
         .open_databases(Some("server-a".into()))
         .await
         .unwrap();
+    reject_old_write(&restarted).await;
     crate::databases::backups::back_up(&restarted, ID).await;
     assert_eq!(contents().await, held);
 }
@@ -1597,8 +1631,7 @@ async fn a_failed_move_leaves_the_old_copy_snapshotting() {
         app: None,
     };
     ok(&old, snapshot()).await;
-    // The new server claims the database, then fails to decrypt the
-    // snapshot with the wrong key.
+    // An unapproved target must leave the original writer active.
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
     create_recovery_target(&new, "unfenced-bucket").await;
@@ -1611,14 +1644,13 @@ async fn a_failed_move_leaves_the_old_copy_snapshotting() {
         },
     )
     .await;
-    // The claim was given back: the holder names no server, so the old copy
-    // still snapshots.
+    // Ownership is established with the first backup.
     let store = crate::databases::backups::test_store("unfenced-bucket").unwrap();
     let holder =
         object_store::path::Path::from(format!("_tako/databases/{ID}/{GENERATION}/holder"));
     let holder: serde_json::Value =
         serde_json::from_slice(&store.get(&holder).await.unwrap().bytes().await.unwrap()).unwrap();
-    assert_eq!(holder["server"], "(none)");
+    assert_eq!(holder["server"], "server-a");
     query(&old, ID, "INSERT INTO items VALUES ('later')").await;
     ok(&old, snapshot()).await;
 }
@@ -1644,6 +1676,7 @@ async fn deleting_a_database_fences_its_snapshots_from_a_copy_that_holds_them() 
         .await
         .unwrap();
     create_recovery_target(&target, "held-elsewhere-bucket").await;
+    handoff(&home).await;
     ok(
         &target,
         Command::RestoreDatabase {
@@ -1722,7 +1755,7 @@ async fn a_copy_the_delete_could_not_reach_publishes_nothing_afterwards() {
 }
 
 #[tokio::test]
-async fn moves_resume_and_abandoned_moves_give_the_snapshots_back() {
+async fn abandoning_a_move_does_not_reactivate_stale_credentials() {
     let (old_dir, new_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let old = state(&old_dir);
     old.open_databases(Some("server-a".into())).await.unwrap();
@@ -1737,6 +1770,7 @@ async fn moves_resume_and_abandoned_moves_give_the_snapshots_back() {
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
     create_recovery_target(&new, "abandon-bucket").await;
+    handoff(&old).await;
     let restore = || Command::RestoreDatabase {
         name: ID.into(),
         target: DatabaseRestoreTarget::Latest,
@@ -1748,8 +1782,7 @@ async fn moves_resume_and_abandoned_moves_give_the_snapshots_back() {
     let status = ok(&new, Command::DatabaseStatus { name: None }).await;
     assert_eq!(status["databases"][0]["generation"], GENERATION);
     ok(&new, restore()).await;
-    // The move is abandoned: removing the new copy gives the snapshots back,
-    // so the copy the network still names takes them again.
+    // Abandoning a move must never re-enable a stale copy.
     assert!(
         error(&old, snapshot())
             .await
@@ -1764,8 +1797,7 @@ async fn moves_resume_and_abandoned_moves_give_the_snapshots_back() {
         },
     )
     .await;
-    query(&old, ID, "INSERT INTO items VALUES ('kept')").await;
-    ok(&old, snapshot()).await;
+    reject_old_write(&old).await;
 }
 
 #[tokio::test]

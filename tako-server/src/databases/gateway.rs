@@ -229,7 +229,10 @@ impl ServerState {
                         .get_database(&name)
                         .map_err(|e| e.to_string())?
                         .ok_or("grant names a missing database")?;
-                    if stored.engine != DatabaseEngine::Sql || paused.contains(&name) {
+                    if stored.engine != DatabaseEngine::Sql
+                        || paused.contains(&name)
+                        || super::backups::fenced(&db, &name)?
+                    {
                         continue;
                     }
                     rows.push(tako_db::postgres::ha::Grant {

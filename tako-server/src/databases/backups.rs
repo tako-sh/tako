@@ -861,6 +861,9 @@ pub(super) async fn backup_locked(
         claim
             .holder
             .check_writer(stored, state.databases.server_id().as_deref())?;
+        if fenced(&state.databases, &stored.name)? {
+            return Err("database was moved to another server".into());
+        }
         archive::save(state, stored, remote, claim, reason).await
     })
     .await;
@@ -948,6 +951,90 @@ pub(crate) async fn delete_all(stored: &StoredDatabase) -> Result<usize, String>
     Ok(deleted)
 }
 
+pub(super) fn fenced(state: &super::Databases, id: &str) -> Result<bool, String> {
+    state
+        .database_dir(id)
+        .join("fenced")
+        .try_exists()
+        .map_err(|e| e.to_string())
+}
+
+async fn fence_namespace(
+    state: &ServerState,
+    stored: &StoredDatabase,
+    home: String,
+) -> Result<(), String> {
+    let kv = state.databases.kv.clone();
+    let id = StoreId::parse(&stored.name)?;
+    let generation = stored.generation.clone();
+    tokio::task::spawn_blocking(move || kv.fence_namespace(&home, &id, &generation))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// The pending claim is proof of a completed physical fence, never an intent
+/// to fence later. A lost reply can be retried at either end of the handoff.
+pub(super) async fn fence_for_move(
+    state: &ServerState,
+    id: &str,
+    generation: &str,
+    target: &str,
+) -> Result<(), String> {
+    state.hosted_database(id)?;
+    let lock = state.databases.lock(id);
+    let _guard = lock.lock().await;
+    let stored = state.hosted_database(id)?;
+    let own = state
+        .databases
+        .server_id()
+        .ok_or("missing database owner")?;
+    if stored.generation != generation
+        || target.is_empty()
+        || target == own
+        || state
+            .databases
+            .proxy
+            .read()
+            .as_ref()
+            .is_some_and(|p| p.server_address(target).is_none())
+    {
+        return Err("invalid database generation or move target".into());
+    }
+    let remote = store(&require_backup(&stored)?)?;
+    let mut claim = Claim::read(remote.as_ref(), &stored).await?;
+    if claim.holder.owner.server == target && fenced(&state.databases, id)? {
+        return Ok(());
+    }
+    if claim.holder.owner.server != own || claim.holder.pending {
+        return Err("this server does not own a confirmed backup".into());
+    }
+    archive::latest(remote.as_ref(), &stored, &claim.holder.owner)
+        .await?
+        .ok_or("missing confirmed backup")?;
+    write_durably(
+        &state.databases.database_dir(id).join("fenced"),
+        target.as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    match stored.engine {
+        DatabaseEngine::Sql => {
+            let _pause = state
+                .databases
+                .host
+                .pause(&DatabaseId::parse(id)?, "database is moving")
+                .await
+                .map_err(|e| e.to_string())?;
+            state.sync_sql_grants().await?;
+            tako_db::postgres::ha::disable(state.databases.database_path(id))
+                .await
+                .map_err(|e| format!("disable previous database: {e:#}"))?;
+        }
+        DatabaseEngine::Kv => fence_namespace(state, &stored, own).await?,
+    }
+    claim.reserve(remote.as_ref(), Some(target)).await
+}
+
 /// Claim the archive before choosing the latest confirmed backup. Release
 /// the claim on failure only if no one has replaced it in the meantime.
 pub(crate) async fn restore(
@@ -965,10 +1052,31 @@ pub(crate) async fn restore(
     // have finished while this waited for it.
     let stored = state.hosted_database(id)?;
     let backup = require_backup(&stored)?;
+    if fenced(&state.databases, id)? {
+        return Err("this copy was fenced for a move. Remove it before recovering here".into());
+    }
     let original = primary(state, &stored).await?;
     let remote = store(&backup)?;
     let mut claim = Claim::read(remote.as_ref(), &stored).await?;
     let source = claim.holder.clone();
+    let owner = &source.owner.server;
+    if owner != UNCLAIMED_HOLDER
+        && owner != DELETED_HOLDER
+        && Some(owner) != state.databases.server_id().as_ref()
+    {
+        // An expired or incomplete directory is not evidence of revocation.
+        let revoked = state.databases.proxy.read().as_ref().is_some_and(|p| {
+            tako_broker::node_id(owner).is_ok_and(|node| p.broker_peers().revoked.contains(&node))
+        });
+        if !revoked {
+            return Err(format!(
+                "Fence the current database owner {owner} before restoring to a different server."
+            ));
+        }
+        if stored.engine == DatabaseEngine::Kv {
+            fence_namespace(state, &stored, owner.clone()).await?;
+        }
+    }
     claim
         .reserve(remote.as_ref(), state.databases.server_id().as_deref())
         .await?;
@@ -1038,6 +1146,9 @@ pub(super) async fn replace_postgres(
     reason: &str,
 ) -> Result<(tako_db::MigrationReport, Vec<String>), String> {
     let stored = current(state, stored)?;
+    if fenced(&state.databases, &stored.name)? {
+        return Err("database was moved to another server".into());
+    }
     let id = DatabaseId::parse(&stored.name)?;
     let guard = state
         .databases
