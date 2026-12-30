@@ -126,6 +126,9 @@ fn resolve_devices<'a>(value: &mut serde_json::Value, ids: impl Iterator<Item = 
         }
     }
     device(&mut value["leader"]);
+    if let Some(source) = value.get_mut("protected_source") {
+        device(source);
+    }
 }
 
 fn status_json(
@@ -152,6 +155,7 @@ fn status_json_preserves_member_ids_and_identifies_the_observation() {
     let network = "a".repeat(32);
     let mut raw = serde_json::json!({
         "hosts": [u64::MAX], "voters": [u64::MAX], "learners": [2],
+        "protected_source": u64::MAX,
         "leader": u64::MAX, "hostname":"broker.tako", "phase":"serving",
         "generation":1, "online":true, "probe_replicas":1, "error":null,
     });
@@ -166,6 +170,7 @@ fn status_json_preserves_member_ids_and_identifies_the_observation() {
         assert_eq!(report["server"], "edge");
         assert!(report["observedAt"].as_i64().unwrap() > 0);
         assert_eq!(report["leader"], host);
+        assert_eq!(report["protected_source"], host);
         assert_eq!(report["voters"][0], host);
         assert_eq!(report["hosts"][0], host);
         assert_eq!(report["learners"][0], "0000000000000002");

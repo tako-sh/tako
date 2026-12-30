@@ -29,8 +29,16 @@ pub use process::testing;
 #[cfg(feature = "server")]
 mod service;
 #[cfg(feature = "server")]
-pub use service::{Broker, Brokers, Membership, PeerMap, Status, node_id};
+pub use service::{Broker, Brokers, Membership, PeerMap, Status};
 pub use stream::Bus;
+
+pub fn node_id(device: &str) -> Result<u64> {
+    let id = u64::from_str_radix(device.get(..16).ok_or("short server id")?, 16)?;
+    if id == 0 {
+        return Err("reserved Raft id".into());
+    }
+    Ok(id)
+}
 
 // A JSON array of decimal bytes makes a large Raft snapshot several times
 // larger on disk and on the wire. Encode opaque protobufs once instead.

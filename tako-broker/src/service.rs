@@ -48,14 +48,6 @@ const CONTROL: u16 = 9851;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_ORDINARY: usize = 512 * 1024;
 
-pub fn node_id(device: &str) -> Result<u64> {
-    let id = u64::from_str_radix(device.get(..16).ok_or("short server id")?, 16)?;
-    if id == 0 {
-        return Err("reserved Raft id".into());
-    }
-    Ok(id)
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Status {
     pub hostname: String,
@@ -63,6 +55,8 @@ pub struct Status {
     pub generation: u64,
     pub hosts: Vec<u64>,
     pub voters: Vec<u64>,
+    pub changing_voters: bool,
+    pub protected_source: Option<u64>,
     pub learners: Vec<u64>,
     pub leader: Option<u64>,
     pub online: bool,
@@ -99,6 +93,8 @@ impl Broker {
                 generation: 0,
                 hosts: vec![],
                 voters: vec![],
+                changing_voters: false,
+                protected_source: None,
                 learners: vec![],
                 leader: None,
                 online: false,
@@ -766,12 +762,15 @@ impl Agent {
                 }
                 {
                     let source = plan.serving_source();
+                    let protected_source = (plan.phase == Phase::Expanding).then_some(plan.source);
                     let plan = source.as_ref().unwrap_or(&plan);
                     let mut status = broker.status.write();
                     status.phase = plan.phase;
                     status.generation = plan.generation;
                     status.hosts.clone_from(&plan.hosts);
                     status.voters.clone_from(&members.voters);
+                    status.changing_voters = !members.voters_outgoing.is_empty();
+                    status.protected_source = protected_source;
                     status.learners.clone_from(&members.learners);
                     status.leader = (c.leader() != 0).then(|| c.leader());
                     status.error.clone_from(&broker.observed.read().error);
