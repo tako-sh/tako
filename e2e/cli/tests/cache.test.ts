@@ -33,7 +33,36 @@ test("tako run launches the child when its cache socket cannot be bound", async 
     ]);
     expect(code).toBe(0);
     expect(out.trim()).toBe("child-ran");
-    expect(err).toContain("Local cache and KV stores unavailable");
+    expect(err).toContain("Local cache unavailable");
+  } finally {
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test("tako run refuses to start without the required KV broker", async () => {
+  const cli = process.env["TAKO_BIN"] ?? resolve(import.meta.dir, "../../../target/debug/tako");
+  const project = await mkdtemp(join(tmpdir(), "kv-offline-"));
+  try {
+    await writeFile(
+      join(project, "tako.toml"),
+      'name = "kv-offline"\nruntime = "bun"\n[envs.development]\nkv = { sessions = "sessions" }\n',
+    );
+    const child = Bun.spawnSync([cli, "--ci", "run", "--", "/bin/echo", "child-ran"], {
+      cwd: project,
+      env: {
+        ...process.env,
+        PATH: project,
+        TAKO_HOME: join(project, ".home"),
+        TAKO_BROKER_ROOT: join(project, "broker"),
+        TAKO_TELEMETRY: "0",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(child.exitCode).not.toBe(0);
+    expect(child.stdout.toString()).not.toContain("child-ran");
+    expect(child.stderr.toString()).toContain("KV binding sessions");
+    expect(child.stderr.toString()).toContain("start Docker or Podman");
   } finally {
     await rm(project, { recursive: true, force: true });
   }
