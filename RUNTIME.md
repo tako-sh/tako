@@ -114,8 +114,10 @@ only that user unit and checks it again. Rollback restores the previous binary,
 saved companion files and unit definitions before checking the controller.
 
 Use the normal server upgrade command for graceful proxy handover. A full
-proxy stop/start or crash temporarily removes its listener. A runtime restart
-can interrupt in-flight forwarding while tasks remain alive. Loss of the
+proxy stop/start or crash temporarily removes its listener. The network owner retains
+published listeners and established TCP sessions across controller restarts.
+A connection still being opened can require a retry. Restarting the network
+owner itself closes its sessions. Loss of the
 namespace anchor requires cold recovery. A host reboot creates fresh
 processes from committed release state. Persist application data in named
 volumes or approved data mounts. Container writable layers are disposable.

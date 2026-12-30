@@ -251,7 +251,7 @@ fn reserve(root: &Path, id: &str, state: &mut NetworkState) -> Result<Vec<ports:
         if port.target == 0 {
             return Err("Invalid task HTTP port".into());
         }
-        let socket = ports::reserve_at(
+        let (socket, handoff) = ports::reserve_at(
             root,
             id,
             slot.try_into().map_err(|_| "Too many published ports")?,
@@ -260,7 +260,7 @@ fn reserve(root: &Path, id: &str, state: &mut NetworkState) -> Result<Vec<ports:
         )
         .map_err(err)?;
         port.host = socket.local_addr().map_err(err)?.port();
-        routes.push((socket, SocketAddrV4::new(state.ip, port.target)));
+        routes.push((socket, SocketAddrV4::new(state.ip, port.target), handoff));
     }
     Ok(routes)
 }

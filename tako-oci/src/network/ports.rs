@@ -1,4 +1,4 @@
-//! Ordinary ports are confined to IPv4 loopback. Only the two private broker
+//! Ordinary ports are confined to IPv4 loopback. Only private system
 //! ports may bind a WireGuard ULA. The host helper never connects outbound.
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
@@ -9,13 +9,17 @@ use std::{
     io::{self, IoSlice, IoSliceMut, Read, Write},
     mem::MaybeUninit,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, TcpListener},
-    os::{fd::AsFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::Path,
     sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpStream, UnixDatagram},
     sync::Semaphore,
     task::JoinSet,
 };
@@ -24,7 +28,44 @@ pub(super) const SOCKET: &str = "listeners.sock";
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FORWARDS: usize = 1024;
 
-type Reservations = HashMap<[u8; 32], HashMap<u16, TcpListener>>;
+// One private descriptor channel per task. The controller connects inside
+// the rootless namespace. The long-lived network owner only copies between
+// already-connected sockets, so it never needs to enter that namespace.
+struct Lease {
+    listeners: HashMap<u16, TcpListener>,
+    handoff: UnixDatagram,
+    relay: JoinSet<()>,
+}
+
+impl Lease {
+    fn new() -> io::Result<Self> {
+        let (handoff, receiver) = UnixDatagram::pair()?;
+        let mut relay = JoinSet::new();
+        relay.spawn(async move {
+            let mut active = JoinSet::new();
+            loop {
+                tokio::select! {
+                    Some(_) = active.join_next(), if !active.is_empty() => {},
+                    pair = receiver.async_io(tokio::io::Interest::READABLE, || receive_pair(&receiver)) => {
+                        let Ok((incoming, upstream)) = pair else { continue };
+                        if active.len() >= MAX_FORWARDS { continue; }
+                        let (Ok(mut incoming), Ok(mut upstream)) = (
+                            TcpStream::from_std(incoming.into()), TcpStream::from_std(upstream.into())
+                        ) else { continue };
+                        active.spawn(async move {
+                            let _ = tokio::io::copy_bidirectional(&mut incoming, &mut upstream).await;
+                        });
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            listeners: HashMap::new(),
+            handoff,
+            relay,
+        })
+    }
+}
 
 fn listener_ip(peer: Option<Ipv6Addr>, port: u16) -> io::Result<IpAddr> {
     match peer {
@@ -36,7 +77,7 @@ fn listener_ip(peer: Option<Ipv6Addr>, port: u16) -> io::Result<IpAddr> {
 
 fn send(
     stream: &impl AsFd,
-    reserved: &mut HashMap<u16, TcpListener>,
+    lease: &mut Lease,
     slot: u16,
     port: u16,
     peer: Option<Ipv6Addr>,
@@ -45,7 +86,7 @@ fn send(
     if (1..1024).contains(&port) {
         return Err(io::Error::other("privileged port"));
     }
-    let socket = match reserved.entry(slot) {
+    let socket = match lease.listeners.entry(slot) {
         std::collections::hash_map::Entry::Vacant(entry) => {
             let socket = TcpListener::bind((ip, port))?;
             // The proxy can release an entire cold-start queue at once.
@@ -66,9 +107,13 @@ fn send(
             socket
         }
     };
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    send_pair(stream, socket, &lease.handoff)
+}
+
+fn send_pair(stream: &impl AsFd, first: &impl AsFd, second: &impl AsFd) -> io::Result<()> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut buffer = SendAncillaryBuffer::new(&mut space);
-    let fds = [socket.as_fd()];
+    let fds = [first.as_fd(), second.as_fd()];
     if !buffer.push(SendAncillaryMessage::ScmRights(&fds)) {
         return Err(io::Error::other("listener descriptor buffer"));
     }
@@ -99,7 +144,7 @@ pub(super) async fn broker(listener: tokio::net::UnixListener) -> io::Result<()>
     let uid = rustix::process::geteuid().as_raw();
     // Retain the original file descriptions across a supervisor crash. The
     // kernel keeps pending connections queued until the new accept loop runs.
-    let mut bank = Reservations::new();
+    let mut bank = HashMap::<[u8; 32], Lease>::new();
     loop {
         let (mut request, _) = listener.accept().await?;
         let mut frame = [0; FRAME];
@@ -123,12 +168,24 @@ pub(super) async fn broker(listener: tokio::net::UnixListener) -> io::Result<()>
                     .then(|| Ipv6Addr::from(<[u8; 16]>::try_from(&frame[38..]).unwrap()));
                 let port = u16::from_be_bytes([frame[36], frame[37]]);
                 let slot = u16::from_be_bytes([frame[34], frame[35]]);
-                if let Err(e) = send(&request, bank.entry(id).or_default(), slot, port, peer) {
+                let lease = match bank.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => match Lease::new() {
+                        Ok(lease) => entry.insert(lease),
+                        Err(e) => {
+                            tracing::warn!(%e, "Cannot allocate forwarding channel");
+                            continue;
+                        }
+                    },
+                };
+                if let Err(e) = send(&request, lease, slot, port, peer) {
                     tracing::warn!(port, error = %e, "Cannot reserve listener");
                 }
             }
             b'R' => {
-                bank.remove(&id);
+                if let Some(mut lease) = bank.remove(&id) {
+                    lease.relay.shutdown().await;
+                }
                 let _ = request.write_all(b"R").await;
             }
             _ => continue,
@@ -170,7 +227,7 @@ pub(super) fn release(path: &Path, id: &str) -> io::Result<()> {
 
 #[cfg(test)]
 fn reserve(path: &Path, id: &str, slot: u16, port: u16) -> io::Result<TcpListener> {
-    reserve_at(path, id, slot, port, None)
+    reserve_at(path, id, slot, port, None).map(|(listener, _)| listener)
 }
 
 pub(super) fn reserve_at(
@@ -179,7 +236,7 @@ pub(super) fn reserve_at(
     slot: u16,
     port: u16,
     peer: Option<Ipv6Addr>,
-) -> io::Result<TcpListener> {
+) -> io::Result<(TcpListener, UnixDatagram)> {
     let ip = listener_ip(peer, port)?;
     let stream = request(
         path,
@@ -189,38 +246,46 @@ pub(super) fn reserve_at(
         port,
         peer,
     )?;
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let (fd, channel) = receive_pair(&stream)?;
+    let socket = TcpListener::from(fd);
+    let addr = socket.local_addr()?;
+    if addr.ip() != ip || (port != 0 && port != addr.port()) {
+        return Err(io::Error::other("unexpected listener address"));
+    }
+    Ok((socket, UnixDatagram::from_std(channel.into())?))
+}
+
+fn receive_pair(stream: &impl AsFd) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut buffer = RecvAncillaryBuffer::new(&mut space);
     let mut reply = [0];
     recvmsg(
-        &stream,
+        stream,
         &mut [IoSliceMut::new(&mut reply)],
         &mut buffer,
         RecvFlags::CMSG_CLOEXEC,
     )?;
-    let fd = buffer
-        .drain()
-        .find_map(|msg| match msg {
-            RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
-            _ => None,
-        })
-        .ok_or_else(|| io::Error::other(format!("listener {port} unavailable")))?;
-    let socket = TcpListener::from(fd);
-    let addr = socket.local_addr()?;
-    if reply != *b"L" || addr.ip() != ip || (port != 0 && port != addr.port()) {
-        return Err(io::Error::other("unexpected listener address"));
+    if reply == *b"L" {
+        for msg in buffer.drain() {
+            if let RecvAncillaryMessage::ScmRights(mut fds) = msg
+                && let (Some(a), Some(b)) = (fds.next(), fds.next())
+            {
+                return Ok((a, b));
+            }
+        }
     }
-    Ok(socket)
+    Err(io::Error::other("expected a pair of socket descriptors"))
 }
 
-pub(super) type Route = (TcpListener, SocketAddrV4);
+pub(super) type Route = (TcpListener, SocketAddrV4, UnixDatagram);
 
-/// Dropping the task's JoinSet cancels the listener and all copies before an
-/// address can be reused. Existing requests drain at the proxy before removal.
+/// Only accepts and pending connects belong to the controller. Task removal
+/// explicitly releases the lease and its established connections.
 pub(super) fn forward(routes: Vec<Route>) -> io::Result<JoinSet<()>> {
     let mut listeners = JoinSet::new();
     let permits = Arc::new(Semaphore::new(MAX_FORWARDS));
-    for (listener, target) in routes {
+    for (listener, target, handoff) in routes {
+        let handoff = Arc::new(handoff);
         let listener = tokio::net::TcpListener::from_std(listener)?;
         let permits = permits.clone();
         listeners.spawn(async move {
@@ -229,22 +294,26 @@ pub(super) fn forward(routes: Vec<Route>) -> io::Result<JoinSet<()>> {
                 tokio::select! {
                     Some(_) = active.join_next(), if !active.is_empty() => {},
                     accepted = listener.accept() => {
-                        let Ok((mut incoming, _)) = accepted else {
+                        let Ok((incoming, _)) = accepted else {
                             tokio::time::sleep(Duration::from_millis(50)).await;
                             continue;
                         };
                         let Ok(permit) = permits.clone().try_acquire_owned() else {
                             continue;
                         };
+                        let handoff = handoff.clone();
                         active.spawn(async move {
                             let _permit = permit;
                             let connect = tokio::net::TcpStream::connect(target);
-                            let Ok(Ok(mut upstream)) = tokio::time::timeout(TIMEOUT, connect).await else {
+                            let Ok(Ok(upstream)) = tokio::time::timeout(TIMEOUT, connect).await else {
                                 return;
                             };
                             let _ = incoming.set_nodelay(true);
                             let _ = upstream.set_nodelay(true);
-                            let _ = tokio::io::copy_bidirectional(&mut incoming, &mut upstream).await;
+                            if let Err(e) = handoff.async_io(tokio::io::Interest::WRITABLE,
+                                || send_pair(handoff.as_ref(), &incoming, &upstream)).await {
+                                tracing::warn!(%e, "Connection handoff failed");
+                            }
                         });
                     }
                 }
@@ -268,13 +337,13 @@ mod tests {
         let socket = UnixListener::bind(directory.path().join(SOCKET)).unwrap();
         let job = tokio::spawn(broker(socket));
         let task = "a".repeat(64);
-        let client = reserve(directory.path(), &task, 0, 0).unwrap();
+        let (client, channel) = reserve_at(directory.path(), &task, 0, 0, None).unwrap();
         let port = client.local_addr().unwrap().port();
         assert!(reserve(directory.path(), &"b".repeat(64), 0, port).is_err());
         assert!(reserve(directory.path(), &task, 1, 80).is_err());
         let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, peer.local_addr().unwrap().port());
-        let mut listeners = forward(vec![(client, target)]).unwrap();
+        let mut listeners = forward(vec![(client, target, channel)]).unwrap();
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
             .unwrap();
@@ -284,11 +353,31 @@ mod tests {
         let mut data = Vec::new();
         server.read_to_end(&mut data).await.unwrap();
         assert_eq!(data, b"hello");
+        // Drop the entire controller forwarding loop and re-adopt the port
+        // before sending the response over the original TCP connection.
+        listeners.shutdown().await;
+        let (adopted, channel) = reserve_at(directory.path(), &task, 0, port, None).unwrap();
+        let mut listeners = forward(vec![(adopted, target, channel)]).unwrap();
         server.write_all(b"world").await.unwrap();
         let mut response = [0; 5];
         stream.read_exact(&mut response).await.unwrap();
         assert_eq!(&response, b"world");
+        let mut second = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        second.write_all(b"x").await.unwrap();
+        let (mut other, _) = peer.accept().await.unwrap();
+        assert_eq!(other.read_u8().await.unwrap(), b'x');
         listeners.shutdown().await;
+        release(directory.path(), &task).unwrap();
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, second.read_u8())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
         job.abort();
     }
 
