@@ -180,6 +180,7 @@ async fn list_releases(
     let mut merged: BTreeMap<String, ReleaseInfo> = BTreeMap::new();
     let mut origins = BTreeMap::new();
     let mut live_versions = std::collections::BTreeSet::new();
+    let mut active_versions = std::collections::BTreeSet::new();
     let mut any_success = false;
     for (name, result) in responses {
         let id = server_prefix(servers, name);
@@ -199,6 +200,9 @@ async fn list_releases(
             .iter()
             .find(|r| r.current)
             .map(|r| r.version.as_str());
+        if let Some(version) = current {
+            active_versions.insert(version.to_owned());
+        }
         if revision.is_some() {
             output::warning(&format!(
                 "{} is unreachable. Last reported active release: {}.",
@@ -223,8 +227,11 @@ async fn list_releases(
                 "reported": report.and_then(|r| r.releases.iter().find(|v| v.release.current)).map(|v| serde_json::json!({
                     "version": v.release.version,
                     "manifest_sha256": v.manifest_sha256,
+                    "git_commit": v.git_commit,
+                    "artifact": v.artifact,
                     "secrets_digest": v.secrets_digest,
                 })),
+                "retained": report.map(|r| &r.releases),
                 "current": current,
                 "versions": releases.iter().map(|r| &r.version).collect::<Vec<_>>(),
             }),
@@ -263,6 +270,13 @@ async fn list_releases(
         b.deployed_at_unix_secs
             .cmp(&a.deployed_at_unix_secs)
             .then_with(|| b.version.cmp(&a.version))
+    });
+    // Preserve old rollback targets even for a temporarily disconnected server.
+    // Only a live response can mark its version as current.
+    let mut position = 0;
+    releases.retain(|release| {
+        position += 1;
+        position <= tako_core::RELEASE_HISTORY_LIMIT || active_versions.contains(&release.version)
     });
 
     if ui.mode.json {
@@ -721,6 +735,8 @@ mod tests {
                 },
                 manifest_sha256: "b".repeat(64),
                 secrets_digest: None,
+                git_commit: None,
+                artifact: None,
             }],
         };
         reports.observe(&[report.clone()]);

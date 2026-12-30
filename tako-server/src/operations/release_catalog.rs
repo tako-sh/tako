@@ -5,7 +5,62 @@ use crate::release::{ReleaseManifestMetadata, app_root, directory_modified_unix_
 use crate::state_store::{StateStore, StateStoreError};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc, time::Duration};
-use tako_core::{ReleaseInfo, SharedRelease};
+use tako_core::{ReleaseArtifact, ReleaseInfo, SharedRelease};
+
+// Extract only source IDs and immutable image references. In particular the
+// environment, build arguments and the rest of the Compose model stay local.
+#[derive(serde::Deserialize, Default)]
+struct Source {
+    git_commit: Option<String>,
+    container_image_id: Option<String>,
+    container_image: Option<String>,
+    compose: Option<tako_core::compose::ComposeConfig>,
+}
+
+impl Source {
+    fn artifact(&self, root: &Path) -> Option<ReleaseArtifact> {
+        let artifact = if let Some(compose) = &self.compose {
+            compose.validate().ok()?;
+            let file = crate::app_command::safe_subdir(Path::new("app"), &compose.file).ok()?;
+            crate::release::validate_managed_directories(root, file.parent()?).ok()?;
+            let path = root.join(file);
+            let stat = path.symlink_metadata().ok()?;
+            if !stat.is_file()
+                || stat.len() > tako_compose::image_bundle::transfer::MAX_CONTROL_BYTES
+            {
+                return None;
+            }
+            let model: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            let services = model
+                .get("services")?
+                .as_object()?
+                .iter()
+                .filter_map(|(name, service)| {
+                    let image = service.get("image")?.as_str()?;
+                    let artifact = match image
+                        .strip_prefix("tako-bundle/")
+                        .and_then(|s| s.strip_suffix(":release"))
+                    {
+                        Some(id) => ReleaseArtifact::Local {
+                            digest: format!("sha256:{id}"),
+                        },
+                        None => ReleaseArtifact::registry(image)?,
+                    };
+                    Some((name.clone(), artifact))
+                })
+                .collect();
+            ReleaseArtifact::Compose { services }
+        } else if let Some(digest) = &self.container_image_id {
+            ReleaseArtifact::Local {
+                digest: digest.clone(),
+            }
+        } else {
+            ReleaseArtifact::registry(self.container_image.as_deref()?)?
+        };
+        artifact.valid().then_some(artifact)
+    }
+}
 
 impl crate::ServerState {
     pub(crate) fn start_release_publication(&self) {
@@ -65,6 +120,7 @@ fn inventory(store: &StateStore, root: &Path) -> Result<tako_broker::Inventory, 
         }
         let raw = std::fs::read(manifest)?;
         let mut meta: ReleaseManifestMetadata = serde_json::from_slice(&raw).unwrap_or_default();
+        let source: Source = serde_json::from_slice(&raw).unwrap_or_default();
         // Keep free-form manifest fields within the report budget even when
         // JSON escaping expands them. Never copy env, bindings or the manifest.
         for s in [&mut meta.commit_message, &mut meta.description]
@@ -77,6 +133,12 @@ fn inventory(store: &StateStore, root: &Path) -> Result<tako_broker::Inventory, 
             .sdk
             .filter(|sdk| sdk.language.len() + sdk.name.len() + sdk.version.len() <= 256);
         local.entry(entry.app).or_default().push(SharedRelease {
+            artifact: source.artifact(&entry.path),
+            git_commit: source.git_commit.filter(|s| {
+                matches!(s.len(), 40 | 64)
+                    && s.bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            }),
             manifest_sha256: hex::encode(Sha256::digest(&raw)),
             secrets_digest: entry.secrets_digest,
             release: ReleaseInfo {
@@ -94,10 +156,19 @@ fn inventory(store: &StateStore, root: &Path) -> Result<tako_broker::Inventory, 
     }
     // Cleanup can race the commit or temporarily retain a protected archive.
     for releases in local.values_mut() {
-        releases.sort_by_key(|r| {
-            std::cmp::Reverse((r.release.current, r.release.deployed_at_unix_secs))
+        releases.sort_by(|a, b| {
+            b.release
+                .deployed_at_unix_secs
+                .cmp(&a.release.deployed_at_unix_secs)
+                .then_with(|| b.release.version.cmp(&a.release.version))
         });
-        releases.truncate(MAX_RELEASE_RETENTION_COUNT);
+        let mut position = 0;
+        releases.retain(|r| {
+            position += 1;
+            position <= MAX_RELEASE_RETENTION_COUNT || r.release.current
+        });
+        // Keep the current pin first even after rolling back to an older build.
+        releases.sort_by_key(|r| !r.release.current);
     }
     Ok(local)
 }
@@ -109,6 +180,67 @@ mod tests {
     use std::fs;
 
     const APP: &str = "shop/production";
+
+    #[test]
+    fn immutable_sources_only_include_pins_from_the_retained_release() {
+        let root = tempfile::tempdir().unwrap();
+        let local = format!("sha256:{}", "1".repeat(64));
+        let reference = format!("registry.example:5000/shop/web@sha256:{}", "a".repeat(64));
+        let source = Source {
+            container_image_id: Some(local.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            source.artifact(root.path()),
+            Some(ReleaseArtifact::Local {
+                digest: local.clone()
+            })
+        );
+        let source = Source {
+            container_image: Some(reference.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            source.artifact(root.path()),
+            Some(ReleaseArtifact::Registry {
+                reference: reference.clone()
+            })
+        );
+        for bad in [
+            "shop:latest",
+            "registry.example/shop@sha256:abc",
+            &format!("user:private@{reference}"),
+            &format!("https://{reference}"),
+            &format!("{reference}?token=x"),
+        ] {
+            assert!(ReleaseArtifact::registry(bad).is_none());
+        }
+        fs::create_dir(root.path().join("app")).unwrap();
+        fs::write(
+            root.path().join("app/compose.yml"),
+            serde_json::to_vec(&serde_json::json!({
+                "services": {
+                    "job": { "image": format!("tako-bundle/{}:release", "1".repeat(64)) },
+                    "web": { "image": reference, "environment": {"PRIVATE": "ignored"} },
+                    "mutable": { "image": "app:latest" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let source: Source =
+            serde_json::from_value(serde_json::json!({"compose": {"file":"compose.yml"}})).unwrap();
+        assert_eq!(
+            source.artifact(root.path()),
+            Some(ReleaseArtifact::Compose {
+                services: [
+                    ("job".into(), ReleaseArtifact::Local { digest: local }),
+                    ("web".into(), ReleaseArtifact::Registry { reference }),
+                ]
+                .into()
+            })
+        );
+    }
 
     #[test]
     fn commit_rotation_restart_rollback_retention_and_deletion() {

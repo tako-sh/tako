@@ -13,7 +13,7 @@ use crate::release::{
 use crate::socket::Response;
 
 const OLD_RELEASE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-pub(super) const MAX_RELEASE_RETENTION_COUNT: usize = 10;
+pub(super) const MAX_RELEASE_RETENTION_COUNT: usize = tako_core::RELEASE_HISTORY_LIMIT;
 const MIN_RELEASES_UNDER_PRESSURE: usize = 3;
 
 pub(crate) fn release_disk_pressure(disk: Option<tako_core::DiskStats>, previous: bool) -> bool {
@@ -1111,16 +1111,22 @@ fn prune_old_releases(
         }
     }
 
-    // Rank finalized releases including the active version. A rollback can
-    // leave the current version older than the three newest successful ones.
+    // Rolling back outside the newest ten must not displace a newer archive.
     retained.sort_unstable();
     let mut remaining = retained.len();
+    let excess = remaining.saturating_sub(MAX_RELEASE_RETENTION_COUNT);
+    let keep = MAX_RELEASE_RETENTION_COUNT
+        + usize::from(
+            retained[..excess]
+                .iter()
+                .any(|(entry, _)| Some(entry.path.as_path()) == active_release),
+        );
     retained.truncate(remaining.saturating_sub(MIN_RELEASES_UNDER_PRESSURE));
     for (candidate, in_use) in retained {
         if in_use {
             continue;
         }
-        if remaining > MAX_RELEASE_RETENTION_COUNT {
+        if remaining > keep {
             if remove_retained_release(&candidate.path).is_ok() {
                 remaining -= 1;
                 pruning.changed = true;
@@ -1498,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_old_releases_caps_total_release_count() {
+    fn prune_old_releases_keeps_the_newest_ten_and_an_older_active_version() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = &temp.path().join("releases");
         let now = SystemTime::now();
@@ -1514,10 +1520,10 @@ mod tests {
 
         prune_old_releases(root, Some(&active), &Default::default());
 
-        assert_eq!(release_dirs(root), MAX_RELEASE_RETENTION_COUNT);
+        assert_eq!(release_dirs(root), MAX_RELEASE_RETENTION_COUNT + 1);
         assert!(active.is_dir());
-        assert!(root.join("r008").is_dir());
-        assert!(!root.join("r009").exists());
+        assert!(root.join("r009").is_dir());
+        assert!(!root.join("r010").exists());
         assert!(!root.join("r013").exists());
     }
 

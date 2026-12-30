@@ -1704,6 +1704,80 @@ pub struct ReleaseInfo {
     pub sdk: Option<ReleaseSdk>,
 }
 
+/// The release list keeps the ten newest versions plus any older active ones.
+pub const RELEASE_HISTORY_LIMIT: usize = 10;
+
+/// Local IDs address image configurations on the reporting server. A registry
+/// reference pins a manifest or multi-platform index that another server can pull.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReleaseArtifact {
+    Local {
+        digest: String,
+    },
+    Registry {
+        reference: String,
+    },
+    Compose {
+        services: BTreeMap<String, ReleaseArtifact>,
+    },
+}
+
+fn lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+impl ReleaseArtifact {
+    pub fn registry(reference: &str) -> Option<Self> {
+        let reference = reference.strip_prefix("docker://").unwrap_or(reference);
+        let artifact = Self::Registry {
+            reference: reference.to_owned(),
+        };
+        artifact.valid_image().then_some(artifact)
+    }
+
+    fn valid_image(&self) -> bool {
+        let digest = match self {
+            Self::Local { digest } => digest.strip_prefix("sha256:"),
+            Self::Registry { reference } => reference
+                .split_once("@sha256:")
+                .filter(|(name, _)| {
+                    // Never publish credentials, query strings or mutable tags.
+                    name.len() <= 255
+                        && name.split('/').all(|s| !matches!(s, "" | "." | ".."))
+                        && !name.starts_with(['-', '.', ':'])
+                        && !name.ends_with(':')
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"-._:/".contains(&c))
+                })
+                .map(|(_, d)| d),
+            Self::Compose { .. } => None,
+        };
+        digest.is_some_and(|d| d.len() == 64 && lower_hex(d))
+    }
+
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Compose { services } => {
+                !services.is_empty()
+                    && services.len() <= 128
+                    && services.iter().all(|(name, image)| {
+                        (1..=128).contains(&name.len())
+                            && name
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
+                            && image.valid_image()
+                    })
+                    && serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= 8 * 1024)
+            }
+            _ => self.valid_image(),
+        }
+    }
+}
+
 /// A retained release on one server. Only opaque snapshot identifiers and
 /// manifest metadata belong here. Neither image layers nor credentials do.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1712,6 +1786,17 @@ pub struct SharedRelease {
     pub release: ReleaseInfo,
     pub manifest_sha256: String,
     pub secrets_digest: Option<String>,
+    pub git_commit: Option<String>,
+    pub artifact: Option<ReleaseArtifact>,
+}
+
+impl SharedRelease {
+    pub fn valid_artifact(&self) -> bool {
+        self.git_commit
+            .as_deref()
+            .is_none_or(|id| matches!(id.len(), 40 | 64) && lower_hex(id))
+            && self.artifact.as_ref().is_none_or(ReleaseArtifact::valid)
+    }
 }
 
 /// Last committed observations from one authenticated network server.

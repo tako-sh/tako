@@ -198,24 +198,35 @@ return an empty local list alongside committed reports from its peers. Each
 `replicas` entry has `server` (16 hex digits of the network device ID),
 `revision` (the last committed Raft index for this owner), and `releases`.
 A reported item holds `release` (including that owner's `current` flag),
-`manifest_sha256` of the archived app.json and an optional `secrets_digest`.
-The digest identifies the applied record versions. It cannot recover old
-values. Releasing the same version again updates its pin.
+`manifest_sha256` of the archived app.json, an optional `git_commit` (the
+checkout used for deployment), an optional `artifact` and an optional
+`secrets_digest`. The secrets digest identifies the applied record versions.
+It cannot recover old values. Releasing the same version again updates its pin.
+
+The artifact has a `kind`. A `local` artifact identifies an image configuration
+by its `sha256:` digest on that server. A `registry` artifact gives a pullable
+`reference` pinned by manifest or index digest. A `compose` artifact maps
+`services` to local or registry images and fits in 8 KiB. An absent artifact
+means the server could not establish a complete set of pins. The replicated
+catalog shares identical build metadata across owners. Deployment time,
+active status, ordering and secrets digest belong to each copy.
 
 Servers rebuild the inventory after a local commit, pruning, deletion or
-restart. Each report covers at most ten retained versions of one deployment,
-with up to 768 UTF-8 bytes each of description and commit message. A server
+restart. Each report covers the ten newest retained versions of one deployment
+plus an older active version, with up to 768 UTF-8 bytes each of description
+and commit message. A server
 proposes only its own inventory. The leader authenticates the reporting peer
 and checks its base revision before proposing a change. An empty replacement
 withdraws a deployment and advances the owner's revision. The catalog is
-bounded at 4 MiB, with a 128 KiB limit per update. Local deployment success
+bounded at 4 MiB, with a 256 KiB limit per update. Local deployment success
 does not wait for a control quorum. Reports can lag until quorum returns.
 
 The CLI prefers a live response, even an empty one. On connection failure or
 timeout, it selects the highest observed revision from the same network for
 that owner, including empty withdrawals. Only live responses contribute to
 the aggregate `current` flag. Neither rollback readiness nor authorization
-uses these reports. Image archives stay on their target servers.
+uses these reports. Image archives stay on their target servers. A shared
+registry stores published layers independently of Raft.
 
 Standalone releases use the same image for HTTP, workflow workers and the
 release hook. The `hook` and worker `command` fields carry argument arrays for

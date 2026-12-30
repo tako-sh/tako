@@ -721,7 +721,7 @@ impl Agent {
             if reconcile
                 && admitted
                 && c.leader() != 0
-                && let Some(update) = service.reports.pending(c.releases().get(&self.id))
+                && let Some(update) = service.reports.pending(self.id)
             {
                 if c.is_leader() {
                     if let Err(error) = c.report(self.id, update) {
