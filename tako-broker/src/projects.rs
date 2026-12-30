@@ -80,22 +80,22 @@ impl Projects {
             if revoked.contains(&self.node) {
                 return Err("project owner was revoked".into());
             }
+            // Empty on disk means explicit retirement. A failed server can
+            // be the only registered owner of a fully replicated history.
+            // Transfer ownership in one CAS, never via a temporary tombstone.
+            let retired = history.owners.is_empty();
+            if retire && !retired && !history.owners.contains(&self.node) {
+                // A marker may predate a failed first registration.
+                fs::remove_file(&marker)?;
+                return Ok(None);
+            }
             let size = history.owners.len();
             history.owners.retain(|id| !revoked.contains(id));
             let removed = size - history.owners.len();
             if retire {
                 history.owners.remove(&self.node);
             } else {
-                if history.owners.is_empty() {
-                    if removed > 0 {
-                        // Publish revocation before cleanup, even if another
-                        // owner is joining with an older membership view.
-                        match catalog.append(&key, serde_json::to_vec(&history)?, Some(seq), None) {
-                            Ok(_) => continue,
-                            Err(e) if conflict(&e) => continue,
-                            Err(e) => return Err(e),
-                        }
-                    }
+                if retired {
                     // A tombstone is also a durable cleanup intent. A retry
                     // may delete the old streams, never the next generation.
                     if !history.scope.is_empty() {
@@ -139,11 +139,15 @@ fn last_replica_retires_both_histories_and_never_reuses_the_name() {
     let root = tempfile::tempdir().unwrap();
     let mut cluster = crate::testing::Cluster::new(root.path(), 79, 1);
     cluster.start();
+    let membership = Arc::new(parking_lot::RwLock::new(
+        crate::service::Membership::default(),
+    ));
     let connect = |id| {
+        let members = membership.clone();
         let bus = cluster.connect(0);
         let projects = Projects::new(
             id,
-            Arc::new(Default::default),
+            Arc::new(move || members.read().clone()),
             root.path().join(id.to_string()),
         )
         .unwrap();
@@ -164,11 +168,18 @@ fn last_replica_retires_both_histories_and_never_reuses_the_name() {
     for stream in &streams {
         assert_eq!(stream.last("history").unwrap().unwrap().bytes, [42]);
     }
-    let restarted = connect(2);
+    membership.write().revoked.insert(2);
+    let replacement = connect(3);
+    assert_eq!(replacement.project_scope(app).unwrap(), first);
+    for stream in &streams {
+        assert_eq!(stream.last("history").unwrap().unwrap().bytes, [42]);
+    }
+    assert!(connect(2).retire_project(app).is_err());
+    let restarted = connect(3);
     restarted.pause();
     assert!(restarted.retire_project(app).is_err());
     restarted.retire_project("stateless/production").unwrap();
-    let restarted = connect(2);
+    let restarted = connect(3);
     restarted.retire_project(app).unwrap();
     restarted.retire_project(app).unwrap();
     for stream in &streams {
