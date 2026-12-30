@@ -6,28 +6,28 @@
       "type": "framework",
       "description": "Build, run, deploy, and debug Tako applications. Use for projects with tako.toml, tako.sh imports, the Tako Go or Rust SDK, or tasks involving Tako local HTTPS, deployments, logs, routing, typed HTTP contracts, secrets, storage, hosted databases, KV stores, channels, presence, stores, and workflows.",
       "url": "https://tako.sh/.well-known/agent-skills/tako/SKILL.md",
-      "sha256": "14cd10d2809cb88e7bad9e68a3162131e442f2df1014d9802a500e4a1b339ac8"
+      "sha256": "62fe14a86216e5acb6493283ef7a5e3ab22f303144293cf3816ac8d178fefc2f"
     },
     {
       "name": "tako-sdk-go",
       "type": "framework",
       "description": "tako.sh Go SDK: ListenAndServe for http.Handler, Listener for custom servers, typed secrets via tako generate, authenticated presence and live Stores with cached offline reads.",
       "url": "https://tako.sh/.well-known/agent-skills/tako-sdk-go/SKILL.md",
-      "sha256": "5ac66152b8d9f7330a031104ba7448c7f854fdf6514e93a2aa6cb61b4675efb8"
+      "sha256": "ca320323f318fd3fc3f5ecafc6246fc06a79e2cd8510af72f8482a355ab3e627"
     },
     {
       "name": "tako-sdk-js",
       "type": "framework",
       "description": "tako.sh SDK: fetch handler interface, tako runtime object, generated tako.d.ts type augmentation, defineChannel/definePresence/defineStore/defineWorkflow, replay recovery, live data and offline reads, Vite and Next.js adapters.",
       "url": "https://tako.sh/.well-known/agent-skills/tako-sdk-js/SKILL.md",
-      "sha256": "eca08e0f94e6b662cc117b19d392a9f3817da6cb0edf2208dcfb3454c09a7bd0"
+      "sha256": "5a4e69cf9e9c27de921f857cbd6458ce603d8d4a9c3dee880299d0be7847b55a"
     },
     {
       "name": "tako-sdk-rust",
       "type": "framework",
       "description": "tako.sh Rust SDK: runtime secrets, listener binding, Axum entry serving and direct network handlers with Tako internal status handling, authenticated presence, and live Stores with cached offline reads.",
       "url": "https://tako.sh/.well-known/agent-skills/tako-sdk-rust/SKILL.md",
-      "sha256": "5e012f304a454e950b14a5a397b7128a30e250637f51ec6926a0cbc4a5e6589f"
+      "sha256": "f73fe65306749d147e8f24b45652e05a3d66509e3e2ba6047cd3976d9b5b6936"
     }
   ]
 }

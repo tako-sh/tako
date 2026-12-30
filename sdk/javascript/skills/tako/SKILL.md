@@ -349,7 +349,9 @@ Workflow runs, steps and schedules use one JetStream stream per deployment
 on the network broker. Deploy prepares it automatically. Use `tako broker
 create` to provision early and `tako broker status` to check placement. One
 or two servers have a single replica. Three replicas tolerate one failure.
-Local dev keeps workflows and channels in project-local SQLite stores. See
+Local development starts pinned containers on demand with Docker or Podman.
+PostgreSQL serves SQL. JetStream serves KV, workflow journals, channel replay
+and Store invalidations. Image transforms run in an isolated worker. See
 https://tako.sh/docs/channels/#deploy-replay-storage and
 https://tako.sh/docs/workflows/#storage-and-multiple-servers. Test expired
 history and the resulting authoritative-state reload.

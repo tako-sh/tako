@@ -186,13 +186,9 @@ tako kv import auth-sessions sessions.redb
 
 ## Develop locally
 
-`tako dev` and `tako run` serve bound stores from local SQLite directories through their internal sockets, so code does not change between development and production:
+Start Docker or Podman. `tako dev` and `tako run` share the [local JetStream container](/development/#local-infrastructure). Both serve the same development namespaces over their internal sockets. The first binding creates `.tako/data/kv/<store-name>/namespace`. This file identifies the namespace. JetStream holds the keys and values.
 
-```text
-.tako/data/kv/<store-name>/
-```
-
-Tako creates the directory on first use. Development uses `[envs.development].kv` when it is set. Otherwise it binds every name used under `kv` by any environment, taking the store from the first environment in name order. Tokens change between sessions, so read stores from the binding. With `--env` set to another environment, `tako run` serves no KV stores and prints a warning: hosted stores are reachable only from deployed apps.
+Development uses `[envs.development].kv` when it is set. Otherwise it binds every name used under `kv` by any environment, taking the store from the first environment in name order. Tokens change between sessions, so read stores from the binding. With `--env` set to another environment, `tako run` serves no KV stores and prints a warning: hosted stores are reachable only from deployed apps.
 
 ## Inspect
 

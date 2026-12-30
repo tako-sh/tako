@@ -283,7 +283,7 @@ backup = "private_backups"
 Durable replay and Store invalidations use the [network broker](/cli/#broker) automatically. Configure retention in each [channel definition](/channels/#deploy-replay-storage). Presence and ephemeral events stay in memory.
 
 ## Workflow Storage
-The server creates a [workflow stream](/workflows/#storage-and-multiple-servers) for each deployed project and environment on demand. Configure workers and history retention in `[workflows]`. Local development keeps runs in `.tako/data/tako/workflows.sqlite`.
+The server creates a [workflow stream](/workflows/#storage-and-multiple-servers) for each deployed project and environment on demand. Configure workers and history retention in `[workflows]`. Local development keeps runs in [local JetStream](/development/#local-infrastructure).
 
 ## KV Stores
 
@@ -302,7 +302,7 @@ backup = "private_backups"
 
 `[envs.<env>].kv` maps app-facing binding names, read as `tako.kv.<binding>` (Go `tako.GetKV`, Rust `tako::kv`), to the names of KV stores created with `tako kv create`. Databases and KV stores share the network's records, so a deploy fails when the bound name is missing from the network or belongs to a database. An environment's `db` and `kv` share one set of binding names: binding a name in both is a validation error. Binding and store names follow the database naming rules.
 
-Development uses `[envs.development].kv` when it is set; otherwise it binds every `kv` name used by any environment, taking the store from the first environment in name order. `tako dev` and `tako run` serve those stores from `.tako/data/kv/<store-name>/`.
+Development uses `[envs.development].kv` when it is set; otherwise it binds every `kv` name used by any environment, taking the store from the first environment in name order. `tako dev` and `tako run` share local JetStream namespaces. `.tako/data/kv/<store-name>/namespace` records the namespace ID.
 
 `[kv.<name>]` is optional and has one field, `backup`: the private S3 storage resource that receives the store's encrypted snapshots, instead of the deploying environment's `backup.storage`, with the same rules as `[db.<name>].backup`. A name cannot have both a `[db.<name>]` and a `[kv.<name>]` table. `tako kv delete` removes a deleted store's bindings and `[kv.<name>]` table and preserves the rest of the file. Production KV bindings require the SDK. In Compose, enable it with `x-tako.sdk: true` on each service that needs access. See [KV stores](/kv/).
 

@@ -201,7 +201,7 @@ disk before it is acknowledged, and stores support encrypted snapshots
 (`[envs.<env>].backup.storage` or `[kv.<name>].backup`).
 `tako kv restore <store>` recovers only the latest confirmed backup. KV imports
 and exports use portable redb files. `tako dev` and `tako run`
-serve bindings from `.tako/data/kv/<store>/` through their internal
+serve local JetStream namespaces through their internal
 sockets. SDK-enabled containers reach KV over the deployment’s private
 internal socket. In Compose, set `x-tako.sdk: true` on each service that needs
 the group’s bindings.

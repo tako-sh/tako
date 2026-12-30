@@ -148,8 +148,8 @@ tako dev stop --env test-e2e
 
 The selected environment supplies routes, variables, secrets, storage bindings,
 and database and KV store bindings; `ENV` and `tako.env` reflect it. Shared `[vars]` still apply.
-Custom local environments bind only their own databases and KV stores. Their local database
-and KV store files and app data live under `.tako/data/envs/<env>/` (names longer than 255 bytes use `~` followed by their SHA-256 digest); ordinary development keeps
+Custom local environments bind only their own databases and KV stores. Their database credentials,
+KV namespace IDs and app data live under `.tako/data/envs/<env>/` (names longer than 255 bytes use `~` followed by their SHA-256 digest); ordinary development keeps
 `.tako/data/`. These files are local even if that environment also deploys
 to a server. External storage bindings still use their configured provider.
 
@@ -265,19 +265,33 @@ tako run -- cargo run --bin migrate
 
 The command runs from the app directory, sets `ENV`, `TAKO_BUILD=local`, `TAKO_DATA_DIR`, `TAKO_SHARED_DATA_DIR`, runtime defaults, and JS `TAKO_APP_ROOT`, then exports app secrets as environment variables. It passes SDK metadata and storage, database and KV bindings through `TAKO_BOOTSTRAP_DATA`. SDK-aware scripts use the same app SDK surfaces; JS/TS scripts can import `tako` and read `tako.secrets`, `tako.db`, and `tako.kv`.
 
-Secrets are not raw process env vars.
+## Local infrastructure
+
+Start Docker or Podman before using a database, KV store, workflow, durable channel, Store invalidation or image transform. Tako pulls pinned Linux images on demand. A stateless project can run without starting any of these services.
+
+| Service | Starts when | Local storage |
+| --- | --- | --- |
+| PostgreSQL 19 | A project binds a database | A persistent container volume shared by local databases |
+| NATS JetStream | A project binds KV or uses durable workflow or replay state | The `broker/` directory in Tako’s user data directory |
+| Image worker | A request needs an image transform | No persistent worker state. Idle workers exit after five minutes. |
+
+PostgreSQL and JetStream listen on random loopback ports and keep running when you stop an app. Development uses one writer and one broker replica. It does not need a high availability cluster, Patroni or etcd. Presence and ephemeral events stay in memory.
+
+`tako dev` and `tako run` share development bindings. Other environments selected with `tako run --env` get no database or KV bindings. To isolate a test suite, set `TAKO_POSTGRES_ROOT` and `TAKO_BROKER_ROOT` to absolute paths before starting the daemon and CLI. With `TAKO_HOME` set, the default broker directory is `$TAKO_HOME/broker`.
+
+Keep the broker’s `instance.json` and `data/` together. JetStream encrypts its files and syncs every write to disk. KV, workflows and replay have separate storage quotas. Losing the encryption key makes the stored data unreadable. Keep project metadata in `.tako/` out of version control.
 
 ## Databases In Dev
 
 `tako dev` serves PostgreSQL bindings through the same SDK as production. Install Docker or Podman. Keep the credentials in `.tako/data/databases/<database-name>.pg` private. See [local databases](/databases/#develop-locally).
 
 With `tako dev --env <env>`, a custom environment binds only
-`[envs.<env>].db` and stores the databases at
+`[envs.<env>].db` and stores their credentials at
 `.tako/data/envs/<env>/databases/<database-name>.pg`.
 
 ## KV Stores In Dev
 
-`tako dev` serves each development KV store binding from `.tako/data/kv/<store-name>/` through the dev daemon's internal socket, so `tako.kv.<binding>` (Go `tako.GetKV`, Rust `tako::kv`) works as in production. Bind names in `[envs.development].kv`, or let development use every `kv` name the other environments bind. The store directory is created on first use; tokens change between dev daemon sessions, so read stores from the binding. `tako run` serves the same stores through its own internal socket for one-off scripts. A custom environment binds only `[envs.<env>].kv` and keeps its stores at `.tako/data/envs/<env>/kv/<store-name>/`. See [KV stores](/kv/#develop-locally).
+`tako dev` serves each local JetStream namespace through the dev daemon's internal socket, so `tako.kv.<binding>` (Go `tako.GetKV`, Rust `tako::kv`) works as in production. Bind names in `[envs.development].kv`, or let development use every `kv` name the other environments bind. The file `.tako/data/kv/<store-name>/namespace` identifies the store. Deleting it disconnects the project from its keys. Tokens change between sessions, so read stores from the binding. `tako run` serves the same stores through its own internal socket for one-off scripts. A custom environment binds only `[envs.<env>].kv` and keeps its namespace IDs under `.tako/data/envs/<env>/kv/<store-name>/`. See [KV stores](/kv/#develop-locally).
 
 ## Secrets And Storage In Dev
 
@@ -303,9 +317,9 @@ Presence uses the dev daemon’s in-memory store with separate membership for ea
 
 [Stores](/stores/) loads backend data with live invalidation and optional cached offline reads. Store reads and subscriptions enforce authorization in development, as channel and presence subscriptions do. Invalidate a store after committed writes; each validated params scope has its own notification stream.
 
-Channel subscriptions and WebSocket connections run the app's auth callback as in production, after the daemon wakes the app. If the app cannot answer its channel registry or authorize endpoint, the request fails with `503` instead of being allowed. Channels are broadcast streams, not work queues. Multiple local clients subscribed to the same channel read the same app events, with independent cursors for reconnect replay. The daemon keeps replay and Store invalidations in `.tako/data/tako/channels.sqlite`. Presence and ephemeral events live in memory. Deployed [replay](/channels/#deploy-replay-storage) uses the network broker.
+Channel subscriptions and WebSocket connections run the app's auth callback as in production, after the daemon wakes the app. If the app cannot answer its channel registry or authorize endpoint, the request fails with `503` instead of being allowed. Channels are broadcast streams, not work queues. Multiple local clients subscribed to the same channel read the same app events, with independent cursors for reconnect replay. The daemon stores [replay](/channels/#deploy-replay-storage) and Store invalidations in local JetStream. Presence and ephemeral events live in memory.
 
-Workflows in dev use the same architecture as production: the dev daemon owns the runs database, internal socket, dispatcher, and scale-to-zero worker supervisor. The worker exits after a short idle window and restarts for the next runnable enqueue, signal, cron tick, or retry, so code edits take effect on fresh work.
+Local workflows use the same JetStream journal as deployed workflows. Run history and channel replay are scoped to the project file path and environment. The dev daemon handles dispatch and scales the workflow worker to zero. The worker exits after a short idle window and restarts for the next runnable enqueue, signal, cron tick, or retry, so code edits take effect on fresh work.
 
 Worker stdout/stderr is tee'd into the same log stream with `scope: "worker"`.
 

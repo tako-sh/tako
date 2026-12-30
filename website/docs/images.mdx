@@ -96,7 +96,9 @@ Request the generated URL through the local or deployed Tako hostname. Check the
 
 On a cache miss, `tako-proxy` checks the requested URL, allowed sizes and source before passing image bytes and transform settings to an isolated rootless OCI worker. The first transform may take longer while the runtime pulls the pinned image. Workers run without a network connection, application files or secrets. Each has one CPU and 1 GiB of memory. The proxy keeps at most two workers and reclaims them after five idle minutes.
 
-The proxy caches transformed images under
+`tako dev` runs the same Linux image worker in [Docker or Podman](/development/#local-infrastructure). The dev daemon passes the source bytes and transform options over standard input. The container has no network access and exits after five idle minutes.
+
+The deployed proxy caches transformed images under
 `<system-temp>/tako-image-cache-v0-<effective-uid>`. Cached images survive worker shutdown and proxy restarts until temporary storage is cleared. Entries expire after 30 days and the filesystem determines the 1–4 GiB size limit.
 
 Cache roots and partitions must belong to the service's effective user and have
