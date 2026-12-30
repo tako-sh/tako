@@ -32,6 +32,24 @@ enum Published {
 }
 
 impl BuildOptions {
+    pub(super) fn for_deploy(
+        repository: &str,
+        env: &str,
+        groups: &[super::ImageBuildGroup],
+    ) -> Result<Self, String> {
+        let [group] = groups else {
+            return Err("Publishing requires one shared build for all target servers".into());
+        };
+        // Unique tags keep concurrent deployments from replacing each other's
+        // registry retention roots. Only the immutable digest reaches a server.
+        let nonce = getrandom::u64().map_err(|e| e.to_string())?;
+        Ok(Self {
+            push: tagged_repository(&format!("{repository}:tako-{nonce:016x}"))?,
+            platforms: group.target_labels.clone(),
+            env: env.to_owned(),
+        })
+    }
+
     pub(crate) fn run(mut self, ctx: &Ctx) -> Result<(), Box<dyn std::error::Error>> {
         let project = project_context::resolve_existing(ctx.config())?;
         let config = TakoToml::load_from_file(&project.config_path)?;
@@ -58,31 +76,54 @@ impl BuildOptions {
             return Err("This project already specifies a registry image. Use tako deploy or provide a buildable project.".into());
         }
         if let Some(compose) = &config.compose {
-            let source = source_bundle_root(project, "container");
-            let vars = super::build_manifest_env_vars(
-                config.get_merged_vars(&self.env),
-                Default::default(),
-                &self.env,
-                "container",
-            );
-            let images = tako_compose::push_compose_images(
-                project,
-                &source,
-                compose,
-                &self.platforms,
-                &vars,
-                &self.push,
-            )
-            .await?;
+            let images = self
+                .publish_compose(project, config, compose, false)
+                .await?;
             return Ok(Published::Compose { images });
         }
 
+        let staged = super::stage_image(project, config, &self.env).await?;
+        let image = self.publish_image(config, staged).await?;
+        Ok(Published::Image { image })
+    }
+
+    pub(super) async fn publish_compose(
+        &self,
+        project: &Path,
+        config: &TakoToml,
+        compose: &tako_core::compose::ComposeConfig,
+        for_deploy: bool,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let source = source_bundle_root(project, "container");
+        let vars = super::build_manifest_env_vars(
+            config.get_merged_vars(&self.env),
+            Default::default(),
+            &self.env,
+            "container",
+        );
+        tako_compose::push_compose_images(
+            project,
+            &source,
+            compose,
+            &self.platforms,
+            &vars,
+            &self.push,
+            for_deploy,
+        )
+        .await
+    }
+
+    pub(super) async fn publish_image(
+        &self,
+        config: &TakoToml,
+        staged: super::StagedImage,
+    ) -> Result<String, String> {
         let super::StagedImage {
             workspace,
             context,
             file,
             ..
-        } = super::stage_image(project, config, &self.env).await?;
+        } = staged;
         let mut native_error = None;
         let builder =
             tako_compose::BuilderChoice::select(self.platforms.iter().map(String::as_str))?;
@@ -115,11 +156,10 @@ impl BuildOptions {
                 let digest = tako_builder::push_images(&images, &reference)
                     .await
                     .map_err(|e| format!("Publish {}: {e}", self.push))?;
-                let image = published_digest_reference(&self.push, &digest)?;
-                return Ok(Published::Image { image });
+                return published_digest_reference(&self.push, &digest);
             }
         }
-        let docker_result: Result<Published, String> = async {
+        let docker_result: Result<String, String> = async {
             // Keep metadata outside the source tree and the Dockerfile's COPY context.
             let metadata = workspace.path().join("metadata.json");
             tako_compose::buildx(
@@ -146,8 +186,7 @@ impl BuildOptions {
             .map_err(|error| format!("Publish {}: {error}", self.push))?;
             let bytes = std::fs::read(metadata)
                 .map_err(|e| format!("Read published image metadata: {e}"))?;
-            let image = published_reference(&self.push, &bytes)?;
-            Ok(Published::Image { image })
+            published_reference(&self.push, &bytes)
         }
         .await;
         docker_result.map_err(|error| match native_error {
@@ -203,6 +242,26 @@ fn published_digest_reference(tagged: &str, digest: &str) -> Result<String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deploy_publication_groups_platforms_once() {
+        let targets = [
+            ("a".into(), "linux/arm64".into()),
+            ("b".into(), "linux/amd64".into()),
+            ("c".into(), "linux/amd64".into()),
+        ];
+        let groups = crate::commands::deploy::task_tree::build_image_target_groups(&targets, true);
+        let repo = "localhost:5000/team/app";
+        let options = BuildOptions::for_deploy(repo, "production", &groups).unwrap();
+        assert_eq!(options.platforms, ["linux/amd64", "linux/arm64"]);
+        let digest = format!("sha256:{}", "b".repeat(64));
+        assert_eq!(
+            published_digest_reference(&options.push, &digest).unwrap(),
+            format!("{repo}@{digest}")
+        );
+        let split = crate::commands::deploy::task_tree::build_image_target_groups(&targets, false);
+        assert!(BuildOptions::for_deploy(repo, "production", &split).is_err());
+    }
 
     #[test]
     fn reads_registry_index_digest_and_keeps_registry_port() {

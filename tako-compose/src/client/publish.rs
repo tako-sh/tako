@@ -8,6 +8,7 @@ pub async fn push_compose_images(
     platforms: &[String],
     vars: &BTreeMap<String, String>,
     repository: &str,
+    for_deploy: bool,
 ) -> Result<BTreeMap<String, String>, String> {
     config.validate()?;
     let platform = platforms
@@ -16,6 +17,12 @@ pub async fn push_compose_images(
     let mut runtime = config::load_source(project_dir, &config.file)?;
     if config::service_configs(&runtime)? != config.services {
         return Err("Compose settings changed during the build".into());
+    }
+    if for_deploy {
+        let (base, _) = repository
+            .rsplit_once(':')
+            .ok_or("Expected a tagged repository")?;
+        validate_published_services(&runtime, Some(base))?;
     }
     let (build, tags) = split_models(&mut runtime, "tako-build")?;
     if tags.is_empty() {

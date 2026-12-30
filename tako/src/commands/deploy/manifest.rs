@@ -29,6 +29,9 @@ pub(super) struct ImageReleaseManifest {
     pub(super) env_vars: BTreeMap<String, String>,
     #[serde(default)]
     pub(super) images: tako_images::ImagesConfig,
+    /// The deploying checkout's revision, even when the image comes from CI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) git_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) commit_message: Option<String>,
     pub(super) description: String,
@@ -78,21 +81,29 @@ fn resolve_release_description(
     }
 }
 
-pub(super) fn resolve_git_commit_message(source_root: &Path) -> Option<String> {
+pub(super) fn resolve_git_commit(source_root: &Path) -> Option<(String, Option<String>)> {
+    // Read both fields from the same commit even if HEAD moves during a build.
     let output = std::process::Command::new("git")
-        .args(["log", "-1", "--pretty=%s"])
+        .args(["log", "-1", "--no-show-signature", "--pretty=%H%x00%s"])
         .current_dir(source_root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let message = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    if message.is_empty() {
-        None
-    } else {
-        Some(message)
+    let text = String::from_utf8(output.stdout).ok()?;
+    let (commit, message) = text.split_once('\0')?;
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
     }
+    let message = message.trim();
+    Some((
+        commit.to_owned(),
+        (!message.is_empty()).then(|| message.to_owned()),
+    ))
 }
 
 pub(super) fn normalize_main_path(value: &str, source: &str) -> Result<String, String> {
@@ -232,6 +243,7 @@ pub(super) fn build_image_manifest(
         idle_timeout,
         env_vars,
         images,
+        git_commit: None,
         description: resolve_release_description(description, commit_message.as_deref(), git_dirty),
         commit_message,
         git_dirty,

@@ -116,6 +116,69 @@ run = ["./custom"]
     assert!(!path.exists());
 }
 
+#[tokio::test]
+async fn platform_artifact_packages_pinned_compose_without_building() {
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+    let project = TempDir::new().unwrap();
+    let app = project.path();
+    std::fs::write(
+        app.join("compose.yaml"),
+        "services:\n  web:\n    build: ./unavailable\n    x-tako: {http: true}\n",
+    )
+    .unwrap();
+    let mut config = TakoToml {
+        compose: Some(tako_compose::load_config(app, "compose.yaml").unwrap()),
+        ..Default::default()
+    };
+    let repo = "ghcr.io/team/project";
+    let digest = format!("{repo}-web@sha256:{}", "a".repeat(64));
+    let cli = Cli::try_parse_from(["tako", "deploy", "--platform", "--artifact", "v1"]).unwrap();
+    let Some(Commands::Deploy { mut images, .. }) = cli.command else {
+        panic!("Expected deploy")
+    };
+    images
+        .use_placement(
+            repo,
+            &std::collections::BTreeMap::from([("web".into(), digest.clone())]),
+            true,
+        )
+        .unwrap();
+    let overrides = images.apply(&mut config).unwrap();
+    let groups = super::super::task_tree::build_image_target_groups(
+        &[
+            ("lax".into(), "linux/amd64".into()),
+            ("fra".into(), "linux/arm64".into()),
+        ],
+        true,
+    );
+    let result = prepare_build_phase(
+        app.into(),
+        app.into(),
+        app.into(),
+        "demo".into(),
+        "production".into(),
+        config,
+        "container".into(),
+        BuildAdapter::Unknown,
+        overrides,
+        groups,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(result.published.is_empty());
+    let path = &result.images_by_platform["linux/amd64"];
+    assert_eq!(path, &result.images_by_platform["linux/arm64"]);
+    let model: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path.join("app/compose.yaml")).unwrap()).unwrap();
+    let web = &model["services"]["web"];
+    assert_eq!(web["image"], digest);
+    assert!(web.get("build").is_none());
+    assert!(!path.join("images").exists());
+}
+
 #[test]
 fn promoted_generated_image_retains_preset_only_assets() {
     use crate::cli::{Cli, Commands};

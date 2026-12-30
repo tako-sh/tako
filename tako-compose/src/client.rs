@@ -103,6 +103,7 @@ pub async fn package_compose_images(
         vars,
         staging,
         &BTreeMap::new(),
+        false,
     )
     .await
 }
@@ -132,6 +133,42 @@ fn apply_image_overrides(
     Ok(())
 }
 
+// Check the complete launch model before publication and again after
+// promotion. An existing service image must remain immutable across pulls.
+fn validate_published_services(model: &Value, publishing_to: Option<&str>) -> Result<(), String> {
+    let mut services = BTreeMap::new();
+    for (name, service) in model["services"]
+        .as_object()
+        .ok_or("Compose has no services")?
+    {
+        let artifact = if service.get("build").is_some() {
+            let repo = publishing_to.ok_or_else(|| format!(
+                "No published image for Compose service '{name}'. Publish the current project before promoting it."
+            ))?;
+            // SHA-256 has a fixed width. Check names and the catalog budget
+            // before starting any builds or publishing a partial group.
+            let target = format!("{repo}-{name}");
+            tako_builder::ImageRef::parse(&target)
+                .map_err(|_| format!("Invalid registry repository for Compose service '{name}'"))?;
+            tako_core::ReleaseArtifact::registry(&format!("{target}@sha256:{:064x}", 0))
+                .ok_or_else(|| {
+                    format!("Registry repository for Compose service '{name}' is too long")
+                })?
+        } else {
+            service["image"].as_str().and_then(tako_core::ReleaseArtifact::registry)
+                .ok_or_else(|| format!("Pin the image for Compose service '{name}' by sha256 digest before deploying through a registry"))?
+        };
+        services.insert(name.clone(), artifact);
+    }
+    if !(tako_core::ReleaseArtifact::Compose { services }).valid() {
+        return Err(
+            "The Compose service names or image references exceed release catalog limits".into(),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn package_compose_images_with_overrides(
     project_dir: &Path,
     source_root: &Path,
@@ -140,6 +177,7 @@ pub async fn package_compose_images_with_overrides(
     vars: &BTreeMap<String, String>,
     staging: &Path,
     overrides: &BTreeMap<String, String>,
+    require_published: bool,
 ) -> Result<(), String> {
     config.validate()?;
     let mut runtime = config::load_source(project_dir, &config.file)?;
@@ -147,6 +185,9 @@ pub async fn package_compose_images_with_overrides(
         return Err("Compose x-tako settings changed during deployment; deploy again".into());
     }
     apply_image_overrides(&mut runtime, overrides)?;
+    if require_published {
+        validate_published_services(&runtime, None)?;
+    }
     // Concurrent deploys must never build to, export, or remove each other's tags.
     let attempt = tempfile::tempdir().map_err(|e| e.to_string())?;
     let tag_prefix = format!("tako-build-{}", digest(&attempt.path().to_string_lossy()));
@@ -507,6 +548,39 @@ impl BuildClient<'_> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn registry_delivery_requires_every_service_pinned_and_fitting_catalog() {
+        let repo = Some("ghcr.io/org/project");
+        let image = format!("registry.example/deps/db@sha256:{}", "a".repeat(64));
+        let mut model = json!({"services":{"web":{"build":"."},"db":{"image":"db:latest"}}});
+        assert!(
+            validate_published_services(&model, repo)
+                .unwrap_err()
+                .contains("db")
+        );
+        model["services"]["db"]["image"] = json!(image);
+        validate_published_services(&model, repo).unwrap();
+        assert!(
+            validate_published_services(&model, None)
+                .unwrap_err()
+                .contains("web")
+        );
+        assert!(
+            validate_published_services(&model, Some(&format!("ghcr.io/{}", "a".repeat(245))))
+                .is_err()
+        );
+        apply_image_overrides(&mut model, &BTreeMap::from([("web".into(), image)])).unwrap();
+        validate_published_services(&model, None).unwrap();
+        for index in 0..64 {
+            model["services"][format!("service-{index}")] = json!({"build":"."});
+        }
+        assert!(
+            validate_published_services(&model, repo)
+                .unwrap_err()
+                .contains("catalog")
+        );
+    }
 
     #[test]
     fn overrides_remove_only_selected_builds_and_require_known_services_and_digests() {
