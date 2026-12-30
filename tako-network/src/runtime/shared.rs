@@ -188,6 +188,16 @@ impl<S: RegistryStore> ServerRuntime<S> {
             if state.records.iter().any(|record| record.id == mutation.id) {
                 return Err(RuntimeError::Conflict("record operation issuer"));
             }
+            if mutation.address.kind == crate::shared::RecordKind::Database
+                && state
+                    .latest()?
+                    .get(&mutation.address)
+                    .is_some_and(|record| record.revision > mutation.observed_revision)
+            {
+                return Err(RuntimeError::Conflict(
+                    "database directory entry changed, sync first",
+                ));
+            }
             let revision = state
                 .latest()?
                 .get(&mutation.address)

@@ -339,6 +339,14 @@ pub enum Command {
     /// A local observation of control membership and broker readiness.
     BrokerStatus,
 
+    /// Commit one generation and home for a vacant database name.
+    ReserveDatabase {
+        name: String,
+        engine: crate::database::DatabaseEngine,
+        generation: String,
+        vacant_revision: u64,
+    },
+
     /// Create a database hosted on this server.
     CreateDatabase {
         name: String,
@@ -855,6 +863,7 @@ impl Command {
             | Command::InjectChallengeToken { .. }
             | Command::CreateBroker
             | Command::BrokerStatus
+            | Command::ReserveDatabase { .. }
             | Command::CreateDatabase { .. }
             | Command::DeleteDatabase { .. }
             | Command::DatabaseStatus { .. }

@@ -38,7 +38,8 @@ pub(crate) fn upgrading_blocked_operation(command: &Command) -> Option<&'static 
         RetryWorkflowRun { .. } => Some("retry-workflow-run"),
         CancelWorkflowRun { .. } => Some("cancel-workflow-run"),
         CreateBroker => Some("create-broker"),
-        CreateDatabase { .. }
+        ReserveDatabase { .. }
+        | CreateDatabase { .. }
         | DeleteDatabase { .. }
         | FenceDatabase { .. }
         | ConfigureDatabaseBackup { .. }
@@ -108,6 +109,7 @@ pub(crate) fn command_policy(command: &Command) -> (ManagementLock, DuringDrain)
         | Command::Kv { .. }
         | Command::ChannelPublish { .. }
         | Command::ChannelClose { .. }
+        | Command::ReserveDatabase { .. }
         | Command::CreateDatabase { .. }
         | Command::DeleteDatabase { .. }
         | Command::FenceDatabase { .. }
@@ -417,7 +419,7 @@ impl crate::ServerState {
                 Err(error) => Response::error(error.to_string()),
             },
             Command::BrokerStatus => Response::ok(self.databases.brokers.primary().report().await),
-            command @ (Command::CreateDatabase { .. }
+            command @ (Command::ReserveDatabase { .. } | Command::CreateDatabase { .. }
             | Command::DeleteDatabase { .. }
             | Command::DatabaseStatus { .. }
             | Command::FenceDatabase { .. }

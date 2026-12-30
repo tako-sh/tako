@@ -29,6 +29,8 @@ The CLI selects a server for administration and backups. Bind the store in each 
 kv = { sessions = "auth-sessions", limits = "rate-limits" }
 ```
 
+Creation shares [database name reservations](/databases/#create-and-bind-a-database) and needs a control group quorum. Retry an interrupted create on the same server.
+
 Then deploy with `tako deploy --env production`. A deploy resolves each bound name in the network's records and fails when the network has no KV store with that name, or when the name belongs to a SQL database. Deploys never create KV stores. An environment's `kv` and `databases` bindings share one set of names, so a name is bound once per environment. Environments can bind different stores under the same name, such as `sessions = "auth-sessions-staging"` in staging. When an environment lacks a binding name that another environment has, `tako deploy` warns, since `tako.kv.<binding>` is then `undefined` there.
 
 `tako kv` commands find the network like `tako db` does: `--network` when given, else the network configured in the project's environments, else this machine's only network.

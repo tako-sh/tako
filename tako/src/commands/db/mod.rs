@@ -422,17 +422,6 @@ impl Context {
         })
     }
 
-    fn publish(
-        &self,
-        record: &DatabaseRecord,
-        backup_key_base64: Option<&str>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let alias = self.alias()?;
-        tokio::task::block_in_place(|| {
-            crate::network::databases::publish(&alias, record, backup_key_base64)
-        })
-    }
-
     fn backup_key(&self, record: &DatabaseRecord) -> Result<String, Box<dyn std::error::Error>> {
         let alias = self.alias()?;
         let key =
@@ -840,97 +829,62 @@ pub(crate) async fn create_database(
     name: &str,
     engine: DatabaseEngine,
 ) -> Result<DatabaseRecord, Box<dyn std::error::Error>> {
-    let noun = engine.noun();
-    let records = || tokio::task::block_in_place(|| crate::network::databases::list(network));
-    if let Some(existing) = records()?.iter().find(|record| record.name == name) {
-        return Err(format!(
-            "The network already has a {} named '{name}'.",
-            existing.engine.noun()
-        )
-        .into());
-    }
+    use crate::network::databases;
+    let vacancy = tokio::task::block_in_place(|| databases::vacancy(network, name))?;
     let mut key = [0u8; 32];
     getrandom::fill(&mut key)?;
-    let backup_key = BASE64.encode(key);
+    let mut backup_key = BASE64.encode(key);
     let mut generation = [0u8; 16];
     getrandom::fill(&mut generation)?;
-    let record = DatabaseRecord {
+    let mut record = DatabaseRecord {
         name: name.to_owned(),
         server: home.device_id.clone(),
         generation: hex::encode(generation),
         created_at_unix_secs: unix_now(),
         engine,
     };
-    // Backups are configured by the deploys that bind it.
-    send::<DatabaseInfo>(
+    // A retried reservation must always be able to recover the winning key.
+    tokio::task::block_in_place(|| databases::publish_key(network, &record, &backup_key))?;
+    let winner: String = send(
+        home,
+        Command::ReserveDatabase {
+            name: name.to_owned(),
+            engine,
+            generation: record.generation.clone(),
+            vacant_revision: vacancy,
+        },
+    )
+    .await?;
+    if winner != record.generation {
+        tako_core::validate_database_generation(&winner)?;
+        let _ = tokio::task::block_in_place(|| databases::remove_key(network, &record));
+        record.generation = winner;
+        backup_key =
+            tokio::task::block_in_place(|| databases::backup_key(network, &record))?.to_string();
+    }
+    let created = send::<DatabaseInfo>(
         home,
         Command::CreateDatabase {
             name: name.to_owned(),
             engine,
             generation: record.generation.clone(),
-            backup_key_base64: backup_key.clone(),
+            backup_key_base64: backup_key,
             backup: None,
             recovery: false,
         },
     )
     .await?;
-    // Checked again just before publishing, so another create of the name
-    // since the first check is found here rather than after both publish.
-    // The network's records have no conditional write, so two creates
-    // that publish at the same moment can still both succeed.
-    if records()?.iter().any(|published| published.name == name) {
-        let _ = send::<serde_json::Value>(
-            home,
-            Command::DeleteDatabase {
-                generation: Some(record.generation.clone()),
-                name: name.to_owned(),
-                keep_snapshots: false,
-            },
-        )
-        .await;
-        return Err(format!(
-            "Another client created a {noun} named '{name}' meanwhile. This create was undone; use theirs, or pick another name."
-        )
-        .into());
-    }
-    // The backup key is needed to recover the database elsewhere, so a
-    // failure to record it undoes the creation.
-    if let Err(error) = tokio::task::block_in_place(|| {
-        crate::network::databases::publish(network, &record, Some(&backup_key))
-    }) {
-        let _ = send::<serde_json::Value>(
-            home,
-            Command::DeleteDatabase {
-                generation: Some(record.generation.clone()),
-                name: name.to_owned(),
-                keep_snapshots: false,
-            },
-        )
-        .await;
-        return Err(format!("Could not record the {noun} in the network: {error}").into());
-    }
-    // Another administrator may have created the same name at the same
-    // moment. Its key has its own address; the directory record decides.
-    let won = records()?
-        .into_iter()
-        .find(|published| published.name == name)
-        .is_some_and(|published| published.generation == record.generation);
-    if !won {
-        let _ =
-            tokio::task::block_in_place(|| crate::network::databases::remove_key(network, &record));
-        let _ = send::<serde_json::Value>(
-            home,
-            Command::DeleteDatabase {
-                generation: Some(record.generation.clone()),
-                name: name.to_owned(),
-                keep_snapshots: false,
-            },
-        )
-        .await;
-        return Err(format!(
-            "Another client created a {noun} named '{name}' at the same time, and theirs was recorded. This create was undone; use theirs, or pick another name."
-        )
-        .into());
+    record.created_at_unix_secs = created.created_at_unix_secs;
+    // Never delete a generation on a lost reply. Another reader may already
+    // have bound it. Retrying on this home resolves to the same generation.
+    if let Err(error) =
+        tokio::task::block_in_place(|| databases::publish_create(network, &record, vacancy))
+    {
+        let confirmed = tokio::task::block_in_place(|| databases::list(network))
+            .is_ok_and(|records| records.contains(&record));
+        if !confirmed {
+            return Err(format!("Could not confirm publication of {name}. The database is retained on {}. Retry creation there to finish. {error}", home.name).into());
+        }
     }
     Ok(record)
 }
@@ -1353,9 +1307,12 @@ pub(crate) async fn restore(
     if moving {
         let moved = DatabaseRecord {
             server: target.device_id.clone(),
-            ..record
+            ..record.clone()
         };
-        if let Err(error) = ctx.publish(&moved, None) {
+        let alias = ctx.alias()?;
+        if let Err(error) = tokio::task::block_in_place(|| {
+            crate::network::databases::publish_move(&alias, &record, &moved)
+        }) {
             return Err(format!(
                 "{name} was restored on {}, but the network still names {home_name} as its server: {error}. Run the same command again to finish the move. The previous copy stays fenced.",
                 target.name

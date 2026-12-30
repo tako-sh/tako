@@ -15,6 +15,8 @@ Choose a name unique across databases and KV stores in the network. Run creation
 tako db create main --server edge-a
 ```
 
+SQL databases and KV stores share one set of names. Creation needs a quorum of the network’s control group. If creation is interrupted, retry on the same server. Tako reuses the original generation and backup key. Existing databases continue serving during a control group outage.
+
 On a single-server network you can omit `--server`. A server starts one PostgreSQL container on demand and creates a database and restricted login for each name. Bind the network name on the right to the app alias on the left.
 
 ```toml

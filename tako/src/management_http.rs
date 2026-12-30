@@ -254,7 +254,7 @@ fn management_rpc_timeout_for_command(command: &Command) -> Duration {
         // A server waits for a pinned secret snapshot to replicate to it.
         | Command::SecretsDigest { .. }
         // Snapshots, restores, transfers, and queries can outlast a probe.
-        | Command::CreateBroker | Command::BrokerStatus | Command::CreateDatabase { .. }
+        | Command::CreateBroker | Command::BrokerStatus | Command::ReserveDatabase { .. } | Command::CreateDatabase { .. }
         | Command::DeleteDatabase { .. }
         | Command::FenceDatabase { .. }
         | Command::ConfigureDatabaseBackup { .. }

@@ -887,12 +887,18 @@ async fn deleting_a_database_revokes_its_grants() {
     let temp = TempDir::new().unwrap();
     let state = state(&temp);
     create(&state, ID, None).await;
+    // A lost create or directory reply can be retried on the same home
+    // without replacing the original database or its contents.
+    query(&state, ID, "CREATE TABLE items (name TEXT)").await;
+    query(&state, ID, "INSERT INTO items VALUES ('preserved')").await;
+    create(&state, ID, None).await;
+    assert_eq!(count(&state, ID).await, 1);
     let duplicate = error(
         &state,
         Command::CreateDatabase {
             name: ID.into(),
             engine: tako_core::DatabaseEngine::Sql,
-            generation: GENERATION.into(),
+            generation: "c".repeat(32),
             backup_key_base64: key(),
             backup: None,
             recovery: false,

@@ -119,46 +119,100 @@ pub(crate) fn backup_key(
         })
 }
 
-/// Publishes a database's records: the directory record and, when given,
-/// its snapshot key.
-pub(crate) fn publish(
+/// A create is conditional on a *particular* vacancy. Reusing a name
+/// after deletion has a different revision, even on another server.
+pub(crate) fn vacancy(alias: &LocalNetwork, name: &str) -> Result<u64> {
+    tako_core::validate_database_name(name)?;
+    let scope = scope()?;
+    let (_, cache) = super::state::pull(alias, Some(scope.clone()))?;
+    let address = RecordAddress {
+        scope,
+        kind: RecordKind::Database,
+        name: name.into(),
+    };
+    let latest = cache.latest()?;
+    match latest.get(&address) {
+        Some(record) if record.plaintext.is_some() => {
+            Err(format!("The network already has a database or KV store named '{name}'.").into())
+        }
+        Some(record) => Ok(record.revision),
+        None => Ok(0),
+    }
+}
+
+pub(crate) fn publish_key(alias: &LocalNetwork, record: &DatabaseRecord, key: &str) -> Result<()> {
+    mutate(
+        alias,
+        RecordKind::DatabaseKey,
+        &key_name(record),
+        Some(key),
+        Expected::Key,
+    )
+}
+
+enum Expected<'a> {
+    Key,
+    Vacant(u64),
+    Home(&'a DatabaseRecord),
+}
+
+pub(crate) fn publish_create(
     alias: &LocalNetwork,
     record: &DatabaseRecord,
-    backup_key_base64: Option<&str>,
+    vacancy: u64,
 ) -> Result<()> {
-    tako_core::validate_database_name(&record.name)?;
-    if let Some(key) = backup_key_base64 {
-        mutate(alias, RecordKind::DatabaseKey, &key_name(record), Some(key))?;
-    }
     mutate(
         alias,
         RecordKind::Database,
         &record.name,
         Some(&serde_json::to_string(record)?),
+        Expected::Vacant(vacancy),
     )
 }
 
-/// Publishes tombstones for a database's records. The directory record is
-/// removed only while it still names this generation: a database created
-/// again under the name meanwhile keeps its record.
+pub(crate) fn publish_move(
+    alias: &LocalNetwork,
+    previous: &DatabaseRecord,
+    record: &DatabaseRecord,
+) -> Result<()> {
+    mutate(
+        alias,
+        RecordKind::Database,
+        &record.name,
+        Some(&serde_json::to_string(record)?),
+        Expected::Home(previous),
+    )
+}
+
 pub(crate) fn remove(alias: &LocalNetwork, record: &DatabaseRecord) -> Result<()> {
     tako_core::validate_database_name(&record.name)?;
-    let current = list(alias)?
-        .into_iter()
-        .find(|current| current.name == record.name);
-    if current.is_some_and(|current| current.generation == record.generation) {
-        mutate(alias, RecordKind::Database, &record.name, None)?;
-    }
+    mutate(
+        alias,
+        RecordKind::Database,
+        &record.name,
+        None,
+        Expected::Home(record),
+    )?;
     remove_key(alias, record)
 }
 
-/// Publishes a tombstone for one generation's key record.
 pub(crate) fn remove_key(alias: &LocalNetwork, record: &DatabaseRecord) -> Result<()> {
-    tako_core::validate_database_name(&record.name)?;
-    mutate(alias, RecordKind::DatabaseKey, &key_name(record), None)
+    mutate(
+        alias,
+        RecordKind::DatabaseKey,
+        &key_name(record),
+        None,
+        Expected::Key,
+    )
 }
 
-fn mutate(alias: &LocalNetwork, kind: RecordKind, name: &str, value: Option<&str>) -> Result<()> {
+fn mutate(
+    alias: &LocalNetwork,
+    kind: RecordKind,
+    name: &str,
+    value: Option<&str>,
+    expected: Expected<'_>,
+) -> Result<()> {
     let scope = scope()?;
     let (profile, cache) = super::state::pull(alias, Some(scope.clone()))?;
     let network = profile.snapshot().network.id.clone();
@@ -174,10 +228,32 @@ fn mutate(alias: &LocalNetwork, kind: RecordKind, name: &str, value: Option<&str
         kind,
         name: name.to_owned(),
     };
-    let observed_revision = cache
-        .latest()?
-        .get(&address)
-        .map_or(0, |record| record.revision);
+    let latest = cache.latest()?;
+    let current = latest.get(&address);
+    let observed_revision = current.map_or(0, |record| record.revision);
+    let existing = current
+        .and_then(|r| r.plaintext.as_ref())
+        .map(|v| v.value.as_str());
+    if !matches!(expected, Expected::Key) && existing == value {
+        return Ok(());
+    }
+    let matches = match expected {
+        Expected::Key => true,
+        Expected::Vacant(revision) => observed_revision == revision && existing.is_none(),
+        Expected::Home(previous) => {
+            existing
+                .map(serde_json::from_str::<DatabaseRecord>)
+                .transpose()?
+                .as_ref()
+                == Some(previous)
+        }
+    };
+    if !matches {
+        return Err(format!(
+            "The directory entry for {name} changed. Refresh the network before retrying."
+        )
+        .into());
+    }
     let mut mutation = RecordMutation {
         id: RequestId::random()?,
         observed_revision,
@@ -211,8 +287,10 @@ fn mutate(alias: &LocalNetwork, kind: RecordKind, name: &str, value: Option<&str
     if receipt.id != mutation.id || receipt.address != mutation.address {
         return Err("Database record publication response does not match the request".into());
     }
-    // Refresh the local cache so the next read sees the new record.
-    super::state::pull(alias, Some(scope))?;
+    // A receipt confirms publication. Losing the cache refresh cannot undo it.
+    if let Err(error) = super::state::pull(alias, Some(scope)) {
+        tracing::warn!(%error, "Database record published, local refresh deferred");
+    }
     Ok(())
 }
 

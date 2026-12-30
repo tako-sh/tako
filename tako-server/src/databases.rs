@@ -947,6 +947,18 @@ impl ServerState {
             ));
         }
         let result = match command {
+            Command::ReserveDatabase {
+                name,
+                generation,
+                vacant_revision,
+                engine,
+            } => self
+                .databases
+                .brokers
+                .reserve_database(name, vacant_revision, generation, engine)
+                .await
+                .map(serde_json::Value::String)
+                .map_err(|error| error.to_string()),
             Command::CreateDatabase {
                 name,
                 engine,
@@ -1097,12 +1109,32 @@ impl ServerState {
         // sharing (and on failure removing) its directory.
         let lock = self.databases.lock(&id);
         let _guard = lock.lock().await;
-        if self
+        if !recovery
+            && self.databases.kv.uses_broker()
+            && !self
+                .databases
+                .brokers
+                .take_reservation(&id, &generation, engine)
+        {
+            return Err(format!(
+                "Database {id} needs a committed reservation on this server."
+            ));
+        }
+        if let Some(existing) = self
             .state_store
             .get_database(&id)
             .map_err(|e| e.to_string())?
-            .is_some()
         {
+            if !recovery
+                && existing.generation == generation
+                && existing.engine == engine
+                && existing.secrets.backup_key_base64 == backup_key_base64
+                && !backups::fenced(&self.databases, &id)?
+            {
+                return Ok(
+                    serde_json::to_value(self.database_info(&existing)?).expect("info serializes")
+                );
+            }
             return Err(format!("Database {id} already exists on this server."));
         }
         create_private_dir(&self.databases.root)?;

@@ -300,6 +300,7 @@ pub(crate) fn authorize_command(
         | Command::Kv { .. }
         | Command::CreateBroker
         | Command::BrokerStatus
+        | Command::ReserveDatabase { .. }
         | Command::CreateDatabase { .. }
         | Command::DeleteDatabase { .. }
         | Command::DatabaseStatus { .. }

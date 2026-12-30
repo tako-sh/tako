@@ -205,6 +205,7 @@ pub(super) fn rpc_action(
         | Command::InjectChallengeToken { .. }
         | Command::CreateBroker
         | Command::BrokerStatus
+        | Command::ReserveDatabase { .. }
         | Command::CreateDatabase { .. }
         | Command::DeleteDatabase { .. }
         | Command::DatabaseStatus { .. }
