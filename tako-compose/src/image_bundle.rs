@@ -228,7 +228,8 @@ fn stage_archive_inner(
     }
 }
 
-fn host_platform() -> Result<&'static str, String> {
+/// The Linux image platform matching the host CPU.
+pub fn host_platform() -> Result<&'static str, String> {
     match std::env::consts::ARCH {
         "x86_64" => Ok("linux/amd64"),
         "aarch64" => Ok("linux/arm64"),

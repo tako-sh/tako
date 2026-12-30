@@ -1,5 +1,7 @@
 use super::*;
-use crate::image_bundle::{MAX_IMAGE_BYTES, append, manifest_for_layers, verify_bundle};
+use crate::image_bundle::{
+    MAX_IMAGE_BYTES, append, host_platform, manifest_for_layers, verify_bundle,
+};
 use std::os::unix::fs::symlink;
 
 const RAW: &[u8] = b"one layer, different representations";
@@ -12,11 +14,15 @@ fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+fn upload(root: &Path, layers: &[&[u8]]) -> (String, Vec<u8>) {
+    upload_for(root, layers, host_platform().unwrap())
+}
+
 // Write the layer members in reverse order to exercise physical offsets
 // independently of the config's logical diff ID order.
-fn upload(root: &Path, layers: &[&[u8]]) -> (String, Vec<u8>) {
+fn upload_for(root: &Path, layers: &[&[u8]], platform: &str) -> (String, Vec<u8>) {
     let config = serde_json::json!({
-        "os":"linux","architecture":"amd64",
+        "os":"linux","architecture":platform.strip_prefix("linux/").unwrap(),
         "rootfs":{"diff_ids":vec![format!("sha256:{}",hash(RAW));layers.len()]}
     })
     .to_string();
@@ -37,7 +43,7 @@ fn upload(root: &Path, layers: &[&[u8]]) -> (String, Vec<u8>) {
     }
     add("manifest.json", &manifest);
     tar.finish().unwrap();
-    verify_bundle(&file, &id, "linux/amd64", MAX_IMAGE_BYTES, None).unwrap();
+    verify_bundle(&file, &id, platform, MAX_IMAGE_BYTES, None).unwrap();
     (id, fs::read(&path).unwrap())
 }
 
@@ -89,6 +95,94 @@ fn exact_archive_including_non_zstd_and_repeated_layers() {
     assert_eq!(collect(&store).unwrap(), 0);
     drop(dest);
     assert_eq!(collect(&store).unwrap(), 3);
+}
+
+#[tokio::test]
+async fn peer_stream_transfers_only_the_requested_image() {
+    use tokio::io::AsyncReadExt;
+
+    let source = tempfile::tempdir().unwrap();
+    let release = tempfile::tempdir().unwrap();
+    let (id, original) = upload(source.path(), &[RAW, &packed()]);
+    upload(source.path(), &[]);
+    retain(source.path(), release.path(), &source.path().join("store")).unwrap();
+    fs::write(release.path().join("app.json"), "private metadata").unwrap();
+    fs::write(release.path().join("compose.json"), "private model").unwrap();
+
+    let dest = source.path().join("recipient");
+    private_dir(&dest).unwrap();
+    let store = source.path().join("receiver-store");
+    let (mut tx, mut rx) = tokio::io::duplex(64);
+    tokio::try_join!(
+        async {
+            let result = send_image(release.path(), &id, &mut tx).await;
+            drop(tx);
+            result
+        },
+        async {
+            receive_image(&mut rx, &id, &dest, &store).await?;
+            assert_eq!(rx.read(&mut [0]).await.unwrap(), 0);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(restored(&dest, &id).unwrap(), original);
+    assert_eq!(dest.read_dir().unwrap().count(), 1);
+    assert_eq!(dest.join("images").read_dir().unwrap().count(), 1);
+    assert_eq!(store.read_dir().unwrap().count(), 2);
+
+    let pin = release
+        .path()
+        .join("images")
+        .join(validate_image_id(&id).unwrap())
+        .join(hash(RAW));
+    rewrite(&pin, &[0; RAW.len()]);
+    let mut output = Vec::new();
+    assert!(send_image(release.path(), &id, &mut output).await.is_err());
+    assert!(output.is_empty());
+}
+
+#[tokio::test]
+async fn peer_stream_rejects_bad_lengths_digests_and_platform_before_pinning() {
+    use tokio::io::AsyncWriteExt;
+
+    let source = tempfile::tempdir().unwrap();
+    let (id, original) = upload(source.path(), &[RAW]);
+    let size = original.len() as u64;
+    let mut corrupt = original.clone();
+    let layer = corrupt.windows(RAW.len()).position(|w| w == RAW).unwrap();
+    corrupt[layer] ^= 1;
+    let wrong_id = format!("sha256:{}", "0".repeat(64));
+    let other = if host_platform().unwrap() == "linux/amd64" {
+        "linux/arm64"
+    } else {
+        "linux/amd64"
+    };
+    let (foreign_id, foreign) = upload_for(source.path(), &[RAW], other);
+    let dest = source.path().join("recipient");
+    private_dir(&dest).unwrap();
+    let store = source.path().join("store");
+    let cases: [(&str, u64, &[u8]); 6] = [
+        (&id, 0, &[]),
+        (&id, MAX_RELEASE_IMAGES_BYTES + 1, &[]),
+        (&id, size, &original[..original.len() - 1]),
+        (&id, size, &corrupt),
+        (&wrong_id, size, &original),
+        (&foreign_id, foreign.len() as u64, &foreign),
+    ];
+    for (expected, declared, bytes) in cases {
+        let (mut tx, mut rx) = tokio::io::duplex(bytes.len() + 8);
+        tx.write_u64(declared).await.unwrap();
+        tx.write_all(bytes).await.unwrap();
+        drop(tx);
+        assert!(
+            receive_image(&mut rx, expected, &dest, &store)
+                .await
+                .is_err()
+        );
+        assert_eq!(dest.read_dir().unwrap().count(), 0);
+        assert!(!store.exists());
+    }
 }
 
 #[test]
