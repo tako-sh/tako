@@ -85,6 +85,7 @@ struct Holder {
     // also prevents ABA when the store compares object contents by ETag.
     epoch: String,
     pending: bool,
+    prepared_for: Option<String>,
     previous: Option<Owner>,
 }
 
@@ -94,6 +95,7 @@ impl Holder {
             owner,
             epoch: nanoid::nanoid!(),
             pending: false,
+            prepared_for: None,
             previous: None,
         }
     }
@@ -136,6 +138,7 @@ impl Claim {
                             },
                             epoch: String::new(),
                             pending: false,
+                            prepared_for: None,
                             previous: None,
                         },
                         version: None,
@@ -230,6 +233,7 @@ impl Claim {
             },
             epoch: nanoid::nanoid!(),
             pending: true,
+            prepared_for: None,
             previous: Some(previous),
         };
         self.switch(remote, next).await
@@ -973,6 +977,132 @@ async fn fence_namespace(
         .map_err(|e| e.to_string())
 }
 
+/// While recovery is in progress only the installer may use this copy.
+/// This guard is durable across a process restart and a database swap.
+fn recovering(db: &super::Databases, id: &str) -> Result<bool, String> {
+    match std::fs::read(db.database_dir(id).join("unrestored")) {
+        Ok(bytes) => serde_json::from_slice::<InitialPrimary>(&bytes)
+            .map(|marker| marker.recovery)
+            .map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub(super) fn unavailable(db: &super::Databases, id: &str) -> Result<bool, String> {
+    Ok(fenced(db, id)? || recovering(db, id)?)
+}
+
+#[derive(Serialize, Deserialize)]
+struct PreparedCopy {
+    source: String,
+    generation: String,
+    suffix: String,
+    primary: Primary,
+    snapshot: DatabaseSnapshot,
+}
+
+/// Prepare the actual database, including pg_restore or the broker import,
+/// before the old writer is touched. Promotion needs only the holder CAS.
+pub(super) async fn move_copy(
+    state: &ServerState,
+    id: &str,
+    generation: &str,
+    source: &str,
+    key: Option<&str>,
+    activate: bool,
+) -> Result<serde_json::Value, String> {
+    tako_core::validate_database_name(id)?;
+    let lock = state.databases.lock(id);
+    let _operation = lock.lock().await;
+    let stored = state.hosted_database(id)?;
+    let own = state
+        .databases
+        .server_id()
+        .ok_or("missing move destination")?;
+    if stored.generation != generation
+        || source == own
+        || source.is_empty()
+        || fenced(&state.databases, id)?
+    {
+        return Err("Invalid database move destination or generation.".into());
+    }
+    if let Some(key) = key
+        && super::decode_backup_key(key)?
+            != super::decode_backup_key(&stored.secrets.backup_key_base64)?
+    {
+        return Err("The restore key differs from the database's encryption key.".into());
+    }
+    let _exclusive = state.databases.start_deleting(id)?;
+    let remote = store(&require_backup(&stored)?)?;
+    let mut claim = Claim::read(remote.as_ref(), &stored).await?;
+    let path = state.databases.database_dir(id).join("prepared-move");
+    let owner = &claim.holder.owner;
+    if owner.server == own || claim.holder.prepared_for.as_ref() == Some(&own) {
+        let receipt: PreparedCopy = serde_json::from_slice(
+            &std::fs::read(&path).map_err(|e| format!("Missing prepared move receipt: {e}"))?,
+        )
+        .map_err(|e| e.to_string())?;
+        if receipt.source != source
+            || receipt.generation != generation
+            || receipt.primary != primary(state, &stored).await?
+            || ((claim.holder.pending || owner.server != own) && receipt.suffix != owner.suffix)
+        {
+            return Err("Prepared copy does not match this move.".into());
+        }
+        if !activate {
+            return Ok(serde_json::json!({"prepared": true}));
+        }
+        if owner.server != own
+            || claim
+                .holder
+                .previous
+                .as_ref()
+                .is_none_or(|p| p.server != source)
+        {
+            return Err(
+                "Fence the current database owner before activating the prepared copy.".into(),
+            );
+        }
+        if claim.holder.pending {
+            let mut next = Holder::active(owner.clone());
+            next.previous = claim.holder.previous.clone();
+            claim.switch(remote.as_ref(), next).await?;
+        }
+        return archive::finish(state, &stored, receipt.snapshot).await;
+    }
+    if activate
+        || owner.server != source
+        || claim.holder.pending
+        || !recovering(&state.databases, id)?
+    {
+        return Err("Move requires an isolated destination and an active source.".into());
+    }
+    let info = state.database_info(&stored)?;
+    if !info.bindings.is_empty() || !info.remote_grants.is_empty() {
+        return Err("Cannot stage a move over a bound database.".into());
+    }
+    let snapshot = archive::install(state, &stored, remote.clone(), &mut claim, true).await?;
+    mark_unrestored(state, &stored, true, false).await?;
+    let receipt = PreparedCopy {
+        source: source.to_owned(),
+        generation: generation.to_owned(),
+        suffix: claim.holder.owner.suffix.clone(),
+        primary: primary(state, &stored).await?,
+        snapshot,
+    };
+    write_durably(
+        &path,
+        &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut prepared = claim.holder.clone();
+    prepared.epoch = nanoid::nanoid!();
+    prepared.prepared_for = Some(own);
+    claim.switch(remote.as_ref(), prepared).await?;
+    Ok(serde_json::json!({"prepared": true}))
+}
+
 /// The pending claim is proof of a completed physical fence, never an intent
 /// to fence later. A lost reply can be retried at either end of the handoff.
 pub(super) async fn fence_for_move(
@@ -1006,12 +1136,18 @@ pub(super) async fn fence_for_move(
     if claim.holder.owner.server == target && fenced(&state.databases, id)? {
         return Ok(());
     }
+    if let Ok(destination) =
+        std::fs::read_to_string(state.databases.database_dir(id).join("fenced"))
+        && destination != target
+    {
+        return Err("The existing move must be completed on its original destination.".into());
+    }
     if claim.holder.owner.server != own || claim.holder.pending {
         return Err("this server does not own a confirmed backup".into());
     }
-    archive::latest(remote.as_ref(), &stored, &claim.holder.owner)
-        .await?
-        .ok_or("missing confirmed backup")?;
+    if claim.holder.prepared_for.as_deref() != Some(target) {
+        return Err("The destination has not restored the current backup. Retry the move.".into());
+    }
     write_durably(
         &state.databases.database_dir(id).join("fenced"),
         target.as_bytes(),
@@ -1059,6 +1195,11 @@ pub(crate) async fn restore(
     let remote = store(&backup)?;
     let mut claim = Claim::read(remote.as_ref(), &stored).await?;
     let source = claim.holder.clone();
+    if source.pending {
+        return Err(
+            "A database move is pending. Resume the move on its prepared destination.".into(),
+        );
+    }
     let owner = &source.owner.server;
     if owner != UNCLAIMED_HOLDER
         && owner != DELETED_HOLDER

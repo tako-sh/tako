@@ -85,6 +85,20 @@ async fn create(state: &ServerState, id: &str, bucket: Option<&str>) {
     create_sql(state, id, bucket, false).await;
 }
 
+fn move_command(activate: bool) -> Command {
+    let generation = GENERATION.into();
+    let source = "server-a".into();
+    Command::RestoreDatabase {
+        name: ID.into(),
+        target: if activate {
+            DatabaseRestoreTarget::ActivateMove { source, generation }
+        } else {
+            DatabaseRestoreTarget::PrepareMove { source, generation }
+        },
+        backup_key_base64: Some(key()),
+    }
+}
+
 async fn handoff(state: &ServerState) {
     ok(
         state,
@@ -1372,6 +1386,7 @@ async fn a_copy_left_by_a_move_stops_publishing_snapshots() {
     )
     .await;
     assert!(denied.contains("Fence the current"));
+    ok(&new, move_command(false)).await;
     handoff(&old).await;
     handoff(&old).await;
     reject_old_write(&old).await;
@@ -1379,7 +1394,10 @@ async fn a_copy_left_by_a_move_stops_publishing_snapshots() {
         &new,
         Command::RestoreDatabase {
             name: ID.into(),
-            target: DatabaseRestoreTarget::Latest,
+            target: DatabaseRestoreTarget::ActivateMove {
+                source: "server-a".into(),
+                generation: GENERATION.into(),
+            },
             backup_key_base64: Some(key()),
         },
     )
@@ -1550,6 +1568,7 @@ async fn a_new_copy_backs_up_nothing_until_it_is_restored() {
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
     create_recovery_target(&new, "move-target-bucket").await;
+    ok(&new, move_command(false)).await;
     handoff(&old).await;
     crate::databases::backups::back_up(&new, ID).await;
     let status = ok(
@@ -1572,7 +1591,10 @@ async fn a_new_copy_backs_up_nothing_until_it_is_restored() {
         &new,
         Command::RestoreDatabase {
             name: ID.into(),
-            target: DatabaseRestoreTarget::Latest,
+            target: DatabaseRestoreTarget::ActivateMove {
+                source: "server-a".into(),
+                generation: GENERATION.into(),
+            },
             backup_key_base64: Some(key()),
         },
     )
@@ -1610,12 +1632,16 @@ async fn a_copy_that_lost_the_database_cannot_change_the_confirmed_archive() {
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
     create_recovery_target(&new, "lost-bucket").await;
+    ok(&new, move_command(false)).await;
     handoff(&old).await;
     ok(
         &new,
         Command::RestoreDatabase {
             name: ID.into(),
-            target: DatabaseRestoreTarget::Latest,
+            target: DatabaseRestoreTarget::ActivateMove {
+                source: "server-a".into(),
+                generation: GENERATION.into(),
+            },
             backup_key_base64: Some(key()),
         },
     )
@@ -1701,6 +1727,35 @@ async fn a_failed_move_leaves_the_old_copy_snapshotting() {
     let holder: serde_json::Value =
         serde_json::from_slice(&store.get(&holder).await.unwrap().bytes().await.unwrap()).unwrap();
     assert_eq!(holder["server"], "server-a");
+    // The manifest still exists when a data part is missing. Neither
+    // prepare nor an out-of-order fence may take down the original.
+    let part = object_store::path::Path::from(format!(
+        "_tako/databases/{ID}/{GENERATION}/moves/{}/snapshot/0",
+        holder["suffix"].as_str().unwrap()
+    ));
+    store.delete(&part).await.unwrap();
+    error(&new, move_command(false)).await;
+    let fence = || Command::FenceDatabase {
+        name: ID.into(),
+        generation: GENERATION.into(),
+        target: "server-b".into(),
+    };
+    assert!(error(&old, fence()).await.contains("not restored"));
+    query(&old, ID, "INSERT INTO items VALUES ('later')").await;
+    ok(&old, snapshot()).await;
+    ok(&new, move_command(false)).await;
+    error(&new, move_command(true)).await;
+    error(
+        &new,
+        Command::QueryDatabase {
+            name: ID.into(),
+            sql: "SELECT 1".into(),
+        },
+    )
+    .await;
+    // A newer confirmed snapshot invalidates the earlier preparation.
+    ok(&old, snapshot()).await;
+    assert!(error(&old, fence()).await.contains("not restored"));
     query(&old, ID, "INSERT INTO items VALUES ('later')").await;
     ok(&old, snapshot()).await;
 }
@@ -1726,12 +1781,16 @@ async fn deleting_a_database_fences_its_snapshots_from_a_copy_that_holds_them() 
         .await
         .unwrap();
     create_recovery_target(&target, "held-elsewhere-bucket").await;
+    ok(&target, move_command(false)).await;
     handoff(&home).await;
     ok(
         &target,
         Command::RestoreDatabase {
             name: ID.into(),
-            target: DatabaseRestoreTarget::Latest,
+            target: DatabaseRestoreTarget::ActivateMove {
+                source: "server-a".into(),
+                generation: GENERATION.into(),
+            },
             backup_key_base64: None,
         },
     )
@@ -1786,7 +1845,15 @@ async fn a_copy_the_delete_could_not_reach_publishes_nothing_afterwards() {
     )
     .await;
     // Back online, it publishes nothing into the deleted history.
-    query(&stale, ID, "CREATE TABLE later (name TEXT)").await;
+    let write = error(
+        &stale,
+        Command::QueryDatabase {
+            name: ID.into(),
+            sql: "CREATE TABLE later (name TEXT)".into(),
+        },
+    )
+    .await;
+    assert!(write.contains("unavailable during a move"));
     let refused = error(&stale, snapshot()).await;
     // CodeQL[rust/cleartext-logging]: test-only assertion on a command error
     // string; these commands carry no secrets.
@@ -1820,18 +1887,29 @@ async fn abandoning_a_move_does_not_reactivate_stale_credentials() {
     let new = state(&new_dir);
     new.open_databases(Some("server-b".into())).await.unwrap();
     create_recovery_target(&new, "abandon-bucket").await;
+    ok(&new, move_command(false)).await;
     handoff(&old).await;
     let restore = || Command::RestoreDatabase {
         name: ID.into(),
-        target: DatabaseRestoreTarget::Latest,
+        target: DatabaseRestoreTarget::ActivateMove {
+            source: "server-a".into(),
+            generation: GENERATION.into(),
+        },
         backup_key_base64: Some(key()),
     };
     ok(&new, restore()).await;
-    // The status names the generation, so a retried move finds this copy
-    // and restores it again instead of creating it.
+    // A lost activation reply must never cause another restore over writes
+    // that already reached the replacement.
+    query(&new, ID, "CREATE TABLE after_move (id INTEGER)").await;
+    query(&new, ID, "INSERT INTO after_move VALUES (42)").await;
     let status = ok(&new, Command::DatabaseStatus { name: None }).await;
     assert_eq!(status["databases"][0]["generation"], GENERATION);
+    ok(&new, move_command(false)).await;
     ok(&new, restore()).await;
+    assert_eq!(
+        query(&new, ID, "SELECT id FROM after_move").await["rows"],
+        json!([[42]])
+    );
     // Abandoning a move must never re-enable a stale copy.
     assert!(
         error(&old, snapshot())

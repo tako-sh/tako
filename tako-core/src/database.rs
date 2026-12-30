@@ -81,6 +81,16 @@ pub fn validate_database_name(name: &str) -> Result<(), String> {
 #[serde(rename_all = "snake_case")]
 pub enum DatabaseRestoreTarget {
     Latest,
+    /// Install a confirmed snapshot on an isolated destination.
+    PrepareMove {
+        source: String,
+        generation: String,
+    },
+    /// Promote only the copy that the previous writer has handed off.
+    ActivateMove {
+        source: String,
+        generation: String,
+    },
 }
 
 /// What a hosted database is.

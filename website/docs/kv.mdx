@@ -175,7 +175,7 @@ tako kv backups auth-sessions --json
 
 `tako kv restore auth-sessions` replaces the entire store with the latest confirmed backup. Writes after that backup are lost. You cannot select an earlier revision or time.
 
-Moving a store closes its original namespace, including writes with cached credentials. If the server is lost, isolate it and revoke its network membership, then run `tako kv restore auth-sessions --server <new-server>` to [recover the store on another server](/databases/#recover-on-another-server). Redeploy every app that binds the store. Remove the old copy with `tako kv delete auth-sessions --server <old-server>` once its server is reachable.
+Tako imports the confirmed backup into a private destination namespace before closing the original namespace. The old namespace then rejects writes, including writes with cached credentials. If the server is lost, isolate it and revoke its network membership, then run `tako kv restore auth-sessions --server <new-server>` to [recover the store on another server](/databases/#recover-on-another-server). Redeploy every app that binds the store. Remove the old copy with `tako kv delete auth-sessions --server <old-server>` once its server is reachable.
 
 ### Import and export
 

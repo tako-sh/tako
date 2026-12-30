@@ -1169,10 +1169,6 @@ pub(crate) async fn restore(
         );
     }
     let backup_key = ctx.backup_key(&record)?;
-    // Whether this run created the target's copy, which it then removes if
-    // the restore fails. A resumed move's copy may already hold the only
-    // restored data, so it stays.
-    let mut created = false;
     if moving {
         // Ask the current server where the backups are; it may be gone.
         let source = match &home {
@@ -1209,17 +1205,6 @@ pub(crate) async fn restore(
                     .to_owned()
             });
         let start = move_start(name, &target.name, existing.as_deref(), &record.generation)?;
-        if let Some(home) = home.as_ref() {
-            send::<serde_json::Value>(
-                home,
-                Command::FenceDatabase {
-                    name: name.to_owned(),
-                    generation: record.generation.clone(),
-                    target: target.device_id.clone(),
-                },
-            )
-            .await?;
-        }
         match start {
             MoveStart::Create => {
                 send::<DatabaseInfo>(
@@ -1234,13 +1219,9 @@ pub(crate) async fn restore(
                     },
                 )
                 .await?;
-                created = true;
             }
             MoveStart::Resume => {
-                output::info(&format!(
-                    "Resuming the move of {name} to {}: restoring its copy there again.",
-                    target.name
-                ));
+                output::info(&format!("Resuming the move of {name} to {}.", target.name));
                 send::<DatabaseInfo>(
                     &target,
                     Command::ConfigureDatabaseBackup {
@@ -1252,6 +1233,29 @@ pub(crate) async fn restore(
                 .await?;
             }
         }
+        if let Some(home) = home.as_ref() {
+            send::<serde_json::Value>(
+                &target,
+                Command::RestoreDatabase {
+                    name: name.to_owned(),
+                    target: DatabaseRestoreTarget::PrepareMove {
+                        source: home.device_id.clone(),
+                        generation: record.generation.clone(),
+                    },
+                    backup_key_base64: Some(backup_key.clone()),
+                },
+            )
+            .await?;
+            send::<serde_json::Value>(
+                home,
+                Command::FenceDatabase {
+                    name: name.to_owned(),
+                    generation: record.generation.clone(),
+                    target: target.device_id.clone(),
+                },
+            )
+            .await?;
+        }
     }
     let _t = output::timed(&format!("Restore {name}"));
     let restored = output::with_spinner_async(
@@ -1261,7 +1265,14 @@ pub(crate) async fn restore(
             &target,
             Command::RestoreDatabase {
                 name: name.to_owned(),
-                target: DatabaseRestoreTarget::Latest,
+                target: if moving && home.is_some() {
+                    DatabaseRestoreTarget::ActivateMove {
+                        source: record.server.clone(),
+                        generation: record.generation.clone(),
+                    }
+                } else {
+                    DatabaseRestoreTarget::Latest
+                },
                 backup_key_base64: Some(backup_key),
             },
         ),
@@ -1271,30 +1282,14 @@ pub(crate) async fn restore(
         Ok(value) => value,
         Err(error) => {
             // A lost reply can mean the restore is still installing or has
-            // already finished. Only remove a copy on a confirmed failure.
+            // already finished. Retain the destination in either case.
             if error.is::<ManagementError>() {
                 return Err(format!(
                     "Could not confirm the restore of {name} on {}. The server may still be restoring it. Check its status before retrying. {error}",
                     target.name
                 ).into());
             }
-            if created
-                && let Err(cleanup) = send::<serde_json::Value>(
-                    &target,
-                    Command::DeleteDatabase {
-                        generation: Some(record.generation.clone()),
-                        name: name.to_owned(),
-                        keep_snapshots: true,
-                    },
-                )
-                .await
-            {
-                output::warning(&format!(
-                    "Could not remove the new copy of {name} on {}: {cleanup}",
-                    target.name
-                ));
-            }
-            if moving && !created {
+            if moving {
                 return Err(format!(
                     "{error}\nThe copy of {name} on {} is kept. Run the same command again to finish the move. The previous copy stays fenced.",
                     target.name

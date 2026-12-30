@@ -509,7 +509,10 @@ impl Databases {
                 Some(own) => own == &binding.server,
                 None => true,
             };
-            if local && !self.is_registered(&binding.name, binding.engine) {
+            if local
+                && (!self.is_registered(&binding.name, binding.engine)
+                    || backups::unavailable(self, &binding.name)?)
+            {
                 return Err(format!(
                     "Database binding `{name}` names {} {} that is not hosted on this server.",
                     binding.engine.noun(),
@@ -946,6 +949,17 @@ impl ServerState {
                 "{name} is a KV store; this works only on SQL databases."
             ));
         }
+        if let Command::QueryDatabase { name, .. }
+        | Command::QueryKv { name, .. }
+        | Command::MigrateDatabase { name, .. }
+        | Command::ResetDatabase { name, .. }
+        | Command::BeginDatabaseImport { name, .. }
+        | Command::FinishDatabaseImport { name, .. } = &command
+            && (tako_core::validate_database_name(name).is_err()
+                || backups::unavailable(&self.databases, name).unwrap_or(true))
+        {
+            return Response::error(format!("Database {name} is unavailable during a move."));
+        }
         let result = match command {
             Command::ReserveDatabase {
                 name,
@@ -1019,6 +1033,36 @@ impl ServerState {
                 target: DatabaseRestoreTarget::Latest,
                 backup_key_base64,
             } => backups::restore(self, &name, backup_key_base64).await,
+            Command::RestoreDatabase {
+                name,
+                target: DatabaseRestoreTarget::PrepareMove { source, generation },
+                backup_key_base64,
+            } => {
+                backups::move_copy(
+                    self,
+                    &name,
+                    &generation,
+                    &source,
+                    backup_key_base64.as_deref(),
+                    false,
+                )
+                .await
+            }
+            Command::RestoreDatabase {
+                name,
+                target: DatabaseRestoreTarget::ActivateMove { source, generation },
+                backup_key_base64,
+            } => {
+                backups::move_copy(
+                    self,
+                    &name,
+                    &generation,
+                    &source,
+                    backup_key_base64.as_deref(),
+                    true,
+                )
+                .await
+            }
             Command::QueryDatabase { name, sql } => self.query_database(&name, sql).await,
             // KV errors keep their codes (a full store, an invalid request).
             Command::QueryKv { name, request } => return self.query_kv(&name, request).await,
@@ -1253,6 +1297,17 @@ impl ServerState {
         // From here, deploys cannot start binding the database; one already
         // binding it makes the delete wait for it to finish.
         let _deleting = self.databases.start_deleting(id)?;
+        if backups::unavailable(&self.databases, id)?
+            && !backups::fenced(&self.databases, id)?
+            && self
+                .databases
+                .database_dir(id)
+                .join("prepared-move")
+                .try_exists()
+                .map_err(|e| e.to_string())?
+        {
+            return Err("Finish the prepared move before deleting its destination.".into());
+        }
         let info = self.database_info(&stored)?;
         // Bindings of apps on this server are known to be current. Grants for
         // other servers can outlive the deployments that used them (deleting
@@ -1479,6 +1534,11 @@ impl ServerState {
             }
             // A former home can still hold stale data. Re-establish the guard
             // before the scheduler sees the new destination, even on a retry.
+            let _exclusive = self.databases.start_deleting(id)?;
+            let info = self.database_info(&stored)?;
+            if !info.bindings.is_empty() || !info.remote_grants.is_empty() {
+                return Err("Cannot stage a move over a bound database.".into());
+            }
             backups::mark_unrestored(self, &stored, true, false).await?;
         }
         let moved = match (&stored.secrets.backup, &backup) {
@@ -1521,6 +1581,9 @@ impl ServerState {
         let mut granted = BTreeSet::new();
         for id in ids {
             self.hosted_database(&id)?;
+            if backups::unavailable(&self.databases, &id)? {
+                return Err(format!("Database {id} is being moved."));
+            }
             granted.insert(id);
         }
         if keep_existing

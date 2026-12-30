@@ -268,6 +268,109 @@ fn backup(bucket: &str) -> tako_core::StorageBinding {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires nats-server in PATH"]
+async fn live_namespace_move_only_serves_the_prepared_copy_after_fencing() {
+    let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let nodes = [state(&dirs[0]), state(&dirs[1])];
+    let peers = Arc::new(parking_lot::RwLock::new(tako_broker::PeerMap::new()));
+    for (i, node) in nodes.iter().enumerate() {
+        let id = (i + 1) as u64;
+        let ip = format!("127.73.87.{id}").parse().unwrap();
+        let home = format!("home-{id}");
+        node.open_databases(Some(home.clone())).await.unwrap();
+        let members = peers.clone();
+        members.write().insert(id, ip);
+        let brokers = &node.databases.brokers;
+        brokers
+            .start(
+                dirs[i].path().join("broker"),
+                "move".into(),
+                id,
+                ip,
+                i == 0,
+                Arc::new(move || members.read().clone().into()),
+            )
+            .unwrap();
+        brokers.primary().ensure().await.unwrap();
+        node.databases
+            .kv
+            .attach_broker(brokers.primary().bus.clone(), home);
+    }
+    let [old, next] = &nodes;
+    let name = "sessions";
+    let engine = DatabaseEngine::Kv;
+    let reserve = || Command::ReserveDatabase {
+        name: name.into(),
+        generation: GENERATION.into(),
+        engine,
+        vacant_revision: 0,
+    };
+    assert_eq!(ok(old, reserve()).await, GENERATION);
+    assert!(error(next, reserve()).await.contains("reserved"));
+    let create = |recovery| Command::CreateDatabase {
+        name: name.into(),
+        engine,
+        generation: GENERATION.into(),
+        backup_key_base64: BASE64.encode([7u8; 32]),
+        backup: Some(backup("live-kv-move")),
+        recovery,
+    };
+    ok(old, create(false)).await;
+    put(old, name, "key", "1", None).await;
+    ok(
+        old,
+        Command::SnapshotDatabase {
+            name: name.into(),
+            reason: tako_core::SnapshotReason::Manual,
+            app: None,
+        },
+    )
+    .await;
+    ok(next, create(true)).await;
+    let restore = |target| Command::RestoreDatabase {
+        name: name.into(),
+        target,
+        backup_key_base64: None,
+    };
+    ok(
+        next,
+        restore(DatabaseRestoreTarget::PrepareMove {
+            source: "home-1".into(),
+            generation: GENERATION.into(),
+        }),
+    )
+    .await;
+    assert_eq!(get(old, name, "key").await, json!("1"));
+    let read = || KvRequest::Get { key: "key".into() };
+    assert!(!query(next, name, read()).await.is_ok());
+    ok(
+        old,
+        Command::FenceDatabase {
+            name: name.into(),
+            generation: GENERATION.into(),
+            target: "home-2".into(),
+        },
+    )
+    .await;
+    assert!(!query(old, name, read()).await.is_ok());
+    let activate = || {
+        restore(DatabaseRestoreTarget::ActivateMove {
+            source: "home-1".into(),
+            generation: GENERATION.into(),
+        })
+    };
+    ok(next, activate()).await;
+    assert_eq!(get(next, name, "key").await, json!("1"));
+    put(next, name, "key", "2", None).await;
+    ok(next, activate()).await;
+    assert_eq!(get(next, name, "key").await, json!("2"));
+    for node in nodes {
+        node.databases.brokers.stop();
+    }
+}
+
 #[tokio::test]
 async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
     let temp = TempDir::new().unwrap();

@@ -254,6 +254,17 @@ pub(super) async fn restore(
     remote: Arc<dyn ObjectStore>,
     claim: &mut Claim,
 ) -> Result<serde_json::Value, String> {
+    let snapshot = install(state, stored, remote, claim, false).await?;
+    finish(state, stored, snapshot).await
+}
+
+pub(super) async fn install(
+    state: &ServerState,
+    stored: &StoredDatabase,
+    remote: Arc<dyn ObjectStore>,
+    claim: &mut Claim,
+    preparing: bool,
+) -> Result<DatabaseSnapshot, String> {
     if claim.holder.owner.suffix.is_empty() {
         return Err(format!("No confirmed backup of {}.", stored.name));
     }
@@ -295,10 +306,13 @@ pub(super) async fn restore(
     } else {
         None
     };
-    // The dump is immutable. CAS the holder to fence any concurrent upload.
-    let mut next = Holder::active(claim.holder.owner.clone());
-    next.previous = claim.holder.previous.clone();
-    claim.switch(remote.as_ref(), next).await?;
+    // A move restores on an isolated target while the source is still
+    // writable. The target confirms the exact archive by CAS after install.
+    if !preparing {
+        let mut next = Holder::active(claim.holder.owner.clone());
+        next.previous = claim.holder.previous.clone();
+        claim.switch(remote.as_ref(), next).await?;
+    }
     let kv = state.databases.kv.clone();
     let name = stored.name.clone();
     tokio::task::spawn_blocking(move || {
@@ -315,6 +329,14 @@ pub(super) async fn restore(
     })
     .await
     .map_err(|e| e.to_string())??;
+    Ok(snapshot)
+}
+
+pub(super) async fn finish(
+    state: &ServerState,
+    stored: &StoredDatabase,
+    snapshot: DatabaseSnapshot,
+) -> Result<serde_json::Value, String> {
     let mut warnings: Vec<String> = clear_unrestored(state, &stored.name)
         .err()
         .into_iter()
