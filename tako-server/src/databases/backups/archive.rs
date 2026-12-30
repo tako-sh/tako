@@ -287,6 +287,11 @@ pub(super) async fn restore(
     } else {
         None
     };
+    let fence = if guard.is_some() {
+        state.fence_sql(&stored.name).await?
+    } else {
+        None
+    };
     // The dump is immutable. CAS the holder to fence any concurrent upload.
     let mut next = Holder::active(claim.holder.owner.clone());
     next.previous = claim.holder.previous.clone();
@@ -295,6 +300,7 @@ pub(super) async fn restore(
     let name = stored.name.clone();
     tokio::task::spawn_blocking(move || {
         let _work = work;
+        let _fence = fence;
         if let Some(guard) = guard {
             tako_db::postgres::restore(guard.path(), &dump, &stage)?;
             guard.mark_changed();
@@ -306,10 +312,17 @@ pub(super) async fn restore(
     })
     .await
     .map_err(|e| e.to_string())??;
-    let warnings: Vec<String> = clear_unrestored(state, &stored.name)
+    let mut warnings: Vec<String> = clear_unrestored(state, &stored.name)
         .err()
         .into_iter()
         .collect();
+    // The replacement is durable. Do not roll the archive back on a
+    // publication failure. The agent retries until gateways have the new login.
+    if stored.engine == DatabaseEngine::Sql
+        && let Err(error) = state.sync_sql_grants().await
+    {
+        warnings.push(format!("HA grants pending reconciliation: {error}"));
+    }
     state.databases.backups.lock().insert(
         stored.name.clone(),
         BackupState {

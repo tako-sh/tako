@@ -1012,12 +1012,14 @@ pub(super) async fn replace_postgres(
         .pause(&id, reason)
         .await
         .map_err(|e| e.to_string())?;
+    let fence = state.fence_sql(&stored.name).await?;
     if stored.secrets.backup.is_some() {
         backup_locked(state, &stored, SnapshotReason::Restore)
             .await
             .map_err(|e| format!("Could not back up the live database before replacement: {e}"))?;
     }
     let report = tokio::task::spawn_blocking(move || {
+        let _fence = fence;
         let report =
             tako_db::postgres::replace(guard.path(), import.as_deref(), owner.as_deref(), &files)?;
         guard.mark_changed();

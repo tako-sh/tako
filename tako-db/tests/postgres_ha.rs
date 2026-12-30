@@ -112,6 +112,13 @@ async fn ha_gateway_reconnects_without_home_and_enforces_revocation() -> anyhow:
         .batch_execute("INSERT INTO orders VALUES (43)")
         .await?;
     gateway.publish(&owner, vec![])?;
+    postgres::ha::disconnect(path.clone()).await?;
+    assert!(
+        second_client
+            .batch_execute("INSERT INTO orders VALUES (44)")
+            .await
+            .is_err()
+    );
     assert!(
         tokio::time::timeout(Duration::from_secs(3), second_conn)
             .await??

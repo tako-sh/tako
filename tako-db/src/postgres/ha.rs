@@ -160,6 +160,25 @@ impl Gateway {
     }
 }
 
+/// The owner has withdrawn this database's grants. Terminate sessions admitted
+/// before the withdrawal and wait for shutdown before taking a safety dump.
+pub async fn disconnect(path: PathBuf) -> Result<()> {
+    let db = tokio::task::spawn_blocking(move || super::Database::open(&path)).await??;
+    let admin = db.cluster.admin().await?;
+    let name = db.identity.name();
+    let rows = admin.query(
+        "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = $1 AND datname = $1",
+        &[&name],
+    ).await?;
+    for row in rows {
+        ensure!(
+            row.try_get::<_, bool>(0)?,
+            "could not stop database session"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Cache {
     client: Option<Client>,
@@ -188,12 +207,14 @@ impl Reader {
         scope: &str,
         name: &DatabaseId,
         key: &str,
+        fresh: bool,
     ) -> Result<(SocketAddr, Identity)> {
         let id = handle(scope, name, key);
         let mut cache = self.cache.lock().await;
-        if cache
-            .at
-            .is_none_or(|at| at.elapsed() >= Duration::from_millis(450))
+        if fresh
+            || cache
+                .at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(450))
         {
             let client = match cache.client.take() {
                 Some(c) if !c.is_closed() => c,

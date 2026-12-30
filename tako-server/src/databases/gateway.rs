@@ -173,7 +173,42 @@ impl Group {
     }
 }
 
+/// Never publish a paused database, including from a concurrent grant retry.
+/// Dropping the fence on cancellation schedules reconciliation of the live identity.
+pub(super) struct SqlFence(Arc<Databases>, String);
+
+impl Drop for SqlFence {
+    fn drop(&mut self) {
+        self.0.publish_ha.lock().remove(&self.1);
+        self.0
+            .ha_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl ServerState {
+    pub(super) async fn fence_sql(&self, name: &str) -> Result<Option<SqlFence>, String> {
+        if self.databases.ha.read().is_none() {
+            return Ok(None);
+        }
+        let db = self.databases.clone();
+        let name = name.to_owned();
+        let guard = tokio::task::spawn_blocking(move || {
+            if !db.publish_ha.lock().insert(name.clone()) {
+                return Err("database replacement already in progress".to_string());
+            }
+            Ok(SqlFence(db, name))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        self.sync_sql_grants().await?;
+        let path = self.databases.database_path(&guard.1);
+        tako_db::postgres::ha::disconnect(path)
+            .await
+            .map_err(|e| format!("drain remote PostgreSQL sessions: {e:#}"))?;
+        Ok(Some(guard))
+    }
+
     /// Re-read the authoritative set under a single publication lock. Parallel
     /// grant changes cannot publish an older view after a newer one.
     pub(super) async fn sync_sql_grants(&self) -> Result<(), String> {
@@ -183,7 +218,7 @@ impl ServerState {
         let store = self.state_store.clone();
         let db = self.databases.clone();
         tokio::task::spawn_blocking(move || {
-            let _publish = db.publish_ha.lock();
+            let paused = db.publish_ha.lock();
             db.ha_pending
                 .store(true, std::sync::atomic::Ordering::Release);
             let owner = db.server_id().ok_or("missing HA node ID")?;
@@ -194,7 +229,7 @@ impl ServerState {
                         .get_database(&name)
                         .map_err(|e| e.to_string())?
                         .ok_or("grant names a missing database")?;
-                    if stored.engine != DatabaseEngine::Sql {
+                    if stored.engine != DatabaseEngine::Sql || paused.contains(&name) {
                         continue;
                     }
                     rows.push(tako_db::postgres::ha::Grant {

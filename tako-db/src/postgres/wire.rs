@@ -188,7 +188,7 @@ impl Session {
                 return false;
             };
             return reader
-                .lookup(scope, name, key)
+                .lookup(scope, name, key, false)
                 .await
                 .is_ok_and(|(writer, identity)| writer == peer && &identity == login);
         };
@@ -241,8 +241,12 @@ async fn open(
     let gateway = host.inner.gateway.read().clone();
     if let (Credentials::Peer(scope, name, key), Some(gateway)) = (&credentials, gateway) {
         ensure!(!crate::host::runtime_scope(scope), "invalid SQL scope");
-        let (addr, identity) = gateway.lookup(scope, name, key).await?;
+        let (addr, identity) = gateway.lookup(scope, name, key, false).await?;
         let stream = writer(addr, &identity).await?;
+        // A cached grant can predate a replacement. Recheck after connecting
+        // so a late login cannot escape the owner's session drain.
+        let (_, current) = gateway.lookup(scope, name, key, true).await?;
+        ensure!(current == identity, "SQL grant changed while connecting");
         return Ok(Session {
             credentials,
             route: Route::Replicated(identity),

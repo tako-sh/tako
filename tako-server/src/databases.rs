@@ -51,7 +51,7 @@ pub(crate) struct Databases {
     app_sockets: Mutex<HashMap<String, PathBuf>>,
     external_writer: RwLock<Option<SocketAddr>>,
     ha: RwLock<Option<gateway::Group>>,
-    publish_ha: Mutex<()>,
+    publish_ha: Mutex<BTreeSet<String>>,
     ha_pending: std::sync::atomic::AtomicBool,
     pub(crate) backups: Mutex<HashMap<String, backups::BackupState>>,
     /// Disk space held for restores, resets, and transfers in progress.
