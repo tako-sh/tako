@@ -38,7 +38,10 @@ const SOCKET: &str = "proxy.sock";
 /// Only the agent's monotonic clock is involved, including after a restart.
 type Readers = HashMap<i32, Reader>;
 
+#[derive(Default)]
 struct Reader {
+    connection: u64,
+    session: Session,
     captured: Option<Instant>,
     active: usize,
     busy: HashSet<Key>,
@@ -59,11 +62,28 @@ impl Progress {
         self.report(pid, captured, active, HashSet::new());
     }
 
+    #[cfg(test)]
     fn report(&self, pid: i32, captured: Option<Instant>, active: usize, busy: HashSet<Key>) {
+        self.update(pid, 1, |reader| {
+            reader.captured = captured;
+            reader.active = active;
+            reader.busy = busy;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn update(
+        &self,
+        pid: i32,
+        connection: u64,
+        update: impl FnOnce(&mut Reader) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut result = Ok(());
         self.0.send_modify(|state| {
             let readers = state.get_or_insert_with(HashMap::new);
-            // A disconnected proxy keeps serving. Only forget its routes
-            // after process exit, or replace its cursor when it reconnects.
+            // A disconnected proxy keeps serving. Its request counts and
+            // routes belong to the process until a fresh report or exit.
             readers.retain(|&other, _| {
                 if other == pid {
                     return true;
@@ -74,15 +94,20 @@ impl Progress {
                         || Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
                 }
             });
-            readers.insert(
-                pid,
-                Reader {
-                    captured,
-                    active,
-                    busy,
-                },
-            );
+            let reader = readers.entry(pid).or_default();
+            if connection < reader.connection {
+                result = Err(Error::other("superseded proxy connection"));
+                return;
+            }
+            result = update(reader);
+            if result.is_ok() {
+                reader.connection = connection;
+            } else if reader.connection == 0 {
+                // A rejected first report never establishes a reader.
+                readers.remove(&pid);
+            }
         });
+        result
     }
 
     async fn acknowledged(&self, after: Instant) -> io::Result<()> {
@@ -475,13 +500,16 @@ fn check_peer(socket: &UnixStream) -> io::Result<()> {
     Ok(())
 }
 
-async fn handle(mut socket: UnixStream, state: Arc<ServerState>) -> io::Result<()> {
+async fn handle(
+    mut socket: UnixStream,
+    state: Arc<ServerState>,
+    connection: u64,
+) -> io::Result<()> {
     check_peer(&socket)?;
     let pid = socket
         .peer_cred()?
         .pid()
         .unwrap_or_else(|| std::process::id() as i32);
-    let mut session = Session::default();
     let mut previous = None;
     let mut sent_at = None;
     loop {
@@ -503,8 +531,13 @@ async fn handle(mut socket: UnixStream, state: Arc<ServerState>) -> io::Result<(
                     .filter(|a| a.active != 0)
                     .map(|a| a.key.clone())
                     .collect();
-                session.account(&state.project_manager(), activity)?;
-                state.proxy_progress.report(pid, sent_at, active, busy);
+                state.proxy_progress.update(pid, connection, |reader| {
+                    reader.session.account(&state.project_manager(), activity)?;
+                    reader.captured = sent_at;
+                    reader.active = active;
+                    reader.busy = busy;
+                    Ok(())
+                })?;
                 sent_at = Some(Instant::now());
                 let next = Snapshot::capture(&state);
                 // The departing agent detaches replicas and closes its
@@ -556,6 +589,9 @@ pub(crate) async fn listen(state: Arc<ServerState>) -> io::Result<()> {
     state.proxy_progress.0.send_replace(Some(HashMap::new()));
     let permits = Arc::new(tokio::sync::Semaphore::new(256));
     tokio::spawn(async move {
+        // Assign the order at accept time. The previous socket can still
+        // have an unread report when its replacement starts refreshing.
+        let mut connection = 0;
         loop {
             match listener.accept().await {
                 Ok((socket, _)) => {
@@ -563,9 +599,10 @@ pub(crate) async fn listen(state: Arc<ServerState>) -> io::Result<()> {
                         continue;
                     };
                     let state = state.clone();
+                    connection += 1;
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Err(error) = handle(socket, state).await {
+                        if let Err(error) = handle(socket, state, connection).await {
                             tracing::debug!(%error, "proxy session ended");
                         }
                     });
@@ -804,8 +841,13 @@ mod tests {
         let mut first = Session::default();
         first.account(&manager, report(3)).unwrap();
         first.account(&manager, report(3)).unwrap();
-        let mut second = Session::default();
-        second.account(&manager, report(2)).unwrap();
+        // Use a PID outside the host's process range to simulate exit.
+        state
+            .proxy_progress
+            .update(i32::MAX, 1, |reader| {
+                reader.session.account(&manager, report(2))
+            })
+            .unwrap();
         assert_eq!(instance.requests_total(), 5);
         assert_eq!(instance.short_in_flight(), 3);
         assert_eq!(instance.long_lived_in_flight(), 2);
@@ -817,8 +859,68 @@ mod tests {
         assert_eq!(instance.in_flight(), 2);
         drop(first);
         assert_eq!(instance.in_flight(), 2);
-        drop(second);
+        state
+            .proxy_progress
+            .refresh(std::process::id() as i32, Some(Instant::now()), 0);
         assert_eq!(instance.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn rolling_drain_keeps_acknowledged_requests_across_a_proxy_reconnect() {
+        use crate::instances::wait_for_short_requests;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path());
+        let manager = state.project_manager();
+        let id = manager.list_projects().pop().unwrap();
+        let instance = manager
+            .get_project(&id)
+            .unwrap()
+            .get_instances()
+            .pop()
+            .unwrap();
+        let report = |active: usize| {
+            let activity = Activity {
+                key: (id.clone(), instance.id.clone()),
+                active: (active as u64) << 32,
+                requests: 2,
+            };
+            serde_json::to_vec(&Request::Refresh(vec![activity], vec![], active)).unwrap()
+        };
+        let busy = report(2);
+        let before = Instant::now();
+        let (mut proxy, agent) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(handle(agent, state.clone(), 1));
+        for _ in 0..2 {
+            send(&mut proxy, &busy).await.unwrap();
+            read(&mut proxy).await.unwrap();
+        }
+        drop(proxy);
+        let _ = server.await;
+        timeout(TICK, state.proxy_progress.acknowledged(before))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!wait_for_short_requests(&instance, Duration::ZERO).await);
+
+        let (mut proxy, agent) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(handle(agent, state.clone(), 2));
+        send(&mut proxy, &busy).await.unwrap();
+        read(&mut proxy).await.unwrap();
+        assert_eq!(instance.requests_total(), 2);
+        assert_eq!(instance.short_in_flight(), 2);
+        let stale = state
+            .proxy_progress
+            .update(std::process::id() as i32, 1, |reader| {
+                reader.session.account(&manager, vec![])
+            });
+        assert!(stale.is_err());
+        assert!(!wait_for_short_requests(&instance, Duration::ZERO).await);
+        send(&mut proxy, &report(0)).await.unwrap();
+        read(&mut proxy).await.unwrap();
+        assert!(wait_for_short_requests(&instance, Duration::ZERO).await);
+        drop(proxy);
+        let _ = server.await;
     }
 
     #[tokio::test]
@@ -877,7 +979,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path());
         let (mut proxy, agent) = UnixStream::pair().unwrap();
-        let server = tokio::spawn(handle(agent, state.clone()));
+        let server = tokio::spawn(handle(agent, state.clone(), 1));
         let refresh = serde_json::to_vec(&Request::Refresh(vec![], vec![], 0)).unwrap();
         send(&mut proxy, &refresh).await.unwrap();
         assert!(!read(&mut proxy).await.unwrap().is_empty());
@@ -945,7 +1047,7 @@ mod tests {
         let view = View::new(dir.path());
         let id = state.project_manager().list_projects().pop().unwrap();
         let serving =
-            tokio::spawn(async move { handle(listener.accept().await.unwrap().0, state).await });
+            tokio::spawn(async move { handle(listener.accept().await.unwrap().0, state, 1).await });
         view.subscribe().await.unwrap();
         serving.abort();
         let _ = serving.await;

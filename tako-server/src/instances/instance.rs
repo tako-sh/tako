@@ -476,8 +476,8 @@ impl Instance {
         }
     }
 
-    // Each connected proxy owns one contribution. Its session guard removes it
-    // on disconnect, including SIGKILL, without touching other draining proxies.
+    // Each live proxy owns a contribution across feed reconnects. Retire it
+    // on process exit without touching other draining proxies.
     pub(crate) fn proxy_activity(&self, previous: u64, current: u64, started: u64) {
         self.proxy_in_flight
             .fetch_add(current.wrapping_sub(previous), Ordering::Relaxed);
