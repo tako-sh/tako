@@ -415,6 +415,10 @@ impl Brokers {
             .is_none_or(|last| !*self.stop.borrow() && last.elapsed() < Duration::from_secs(10))
     }
 
+    pub async fn stopped(&self) {
+        let _ = self.stop.subscribe().wait_for(|stopped| *stopped).await;
+    }
+
     pub fn stop(&self) {
         self.stop.send_replace(true);
         self.reports.clear();
