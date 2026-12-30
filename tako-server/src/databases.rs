@@ -844,20 +844,36 @@ impl ServerState {
     fn spawn_replay_listener(&self) -> Result<(), String> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
         let path = self.state_store.replay_socket();
-        // Only a primary reaches this point. Never unlink a file or a
-        // symlink in place of a stale listener from an earlier primary.
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if !meta.file_type().is_socket() {
-                return Err("invalid channel socket path".into());
+        #[cfg(target_os = "linux")]
+        let inherited = tako_socket::activation::take(&path);
+        #[cfg(not(target_os = "linux"))]
+        let inherited = None;
+        let listener = if let Some(listener) = inherited {
+            listener
+        } else {
+            // Only a primary reaches this point. Never unlink a file or a
+            // symlink in place of a stale listener from an earlier primary.
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if !meta.file_type().is_socket() {
+                    return Err("invalid channel socket path".into());
+                }
+                std::fs::remove_file(&path).map_err(|e| e.to_string())?;
             }
-            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
-        }
-        let listener = tokio::net::UnixListener::bind(&path).map_err(|e| e.to_string())?;
+            let listener =
+                std::os::unix::net::UnixListener::bind(&path).map_err(|e| e.to_string())?;
+            #[cfg(target_os = "linux")]
+            tako_socket::activation::retain(&path, &listener).map_err(|e| e.to_string())?;
+            listener
+        };
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let listener = tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
         let databases = self.databases.clone();
         let bus = databases.brokers.primary().bus.clone();
         let task = tokio::spawn(async move {
+            #[cfg(target_os = "linux")]
+            tako_socket::activation::wait_ready().await;
             if let Err(error) = tako_channels::broker::serve(listener, bus, move || {
                 databases.brokers.primary().request()
             })

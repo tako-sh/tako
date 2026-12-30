@@ -7079,6 +7079,7 @@ dependencies = [
 name = "tako-socket"
 version = "0.0.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "tokio",

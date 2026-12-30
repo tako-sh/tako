@@ -276,6 +276,8 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             let progressing = brokers.progressing();
             async move { progressing && crate::proxy_feed::probe(&dir).await.unwrap_or(false) }
         });
+        #[cfg(target_os = "linux")]
+        tako_socket::activation::ready();
         crate::supervision::notify("READY=1")?;
         tokio::select! {
             _ = term.recv() => (),

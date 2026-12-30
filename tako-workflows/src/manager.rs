@@ -430,14 +430,19 @@ impl WorkflowManager {
                 kv: self.kv.lock().clone(),
             },
         )?;
-        sockets.insert(app.to_string(), (symlink_path.to_path_buf(), handle));
+        if let Some((_, mut previous)) =
+            sockets.insert(app.to_string(), (symlink_path.to_path_buf(), handle))
+        {
+            previous.retire();
+        }
         Ok(())
     }
 
     /// Stop an app's pinned socket and remove its symlink. Returns the
     /// symlink path it served.
     pub async fn stop_pinned_socket(&self, app: &str) -> Option<PathBuf> {
-        let (path, handle) = self.pinned_sockets.lock().remove(app)?;
+        let (path, mut handle) = self.pinned_sockets.lock().remove(app)?;
+        handle.retire();
         handle.shutdown().await;
         let _ = std::fs::remove_file(&path);
         Some(path)

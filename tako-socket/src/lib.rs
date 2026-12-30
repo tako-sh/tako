@@ -294,3 +294,6 @@ mod tests {
         h.await.unwrap();
     }
 }
+
+#[cfg(target_os = "linux")]
+pub mod activation;

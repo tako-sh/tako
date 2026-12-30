@@ -135,11 +135,22 @@ pub struct EnqueueSocketHandle {
     #[allow(dead_code)]
     symlink_path: PathBuf,
     actual_path: PathBuf,
+    retained: bool,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl EnqueueSocketHandle {
+    pub(crate) fn retire(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.retained {
+            if let Err(error) = tako_socket::activation::forget(&self.actual_path) {
+                tracing::warn!(%error, "Could not release stored application socket");
+            }
+            self.retained = false;
+        }
+    }
+
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -147,7 +158,6 @@ impl EnqueueSocketHandle {
         if let Some(j) = self.join.take() {
             let _ = j.await;
         }
-        let _ = std::fs::remove_file(&self.actual_path);
     }
 }
 
@@ -156,18 +166,17 @@ impl Drop for EnqueueSocketHandle {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let _ = std::fs::remove_file(&self.actual_path);
+        if !self.retained {
+            let _ = std::fs::remove_file(&self.actual_path);
+        }
     }
 }
 
 /// Bind the internal socket and start the accept loop.
 ///
-/// `symlink_path` is the well-known path SDKs connect to. The actual bind
-/// happens on `{symlink_dir}/{stem}-{pid}.sock` (where `stem` is derived
-/// from the symlink filename — e.g. `internal` → `internal-42.sock`) and
-/// the symlink is atomically swapped to point at it. Same pattern as the
-/// mgmt socket, so two tako-server processes can hand over without
-/// dropping clients.
+/// SDKs use a relative symlink into the mounted socket directory.
+/// systemd holds the bound listener across management agent restarts.
+/// Standalone processes publish a process-specific socket atomically.
 pub fn spawn(
     symlink_path: impl AsRef<Path>,
     lookup: AppLookup,
@@ -206,17 +215,33 @@ pub fn spawn_with_options(
         .to_path_buf();
     std::fs::create_dir_all(&dir)?;
 
-    let pid = std::process::id();
+    let suffix = std::process::id().to_string();
+    #[cfg(target_os = "linux")]
+    let suffix = if tako_socket::activation::enabled() {
+        "agent".to_owned()
+    } else {
+        suffix
+    };
     let stem = symlink_path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "internal".to_string());
-    let actual_path = dir.join(format!("{stem}-{pid}.sock"));
-
-    // Stale pid-specific file from a previous run with the same pid.
-    let _ = std::fs::remove_file(&actual_path);
-
-    let std_listener = std::os::unix::net::UnixListener::bind(&actual_path)?;
+    let actual_path = dir.join(format!("{stem}-{suffix}.sock"));
+    #[cfg(target_os = "linux")]
+    let inherited = tako_socket::activation::take(&actual_path);
+    #[cfg(not(target_os = "linux"))]
+    let inherited = None;
+    let (std_listener, retained) = if let Some(listener) = inherited {
+        (listener, true)
+    } else {
+        let _ = std::fs::remove_file(&actual_path);
+        let listener = std::os::unix::net::UnixListener::bind(&actual_path)?;
+        #[cfg(target_os = "linux")]
+        let retained = tako_socket::activation::retain(&actual_path, &listener)?;
+        #[cfg(not(target_os = "linux"))]
+        let retained = false;
+        (listener, retained)
+    };
     std_listener.set_nonblocking(true)?;
     match options.mode {
         Some(mode) => {
@@ -258,6 +283,7 @@ pub fn spawn_with_options(
     Ok(EnqueueSocketHandle {
         symlink_path,
         actual_path,
+        retained,
         shutdown_tx: Some(shutdown_tx),
         join: Some(join),
     })
@@ -375,6 +401,11 @@ async fn run(
     shutdown_rx: oneshot::Receiver<()>,
 ) {
     tokio::pin!(shutdown_rx);
+    #[cfg(target_os = "linux")]
+    tokio::select! {
+        _ = &mut shutdown_rx => return,
+        _ = tako_socket::activation::wait_ready() => {}
+    }
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => break,

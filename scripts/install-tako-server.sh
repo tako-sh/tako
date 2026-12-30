@@ -1941,6 +1941,9 @@ $TAKO_NETWORK_UNIT_ARGS
 
 [Service]
 Type=notify
+FileDescriptorStoreMax=4096
+FileDescriptorStorePreserve=restart
+RuntimeDirectoryPreserve=restart
 User=$TAKO_USER
 Group=$TAKO_USER
 SupplementaryGroups=tako-app
