@@ -108,7 +108,7 @@ fn replicas_ready(state: tako_core::ProjectState, minimum: u32, healthy: usize) 
 
 async fn workloads(state: &ServerState, tasks: &[serde_json::Value]) -> Option<()> {
     use futures_util::{StreamExt, TryStreamExt};
-    use tako_core::{DatabaseEngine, ProjectState};
+    use tako_core::ProjectState;
     let mut probes = Vec::new();
     for saved in state.state_store.load_apps().ok()? {
         let config = saved.config;
@@ -176,8 +176,20 @@ async fn workloads(state: &ServerState, tasks: &[serde_json::Value]) -> Option<(
     if !state.databases.ready() {
         return None;
     }
+    database_probes(state).await
+}
+
+async fn database_probes(state: &ServerState) -> Option<()> {
+    use futures_util::{StreamExt, TryStreamExt};
+    use tako_core::DatabaseEngine;
+
     let mut writers = vec![];
     for db in state.state_store.list_databases().ok()? {
+        // A moved source stays on disk for explicit removal. Its writer
+        // is deliberately disabled. Unreadable state still blocks a vote.
+        if crate::databases::backups::fenced(&state.databases, &db.name).ok()? {
+            continue;
+        }
         if !state.databases.is_registered(&db.name, db.engine) {
             return None;
         }

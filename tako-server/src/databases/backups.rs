@@ -958,7 +958,7 @@ pub(crate) async fn delete_all(stored: &StoredDatabase) -> Result<usize, String>
     Ok(deleted)
 }
 
-pub(super) fn fenced(state: &super::Databases, id: &str) -> Result<bool, String> {
+pub(crate) fn fenced(state: &super::Databases, id: &str) -> Result<bool, String> {
     state
         .database_dir(id)
         .join("fenced")

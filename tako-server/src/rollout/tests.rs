@@ -10,6 +10,41 @@ fn uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
+#[tokio::test]
+async fn only_fenced_copies_can_skip_writer_probes() {
+    use crate::state_store::{DatabaseSecrets, StoredDatabase};
+    use crate::tls::{CertManager, CertManagerConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let certificates = Arc::new(CertManager::new(CertManagerConfig {
+        cert_dir: dir.path().join("certs"),
+        ..Default::default()
+    }));
+    let state =
+        ServerState::new(dir.path().into(), certificates, None, Default::default()).unwrap();
+    for name in ["first", "second"] {
+        state
+            .state_store
+            .create_database(&StoredDatabase {
+                name: name.into(),
+                engine: tako_core::DatabaseEngine::Sql,
+                generation: "0123456789abcdef0123456789abcdef".into(),
+                created_at_unix_secs: 7,
+                secrets: DatabaseSecrets {
+                    backup_key_base64: "a2V5".into(),
+                    backup: None,
+                },
+            })
+            .unwrap();
+        let root = state.databases.database_dir(name);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("prepared-move"), "incomplete").unwrap();
+        assert!(database_probes(&state).await.is_none());
+        fs::write(root.join("fenced"), "destination").unwrap();
+        assert!(database_probes(&state).await.is_some());
+    }
+}
+
 struct Host {
     root: PathBuf,
     node: Brokers,
