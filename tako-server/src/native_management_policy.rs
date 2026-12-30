@@ -582,7 +582,7 @@ mod tests {
             json!({"command":"restore_database","name":id,"target":"latest"}),
             json!({"command":"query_database","name":id,"sql":"SELECT 1"}),
             json!({"command":"migrate_database","name":id,"owner":"demo","migrations":[]}),
-            json!({"command":"reset_database","name":id}),
+            json!({"command":"reset_database","name":id,"generation":"0123456789abcdef0123456789abcdef","force":false}),
             json!({"command":"begin_database_import","name":id,"size_bytes":1,"sha256":"00"}),
             json!({"command":"begin_database_export","name":id}),
         ] {
@@ -761,7 +761,7 @@ mod tests {
             Err(DATABASES_DENIED)
         );
         for admin in [
-            json!({"command":"reset_database","name":"streams"}),
+            json!({"command":"reset_database","name":"streams","generation":"0123456789abcdef0123456789abcdef","force":false}),
             json!({"command":"grant_databases","app":"demo/staging#channels","databases":["streams"]}),
             json!({"command":"query_database","name":"streams","sql":"SELECT 1"}),
         ] {
