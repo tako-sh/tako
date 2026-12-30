@@ -494,6 +494,53 @@ export default async function fetch(request: Request) {
       rmSync(tempDir, { recursive: true, force: true });
     }
   }, 90_000);
+});
+
+describe.skipIf(SKIP)("tako dev containers", () => {
+  test("dev and run share a JetStream namespace across processes", async () => {
+    const { tempDir, pd, lf } = prepareFixture("bun");
+    writeFileSync(
+      join(pd, "tako.toml"),
+      'name = "kv-e2e"\nruntime = "bun"\n[envs.development]\nkv = { sessions = "sessions" }\n',
+    );
+    writeFileSync(
+      join(pd, "index.ts"),
+      `import { tako } from "tako.sh";
+      export default async function fetch(request: Request) {
+        if (request.method === "POST") await tako.kv.sessions.put("id", await request.json());
+        return Response.json({ value: await tako.kv.sessions.get("id") });
+      }`,
+    );
+
+    const proc = startDev(pd, lf);
+    try {
+      const devUrl = await waitForApp(lf);
+      const put = await postJsonWhenReady(devUrl, "/", { source: "dev" }, lf);
+      expect(await put.json()).toEqual({ value: { source: "dev" } });
+
+      const script = `import { tako } from "tako.sh";
+        if ((await tako.kv.sessions.get("id"))?.source !== "dev") throw Error("missing dev write");
+        await tako.kv.sessions.put("id", { source: "run" });`;
+      const result = Bun.spawnSync(
+        [TAKO_BIN, "--ci", "run", "--", process.execPath, "-e", script],
+        {
+          cwd: pd,
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+      const get = await fetch(devUrl, {
+        // @ts-ignore - Bun extension: skip TLS verification for the self-signed dev CA.
+        tls: { rejectUnauthorized: false },
+      });
+      expect(await get.json()).toEqual({ value: { source: "run" } });
+    } finally {
+      proc.kill();
+      await proc.exited;
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 90_000);
 
   test("channels-workflows: direct and workflow publishes over SSE", async () => {
     const { tempDir, pd, lf } = prepareFixture("channels-workflows");

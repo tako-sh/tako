@@ -14,6 +14,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   TAKO_TELEMETRY: "0"
@@ -59,6 +60,18 @@ jobs:
           if ! command -v nasm >/dev/null; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install nasm
           fi
+
+      - name: Get the matching Linux x86_64 image worker
+        if: steps.release.outputs.current == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run_id=$(gh run list --workflow ci.yml --event push --branch master --status success \
+            --commit "$RELEASE_SHA" --limit 1 --json databaseId --jq '.[0].databaseId')
+          test -n "$run_id"
+          gh run download "$run_id" --name bin-tako-server-linux-x86_64-glibc --dir .linux-x86_64
+          echo "TAKO_LINUX_IMAGE_WORKER=$PWD/.linux-x86_64/tako-image-worker" >> "$GITHUB_ENV"
 
       - name: Build and test
         if: steps.release.outputs.current == 'true'

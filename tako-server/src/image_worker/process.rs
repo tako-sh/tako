@@ -1,11 +1,11 @@
-use super::framing::{read_worker_frame_async, write_worker_frame_async};
 use std::{
     fs, io,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tako_images::ImageError;
+use tako_images::worker::{IMAGE, Worker, read_worker_frame_async, write_worker_frame_async};
 use tako_oci::{
     client,
     service::{Mount, Service},
@@ -16,7 +16,6 @@ use tokio::{
     time::timeout,
 };
 
-const IMAGE: &str = include_str!("../../../tako-images/worker.image");
 const WORKER: &str = "/usr/local/bin/tako-image-worker";
 const MOUNT: &str = "/run/tako-images";
 
@@ -25,11 +24,11 @@ fn service(dir: &Path) -> Result<Service, String> {
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("Invalid worker name")?;
-    let mut task = Service::new(IMAGE.trim(), Some(&format!("tako-images-{name}")));
+    let mut task = Service::new(IMAGE, Some(&format!("tako-images-{name}")));
     task.labels.extend([
         ("sh.tako.kind".into(), "system".into()),
         ("sh.tako.service".into(), "images".into()),
-        ("sh.tako.version".into(), IMAGE.trim().into()),
+        ("sh.tako.version".into(), IMAGE.into()),
     ]);
     task.mounts.push(Mount::bind(
         dir.to_str().ok_or("Invalid worker path")?,
@@ -127,7 +126,6 @@ pub(super) struct ImageWorkerProcess {
     socket: UnixStream,
     task: Task,
     generation: Generation,
-    pub(super) idle_since: Instant,
 }
 
 impl ImageWorkerProcess {
@@ -135,7 +133,7 @@ impl ImageWorkerProcess {
         static PULL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         {
             let _lock = PULL.lock().await;
-            let image = IMAGE.trim();
+            let image = IMAGE;
             if client::inspect_image(image).await.is_err() {
                 let id = client::pull(image, None).await?;
                 client::image_tag(&id, image).await?;
@@ -181,11 +179,12 @@ impl ImageWorkerProcess {
             socket,
             task,
             generation,
-            idle_since: Instant::now(),
         })
     }
+}
 
-    pub(super) async fn spawn(app_name: &str) -> Result<Self, ImageError> {
+impl Worker for ImageWorkerProcess {
+    async fn spawn(app_name: &str) -> Result<Self, ImageError> {
         timeout(Duration::from_secs(90), Self::start())
             .await
             .map_err(|_| {
@@ -198,17 +197,12 @@ impl ImageWorkerProcess {
             })
     }
 
-    pub(super) fn is_running(&self) -> bool {
-        self.idle_since.elapsed() < super::IMAGE_WORKER_IDLE_TIMEOUT
-            && fs::metadata(WORKER).is_ok_and(|meta| generation(meta) == self.generation)
+    fn is_running(&mut self) -> bool {
+        fs::metadata(WORKER).is_ok_and(|meta| generation(meta) == self.generation)
             && matches!(self.socket.try_read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
     }
 
-    pub(super) async fn request(
-        &mut self,
-        app_name: &str,
-        input: &[u8],
-    ) -> Result<Vec<u8>, ImageError> {
+    async fn request(&mut self, app_name: &str, input: &[u8]) -> Result<Vec<u8>, ImageError> {
         write_worker_frame_async(&mut self.socket, input).await?;
         read_worker_frame_async(&mut self.socket)
             .await
@@ -217,7 +211,7 @@ impl ImageWorkerProcess {
             })
     }
 
-    pub(super) async fn stop(self) {
+    async fn stop(self) {
         drop(self.socket);
         self.task.stop().await;
     }

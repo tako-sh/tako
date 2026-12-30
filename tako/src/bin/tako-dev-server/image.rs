@@ -1,4 +1,5 @@
-use std::sync::OnceLock;
+mod worker;
+use std::sync::LazyLock;
 
 use bytes::Bytes;
 use pingora_core::Result;
@@ -9,16 +10,14 @@ use tako_images::fetch::{
 };
 use tako_images::{
     ImageError, ImageSource, PUBLIC_IMAGE_BASE_PATH, TransformLimits, TransformOptions,
-    cache_control, transform_image, verify_public_image_request,
+    cache_control, verify_public_image_request,
 };
 
 use crate::proxy::RouteTarget;
 
 const IMAGE_ERROR_CACHE_CONTROL: &str = "private, no-store";
-/// Concurrent transforms per dev server. Each decode may hold up to
-/// `TransformLimits::max_decoded_pixels` across frames, so unbounded
-/// parallelism could exhaust memory on a page with many large images.
-const MAX_PARALLEL_TRANSFORMS: usize = 2;
+static POOL: LazyLock<tako_images::worker::Pool<worker::Container>> =
+    LazyLock::new(Default::default);
 
 pub(crate) fn is_image_request_path(path: &str) -> bool {
     path == PUBLIC_IMAGE_BASE_PATH
@@ -62,19 +61,22 @@ pub(crate) async fn try_handle(
             }
         };
 
-    let transformed = match transform_image_blocking(
-        source,
-        TransformOptions {
-            format: verified.format,
-            width: verified.width,
-            height: verified.height,
-            fit: verified.fit,
-            crop: verified.crop,
-            quality: verified.quality,
-        },
-        limits,
-    )
-    .await
+    let transformed = match POOL
+        .transform(
+            &target.app_id,
+            &source.bytes,
+            source.content_type.as_deref(),
+            TransformOptions {
+                format: verified.format,
+                width: verified.width,
+                height: verified.height,
+                fit: verified.fit,
+                crop: verified.crop,
+                quality: verified.quality,
+            },
+            &limits,
+        )
+        .await
     {
         Ok(transformed) => transformed,
         Err(error) => {
@@ -134,35 +136,6 @@ async fn load_image_source(
     }
 }
 
-async fn transform_image_blocking(
-    source: ImageSourceBytes,
-    options: TransformOptions,
-    limits: TransformLimits,
-) -> Result<tako_images::TransformedImage, ImageError> {
-    let permit = transform_slots()
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ImageError::TransformFailed)?;
-    tokio::task::spawn_blocking(move || {
-        // Held until the transform finishes, even if the request is dropped.
-        let _permit = permit;
-        transform_image(
-            &source.bytes,
-            source.content_type.as_deref(),
-            options,
-            &limits,
-        )
-    })
-    .await
-    .map_err(|_| ImageError::TransformFailed)?
-}
-
-fn transform_slots() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
-    static SLOTS: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    SLOTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_TRANSFORMS)))
-}
-
 async fn write_image_error(session: &mut Session, status: u16, body: &str) -> Result<bool> {
     let mut header = ResponseHeader::build(status, None)?;
     header.insert_header("Cache-Control", IMAGE_ERROR_CACHE_CONTROL)?;
@@ -180,20 +153,13 @@ async fn write_image_error(session: &mut Session, status: u16, body: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-    use tokio::time::timeout;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::time::Instant;
+    use tako_images::worker::IMAGE_WORKER_IDLE_TIMEOUT;
 
     #[tokio::test]
-    async fn bounds_parallel_image_transforms() {
-        let held = transform_slots()
-            .clone()
-            .acquire_many_owned(MAX_PARALLEL_TRANSFORMS as u32)
-            .await
-            .expect("occupy transform slots");
-        let source = ImageSourceBytes {
-            bytes: b"not an image".to_vec(),
-            content_type: None,
-        };
+    #[ignore = "requires Docker or Podman, a Linux image worker and its pinned base image"]
+    async fn isolated_local_worker_reuses_then_reaps_the_container() {
         let options = TransformOptions {
             format: tako_images::OutputFormat::Webp,
             width: 16,
@@ -202,24 +168,23 @@ mod tests {
             crop: None,
             quality: 80,
         };
-        let transform = tokio::spawn(transform_image_blocking(
-            source,
-            options,
-            TransformLimits::default(),
-        ));
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !transform.is_finished(),
-            "transform ran past the slot limit"
-        );
-
-        drop(held);
-        let result = timeout(Duration::from_secs(5), transform)
+        let limits = TransformLimits::default();
+        let invalid = POOL
+            .transform("app", b"not an image", None, options, &limits)
+            .await;
+        assert_eq!(invalid.unwrap_err(), ImageError::UnsupportedFormat);
+        let first = worker::active_containers().await;
+        assert_eq!(first.len(), 1);
+        let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=").unwrap();
+        let result = POOL
+            .transform("app", &png, Some("image/png"), options, &limits)
             .await
-            .expect("transform runs once a slot frees")
-            .expect("transform task");
-        assert_eq!(result.unwrap_err(), ImageError::UnsupportedFormat);
+            .unwrap();
+        assert_eq!(result.content_type, "image/webp");
+        assert!(result.bytes.starts_with(b"RIFF"));
+        assert_eq!(worker::active_containers().await, first);
+        POOL.reap(Instant::now() + IMAGE_WORKER_IDLE_TIMEOUT).await;
+        assert!(worker::active_containers().await.is_empty());
     }
 
     #[test]

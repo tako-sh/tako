@@ -111,6 +111,7 @@ pub fn run(
         .envs(child_env)
         .env_remove("TAKO_POSTGRES_URL")
         .env_remove("TAKO_POSTGRES_ROOT")
+        .env_remove("TAKO_BROKER_ROOT")
         .status()?;
 
     drop(databases);

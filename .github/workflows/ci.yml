@@ -178,9 +178,11 @@ jobs:
           sh scripts/build-server-installer.sh --check
           bun test scripts/tests
 
-      - name: Prepare the pinned PostgreSQL image
+      - name: Prepare pinned development containers
         run: |
           docker pull "$(cat tako-db/postgres.image)"
+          docker pull "$(cat tako-broker/nats.image)"
+          echo "TAKO_BROKER_ROOT=$RUNNER_TEMP/tako-broker" >> "$GITHUB_ENV"
           echo "TAKO_POSTGRES_ROOT=$RUNNER_TEMP/tako-postgres" >> "$GITHUB_ENV"
 
       - name: Run workspace tests
@@ -191,6 +193,7 @@ jobs:
           cargo test -p tako-cli --locked --test cli_integration -- --test-threads=1
           cargo test -p tako-network --locked --test '*'
           cargo test -p tako-compose --locked --test runtime --test detached
+          cargo test -p tako-broker --locked --no-default-features --features local local::tests -- --ignored
           cargo test -p tako-db --locked
           env -u TAKO_POSTGRES_ROOT cargo test -p tako-db --locked --test postgres -- --ignored
 
@@ -215,6 +218,7 @@ jobs:
           sudo sh scripts/ci-apt.sh libseccomp-dev
           cargo build --manifest-path tako-run/Cargo.toml --locked --release
           cargo build --locked -p tako-server --bin tako-runtime --bin tako-image-worker
+          TAKO_LINUX_IMAGE_WORKER="$PWD/target/debug/tako-image-worker" cargo test --locked -p tako-cli --bin tako-dev-server isolated_local_worker -- --ignored
           sudo install -m 0755 target/debug/tako-image-worker /usr/local/bin/tako-image-worker
           cargo build --locked -p tako-builder --bin tako-builder
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
@@ -373,9 +377,11 @@ jobs:
       - name: Add E2E bin to PATH
         run: echo "${{ github.workspace }}/.e2e-bin" >> "$GITHUB_PATH"
 
-      - name: Prepare the pinned PostgreSQL image
+      - name: Prepare pinned development containers
         run: |
           docker pull "$(cat tako-db/postgres.image)"
+          docker pull "$(cat tako-broker/nats.image)"
+          echo "TAKO_BROKER_ROOT=$RUNNER_TEMP/tako-broker" >> "$GITHUB_ENV"
           echo "TAKO_POSTGRES_ROOT=$RUNNER_TEMP/tako-postgres" >> "$GITHUB_ENV"
 
       - name: Run CLI tests
@@ -392,7 +398,7 @@ jobs:
           cd e2e/cli
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          sudo --preserve-env=GITHUB_TOKEN,TAKO_POSTGRES_ROOT env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
+          sudo --preserve-env=GITHUB_TOKEN,TAKO_POSTGRES_ROOT,TAKO_BROKER_ROOT env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
 
   cli-macos:
     name: CLI Tests (macOS)
@@ -460,7 +466,12 @@ jobs:
           cd e2e/cli
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          sudo --preserve-env=GITHUB_TOKEN,TAKO_POSTGRES_URL env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts
+          # Hosted Apple Silicon runners lack a Linux VM. Linux runs the full suite.
+          filters=()
+          if ! docker info >/dev/null 2>&1 && ! podman info >/dev/null 2>&1; then
+            filters=(-t 'tako dev fixtures')
+          fi
+          sudo --preserve-env=GITHUB_TOKEN,TAKO_POSTGRES_URL env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" "TAKO_BIN=$TAKO_BIN" TAKO_DEV_E2E=1 TAKO_TELEMETRY=0 bun test tests/dev.test.ts "${filters[@]}"
 
   links:
     name: Links
@@ -558,6 +569,7 @@ jobs:
           set -euo pipefail
           sh scripts/build-tako-run.sh --target-dir target
           cargo build -p tako-server -p tako-network-helper --locked --release
+          export TAKO_LINUX_IMAGE_WORKER="$PWD/target/release/tako-image-worker"
           cargo build -p tako-cli --bin tako --bin tako-dev-server --bin tako-dev-proxy --release
 
       - name: Upload server binary
@@ -589,7 +601,7 @@ jobs:
   build-aarch64-glibc:
     name: Build aarch64 (glibc)
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || needs.detect-changes.outputs.runtime == 'true')
+    if: needs.detect-changes.outputs.docs_only != 'true' && (github.event_name != 'pull_request' || needs.detect-changes.outputs.runtime == 'true' || needs.detect-changes.outputs.native_crypto == 'true')
     runs-on: ubuntu-26.04-arm
     # Build inside Debian 11 container for glibc 2.31 compat (same as x86_64)
     container: rust:1.98-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
@@ -615,6 +627,7 @@ jobs:
           set -euo pipefail
           sh scripts/build-tako-run.sh --target-dir target
           cargo build -p tako-server -p tako-network-helper --locked --release
+          export TAKO_LINUX_IMAGE_WORKER="$PWD/target/release/tako-image-worker"
           cargo build -p tako-cli --bin tako --bin tako-dev-server --bin tako-dev-proxy --release
 
       - name: Upload server binary
@@ -645,7 +658,7 @@ jobs:
   # Also validate native transport and crypto changes on macOS pull requests.
   build-darwin:
     name: Build macOS CLI (aarch64)
-    needs: [detect-changes]
+    needs: [detect-changes, build-aarch64-glibc]
     if: needs.detect-changes.outputs.docs_only != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.detect-changes.outputs.native_crypto == 'true')
     runs-on: macos-26
     steps:
@@ -663,12 +676,19 @@ jobs:
       - name: Verify release signatures
         run: bun test scripts/tests/test_release_verifier.test.ts
 
+      - name: Get the Linux arm64 image worker from this build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: bin-tako-server-linux-aarch64-glibc
+          path: .linux-arm64
+
       - name: Build
         env:
           TAKO_BUILD_SHA: ${{ github.sha }}
           TAKO_POSTHOG_PROJECT_TOKEN: ${{ secrets.TAKO_POSTHOG_PROJECT_TOKEN }}
         run: |
           set -euo pipefail
+          export TAKO_LINUX_IMAGE_WORKER="$PWD/.linux-arm64/tako-image-worker"
           cargo build -p tako-cli --bin tako --bin tako-dev-server --bin tako-dev-proxy --release --target aarch64-apple-darwin
           sh scripts/package-tako-app.sh \
             target/aarch64-apple-darwin/release/tako \

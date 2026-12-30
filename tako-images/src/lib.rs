@@ -9,6 +9,7 @@ use std::time::Duration;
 pub mod fetch;
 mod source;
 mod transform;
+pub mod worker;
 
 pub use source::{ImageSource, ip_is_private_or_local};
 use source::{parse_source, validate_pattern_list, validate_public_source_allowed};

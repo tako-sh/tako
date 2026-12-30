@@ -576,6 +576,7 @@ async fn spawn_app(
         .envs(env)
         .env_remove("TAKO_POSTGRES_URL")
         .env_remove("TAKO_POSTGRES_ROOT")
+        .env_remove("TAKO_BROKER_ROOT")
         .spawn()?;
 
     // Keep the read end; dropping the write end (OwnedFd) closes it in the parent

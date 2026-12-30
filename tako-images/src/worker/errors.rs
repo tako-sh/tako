@@ -1,4 +1,4 @@
-use tako_images::ImageError;
+use crate::ImageError;
 
 pub(super) fn image_error_code(error: &ImageError) -> &'static str {
     match error {

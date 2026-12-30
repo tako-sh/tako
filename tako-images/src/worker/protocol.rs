@@ -1,11 +1,11 @@
 use super::errors::{image_error_code, image_error_from_code};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use serde::{Deserialize, Serialize};
-use tako_images::{
+use crate::{
     ImageCrop, ImageError, ImageFit, OutputFormat, TransformLimits, TransformOptions,
     TransformedImage, transform_image,
 };
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct WorkerLimits {

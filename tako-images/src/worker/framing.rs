@@ -1,9 +1,9 @@
 use super::IMAGE_WORKER_FRAME_MAX_BYTES;
+use crate::ImageError;
 use std::io::{ErrorKind, Read, Write};
-use tako_images::ImageError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub(super) async fn write_worker_frame_async(
+pub async fn write_worker_frame_async(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     bytes: &[u8],
 ) -> Result<(), ImageError> {
@@ -22,7 +22,7 @@ pub(super) async fn write_worker_frame_async(
         .map_err(|_| ImageError::TransformFailed)
 }
 
-pub(super) async fn read_worker_frame_async(
+pub async fn read_worker_frame_async(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Result<Vec<u8>, ImageError> {
     let mut len = [0_u8; 4];

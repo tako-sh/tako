@@ -1,21 +1,11 @@
-mod errors;
-mod framing;
-mod pool;
 mod process;
-mod protocol;
+use std::{sync::LazyLock, time::Duration};
+use tako_images::{
+    ImageError, TransformLimits, TransformOptions, TransformedImage,
+    worker::{IMAGE_WORKER_IDLE_TIMEOUT as IDLE_TIMEOUT, Pool},
+};
 
-use pool::{acquire_worker_slot, run_worker_pool_request};
-use protocol::{WorkerRequest, decode_worker_response};
-use std::time::Duration;
-use tako_images::{ImageError, TransformLimits, TransformOptions, TransformedImage};
-
-const IMAGE_WORKER_EXECUTION_TIMEOUT: Duration = Duration::from_secs(30);
-const IMAGE_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const IMAGE_WORKER_FRAME_MAX_BYTES: usize = 64 * 1024 * 1024;
-const IMAGE_WORKER_MIN_CONCURRENCY: usize = 1;
-const IMAGE_WORKER_MAX_CONCURRENCY: usize = 2;
-const IMAGE_WORKER_QUEUE_CAPACITY: usize = 32;
-const IMAGE_LOG_SOURCE: &str = "images";
+static POOL: LazyLock<Pool<process::ImageWorkerProcess>> = LazyLock::new(Pool::default);
 
 pub(crate) async fn transform_in_worker(
     app_name: &str,
@@ -24,31 +14,78 @@ pub(crate) async fn transform_in_worker(
     options: TransformOptions,
     limits: &TransformLimits,
 ) -> Result<TransformedImage, ImageError> {
-    let _permit = acquire_worker_slot().await?;
-    let request = WorkerRequest::new(source, source_content_type, options, limits);
-    let input = serde_json::to_vec(&request).map_err(|_| ImageError::TransformFailed)?;
-    let output = run_worker_pool_request(app_name, input).await?;
-    decode_worker_response(&output, options.format)
+    POOL.transform(app_name, source, source_content_type, options, limits)
+        .await
 }
 
-/// Container entry point. The proxy is the only client, and owns the
-/// lifetime of this connection. No app directory or URL enters the worker.
 pub fn serve(path: &std::path::Path) -> Result<(), String> {
-    use std::{io::Write, os::unix::net::UnixStream};
-    let mut socket = UnixStream::connect(path).map_err(|e| e.to_string())?;
-    // The pool normally closes the connection first. Also bound the
-    // lifetime if the proxy hangs while holding an open socket.
+    let socket = std::os::unix::net::UnixStream::connect(path).map_err(|e| e.to_string())?;
     socket
-        .set_read_timeout(Some(IMAGE_WORKER_IDLE_TIMEOUT + Duration::from_secs(60)))
+        .set_read_timeout(Some(IDLE_TIMEOUT + Duration::from_secs(60)))
         .map_err(|e| e.to_string())?;
     socket
-        .set_write_timeout(Some(IMAGE_WORKER_EXECUTION_TIMEOUT))
+        .set_write_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| e.to_string())?;
-    socket.write_all(b"R").map_err(|e| e.to_string())?;
-    while let Some(input) = framing::read_worker_frame_sync(&mut socket)? {
-        let response = protocol::handle_request_bytes(&input);
-        let output = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-        framing::write_worker_frame_sync(&mut socket, &output)?;
+    tako_images::worker::serve(&socket, &socket)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    #[tokio::test]
+    #[ignore = "restarts a disposable installed rootless runtime with a live image worker"]
+    async fn installed_image_worker_reuses_then_reaps_the_task() {
+        // The HTTP error intentionally omits private runtime details. Keep
+        // the underlying OCI diagnostic in the test runner's captured log.
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        let tasks = || async {
+            tako_oci::client::list(&[
+                "sh.tako.kind=system".into(),
+                "sh.tako.service=images".into(),
+            ])
+            .await
+            .unwrap()
+        };
+        assert!(tasks().await.is_empty());
+        let options = TransformOptions {
+            format: tako_images::OutputFormat::Webp,
+            width: 16,
+            height: None,
+            fit: None,
+            crop: None,
+            quality: 75,
+        };
+        let limits = TransformLimits::default();
+        assert!(matches!(
+            transform_in_worker("example", b"invalid", None, options, &limits).await,
+            Err(ImageError::UnsupportedFormat)
+        ));
+        let first = tasks().await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["running"], true);
+        // Recovery must also adopt tasks that have no network attachment.
+        // Keep the original socket open and use it again after takeover.
+        assert!(
+            std::process::Command::new("systemctl")
+                .args(["--user", "restart", "tako-runtime.service"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let restored = tasks().await;
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0]["running"], true);
+        assert_eq!(restored[0]["id"], first[0]["id"]);
+        assert_eq!(restored[0]["pid"], first[0]["pid"]);
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=").unwrap();
+        let result = transform_in_worker("example", &png, Some("image/png"), options, &limits)
+            .await
+            .unwrap();
+        assert_eq!(result.content_type, "image/webp");
+        assert_eq!(tasks().await[0]["id"], first[0]["id"]);
+        POOL.reap(Instant::now() + IDLE_TIMEOUT).await;
+        assert!(tasks().await.is_empty());
     }
-    Ok(())
 }
