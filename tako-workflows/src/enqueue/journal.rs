@@ -326,16 +326,31 @@ impl Journal {
             // A full image may exceed a single NATS message. Its first
             // frame resets the index, subsequent frames append to it. The
             // entire batch shares one compare-and-set and one broker ack.
-            let full = last.is_multiple_of(128)
+            let due = last.is_multiple_of(128)
                 && (last.saturating_sub(first) >= 1023 || usage >= 256 << 20);
-            let frames = if full {
-                checkpoint(&tx, tables)?
+            let snapshot = if due {
+                let frames = checkpoint(&tx, tables)?;
+                match self.log.reserve_checkpoint(&frames) {
+                    Ok(()) => Some(frames),
+                    Err(error) => {
+                        // No frames have been sent. Preserve room for small
+                        // commits (including retention) and retry compaction
+                        // at the next interval. Never retry an ambiguous ack.
+                        tracing::warn!(%error, "Deferring workflow checkpoint");
+                        None
+                    }
+                }
             } else {
-                vec![encode(&Frame {
+                None
+            };
+            let full = snapshot.is_some();
+            let frames = match snapshot {
+                Some(frames) => frames,
+                None => vec![encode(&Frame {
                     version: 0,
                     full: false,
                     changes,
-                })?]
+                })?],
             };
             tx.execute("DELETE FROM delta", []).map_err(sql)?;
             let seq = match self.log.checkpoint(*applied, frames) {

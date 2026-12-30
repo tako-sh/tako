@@ -157,7 +157,7 @@ pub(super) async fn save(
     mut claim: Claim,
     reason: SnapshotReason,
 ) -> Result<DatabaseSnapshot, String> {
-    if let Some(primary) = initial_primary(state, stored)? {
+    if let Some(primary) = initial_primary(state, stored).await? {
         if primary.recovery || !claim.holder.owner.suffix.is_empty() {
             return Err(format!(
                 "this copy of {} cannot publish backups until it is restored",

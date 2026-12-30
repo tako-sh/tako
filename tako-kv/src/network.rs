@@ -26,6 +26,10 @@ pub(crate) struct Network {
 struct Pointer {
     generation: String,
     bucket: String,
+    // While staging, cleanup points at the candidate. The same CAS that
+    // installs it transfers cleanup responsibility to the displaced bucket.
+    cleanup: Option<String>,
+    imported: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Grant {
@@ -136,61 +140,93 @@ impl Network {
     fn stream(&self, bucket: &str) -> Stream {
         self.bus.namespace(&format!("kv/{bucket}"))
     }
-    fn read(&self, home: &str, id: &StoreId) -> Result<(u64, Pointer)> {
+    fn pointer(&self, home: &str, id: &StoreId) -> Result<(u64, Pointer)> {
         let row = self
             .catalog()
             .last(&address(home, id))
             .map_err(storage)?
             .ok_or(StoreError::Closed)?;
-        if row.bytes.is_empty() {
-            return Err(StoreError::Closed);
-        }
         Ok((
             row.seq,
             serde_json::from_slice(&row.bytes).map_err(storage)?,
         ))
     }
-    pub fn create(&self, id: &StoreId, generation: &str) -> Result<()> {
-        let catalog = self.catalog();
-        catalog.ensure().map_err(storage)?;
-        let key = address(&self.home, id);
-        let prior = catalog.last(&key).map_err(storage)?;
-        if let Some(row) = &prior
-            && !row.bytes.is_empty()
-        {
-            let p: Pointer = serde_json::from_slice(&row.bytes).map_err(storage)?;
-            if p.generation == generation {
-                return Ok(());
-            }
-            return Err(storage("namespace already exists"));
+    fn read(&self, home: &str, id: &StoreId) -> Result<(u64, Pointer)> {
+        let row = self.pointer(home, id)?;
+        if row.1.bucket.is_empty() {
+            return Err(StoreError::Closed);
         }
-        let p = Pointer {
-            generation: generation.into(),
-            bucket: generate_token(),
-        };
-        self.stream(&p.bucket).ensure().map_err(storage)?;
-        catalog
+        Ok(row)
+    }
+    fn publish(&self, id: &StoreId, seq: u64, p: &Pointer) -> Result<u64> {
+        self.catalog()
             .append(
-                &key,
-                serde_json::to_vec(&p).map_err(storage)?,
-                Some(prior.map_or(0, |r| r.seq)),
+                &address(&self.home, id),
+                serde_json::to_vec(p).map_err(storage)?,
+                Some(seq),
                 None,
             )
-            .map_err(storage)?;
-        Ok(())
+            .map_err(storage)
     }
-    pub fn delete(&self, id: &StoreId) -> Result<()> {
-        let (seq, p) = match self.read(&self.home, id) {
-            Ok(v) => v,
+    // Only the namespace authority may run lifecycle operations, serialized
+    // with imports. Read committed state even after a lost publication ack.
+    pub fn reconcile(&self, id: &StoreId) -> Result<()> {
+        let (seq, mut p) = match self.pointer(&self.home, id) {
+            Ok(row) => row,
             Err(StoreError::Closed) => return Ok(()),
             Err(e) => return Err(e),
         };
-        self.catalog()
-            .append(&address(&self.home, id), vec![], Some(seq), None)
-            .map_err(storage)?;
-        self.stream(&p.bucket).delete().map_err(storage)?;
-        self.changed(id);
+        if let Some(bucket) = p.cleanup.clone() {
+            if bucket == p.bucket {
+                return Err(storage("refusing to delete live namespace"));
+            }
+            // Invalidate any outstanding candidate CAS before reclaiming it.
+            let seq = self.publish(id, seq, &p)?;
+            self.stream(&bucket).delete().map_err(storage)?;
+            p.cleanup = None;
+            self.publish(id, seq, &p)?;
+        }
         Ok(())
+    }
+    pub fn primary(&self, id: &StoreId) -> Result<Option<String>> {
+        let (_, p) = self.read(&self.home, id)?;
+        Ok(p.imported.then_some(p.bucket))
+    }
+    pub fn create(&self, id: &StoreId, generation: &str) -> Result<()> {
+        self.catalog().ensure().map_err(storage)?;
+        self.reconcile(id)?;
+        let seq = match self.pointer(&self.home, id) {
+            Ok((seq, p)) if p.bucket.is_empty() => seq,
+            Ok((_, p)) if p.generation == generation => return Ok(()),
+            Ok(_) => return Err(storage("namespace already exists")),
+            Err(StoreError::Closed) => 0,
+            Err(e) => return Err(e),
+        };
+        let bucket = generate_token();
+        let mut p = Pointer {
+            generation: generation.into(),
+            bucket: String::new(),
+            cleanup: Some(bucket.clone()),
+            imported: false,
+        };
+        let stage = self.publish(id, seq, &p)?;
+        self.stream(&bucket).ensure().map_err(storage)?;
+        p.bucket = bucket;
+        p.cleanup = None;
+        self.publish(id, stage, &p)?;
+        Ok(())
+    }
+    pub fn delete(&self, id: &StoreId) -> Result<()> {
+        self.reconcile(id)?;
+        let (seq, mut p) = match self.read(&self.home, id) {
+            Ok(row) => row,
+            Err(StoreError::Closed) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        p.cleanup = Some(std::mem::take(&mut p.bucket));
+        self.publish(id, seq, &p)?;
+        self.changed(id);
+        self.reconcile(id)
     }
     pub fn grant(&self, scope: &str, ids: &BTreeSet<String>, token: &str) -> Result<()> {
         let mut names = BTreeMap::new();
@@ -339,12 +375,22 @@ impl Network {
         result
     }
     pub fn import(&self, id: &StoreId, path: &Path) -> Result<Stats> {
+        self.reconcile(id)?;
+        let result = self.install(id, path);
+        if let Err(error) = self.reconcile(id) {
+            tracing::warn!(%error,"KV cleanup will retry during housekeeping");
+        }
+        result
+    }
+
+    fn install(&self, id: &StoreId, path: &Path) -> Result<Stats> {
         let reader = export::Reader::open(path)?;
         reader.check()?;
         let (seq, mut p) = self.read(&self.home, id)?;
-        let previous = self.stream(&p.bucket);
-        p.bucket = generate_token();
-        let next = self.stream(&p.bucket);
+        let bucket = generate_token();
+        p.cleanup = Some(bucket.clone());
+        let stage = self.publish(id, seq, &p)?;
+        let next = self.stream(&bucket);
         next.ensure().map_err(storage)?;
         let mut stats = Stats::default();
         for row in reader.entries()? {
@@ -364,17 +410,9 @@ impl Network {
             stats.bytes += weight(&key, json.len());
             stats.expires += u64::from(expires != 0);
         }
-        self.catalog()
-            .append(
-                &address(&self.home, id),
-                serde_json::to_vec(&p).map_err(storage)?,
-                Some(seq),
-                None,
-            )
-            .map_err(storage)?;
-        if let Err(e) = previous.delete() {
-            tracing::warn!(%e,"retired namespace cleanup failed");
-        }
+        p.cleanup = Some(std::mem::replace(&mut p.bucket, bucket));
+        p.imported = true;
+        self.publish(id, stage, &p)?;
         Ok(stats)
     }
 }
@@ -427,6 +465,18 @@ mod tests {
             .unwrap();
         assert!(entries.iter().any(|(k, _, v)| k == "hot" && v == b"3"));
         assert!(entries.iter().any(|(k, _, v)| k == "key119" && v == b"123"));
+        let (seq, mut p) = n.read("host", &id).unwrap();
+        let candidate = generate_token();
+        p.cleanup = Some(candidate.clone());
+        n.publish(&id, seq, &p).unwrap();
+        n.stream(&candidate).ensure().unwrap();
+        let restarted = Network::new(n.bus.clone(), "host".into(), crate::system_clock());
+        restarted.reconcile(&id).unwrap();
+        assert!(n.bus.inspect(n.stream(&candidate).name()).is_err());
+        assert_eq!(restarted.primary(&id).unwrap(), None);
+        restarted.import(&id, &dest).unwrap();
+        assert!(restarted.primary(&id).unwrap().is_some());
+        assert!(n.bus.inspect(n.stream(&bucket).name()).is_err());
         n.mark(&id, rev);
         assert!(n.dirty(&id));
     }

@@ -261,6 +261,9 @@ fn multipart_checkpoint_has_a_single_fenced_commit() {
     ready(&stream);
     let leader = cluster.leader(&bus, &stream, 3);
     let data = || vec![vec![1; 4 << 20], vec![2; 4 << 20], vec![3; 512]];
+    assert!(stream.reserve_checkpoint(&vec![vec![1]; 1001]).is_err());
+    assert_eq!(stream.bounds().unwrap().1, 0, "preflight must not publish");
+    stream.reserve_checkpoint(&data()).unwrap();
     assert_eq!(stream.checkpoint(0, data()).unwrap(), 3);
     let err = stream.checkpoint(0, vec![vec![1], vec![2]]).unwrap_err();
     assert!(tako_broker::stream::conflict(&err), "{err}");

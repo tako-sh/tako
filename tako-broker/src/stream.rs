@@ -320,10 +320,16 @@ impl Stream {
         Ok(())
     }
     pub fn delete(&self) -> Result<()> {
-        self.bus
+        match self
+            .bus
             .link(self.kind)?
-            .api(&format!("STREAM.DELETE.{}", self.name), json!({}))?;
-        Ok(())
+            .api(&format!("STREAM.DELETE.{}", self.name), json!({}))
+        {
+            Ok(reply) if reply["success"] == true => Ok(()),
+            Err(e) if matches!(e.downcast_ref::<Rejected>(), Some(Rejected(10059))) => Ok(()),
+            Err(e) => Err(e),
+            _ => Err("stream deletion not confirmed".into()),
+        }
     }
     pub fn bounds(&self) -> Result<(u64, u64)> {
         self.bounds_at().map(|(first, last, _)| (first, last))
@@ -523,16 +529,15 @@ impl Stream {
         }
         Ok(ack["seq"].as_u64().ok_or("missing commit sequence")?)
     }
-    /// Keep every part of a workflow checkpoint in one JetStream transaction.
-    /// The leader checks the prior head at commit, just as for a single delta.
-    pub fn checkpoint(&self, expected: u64, mut frames: Vec<Vec<u8>>) -> Result<u64> {
-        if self.kind != Kind::Workflow || frames.is_empty() || frames.len() > 1000 {
-            return Err("invalid workflow checkpoint".into());
+    /// Check capacity *before* publishing any part. The caller may safely
+    /// choose an ordinary delta if the extra copy would exhaust disk space.
+    pub fn reserve_checkpoint(&self, frames: &[Vec<u8>]) -> Result<()> {
+        if self.kind != Kind::Workflow
+            || frames.len() > 1000
+            || frames.iter().any(|f| f.len() + 512 > 8 << 20)
+        {
+            return Err("checkpoint exceeds atomic batch limits".into());
         }
-        if frames.len() == 1 {
-            return self.append("commit", frames.pop().unwrap(), Some(expected), None);
-        }
-        let count = frames.len() as u64;
         let required: u64 = frames.iter().map(|b| b.len() as u64 + 512).sum();
         loop {
             let info = self.bus.inspect(&self.name)?;
@@ -543,10 +548,22 @@ impl Stream {
                 .as_u64()
                 .ok_or("missing stream reservation")?;
             if required + used <= reserved {
-                break;
+                return Ok(());
             }
             self.grow()?;
         }
+    }
+
+    /// Keep every part of a workflow checkpoint in one JetStream transaction.
+    /// The leader checks the prior head at commit, just as for a single delta.
+    pub fn checkpoint(&self, expected: u64, mut frames: Vec<Vec<u8>>) -> Result<u64> {
+        if self.kind != Kind::Workflow || frames.is_empty() || frames.len() > 1000 {
+            return Err("invalid workflow checkpoint".into());
+        }
+        if frames.len() == 1 {
+            return self.append("commit", frames.pop().unwrap(), Some(expected), None);
+        }
+        let count = frames.len() as u64;
         let c = self.bus.link(self.kind)?.client;
         let subject = format!("{}.commit", self.subject);
         let name = self.name.clone();

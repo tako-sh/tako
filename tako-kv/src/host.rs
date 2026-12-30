@@ -255,14 +255,33 @@ impl KvHost {
     pub fn uses_broker(&self) -> bool {
         self.inner.network.get().is_some()
     }
+    pub fn primary_bucket(&self, id: &StoreId) -> Result<Option<String>, HostError> {
+        let network = self
+            .inner
+            .network
+            .get()
+            .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
+        Ok(network.primary(id)?)
+    }
+    pub fn reconcile_namespace(&self, id: &StoreId) -> Result<(), HostError> {
+        if let Some(n) = self.inner.network.get() {
+            let Some(_guard) = self.inner.lifecycle.try_lock() else {
+                return Ok(());
+            };
+            n.reconcile(id)?;
+        }
+        Ok(())
+    }
     pub fn create_namespace(&self, id: &StoreId, generation: &str) -> Result<(), HostError> {
         if let Some(n) = self.inner.network.get() {
+            let _guard = self.inner.lifecycle.lock();
             n.create(id, generation)?;
         }
         Ok(())
     }
     pub fn delete_namespace(&self, id: &StoreId) -> Result<(), HostError> {
         if let Some(n) = self.inner.network.get() {
+            let _guard = self.inner.lifecycle.lock();
             n.delete(id)?;
         }
         Ok(())
@@ -571,6 +590,7 @@ impl KvHost {
             .store(id)
             .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
         if let Some(n) = self.inner.network.get() {
+            let _guard = self.inner.lifecycle.lock();
             return Ok(n.import(id, path)?);
         }
         Ok(store.import(path)?)

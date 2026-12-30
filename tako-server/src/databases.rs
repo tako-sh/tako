@@ -1113,7 +1113,7 @@ impl ServerState {
         };
         // Persist the publication guard before the database becomes visible.
         // After a crash the scheduler may run before the move resumes.
-        if let Err(error) = backups::mark_unrestored(self, &stored, recovery) {
+        if let Err(error) = backups::mark_unrestored(self, &stored, recovery, true).await {
             undo(false);
             return Err(error);
         }
@@ -1408,7 +1408,7 @@ impl ServerState {
             }
             // A former home can still hold stale data. Re-establish the guard
             // before the scheduler sees the new destination, even on a retry.
-            backups::mark_unrestored(self, &stored, true)?;
+            backups::mark_unrestored(self, &stored, true, false).await?;
         }
         let moved = match (&stored.secrets.backup, &backup) {
             (Some(old), Some(new)) => !tako_core::same_backup_destination(old, new),

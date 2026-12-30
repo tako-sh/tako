@@ -266,7 +266,7 @@ impl Claim {
 /// even if its configured bucket contains no confirmed backup.
 #[derive(Serialize, Deserialize)]
 struct InitialPrimary {
-    inode: u64,
+    identity: Primary,
     recovery: bool,
 }
 
@@ -274,7 +274,22 @@ fn unrestored_marker(state: &ServerState, name: &str) -> PathBuf {
     state.databases.database_dir(name).join("unrestored")
 }
 
-fn primary_inode(state: &ServerState, stored: &StoredDatabase) -> Result<u64, String> {
+#[derive(Serialize, Deserialize, PartialEq)]
+enum Primary {
+    Local(u64),
+    Broker(Option<String>),
+}
+
+async fn primary(state: &ServerState, stored: &StoredDatabase) -> Result<Primary, String> {
+    if stored.engine == DatabaseEngine::Kv && state.databases.kv.uses_broker() {
+        let host = state.databases.kv.clone();
+        let id = StoreId::parse(&stored.name)?;
+        return tokio::task::spawn_blocking(move || host.primary_bucket(&id))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(Primary::Broker)
+            .map_err(|e| e.to_string());
+    }
     use std::os::unix::fs::MetadataExt as _;
     let path = match stored.engine {
         DatabaseEngine::Sql => state.databases.database_path(&stored.name),
@@ -282,17 +297,25 @@ fn primary_inode(state: &ServerState, stored: &StoredDatabase) -> Result<u64, St
         DatabaseEngine::Kv => state.databases.kv_path(&stored.name).join("data"),
     };
     std::fs::metadata(path)
-        .map(|metadata| metadata.ino())
+        .map(|metadata| Primary::Local(metadata.ino()))
         .map_err(|e| format!("read the primary directory of {}: {e}", stored.name))
 }
 
-pub(super) fn mark_unrestored(
+pub(super) async fn mark_unrestored(
     state: &ServerState,
     stored: &StoredDatabase,
     recovery: bool,
+    creating: bool,
 ) -> Result<(), String> {
     let primary = InitialPrimary {
-        inode: primary_inode(state, stored)?,
+        identity: if creating
+            && stored.engine == DatabaseEngine::Kv
+            && state.databases.kv.uses_broker()
+        {
+            Primary::Broker(None)
+        } else {
+            primary(state, stored).await?
+        },
         recovery,
     };
     let bytes = serde_json::to_vec(&primary).map_err(|e| e.to_string())?;
@@ -300,7 +323,7 @@ pub(super) fn mark_unrestored(
         .map_err(|e| format!("mark the new copy of {}: {e}", stored.name))
 }
 
-fn initial_primary(
+async fn initial_primary(
     state: &ServerState,
     stored: &StoredDatabase,
 ) -> Result<Option<InitialPrimary>, String> {
@@ -312,7 +335,7 @@ fn initial_primary(
     };
     let primary: InitialPrimary = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid restore marker of {name}: {error}"))?;
-    if primary.inode != primary_inode(state, stored)? {
+    if primary.identity != self::primary(state, stored).await? {
         // A restore swapped the directory but stopped before clearing its marker.
         clear_unrestored(state, name)?;
         return Ok(None);
@@ -530,6 +553,17 @@ pub(crate) async fn housekeeping(state: &Arc<ServerState>) {
         // retried, so a transient error does not keep it unavailable until
         // the next restart.
         state.retry_database_registration(&stored.name).await;
+        if stored.engine == DatabaseEngine::Kv
+            && state.databases.kv.uses_broker()
+            && let Ok(id) = StoreId::parse(&stored.name)
+        {
+            let host = state.databases.kv.clone();
+            if let Ok(Err(error)) =
+                tokio::task::spawn_blocking(move || host.reconcile_namespace(&id)).await
+            {
+                tracing::warn!(%error,"Failed to reconcile staged KV bucket");
+            }
+        }
         let work = state.databases.work_dir(&stored.name);
         let removed = tokio::task::spawn_blocking(move || {
             remove_stale_work_dirs(&work, std::time::SystemTime::now())
@@ -931,7 +965,7 @@ pub(crate) async fn restore(
     // have finished while this waited for it.
     let stored = state.hosted_database(id)?;
     let backup = require_backup(&stored)?;
-    let original_inode = primary_inode(state, &stored)?;
+    let original = primary(state, &stored).await?;
     let remote = store(&backup)?;
     let mut claim = Claim::read(remote.as_ref(), &stored).await?;
     let source = claim.holder.clone();
@@ -949,8 +983,7 @@ pub(crate) async fn restore(
     if let Err(error) = &restored {
         // If the filesystem could not undo an exchange, the live primary
         // may already be on the new history. Never point it at the old one.
-        if claim.holder.epoch != source.epoch && primary_inode(state, &stored) != Ok(original_inode)
-        {
+        if claim.holder.epoch != source.epoch && primary(state, &stored).await != Ok(original) {
             return Err(format!(
                 "{error} (could not verify rollback, kept the restored archive)"
             ));
