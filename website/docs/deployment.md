@@ -113,9 +113,13 @@ For builds from source, run `tako deploy` from your checkout or CI runner. The C
 
 Each server stores identical layer bytes once in a private, content-addressed store. Different apps can share those bytes on disk. Uploads can only reuse layers from the authorized app and environment. A new app still uploads its layers even when another app has the same base image.
 
-Each retained release keeps its own image index and hard links to its layers. Rollback can reconstruct an uploaded image after the runtime cache is cleared. Removing an old release frees a layer for garbage collection only after the last release using it is gone. Keep the image store and app archives on the same filesystem with hard link support.
+Each retained release keeps its own image index and hard links to its layers. Rollback can reconstruct an uploaded image after the runtime cache is cleared. Garbage collection frees a layer once the last release or peer cache pin is gone. Keep the image store, network cache and app archives on the same filesystem with hard link support.
 
-The network shares release IDs, image digests and server locations through Raft. Each server keeps the image bytes locally. If a server fails, another target that already received the release can use its own copy. A new server needs a deployment from the project or a configured image. Losing the only copy of a local build requires a rebuild or restoration from backup.
+Raft stores release IDs, image digests and server locations. Each target keeps the image bytes locally. If a server fails, another target that already received the release can use its own copy.
+
+When you deploy to the entire network, a server that joins later can cache active builds from peers with the same CPU architecture. This includes locally built Compose services. The next deploy can reuse those layers. Run `tako deploy` to start the app on the new server. Setting an explicit `servers` list keeps that deployment out of peer caching.
+
+Peer caching needs a reachable copy and enough disk space. If all copies of a local build are lost, rebuild it from source. Keep the source and build inputs available.
 
 ### Generated images
 

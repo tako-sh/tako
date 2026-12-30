@@ -91,8 +91,8 @@ issuer signature does not replace native device signatures or pinned TLS.
 The CLI and server use protocol version `0`. The release control record must
 carry the same `protocol_version`. The CLI checks the server before deployment.
 Each deployment reads `server_info.arch` over authenticated management and
-maps it to `linux/amd64` or `linux/arm64`. The inventory does not store the
-architecture. Only the client or CI runs compilers, Dockerfile builds and
+maps it to `linux/amd64` or `linux/arm64`. Only the client or CI runs
+compilers, Dockerfile builds and
 Compose builds. Generated recipes use the same transport as user Dockerfiles.
 
 Every release declares a `release_kind`. A `container` declares exactly one of
@@ -124,7 +124,8 @@ account and is never mounted into a workload.
 The `prepare_image_upload` RPC returns the release path, independent
 `upload_required` and `preparation_required` flags, and `cached_layers`.
 Each cache entry maps an OCI layer diff ID (SHA-256 of uncompressed bytes)
-to its compressed length in a retained release for this app and environment.
+to its compressed length in a retained release or an active peer image for
+this app and environment.
 The active release takes priority. No other app or environment can supply an
 omitted layer, even when two releases share the same bytes on disk.
 The CLI sends any required upload to `POST /v0/management/release-images`
@@ -146,7 +147,7 @@ layer uses its own Zstd level 3 frame. Each omitted range describes a complete
 layer by diff ID (`id`), byte `offset` and compressed `length` in that tar.
 The CLI streams the remaining bytes in order, including tar headers and
 padding. The server fills each range from an earlier image in the upload
-or from an authorized retained release. It verifies the exact member boundaries
+or from the authorized release and peer caches. It verifies the exact member boundaries
 and digests before publication. On a cache miss the CLI retries once without
 relying on retained layers. Registry references contribute no image bytes.
 
@@ -228,6 +229,27 @@ the aggregate `current` flag. Neither rollback readiness nor authorization
 uses these reports. Each target retains the images it receives from the CLI.
 Servers pull externally built images from the references in the project file
 or Compose model. Raft carries no image layers.
+
+The CLI sets `cache_platform` on a release with bundled images when the
+environment targets the whole network. Each server checks the value against
+its own platform before including it in the catalog. Explicit server lists
+and registry-only releases omit the field. Only current local image IDs in
+committed reports for the same platform are eligible for peer transfer.
+
+Agents accept a single 32-byte config digest per private WireGuard TCP
+connection on port 9858 from verified server peers. The response is a
+big-endian u64 length and one image archive of at most 512 MiB. An unavailable
+image closes the connection. No release manifest, Compose model or secret
+record is transferred. This traffic uses a separate listener from Raft.
+
+A joining server tries the owners first, then other peers. It verifies the
+config ID, platform and layer digests and rechecks membership and eligibility
+before publishing a private cache directory by rename. Layer offers use only
+digests currently reported for that project and environment. The agent skips
+downloads under disk pressure and drops redundant and withdrawn cache pins
+after the catalog loads. Cached images never create a release or start an app.
+Existing installations need the updated network helper to allow TCP 9858
+between server peers. No public port is required for this transfer.
 
 Standalone releases use the same image for HTTP, workflow workers and the
 release hook. The `hook` and worker `command` fields carry argument arrays for

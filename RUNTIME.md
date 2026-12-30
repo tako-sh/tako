@@ -48,8 +48,27 @@ supervisor is unavailable long enough to fill its pipe.
 ## Storage and isolation
 
 The private release store deduplicates compressed distribution bytes. The
-upload protocol only advertises reuse from the authorized deployment's
-history. Release-local hard links pin the bytes needed to restore uploaded images.
+upload protocol advertises reusable layers from the authorized deployment's
+history and its current peer cache. Release-local hard links pin the bytes
+needed to restore uploaded images.
+
+### Image distribution
+
+The CLI sends each target its platform's build during deployment. A later
+joiner can fetch current network-wide builds from an owner or another warm
+peer over WireGuard. Explicit server lists opt that release out. The agent
+compares the committed catalog with local pins and downloads one missing
+image at a time. It drops disposable cache pins below 15% free disk space
+and resumes downloads at 20%. See [the transfer protocol](PROTOCOL.md#production-image-releases).
+
+This keeps a 512 MiB upload out of the 4 MiB Raft catalog. A snapshot
+identifies releases but cannot restore their layers. Existing deployments
+can restart from their retained archives during a partition. A new server
+needs a reachable copy or a fresh build. Warming a cache grants no placement
+or rollback rights. Database and KV backups have separate recovery paths.
+
+### Prepared images
+
 Prepared images and named volumes live under the service account’s
 `~/.local/share/tako-runtime`. Bundled images can be reconstituted from
 retained layers. For registry releases, transient systemd user units run Skopeo as the
