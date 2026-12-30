@@ -311,8 +311,7 @@ impl crate::ServerState {
         let lock = self.get_deploy_lock(app_name).await;
         let _guard = lock.lock().await;
 
-        // Drain workflow resources (worker, cron, enqueue socket). Runs stay
-        // in the workflow database until it is deleted with `tako db delete`.
+        // Drain local producers before retiring the shared history.
         self.workflows
             .stop(app_name, Duration::from_secs(120))
             .await;
@@ -366,6 +365,18 @@ impl crate::ServerState {
         let _ = std::fs::remove_dir_all(
             crate::compose_runtime::socket_root(&self.runtime.data_dir).join(project),
         );
+
+        let bus = self.databases.brokers.primary().bus.clone();
+        let scope = app_name.to_owned();
+        if let Err(error) = tokio::task::spawn_blocking(move || bus.retire_project(&scope))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|result| result.map_err(|e| e.to_string()))
+        {
+            return Response::error(format!(
+                "Could not retire project history. Retry deletion: {error}"
+            ));
+        }
 
         // Commit the durable deletion before detaching in-memory state or
         // removing files. A failure leaves the app registered, routable and

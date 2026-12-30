@@ -14,6 +14,8 @@ use std::{
 
 #[derive(Clone, Default)]
 pub struct Bus {
+    #[cfg(feature = "server")]
+    pub(crate) projects: Arc<OnceLock<crate::projects::Projects>>,
     links: Arc<RwLock<Option<[Connection; 3]>>>,
     #[cfg(feature = "local")]
     local: Option<Arc<crate::local::Local>>,
@@ -200,6 +202,22 @@ impl Bus {
     /// names containing dots, wildcards, and non-ASCII characters.
     pub fn namespace(&self, id: &str) -> Stream {
         self.resource(id, Kind::Kv)
+    }
+    pub fn project_scope(&self, app: &str) -> Result<String> {
+        #[cfg(feature = "server")]
+        if let Some(projects) = self.projects.get() {
+            return projects
+                .scope(self, app, false)?
+                .ok_or_else(|| "missing project scope".into());
+        }
+        Ok(app.to_owned())
+    }
+    #[cfg(feature = "server")]
+    pub fn retire_project(&self, app: &str) -> Result<()> {
+        if let Some(projects) = self.projects.get() {
+            projects.scope(self, app, true)?;
+        }
+        Ok(())
     }
     pub fn workflows(&self, app: &str) -> Stream {
         self.resource(app, Kind::Workflow)

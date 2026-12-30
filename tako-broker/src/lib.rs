@@ -7,6 +7,8 @@ mod config;
 #[cfg(feature = "local")]
 mod local;
 #[cfg(feature = "server")]
+mod projects;
+#[cfg(feature = "server")]
 pub use catalog::Inventory;
 #[cfg(feature = "server")]
 mod control;

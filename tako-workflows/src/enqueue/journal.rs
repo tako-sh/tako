@@ -283,7 +283,7 @@ fn checkpoint(db: &Connection, tables: &[Table]) -> Result<Vec<Vec<u8>>> {
 
 impl Journal {
     pub(super) fn open(bus: &Bus, app: &str, create: bool) -> Result<Self> {
-        let log = bus.workflows(app);
+        let log = bus.workflows(&bus.project_scope(app).map_err(unavailable)?);
         if create {
             log.ensure().map_err(unavailable)?;
         }

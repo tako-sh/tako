@@ -376,6 +376,18 @@ impl Brokers {
                 .truncate(false)
                 .open(root.join("owner.lock"))?,
         );
+        for (slot, broker) in self.admitted.iter() {
+            let projects = crate::projects::Projects::new(
+                id,
+                members.clone(),
+                root.join(format!("projects-{}", slot.0)),
+            )?;
+            broker
+                .bus
+                .projects
+                .set(projects)
+                .map_err(|_| "broker already initialized")?;
+        }
         let startup = Startup {
             root,
             network,
