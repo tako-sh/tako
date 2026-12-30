@@ -239,12 +239,16 @@ With `--json`, stdout receives a `starting` event with the URL. Wait for an HTTP
 ```bash
 tako build --push <repository:tag> [--platform <linux/amd64|linux/arm64>] [--env <env>]
 tako deploy [--image <repository@sha256:digest> | --service-image <service=repository@sha256:digest>] [--env <env>] [-y|--yes] [--description <text>]
+tako deploy --registry <registry/repository> [--env <env>]
+tako deploy --platform [--artifact <version>] [--env <env>]
 tako deploy --env production --dry-run --json
 ```
 
 `tako build` publishes both Linux platforms by default. Repeat `--platform` to select platforms. On capable Linux hosts the command uses the native builder; other hosts use Docker Buildx. Both paths need access to the destination registry. It can run in CI without a Tako network identity. Save the digest references returned by `--json` for promotion. See [Build images](/deployment/#build-images).
 
 `tako deploy` uses the environment's [network](#choosing-a-network) and records its ID in `[envs.<env>].network` in the selected project file; in an interactive terminal it offers to add a server when that network has none yet. Builds images on the client, transfers them over signed HTTPS, prepares every mapped server, runs the optional release command on the leader, rolls instances, and finalizes the release. Before a release command, Tako requests a backup of each bound [database](/databases/) and [KV store](/kv/) with backup storage configured. `--env` defaults to `production`. `development` is reserved for `tako dev`. Deploy requires the CLI, server, and release manifest to use the same protocol version; a mismatch fails before release commands, workflows, or app processes start. `--yes` skips confirmation.
+
+Use [`--registry`](/deployment/#share-a-build-across-servers) to publish once to a repository you choose. Use [`--platform`](/deployment/#deploy-to-a-platform-assignment) to take both the repository and server assignment from Console. Add `--artifact <version>` to reuse a retained Platform publication with the current project configuration. These modes exclude `--image` and `--service-image`. JSON results include the deployed `version` and an `images` map of published references keyed by service or `app` for a single image.
 
 On a network with one trusted server, a full client's deploy can create missing app SQL databases. A successful JSON deploy reports each new database in `created_databases` with its name and server. With multiple trusted servers, choose a home using `tako db create <name> --server <server>`. A restricted deploy client needs a full client to provision database access first.
 
@@ -293,16 +297,18 @@ For Compose, `tako delete` removes the entire group on the selected server and p
 ## Releases
 
 ```bash
-tako release list [--env <env>]
-tako release ls [--env <env>]
-tako release rollback <release-id> [--env <env>] [-y|--yes]
+tako release list [--env <env>] [--platform]
+tako release ls [--env <env>] [--platform]
+tako release rollback <release-id> [--env <env>] [--platform] [-y|--yes]
 ```
+
+With `--platform`, these commands target the servers currently assigned in Console. Without it, they use the project's normal server selection. The JSON list includes `artifact_versions` for reuse with `tako deploy --platform --artifact`. A Platform deployment reports the reusable publication ID in `artifact_version` and the resulting release ID in `version`.
 
 Release descriptions default to the commit subject for clean checkouts, `Uncommitted changes based on: <commit subject>` for dirty checkouts, or `Local source snapshot` without Git history. Set `tako deploy --description "Fix reconnect handling"` to override the description. The dirty status remains visible with a custom description. `release list --json` includes `description`, `commit_message`, `git_dirty`, and `sdk` for each release. `sdk` is `{ "language", "name", "version" }` for the Tako SDK detected at deploy time, or `null` when the release has none.
 
 Run `tako release list --env production --json` to compare a rollout across servers. Each entry in `servers` lists its `current` version, retained `versions`, and `source`. A reachable server reports `live`. If the connection fails, another server in the same network can supply the target's `last_reported` history and report `revision`. Treat that history as a hint. Only a live server can mark a build current in the combined `releases` list. A target with no usable response is `unavailable`.
 
-Compare `servers.<name>.reported` across targets to check the last committed build version, `manifest_sha256`, and `secrets_digest`. The digest identifies the applied secret record versions. The report can lag a live deployment, including a redeploy of the same build after rotating secrets.
+Compare `servers.<name>.reported` across targets to check the last committed build version, `manifest_sha256`, `git_commit`, `artifact` and `secrets_digest`. The Git ID describes the deployment checkout. The artifact identifies a local image configuration, a registry reference pinned by digest or a map of Compose service images. The secrets digest identifies the applied secret record versions. The report can lag a live deployment, including a redeploy of the same build after rotating secrets. `servers.<name>.retained` contains that server's last reported history. The combined list keeps the newest ten versions plus older active versions.
 
 Rollback checks each target's local archive, keeps its currently applied secrets, and reports partial failures individually. A peer's release history cannot substitute for a missing image.
 
@@ -473,11 +479,11 @@ tako broker status --json
 
 Running `create` again returns the existing broker. Create separate KV namespaces for independent data. `status` reports the private hostname (`broker.tako`), placement phase, generation, host IDs, control voters and learners, and whether the responding server is connected. Both commands accept the global `--network` option and require full access. On a cluster, `probe_replicas` counts current replicas of a dedicated health stream. A value below two signals a possible outage. Each stream has its own write quorum.
 
-| Servers | Broker placement | Failure tolerance |
-| --- | --- | --- |
-| 1 | One file-backed replica | Requires that host and its disk |
-| 2 | One replica, second server learns the control state | Requires the original host |
-| 3 or more | Three replicas after the transition finishes | One replica can go offline |
+| Servers   | Broker placement                                    | Failure tolerance               |
+| --------- | --------------------------------------------------- | ------------------------------- |
+| 1         | One file-backed replica                             | Requires that host and its disk |
+| 2         | One replica, second server learns the control state | Requires the original host      |
+| 3 or more | Three replicas after the transition finishes        | One replica can go offline      |
 
 Tako admits new servers automatically. When two learners catch up, the control group promotes them together. The original broker keeps serving until both new JetStream peers answer requests. Writes then pause while Tako snapshots the original broker, restores the streams and checks that both replicas have caught up. Keep the original server online and allow disk space for the snapshot and restored copy. Check for `phase: serving` and three entries in `hosts` before taking a host offline. Extra servers can run workloads without hosting replicas. Permanent replacement of a failed voter is currently a manual recovery operation.
 

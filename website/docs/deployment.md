@@ -143,16 +143,16 @@ Tako copies the full source first when the install needs it or the workspace lay
 
 The native cache budget defaults to 5 GiB. Set `TAKO_BUILDER_CACHE_MAX_BYTES` in the build client's environment to change it. Tako measures allocated disk space. Collection starts at 80% of the budget and aims for 60%. Each finished build or export can release unused layers while other worktrees keep building. Active builds protect the layers and directories they use. Exports protect only the final image layers. Active work can temporarily exceed the budget. When space is tight, Tako evicts entries in the following order, oldest use first within each group.
 
-| Native cache entry | Idle lifetime |
-| --- | --- |
-| Ordinary build step | 1 hour |
-| Compilation cache | 6 hours |
-| Dependency install step | 12 hours |
-| Package downloads | 48 hours |
-| Extracted runtime base | 12 hours |
-| Extracted builder base | 24 hours |
-| Compressed runtime base layers | 7 days |
-| Compressed builder base layers | 14 days |
+| Native cache entry             | Idle lifetime |
+| ------------------------------ | ------------- |
+| Ordinary build step            | 1 hour        |
+| Compilation cache              | 6 hours       |
+| Dependency install step        | 12 hours      |
+| Package downloads              | 48 hours      |
+| Extracted runtime base         | 12 hours      |
+| Extracted builder base         | 24 hours      |
+| Compressed runtime base layers | 7 days        |
+| Compressed builder base layers | 14 days       |
 
 Both forms of the base image share the same disk budget. When the extracted files expire, Tako can unpack the original layers again without a download. A base used for both building and running gets builder priority. Each concurrent build gets its own writable filesystem. Linux uses OverlayFS where available and otherwise creates a private disk copy or unpacks the layers directly.
 
@@ -196,6 +196,37 @@ Use matching CLI, server and SDK versions. Plan a maintenance window for statefu
 4. Switch traffic after verification. Run `tako status --json` and check requests, workflow processing and persistence. The new server can roll back to releases deployed there.
 
 Bun apps run from source by default. To compile the app and install its dependencies during the build, add `compile = true` beside `runtime = "bun"` before rebuilding. To switch an existing [Node.js](/fetch-handler/) or [Next.js](/nextjs/) Dockerfile project to a generated image, replace `container` and the custom `dev` command with the settings in its guide. Test either change with `tako preview`.
+
+### Share a build across servers
+
+By default, `tako deploy` sends images directly to the selected servers. You can deploy without a registry, an S3 bucket or a Platform account.
+
+To publish during deployment, give Tako a repository without a tag. Configure push access on the build machine and pull access on each server. Tako builds for the selected servers' architectures, pushes under a unique tag, and sends each server the immutable digest. Save the `images` map from the JSON result to reuse these images later. Manage retention in the registry and keep the digests you need for recovery.
+
+```bash
+tako deploy --registry ghcr.io/example/store --env production --json
+```
+
+For Compose, each built service gets a repository such as `ghcr.io/example/store-api`. Pin every external service image by digest so a later pull gets the same dependency.
+
+### Deploy to a Platform assignment
+
+With [delegated deploy access](/networks/#delegate-cli-access-with-tako-platform), use `--platform` to look up the registry and server assignments for the environment. The Console operator configures a registry. Under **Servers**, assign linked servers to the environment. Preview the targets from your project checkout.
+
+```bash
+tako deploy --platform --env production --dry-run --json
+tako deploy --platform --env production --json
+```
+
+The second command records the published image references in Console before rollout. Console keeps the ten most recent publications per environment. A publication alone does not confirm a successful rollout. Check `tako release list --platform --env production` for server status.
+
+To deploy the same images to a newly assigned server, use `artifact_version` from the deploy result or choose a version from `artifact_versions` in `tako release list --platform --json`. The registry must still have images for every target architecture.
+
+```bash
+tako deploy --platform --env production --artifact <version>
+```
+
+This skips the build and uses the current checkout's launch configuration, external Compose dependencies and environment bindings. Use the original project revision for a repeatable deployment. The resulting release ID (`version`) can change while the published `artifact_version` stays the same. For a rollback to a locally retained release, use `tako release rollback <release-id> --platform --env production`. Changing a server assignment alone never starts or removes workloads.
 
 ### Deploy an image built in CI
 

@@ -206,8 +206,9 @@ It cannot recover old values. Releasing the same version again updates its pin.
 The artifact has a `kind`. A `local` artifact identifies an image configuration
 by its `sha256:` digest on that server. A `registry` artifact gives a pullable
 `reference` pinned by manifest or index digest. A `compose` artifact maps
-`services` to local or registry images and fits in 8 KiB. An absent artifact
-means the server could not establish a complete set of pins. The replicated
+`services` to local or registry images and fits in 8 KiB. Direct deployments
+can omit services with mutable tags. Shared publication requires all pins.
+The replicated
 catalog shares identical build metadata across owners. Deployment time,
 active status, ordering and secrets digest belong to each copy.
 
@@ -355,7 +356,7 @@ Every reply is `tako_core::Response`: `{"status":"ok","data":...}` or `{"status"
 
 | `code`                   | Meaning                                                                                                                                                            | Replies to                                                                                            |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
-| `run_not_owned`          | The run is no longer owned by this claim (lease expired, cancelled, finished)  .                                                                                   | `heartbeat_run`, `save_step`, `complete_run`, `cancel_run`, `fail_run`, `defer_run`, `wait_for_event` |
+| `run_not_owned`          | The run is no longer owned by this claim (lease expired, cancelled, finished) .                                                                                    | `heartbeat_run`, `save_step`, `complete_run`, `cancel_run`, `fail_run`, `defer_run`, `wait_for_event` |
 | `run_id_conflict`        | The supplied run ID belongs to a different workflow or payload.                                                                                                    | `enqueue_run`; network `enqueue`                                                                      |
 | `invalid_request`        | The command is malformed, not accepted on this socket, or has an invalid run ID, address, channel payload, or close target. Retrying cannot succeed.               | any command; network requests                                                                         |
 | `channel_unknown`        | The publisher's loaded build, or the recipient app, does not define the channel.                                                                                   | `channel_publish`, `channel_close`; network `publish`                                                 |
