@@ -293,6 +293,9 @@ pub(super) async fn ensure_quorum(
             Some((id, serde_json::from_value(data).ok()?))
         })
         .buffer_unordered(8)
+        // Collect one fresh view even if an unrelated learner stalls.
+        // The ordinary broker command can otherwise wait for ten minutes.
+        .take_until(tokio::time::sleep(std::time::Duration::from_secs(10)))
         .filter_map(std::future::ready)
         .collect::<Vec<_>>()
         .await;
