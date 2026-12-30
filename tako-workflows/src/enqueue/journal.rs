@@ -317,40 +317,28 @@ impl Journal {
             {
                 return Ok(results);
             }
-            // A full image may exceed a single NATS message. Its first
-            // frame resets the index, subsequent frames append to it. The
-            // entire batch shares one compare-and-set and one broker ack.
+            // Bound replay time and keep enough reserved space for a new
+            // checkpoint. At capacity, pruning can still replace the entire
+            // log with a smaller image even when no more deltas would fit.
             let due = last.is_multiple_of(128)
-                && (last.saturating_sub(first) >= 1023 || usage >= 256 << 20);
-            let snapshot = if due {
-                let frames = frames(&tx, tables.iter().map(|t| t.dump.as_str()), true)?;
-                match self.log.reserve_checkpoint(&frames) {
-                    Ok(()) => Some(frames),
-                    Err(error) => {
-                        // No frames have been sent. Preserve room for small
-                        // commits (including retention) and retry compaction
-                        // at the next interval. Never retry an ambiguous ack.
-                        tracing::warn!(%error, "Deferring workflow checkpoint");
-                        None
-                    }
-                }
-            } else {
+                && (last.saturating_sub(first) >= 1023 || usage.bytes >= 256 << 20);
+            let delta = if due {
                 None
+            } else {
+                let parts = frames(&tx, ["SELECT t,id,record FROM delta ORDER BY rowid"], false)?;
+                usage.fits_delta(&parts).then_some(parts)
             };
-            let full = snapshot.is_some();
-            let frames = match snapshot {
-                Some(frames) => frames,
+            let full = delta.is_none();
+            let frames = match delta {
+                Some(parts) => parts,
                 None => {
-                    let parts =
-                        frames(&tx, ["SELECT t,id,record FROM delta ORDER BY rowid"], false)?;
-                    if parts.len() > 1 {
-                        self.log.reserve_checkpoint(&parts).map_err(unavailable)?;
-                    }
+                    let parts = frames(&tx, tables.iter().map(|t| t.dump.as_str()), true)?;
+                    self.log.reserve_checkpoint(&parts).map_err(unavailable)?;
                     parts
                 }
             };
             tx.execute("DELETE FROM delta", []).map_err(sql)?;
-            let seq = match self.log.checkpoint(*applied, frames) {
+            let seq = match self.log.checkpoint(*applied, frames, full) {
                 Ok(seq) => seq,
                 Err(e) if tako_broker::stream::conflict(&e) => continue,
                 // A missing ack may mean the commit succeeded. Never replay
@@ -360,9 +348,6 @@ impl Journal {
             tx.commit()
                 .map_err(|_| ClientError::Uncertain("local index commit failed".into()))?;
             *applied = seq;
-            if full && let Err(error) = self.log.compact(last + 1) {
-                tracing::warn!(%error,"Workflow history compaction deferred");
-            }
             return Ok(results);
         }
         Err(unavailable("concurrent workflow commits"))

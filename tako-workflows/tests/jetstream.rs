@@ -252,6 +252,55 @@ fn sync_interval() {
 
 #[test]
 #[ignore = "requires nats-server in PATH"]
+fn full_account_still_allows_retention_and_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::new(root.path(), 49, 1).with_full_workflow_account();
+    cluster.start();
+    let bus = cluster.connect(0);
+    let stream = bus.workflows(APP);
+    ready(&stream);
+    let db = open(&bus);
+    let mut completed = 0;
+    // Unique payloads force real storage pressure despite compression.
+    for _ in 0..256 {
+        let payload = Value::String(nanoid::nanoid!(32_000));
+        match db.enqueue("example", &payload, &EnqueueOpts::default()) {
+            Ok(run) => {
+                db.cancel_run(&run.id).unwrap();
+                completed += 1;
+            }
+            Err(RunsDbError::Hosted(tako_db::client::ClientError::Unavailable(_))) => break,
+            Err(error) => panic!("unexpected enqueue failure: {error}"),
+        }
+    }
+    assert!((1..256).contains(&completed));
+    let last = stream.bounds().unwrap().1;
+    let payload = Value::String(nanoid::nanoid!(48_000));
+    assert!(
+        db.enqueue("example", &payload, &EnqueueOpts::default())
+            .is_err()
+    );
+    assert_eq!(stream.bounds().unwrap().1, last);
+    drop(db);
+    let db = open(&bus);
+    assert_eq!(db.prune_finished_before(i64::MAX, 256).unwrap(), completed);
+    let run = db
+        .enqueue("example", &payload, &EnqueueOpts::default())
+        .unwrap();
+    assert!(
+        stream.bounds().unwrap().0 > 1,
+        "rollup must remove old history"
+    );
+    let fresh = open(&bus);
+    let next = fresh
+        .claim("worker", &["example".to_owned()], 60_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.id, run.id);
+}
+
+#[test]
+#[ignore = "requires nats-server in PATH"]
 fn multipart_checkpoint_has_a_single_fenced_commit() {
     let root = tempfile::tempdir().unwrap();
     let mut cluster = Cluster::new(root.path(), 29, 3);
@@ -264,16 +313,19 @@ fn multipart_checkpoint_has_a_single_fenced_commit() {
     assert!(stream.reserve_checkpoint(&vec![vec![1]; 1001]).is_err());
     assert_eq!(stream.bounds().unwrap().1, 0, "preflight must not publish");
     stream.reserve_checkpoint(&data()).unwrap();
-    assert_eq!(stream.checkpoint(0, data()).unwrap(), 3);
-    let err = stream.checkpoint(0, vec![vec![1], vec![2]]).unwrap_err();
+    stream.append("commit", vec![0], Some(0), None).unwrap();
+    assert_eq!(stream.checkpoint(1, data(), true).unwrap(), 4);
+    let err = stream
+        .checkpoint(0, vec![vec![1], vec![2]], true)
+        .unwrap_err();
     assert!(tako_broker::stream::conflict(&err), "{err}");
-    assert_eq!(stream.bounds().unwrap(), (1, 3));
+    assert_eq!(stream.bounds().unwrap(), (2, 4));
     cluster.kill(leader);
     let live = cluster.connect((leader + 1) % 3);
     let stream = live.workflows("chunks");
     cluster.leader(&live, &stream, 2);
     for (i, bytes) in data().into_iter().enumerate() {
-        let record = stream.next(i as u64 + 1).unwrap().unwrap();
+        let record = stream.next(i as u64 + 2).unwrap().unwrap();
         assert!(record.bytes == bytes);
     }
 }

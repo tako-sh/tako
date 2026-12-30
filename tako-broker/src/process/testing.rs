@@ -50,6 +50,15 @@ impl Cluster {
         }
     }
 
+    /// Leave room for exactly one initial workflow stream, with no growth.
+    pub fn with_full_workflow_account(mut self) -> Self {
+        assert_eq!(self.hosts.len(), 1);
+        let config = &mut self.hosts[0].1;
+        assert!(config.contains("max_file: 8GB"));
+        *config = config.replace("max_file: 8GB", "max_file: 8MB");
+        self
+    }
+
     pub fn with_default_sync(mut self) -> Self {
         for (_, conf, _) in &mut self.hosts {
             *conf = conf.replace("    sync_interval: always\n", "");

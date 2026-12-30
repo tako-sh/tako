@@ -73,6 +73,23 @@ pub struct Record {
     pub subject: String,
     pub bytes: Vec<u8>,
 }
+
+pub struct Usage {
+    pub bytes: u64,
+    reserved: u64,
+}
+
+// Allow for the subject, headers and file-store framing of each message.
+fn batch_bytes(frames: &[Vec<u8>]) -> u64 {
+    frames.iter().map(|b| b.len() as u64 + 512).sum()
+}
+
+impl Usage {
+    /// Keep room for the next compacted image even if the account cannot grow.
+    pub fn fits_delta(&self, frames: &[Vec<u8>]) -> bool {
+        frames.len() <= 1000 && self.bytes + batch_bytes(frames) <= self.reserved / 2
+    }
+}
 #[derive(Debug, thiserror::Error)]
 #[error("JetStream rejected operation ({0})")]
 pub struct Rejected(pub u64);
@@ -304,6 +321,7 @@ impl Stream {
                 });
                 if self.kind == Kind::Workflow {
                     cfg["allow_atomic"] = json!(true);
+                    cfg["allow_rollup_hdrs"] = json!(true);
                 }
                 if self.kind == Kind::Kv {
                     cfg["max_msgs_per_subject"] = json!(1);
@@ -317,7 +335,8 @@ impl Stream {
         };
         let config = &info["config"];
         if config["num_replicas"] != c.replicas
-            || (self.kind == Kind::Workflow && config["allow_atomic"] != true)
+            || (self.kind == Kind::Workflow
+                && (config["allow_atomic"] != true || config["allow_rollup_hdrs"] != true))
             || (self.kind == Kind::Replay
                 && !matches!(config["max_bytes"].as_i64(), Some(1..=REPLAY_LIMIT)))
             || config["storage"] != "file"
@@ -358,14 +377,19 @@ impl Stream {
             .map(|(first, last, time, _)| (first, last, time))
     }
 
-    pub fn bounds_with_usage(&self) -> Result<(u64, u64, String, u64)> {
+    pub fn bounds_with_usage(&self) -> Result<(u64, u64, String, Usage)> {
         let info = self.bus.inspect(&self.name)?;
         let s = &info["state"];
         Ok((
             s["first_seq"].as_u64().ok_or("no first sequence")?,
             s["last_seq"].as_u64().ok_or("no last sequence")?,
             info["ts"].as_str().ok_or("missing broker time")?.to_owned(),
-            s["bytes"].as_u64().ok_or("missing usage")?,
+            Usage {
+                bytes: s["bytes"].as_u64().ok_or("missing usage")?,
+                reserved: info["config"]["max_bytes"]
+                    .as_u64()
+                    .ok_or("missing reservation")?,
+            },
         ))
     }
     /// Go through the stream leader. Direct gets may read a lagging replica.
@@ -556,8 +580,8 @@ impl Stream {
         }
         Ok(ack["seq"].as_u64().ok_or("missing commit sequence")?)
     }
-    /// Check capacity *before* publishing any part. The caller may safely
-    /// choose an ordinary delta if the extra copy would exhaust disk space.
+    /// Both this image and its replacement must fit. Never borrow the
+    /// second half of the reservation for ordinary writes.
     pub fn reserve_checkpoint(&self, frames: &[Vec<u8>]) -> Result<()> {
         if self.kind != Kind::Workflow
             || frames.len() > 1000
@@ -565,7 +589,7 @@ impl Stream {
         {
             return Err("checkpoint exceeds atomic batch limits".into());
         }
-        let required: u64 = frames.iter().map(|b| b.len() as u64 + 512).sum();
+        let required = batch_bytes(frames);
         loop {
             let info = self.bus.inspect(&self.name)?;
             let used = info["state"]["bytes"]
@@ -574,7 +598,7 @@ impl Stream {
             let reserved = info["config"]["max_bytes"]
                 .as_u64()
                 .ok_or("missing stream reservation")?;
-            if required + used <= reserved {
+            if required + used <= reserved && required <= reserved / 2 {
                 return Ok(());
             }
             self.grow()?;
@@ -583,11 +607,11 @@ impl Stream {
 
     /// Keep every part of a workflow checkpoint in one JetStream transaction.
     /// The leader checks the prior head at commit, just as for a single delta.
-    pub fn checkpoint(&self, expected: u64, mut frames: Vec<Vec<u8>>) -> Result<u64> {
+    pub fn checkpoint(&self, expected: u64, mut frames: Vec<Vec<u8>>, full: bool) -> Result<u64> {
         if self.kind != Kind::Workflow || frames.is_empty() || frames.len() > 1000 {
             return Err("invalid workflow checkpoint".into());
         }
-        if frames.len() == 1 {
+        if !full && frames.len() == 1 {
             return self.append("commit", frames.pop().unwrap(), Some(expected), None);
         }
         let count = frames.len() as u64;
@@ -604,6 +628,11 @@ impl Stream {
                 headers.insert("Nats-Batch-Sequence", (i + 1).to_string().as_str());
                 if i == 0 {
                     headers.insert("Nats-Expected-Last-Sequence", expected.to_string().as_str());
+                    // Replace the old prefix as part of this same atomic
+                    // publish. A lost reply never leaves a purge to retry.
+                    if full {
+                        headers.insert("Nats-Rollup", "all");
+                    }
                 }
                 if i as u64 + 1 == count {
                     headers.insert("Nats-Batch-Commit", "1");
@@ -628,14 +657,5 @@ impl Stream {
             return Err("invalid atomic checkpoint acknowledgment".into());
         }
         Ok(expected + count)
-    }
-
-    /// Remove the prefix strictly before a committed checkpoint.
-    pub fn compact(&self, before: u64) -> Result<()> {
-        self.bus.link(self.kind)?.api(
-            &format!("STREAM.PURGE.{}", self.name),
-            json!({"seq":before}),
-        )?;
-        Ok(())
     }
 }

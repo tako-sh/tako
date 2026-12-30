@@ -1,7 +1,7 @@
 //! Shared transactional workflow queries. On a native network the journal
 //! runs each batch on its local index and atomically appends the row changes.
-//! Local development uses a database pipeline. Both engines use the same
-//! guarded SQL mutations for leases, deduplication and scheduling.
+//! Local development uses the same JetStream journal. The database fixture
+//! exercises the same SQL mutations for leases, deduplication and scheduling.
 
 mod schema;
 pub use schema::statements as schema_statements;
