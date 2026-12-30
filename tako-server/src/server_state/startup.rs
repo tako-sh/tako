@@ -179,6 +179,7 @@ impl ServerState {
             load_balancer,
             native_services: Default::default(),
             cert_manager,
+            recovering_routes: AtomicBool::new(false),
             proxy_progress: acme_client
                 .as_ref()
                 .map(|c| c.proxy_progress.clone())

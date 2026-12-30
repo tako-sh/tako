@@ -111,7 +111,7 @@ EOF
 Description=Tako Server HTTP and TLS proxy
 Requires=tako-proxy.socket
 Wants=tako-agent.service
-After=tako-proxy.socket tako-agent.service
+After=tako-proxy.socket
 
 [Service]
 Type=notify
@@ -136,6 +136,7 @@ RestartSec=1
 WatchdogSec=30s
 LimitNOFILE=1048576
 KillMode=mixed
+TimeoutStartSec=180
 TimeoutStopSec=30min
 [Install]
 WantedBy=multi-user.target

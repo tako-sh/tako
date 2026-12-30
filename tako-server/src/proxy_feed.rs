@@ -154,6 +154,7 @@ struct Deployment {
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Snapshot {
+    recovering: bool,
     sql: crate::databases::gateway::Routes,
     apps: BTreeMap<String, Deployment>,
     challenges: BTreeMap<String, String>,
@@ -163,6 +164,7 @@ struct Snapshot {
 
 impl Snapshot {
     fn capture(state: &ServerState) -> Self {
+        let recovering = state.recovering_routes.load(Ordering::Acquire);
         let manager = state.project_manager();
         let mut apps = BTreeMap::new();
         for id in manager.list_projects() {
@@ -216,6 +218,7 @@ impl Snapshot {
             });
         }
         Self {
+            recovering,
             sql: state.databases.sql_routes(),
             apps,
             draining: state.is_draining(),
@@ -269,6 +272,9 @@ impl View {
             }
         }
         self.sql.publish(snapshot.sql)?;
+        if snapshot.recovering {
+            return Ok(());
+        }
         let manager = self.lb.project_manager();
         let mut routes = RouteTable::default();
         let mut prepared = Vec::new();
@@ -582,7 +588,7 @@ impl View {
     pub(crate) async fn subscribe(&self) -> io::Result<()> {
         let path = self.lb.project_manager().agent.clone().unwrap();
         let mut observers = Observers::default();
-        let mut socket = connect_agent(&path).await?;
+        let mut socket = timeout(Duration::from_secs(165), connect_loop(&path)).await??;
         timeout(DEADLINE, refresh(self, &mut socket, &mut observers)).await??;
         let view = self.clone();
         tokio::spawn(async move {
@@ -613,26 +619,27 @@ impl View {
 // An agent upgrade briefly removes the socket. Retry only connection
 // establishment. Replaying a partly sent wake could start an extra replica.
 async fn connect_agent(path: &Path) -> io::Result<UnixStream> {
-    timeout(DEADLINE, async {
-        loop {
-            match UnixStream::connect(path).await {
-                Ok(socket) => {
-                    check_peer(&socket)?;
-                    return Ok(socket);
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                    ) =>
-                {
-                    sleep(TICK).await
-                }
-                Err(error) => return Err(error),
+    timeout(DEADLINE, connect_loop(path)).await?
+}
+
+async fn connect_loop(path: &Path) -> io::Result<UnixStream> {
+    loop {
+        match UnixStream::connect(path).await {
+            Ok(socket) => {
+                check_peer(&socket)?;
+                return Ok(socket);
             }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) =>
+            {
+                sleep(TICK).await
+            }
+            Err(error) => return Err(error),
         }
-    })
-    .await?
+    }
 }
 
 pub(crate) async fn wake(path: &Path, id: &str, lb: &LoadBalancer) -> io::Result<()> {
@@ -841,6 +848,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sql_bootstrap_does_not_publish_an_incomplete_http_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path());
+        let view = View::new(dir.path());
+        let mut observers = Observers::default();
+        let id = state.project_manager().list_projects().pop().unwrap();
+        view.publish(Snapshot::capture(&state), &mut observers)
+            .unwrap();
+        state.recovering_routes.store(true, Ordering::Release);
+        state.project_manager().remove_project(&id);
+        view.publish(Snapshot::capture(&state), &mut observers)
+            .unwrap();
+        assert!(view.lb.get_backend(&id).is_some());
+        state.recovering_routes.store(false, Ordering::Release);
+        view.publish(Snapshot::capture(&state), &mut observers)
+            .unwrap();
+        assert!(view.lb.get_backend(&id).is_none());
+    }
+
+    #[tokio::test]
     async fn proxy_keeps_last_routes_when_agent_exits_and_reconnects() {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path());
@@ -866,6 +893,7 @@ mod tests {
             send(
                 &mut socket,
                 &serde_json::to_vec(&Snapshot {
+                    recovering: false,
                     sql: tako_db::DatabaseHost::new(Default::default())
                         .sql_routes(None)
                         .into(),

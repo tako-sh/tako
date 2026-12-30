@@ -100,6 +100,7 @@ pub struct ServerState {
     pub(crate) cert_manager: Arc<CertManager>,
     pub(crate) acme_client: Option<Arc<AcmeClient>>,
     pub(crate) proxy_progress: crate::proxy_feed::Progress,
+    pub(crate) recovering_routes: AtomicBool,
     pub(crate) challenge_tokens: ChallengeTokens,
     pub(crate) routes: Arc<SyncRwLock<RouteTable>>,
     pub(crate) management_lock: Arc<tokio::sync::Mutex<()>>,

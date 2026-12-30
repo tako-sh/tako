@@ -218,18 +218,38 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| e.to_string())?;
         state.start_release_publication();
     }
-    if let Err(e) = rt.block_on(async {
+    let database_network = native_config
+        .as_ref()
+        .zip(native_services.as_ref())
+        .map(|(config, proxy)| (config.server_id.to_string(), proxy.clone()));
+    rt.block_on(state.start_databases(database_network))?;
+    rt.block_on(async {
         let _guard = state.management_lock.lock().await;
         crate::drain_observer::spawn(&rt, state.clone());
         state.ensure_internal_socket_started()?;
-        // One app that cannot start must not keep the server, and so every
-        // other app and the management API, down: it stays in the error
-        // state with its last error until a deploy or start fixes it.
-        state.restore_at_startup(recovery_mode).await
-    }) {
-        tracing::error!("Failed to restore server state: {}", e);
-        return Err(e.into());
-    }
+        let prepared = state.prepare_startup(recovery_mode).await?;
+        // SDK sockets and SQL bindings must be usable by startup probes.
+        // A surviving proxy keeps its HTTP routes until all projects have
+        // been adopted, including replicas that scaled up from zero.
+        state
+            .recovering_routes
+            .store(true, std::sync::atomic::Ordering::Release);
+        crate::proxy_feed::listen(state.clone()).await?;
+        #[cfg(target_os = "linux")]
+        tako_socket::activation::ready();
+        if prepared
+            .iter()
+            .any(|(app, _)| !app.config.read().databases.is_empty())
+            && let Err(error) = state.proxy_progress.wait_for_bindings().await
+        {
+            tracing::warn!(%error, "Proxy has not confirmed restored SQL bindings");
+        }
+        state.start_prepared_apps(prepared, false).await?;
+        state
+            .recovering_routes
+            .store(false, std::sync::atomic::Ordering::Release);
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
 
     spawn_instance_event_bridge(&rt, state.clone());
     spawn_health_monitoring(&rt, state.clone());
@@ -238,11 +258,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     spawn_idle_monitoring(&rt, state.clone());
     spawn_certificate_renewals(&rt, state.clone(), args.renewal_interval_hours);
     spawn_management_socket(&rt, state.clone(), socket_listener);
-    let database_network = native_config
-        .as_ref()
-        .zip(native_services.as_ref())
-        .map(|(config, proxy)| (config.server_id.to_string(), proxy.clone()));
-    rt.block_on(state.start_databases(database_network))?;
     #[cfg(target_os = "linux")]
     if let Some(handoff) = native_handoff {
         let management = rt.block_on(crate::native_management_listener::prepare(
@@ -262,7 +277,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
-        crate::proxy_feed::listen(state.clone()).await?;
         if native_config.is_some()
             && std::env::var_os("TAKO_SYSTEM_SERVICES").is_some()
             && let Err(error) = crate::rollout::start(state.clone())
@@ -276,8 +290,6 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             let progressing = brokers.progressing();
             async move { progressing && crate::proxy_feed::probe(&dir).await.unwrap_or(false) }
         });
-        #[cfg(target_os = "linux")]
-        tako_socket::activation::ready();
         crate::supervision::notify("READY=1")?;
         tokio::select! {
             _ = term.recv() => (),

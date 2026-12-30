@@ -7,21 +7,45 @@ enum Restore {
     Resume,
 }
 
+type RestoredProjects = Vec<(Arc<crate::instances::Project>, bool)>;
+
 impl ServerState {
     #[cfg(test)]
     pub async fn restore_from_state_store(&self) -> Result<(), StateStoreError> {
-        self.restore_at_startup(RecoveryMode::Primary).await
+        let apps = self.prepare_startup(RecoveryMode::Primary).await?;
+        self.start_prepared_apps(apps, false).await
     }
 
-    pub(crate) async fn restore_at_startup(
+    pub(crate) async fn prepare_startup(
         &self,
         mode: RecoveryMode,
-    ) -> Result<(), StateStoreError> {
+    ) -> Result<RestoredProjects, StateStoreError> {
         self.restore_apps(Restore::Startup(mode)).await
     }
 
     pub(crate) async fn resume_apps_from_state_store(&self) -> Result<(), StateStoreError> {
-        self.restore_apps(Restore::Resume).await
+        let apps = self.restore_apps(Restore::Resume).await?;
+        Box::pin(self.start_prepared_apps(apps, true)).await
+    }
+
+    pub(crate) async fn start_prepared_apps(
+        &self,
+        apps: RestoredProjects,
+        strict: bool,
+    ) -> Result<(), StateStoreError> {
+        for (app, cold_start) in apps {
+            let app_name = app.name();
+            let lock = self.get_deploy_lock(&app_name).await;
+            let guard = lock.lock().await;
+            if let Err(error) = self
+                .start_restored_project_locked(&app, cold_start, &guard)
+                .await
+                && strict
+            {
+                return Err(StateStoreError::InvalidData(format!("{app_name}: {error}")));
+            }
+        }
+        Ok(())
     }
 
     /// Call only with an exclusive startup or deployment lease. A second
@@ -46,7 +70,10 @@ impl ServerState {
             .map_err(|error| error.to_string())
     }
 
-    fn restore_apps(&self, mode: Restore) -> impl Future<Output = Result<(), StateStoreError>> {
+    fn restore_apps(
+        &self,
+        mode: Restore,
+    ) -> impl Future<Output = Result<RestoredProjects, StateStoreError>> {
         // Resume runs through the same dispatcher as deploy and rollback.
         Box::pin(self.restore_runtime(mode))
     }
@@ -71,7 +98,8 @@ impl ServerState {
         Ok(projects)
     }
 
-    async fn restore_runtime(&self, mode: Restore) -> Result<(), StateStoreError> {
+    async fn restore_runtime(&self, mode: Restore) -> Result<RestoredProjects, StateStoreError> {
+        let mut prepared = Vec::new();
         let strict = mode == Restore::Resume;
         if !strict && self.is_draining() {
             // The old process might have died after persisting a drain but
@@ -107,7 +135,7 @@ impl ServerState {
                         .map_err(StateStoreError::InvalidData)?;
                 }
             }
-            return Ok(());
+            return Ok(prepared);
         }
         let mut errors = Vec::new();
         // Interrupted Compose deployments whose candidates could not be
@@ -181,7 +209,7 @@ impl ServerState {
             if strict && !errors.is_empty() {
                 return Err(StateStoreError::InvalidData(errors.join("; ")));
             }
-            return Ok(());
+            return Ok(prepared);
         }
 
         tracing::info!(apps = apps.len(), "Restoring apps from durable state");
@@ -412,14 +440,7 @@ impl ServerState {
                 } else {
                     mode == Restore::Startup(RecoveryMode::Primary)
                 };
-                let lock = self.get_deploy_lock(&app_name).await;
-                let guard = lock.lock().await;
-                if let Err(error) = self
-                    .start_restored_project_locked(&app, cold_start, &guard)
-                    .await
-                {
-                    errors.push(format!("{app_name}: {error}"));
-                }
+                prepared.push((app, cold_start));
             } else {
                 app.set_state(ProjectState::Idle);
                 self.cold_start.reset(&app_name);
@@ -443,7 +464,7 @@ impl ServerState {
                 "Some persisted apps failed to restore; other apps remain available"
             );
         }
-        Ok(())
+        Ok(prepared)
     }
 
     /// Hold one deploy lock through startup and finalization. The deferred
