@@ -40,7 +40,13 @@ struct Inventory {
     names: HashMap<String, String>,
     // Do not recycle a task slot or collect any image while its ownership
     // is uncertain. Other verified tasks can still be inspected and stopped.
-    quarantine: HashMap<String, Option<BTreeMap<String, String>>>,
+    quarantine: HashMap<String, Quarantine>,
+}
+
+enum Quarantine {
+    // A stopped or never-started task can still have mounts to clean up.
+    Cleanup,
+    Unrecovered(Option<BTreeMap<String, String>>),
 }
 
 fn matches_labels(labels: &BTreeMap<String, String>, filters: &[String]) -> bool {
@@ -55,10 +61,11 @@ impl Inventory {
     // Reconciliation treats an empty list as permission to start a writer.
     // An unreadable record could own any of the requested volumes.
     fn matching(&self, filters: &[String]) -> Result<Vec<Arc<Instance>>> {
-        if self.quarantine.values().any(|labels| {
-            labels
+        if self.quarantine.values().any(|reason| match reason {
+            Quarantine::Cleanup => false,
+            Quarantine::Unrecovered(labels) => labels
                 .as_ref()
-                .is_none_or(|known| matches_labels(known, filters))
+                .is_none_or(|known| matches_labels(known, filters)),
         }) {
             return Err("Task inventory incomplete: reconcile quarantined tasks first".into());
         }
@@ -281,19 +288,13 @@ impl Runtime {
         }
     }
 
-    fn quarantine(&self, id: &str, bundle: &Path, name: Option<&str>) {
-        let labels = fs::read(bundle.join("record.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
-            .map(|record| record.spec.labels);
+    fn quarantine(&self, id: &str, bundle: &Path, reason: Quarantine) {
+        let name = fs::read_to_string(bundle.join("name")).ok();
         let mut inv = self.inventory.lock().unwrap();
-        let name = name
-            .map(str::to_owned)
-            .or_else(|| fs::read_to_string(bundle.join("name")).ok());
         if let Some(name) = name {
             inv.names.entry(name).or_insert_with(|| id.to_owned());
         }
-        inv.quarantine.insert(id.to_owned(), labels);
+        inv.quarantine.insert(id.to_owned(), reason);
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
@@ -312,7 +313,7 @@ impl Runtime {
             fs::remove_file(record).map_err(error)?;
         }
         if let Err(error) = self.clean(id, &item.bundle).await {
-            self.quarantine(id, &item.bundle, Some(&item.record.spec.name));
+            self.quarantine(id, &item.bundle, Quarantine::Cleanup);
             return Err(error);
         }
         let mut inv = self.inventory.lock().unwrap();
@@ -457,7 +458,7 @@ impl Runtime {
                 }
                 Err(e) => {
                     tracing::error!(%id,%e,"Incomplete OCI rollback");
-                    self.quarantine(&id, &bundle, Some(&name));
+                    self.quarantine(&id, &bundle, Quarantine::Cleanup);
                 }
             }
         }
@@ -474,7 +475,11 @@ impl Runtime {
                 {
                     return Err("Task state without an ownership record".into());
                 }
-                return self.clean(id, bundle).await;
+                if let Err(err) = self.clean(id, bundle).await {
+                    tracing::error!(%id,%err,"Incomplete OCI cleanup");
+                    self.quarantine(id, bundle, Quarantine::Cleanup);
+                }
+                return Ok(());
             }
             Err(e) => return Err(error(e)),
         };
@@ -514,7 +519,11 @@ impl Runtime {
             let bundle = dir.path();
             if let Err(err) = self.recover_task(&id, &bundle).await {
                 tracing::error!(%id,%err,"Quarantined task. Inspect its state before retrying recovery");
-                self.quarantine(&id, &bundle, None);
+                let labels = fs::read(bundle.join("record.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+                    .map(|record| record.spec.labels);
+                self.quarantine(&id, &bundle, Quarantine::Unrecovered(labels));
             }
         }
         // XDG_RUNTIME_DIR disappears on host reboot. Never sweep persistent volumes.
@@ -765,17 +774,20 @@ fn quarantined_writer_is_never_reported_as_absent() {
     let unrelated = ["sh.tako.service=broker".into()];
     inv.quarantine.insert(
         "writer".into(),
-        Some(BTreeMap::from([
+        Quarantine::Unrecovered(Some(BTreeMap::from([
             ("sh.tako.kind".into(), "system".into()),
             ("sh.tako.service".into(), "postgres".into()),
-        ])),
+        ]))),
     );
     assert!(inv.matching(&writer).is_err());
     assert!(inv.matching(&[]).is_err());
     assert!(inv.matching(&unrelated).unwrap().is_empty());
-    inv.quarantine.insert("unknown".into(), None);
+    inv.quarantine
+        .insert("unknown".into(), Quarantine::Unrecovered(None));
     assert!(inv.matching(&unrelated).is_err());
     inv.quarantine.clear();
+    inv.quarantine.insert("stopped".into(), Quarantine::Cleanup);
+    assert!(inv.matching(&[]).unwrap().is_empty());
     assert!(inv.matching(&writer).unwrap().is_empty());
 }
 
