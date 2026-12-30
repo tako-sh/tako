@@ -188,13 +188,14 @@ fn parse_delete_response_converts_error_response() {
 #[test]
 fn format_delete_confirm_hint_uses_app_and_single_server() {
     let hint = format_delete_confirm_hint("bun-example", "prod-1");
-    assert_eq!(hint, "This removes application bun-example from prod-1.");
+    assert!(hint.starts_with("This removes application bun-example from prod-1."));
 }
 
 #[test]
-fn format_delete_confirm_hint_clarifies_single_deployment_scope() {
+fn format_delete_confirm_hint_warns_about_retiring_the_last_history() {
     let hint = format_delete_confirm_hint("bun-example", "prod-1");
-    assert_eq!(hint, "This removes application bun-example from prod-1.");
+    assert!(hint.contains("last server"));
+    assert!(hint.contains("workflow runs and channel replay will be permanently deleted"));
 }
 
 #[test]

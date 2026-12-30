@@ -602,7 +602,7 @@ fn format_delete_confirm_prompt(app_name: &str, env: &str, server_name: &str) ->
 
 fn format_delete_confirm_hint(app_name: &str, server_name: &str) -> String {
     format!(
-        "This removes application {} from {}.",
+        "This removes application {} from {}. If this is the last server using this environment’s history, its workflow runs and channel replay will be permanently deleted.",
         output::strong(app_name),
         output::strong(server_name)
     )
