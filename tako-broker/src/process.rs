@@ -58,7 +58,7 @@ pub(crate) struct Executor {
     host: Option<Server>,
     unit: unit::Unit,
     generation: u64,
-    endpoints: Vec<String>,
+    routes: Routes,
 }
 
 fn server_name(id: u64) -> String {
@@ -190,6 +190,67 @@ fn cluster_config(
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+// Compute one local target from the latest snapshot. No previous instruction
+// or successful delivery is required, including on a cold agent restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Fence,
+    Withdraw,
+    Preflight,
+    Stage,
+    Initialize,
+    Migrate,
+    Repair,
+    Serve,
+    Route,
+}
+
+impl Work {
+    pub(crate) fn action(&self, node: u64, ip: IpAddr) -> Action {
+        let p = &self.plan;
+        let coordinator = node == p.source;
+        if self.peers.get(&node) != Some(&ip) {
+            return Action::Fence;
+        }
+        match p.phase {
+            Phase::Absent => Action::Withdraw,
+            Phase::Expanding if p.source_token.is_some() && coordinator => Action::Preflight,
+            Phase::Expanding if p.source_token.is_none() && coordinator => Action::Migrate,
+            Phase::Starting if coordinator => Action::Initialize,
+            Phase::Starting | Phase::Expanding => Action::Stage,
+            Phase::Serving if coordinator && !p.retiring.is_empty() => Action::Repair,
+            Phase::Serving if p.hosts.contains(&node) => Action::Serve,
+            Phase::Serving => Action::Route,
+        }
+    }
+}
+
+// A staged host can serve a different generation from the one it is
+// preparing. An unchanged address alone does not prove that a link is current.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Routes {
+    generation: u64,
+    endpoints: Vec<String>,
+}
+
+impl Routes {
+    fn difference(&self, desired: Self, online: bool) -> Option<Self> {
+        (!online || *self != desired).then_some(desired)
+    }
+}
+
+#[test]
+fn reconnect_on_drift_or_generation_change_even_at_the_same_address() {
+    let route = |generation| Routes {
+        generation,
+        endpoints: vec!["local".into()],
+    };
+    let local = route(1);
+    assert_eq!(local.difference(route(1), true), None);
+    assert_eq!(local.difference(route(1), false), Some(route(1)));
+    assert_eq!(local.difference(route(2), true), Some(route(2)));
+}
+
 impl Executor {
     pub fn new(
         root: &Path,
@@ -211,62 +272,53 @@ impl Executor {
             host: None,
             unit: unit::Unit::new(broker, ip),
             generation: 0,
-            endpoints: vec![],
+            routes: Routes::default(),
         }
     }
-    pub fn reconcile(&mut self, work: &Work) -> Result<Option<u64>> {
+    pub fn reconcile(&mut self, work: &Work, action: Action) -> Result<Option<u64>> {
         let source = work.plan.serving_source();
         let active = source.as_ref().unwrap_or(&work.plan);
         // Only the two new hosts start the next generation during preflight.
         // All clients, including theirs, continue using the original writer.
-        let p = if self.id == active.source {
+        let p = if action == Action::Preflight {
             active
         } else {
             &work.plan
         };
-        let admitted = work.peers.get(&self.id) == Some(&self.ip);
         // An empty, expired or unreadable projection is not a committed
         // placement change. Fence clients, leaving the independent OCI task
         // (and its Raft peers) alone until membership can be verified.
-        if !admitted {
+        if action == Action::Fence
+            || active.phase != Phase::Serving
+            || self.routes.generation != active.generation
+        {
+            // Fence before any fallible work. Even after a skipped notification,
+            // a worker must not keep routing while migration is in progress.
             self.bus.pause();
-            self.endpoints.clear();
+            self.routes = Routes::default();
+        }
+        if action == Action::Fence {
             return Ok(None);
         }
-        if p.phase == Phase::Absent || !p.hosts.contains(&self.id) {
+        if action == Action::Withdraw || !p.hosts.contains(&self.id) {
             #[cfg(any(test, feature = "testing"))]
             {
                 self.host = None;
             }
             self.unit.withdraw()?;
         }
-        if p.phase == Phase::Absent {
-            self.bus.pause();
-            self.endpoints.clear();
+        if action == Action::Withdraw {
             return Ok(None);
         }
-        let endpoints = active
-            .hosts
-            .iter()
-            .filter_map(|id| {
-                work.peers
-                    .get(id)
-                    .copied()
-                    .map(|ip| url(ip, self.ports.client))
-            })
-            .collect::<Vec<_>>();
         if self.generation != p.generation {
-            if source.is_none() {
-                self.bus.pause();
-            }
             #[cfg(any(test, feature = "testing"))]
             {
                 self.host = None;
             }
             self.generation = p.generation;
         }
-        if source.is_some() && self.id != active.source {
-            self.serve(active, &endpoints)?;
+        if source.is_some() && action == Action::Stage {
+            self.serve(active, work)?;
         }
         if p.hosts.contains(&self.id) {
             #[cfg(any(test, feature = "testing"))]
@@ -305,11 +357,11 @@ impl Executor {
                 }
             }
         }
-        if source.is_some() {
-            if self.id != active.source {
-                return Ok(None);
-            }
-            self.serve(active, &endpoints)?;
+        if action == Action::Stage {
+            return Ok(None);
+        }
+        if action == Action::Preflight {
+            self.serve(active, work)?;
             // Probe each address separately. A pooled connection could
             // succeed twice against just one of the two candidate servers.
             for peer in work.plan.hosts.iter().filter(|&&id| id != self.id) {
@@ -324,7 +376,10 @@ impl Executor {
             }
             return Ok(Some(work.plan.revision));
         }
-        if self.id == p.source && !p.retiring.is_empty() {
+        if matches!(
+            action,
+            Action::Repair | Action::Initialize | Action::Migrate
+        ) {
             for &retired in &p.retiring {
                 crate::stream::remove_server(
                     url(self.ip, self.ports.client),
@@ -333,11 +388,7 @@ impl Executor {
                 )?;
             }
         }
-        if p.phase != Phase::Serving {
-            self.bus.pause();
-            if self.id != p.source {
-                return Ok(None);
-            }
+        if matches!(action, Action::Initialize | Action::Migrate) {
             let target = Bus::default();
             target.connect(
                 vec![url(self.ip, self.ports.client)],
@@ -351,7 +402,7 @@ impl Executor {
             if p.hosts.len() == 3 {
                 aligned(&target.inspect(probe.name())?)?;
             }
-            if p.phase == Phase::Expanding {
+            if action == Action::Migrate {
                 self.migrate(work, &target)?;
             }
             return Ok(Some(p.revision));
@@ -364,8 +415,8 @@ impl Executor {
                 fs::remove_dir_all(staging)?;
             }
         }
-        self.serve(p, &endpoints)?;
-        if !p.retiring.is_empty() && self.id == p.source {
+        self.serve(p, work)?;
+        if action == Action::Repair {
             // The replacement has joined the existing cluster. Ask the
             // metadata leader to move all stream replicas off the old peer.
             // Repeat after a crash until every stream has a current quorum.
@@ -408,14 +459,22 @@ impl Executor {
         Ok(None)
     }
 
-    fn serve(&mut self, placement: &crate::control::Placement, endpoints: &[String]) -> Result<()> {
-        if self.endpoints != endpoints || !self.bus.online() {
+    fn serve(&mut self, placement: &crate::control::Placement, work: &Work) -> Result<()> {
+        let desired = Routes {
+            generation: placement.generation,
+            endpoints: placement
+                .hosts
+                .iter()
+                .filter_map(|id| work.peers.get(id).map(|&ip| url(ip, self.ports.client)))
+                .collect(),
+        };
+        if let Some(next) = self.routes.difference(desired, self.bus.online()) {
             self.bus.connect(
-                endpoints.to_vec(),
+                next.endpoints.clone(),
                 placement.token.clone(),
                 placement.hosts.len(),
             )?;
-            self.endpoints = endpoints.to_vec();
+            self.routes = next;
         }
         Ok(())
     }

@@ -340,6 +340,18 @@ While `tako connect` is active, the workstation sends `.tako` queries to the con
 
 Public application DNS, certificates, and ingress routes remain separate. A native network does not move your public hostname between servers or configure an external load balancer.
 
+## Inspect changes on a server
+
+Each agent compares its local state with the latest committed network state on startup, when it changes and on a timer. If the agent misses a notification during a restart, it can still finish work from the current state. A server that temporarily loses its membership view pauses broker access and keeps its stored data.
+
+To see what one server did, run this on that server.
+
+```bash
+journalctl -u tako-agent.service -o cat --since today | grep '"audit":'
+```
+
+The default log includes broker actions and retries, release inventory refreshes, database reservations and rolling update turns. Use `raft_index` to match entries to the state that server had applied. Repeated identical broker retries are quiet until the outcome changes. Journal retention follows the host's settings. Recovery works with an empty journal.
+
 ## Understand replay and maintenance limits
 
 All servers running a project environment share its [durable channel replay](/channels/#deploy-replay-storage) and Store invalidations through JetStream. Native peers exchange live notifications and expiring presence leases. Ephemeral messages reach connected subscribers only.

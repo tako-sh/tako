@@ -57,6 +57,7 @@ pub struct Placement {
     pub phase: Phase,
     pub retiring: Vec<u64>,
     pub revision: u64,
+    pub raft_index: u64,
     // Never return these through the management API.
     pub(crate) token: String,
     pub(crate) route_key: String,
@@ -210,6 +211,9 @@ impl Controller {
     }
     pub fn leader(&self) -> u64 {
         self.node.raft.leader_id
+    }
+    pub(crate) fn applied(&self) -> u64 {
+        self.applied
     }
     pub fn is_leader(&self) -> bool {
         self.node.raft.state == StateRole::Leader
@@ -445,6 +449,7 @@ impl Controller {
                 phase: Phase::Starting,
                 retiring: vec![],
                 revision: 1,
+                raft_index: 0,
                 token: hex::encode(&keys[..32]),
                 route_key: hex::encode(&keys[32..]),
                 source_token: None,
@@ -532,7 +537,11 @@ impl Controller {
                                 .insert(claim.reservation.name.clone(), claim);
                         }
                         Change::Rollout(next) => self.state.rollout.commit(next, e.index),
-                        Change::Placement { broker, placement } => {
+                        Change::Placement {
+                            broker,
+                            mut placement,
+                        } => {
+                            placement.raft_index = e.index;
                             self.state.placements.insert(broker, placement);
                         }
                         Change::Report { server, update } => {

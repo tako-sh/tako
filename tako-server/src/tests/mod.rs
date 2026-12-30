@@ -137,8 +137,24 @@ fn socket_ready(path: &Path) -> bool {
 }
 
 #[test]
-fn default_server_log_filter_is_warn() {
-    assert_eq!(super::DEFAULT_SERVER_LOG_FILTER, "warn");
+fn default_server_log_filter_includes_control_audit() {
+    use tracing_subscriber::Layer as _;
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .event_format(super::ServerJsonLogFormat::new("test", 1))
+            .with_writer(SharedLogWriter(output.clone()))
+            .with_filter(tracing_subscriber::EnvFilter::new(
+                super::DEFAULT_SERVER_LOG_FILTER,
+            )),
+    );
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!("ordinary diagnostics");
+        tracing::info!(target: "tako::audit", audit = "broker", raft_index = 7, "Reconciled broker placement");
+    });
+    let entry: Value = serde_json::from_slice(&output.lock().unwrap()).unwrap();
+    assert_eq!(entry["fields"]["audit"], "broker");
+    assert_eq!(entry["fields"]["raft_index"], 7);
 }
 
 #[derive(Clone)]

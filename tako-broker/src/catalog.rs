@@ -150,13 +150,18 @@ impl Reports {
         })
     }
 
-    pub(crate) fn refresh(&self, committed: &Catalog, peers: &crate::PeerMap) {
+    pub(crate) fn refresh(&self, committed: &Catalog, peers: &crate::PeerMap, local: u64) {
         let mut visible = self.visible.write();
         visible.retain(|id, _| peers.contains_key(id) && committed.contains_key(id));
         for (&id, owner) in committed {
             if peers.contains_key(&id)
                 && visible.get(&id).map(|v| v.revision) != Some(owner.revision)
             {
+                if id == local {
+                    tracing::info!(target: "tako::audit", audit = "releases", server = id,
+                        raft_index = owner.revision, deployments = owner.apps.len(),
+                        "Refreshed the committed local release inventory");
+                }
                 visible.insert(id, owner.clone());
             }
         }
@@ -230,10 +235,10 @@ mod tests {
         assert_eq!(c.releases()[&1].apps[APP], first.releases);
         assert!(local.pending(c.releases().get(&1)).is_none());
         let peers = [(1, "127.0.0.1".parse().unwrap())].into();
-        local.refresh(c.releases(), &peers);
+        local.refresh(c.releases(), &peers, 1);
         assert_eq!(local.deployment(APP)[0].releases, first.releases);
         assert!(local.deployment("shop/staging")[0].releases.is_empty());
-        local.refresh(c.releases(), &Default::default());
+        local.refresh(c.releases(), &Default::default(), 1);
         assert!(local.deployment(APP).is_empty());
 
         drop(c);

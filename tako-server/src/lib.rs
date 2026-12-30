@@ -92,7 +92,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 pub(crate) use crate::release::is_private_local_hostname;
 pub use server_state::{ServerRuntimeConfig, ServerState};
 
-const DEFAULT_SERVER_LOG_FILTER: &str = "warn";
+const DEFAULT_SERVER_LOG_FILTER: &str = "warn,tako::audit=info";
 
 fn server_version() -> &'static str {
     static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {

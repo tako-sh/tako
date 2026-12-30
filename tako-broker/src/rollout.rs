@@ -144,6 +144,22 @@ impl Rollouts {
             if *old == view {
                 return false;
             }
+            if let Some(next) = view
+                && next.state.revision != 0
+                && old.is_none_or(|v| v.state.revision != next.state.revision)
+                && (old
+                    .and_then(|v| v.turn())
+                    .is_some_and(|t| t.owner == next.local)
+                    || next.turn().is_some_and(|t| t.owner == next.local))
+            {
+                let action = match next.turn().filter(|t| t.owner == next.local) {
+                    Some(t) if t.granted => "granted",
+                    Some(_) => "reserved",
+                    None => "released",
+                };
+                tracing::info!(target: "tako::audit", audit = "rollout", server = next.local,
+                    raft_index = next.state.revision, action, "Reconciled local update turn");
+            }
             *old = view;
             true
         });

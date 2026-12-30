@@ -106,7 +106,7 @@ impl Directory {
 
     // Executed only after persisting committed Raft entries. A retry on the
     // same host resumes the original generation and its original backup key.
-    pub fn resolve(&self, claims: &Claims, server: u64) {
+    pub fn resolve(&self, claims: &Claims, server: u64, raft_index: u64) {
         self.local.lock().retain(|name, (generation, _)| {
             claims.get(name).is_some_and(|claim| {
                 claim.server == server && claim.reservation.generation == *generation
@@ -138,6 +138,9 @@ impl Directory {
                     winner.name.clone(),
                     (winner.generation.clone(), winner.engine),
                 );
+                tracing::info!(target: "tako::audit", audit = "database", server,
+                    raft_index, database = %winner.name, engine = ?winner.engine,
+                    "Confirmed a local database reservation");
                 Ok(winner.generation.clone())
             } else {
                 Err(format!("Database {} was reserved by another create. Refresh the network and retry on its home server.", proposed.name).into())

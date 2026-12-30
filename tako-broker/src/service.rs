@@ -3,7 +3,7 @@
 use crate::{
     Bus, Result,
     control::{BrokerId, Controller, PRIMARY, Phase, Placement},
-    process::{Executor, PRIMARY_PORTS, Ports},
+    process::{Action, Executor, PRIMARY_PORTS, Ports},
 };
 use parking_lot::RwLock;
 use protobuf::Message as _;
@@ -203,16 +203,6 @@ impl Brokers {
             .collect()
     }
 
-    // Requests from peers must pass exactly the same policy as local requests.
-    fn request(&self, id: BrokerId) -> Result<()> {
-        let broker = self
-            .admitted
-            .get(&id)
-            .ok_or("broker not admitted in this workspace")?;
-        broker.request();
-        Ok(())
-    }
-
     fn set_error(&self, message: String) {
         for broker in self.admitted.values() {
             broker.status.write().error = Some(message.clone());
@@ -226,9 +216,28 @@ enum Frame {
     Report(crate::catalog::Update),
     Reserve(crate::database::Reservation),
     Rollout(crate::rollout::Report),
-    Create(BrokerId),
-    Activate(BrokerId, u64),
+    Broker(BrokerId, Difference),
 }
+// A report is only a difference from committed state. Both ends recompute it
+// against their current snapshot. Lost, delayed and duplicate reports are safe.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+enum Difference {
+    Needed,
+    Ready(u64),
+}
+
+impl Placement {
+    fn difference(&self, node: u64, requested: bool, ready: Option<u64>) -> Option<Difference> {
+        if self.phase == Phase::Absent {
+            return requested.then_some(Difference::Needed);
+        }
+        (node == self.source
+            && ready == Some(self.revision)
+            && (self.phase != Phase::Serving || !self.retiring.is_empty()))
+        .then_some(Difference::Ready(self.revision))
+    }
+}
+
 enum Event {
     Incoming(u64, Frame, tokio::sync::OwnedSemaphorePermit),
     Delivered(u64, bool, bool),
@@ -238,10 +247,40 @@ pub(crate) struct Work {
     pub plan: Placement,
     pub peers: PeerMap,
 }
-#[derive(Default)]
-pub(crate) struct Observed {
-    pub generation: Option<u64>,
-    pub error: Option<String>,
+#[derive(Default, PartialEq, Eq)]
+struct Observed {
+    target: Option<(u64, Action)>,
+    ready_revision: Option<u64>,
+    error: Option<String>,
+}
+
+impl Observed {
+    fn record(
+        &mut self,
+        server: u64,
+        broker: BrokerId,
+        plan: &Placement,
+        action: Action,
+        result: Result<Option<u64>>,
+    ) {
+        let next = Self {
+            target: Some((plan.raft_index, action)),
+            ready_revision: result.as_ref().ok().copied().flatten(),
+            error: result.err().map(|e| e.to_string()),
+        };
+        // Keep polling for drift. Only changed outcomes belong in the journal.
+        if *self == next {
+            return;
+        }
+        if self.target.is_some() || action != Action::Withdraw || next.error.is_some() {
+            tracing::info!(target: "tako::audit", audit = "broker",
+                server, broker = broker.0, raft_index = plan.raft_index,
+                generation = plan.generation, ?action,
+                outcome = if next.error.is_some() { "retry" } else { "applied" },
+                "Reconciled broker placement");
+        }
+        *self = next;
+    }
 }
 
 struct Startup {
@@ -492,7 +531,7 @@ impl Brokers {
         });
         let mut workers = BTreeMap::new();
         for (&broker_id, broker) in self.admitted.iter() {
-            let (work, latest) = watch::channel(None);
+            let (work, latest) = watch::channel::<Option<Work>>(None);
             workers.insert(broker_id, work);
             let observed = broker.observed.clone();
             *observed.write() = Observed::default();
@@ -526,17 +565,11 @@ impl Brokers {
                             let Some(work) = latest.borrow_and_update().clone() else {
                                 continue;
                             };
-                            let state = executor.reconcile(&work);
-                            *observed.write() = match state {
-                                Ok(generation) => Observed {
-                                    generation,
-                                    error: None,
-                                },
-                                Err(error) => Observed {
-                                    generation: None,
-                                    error: Some(error.to_string()),
-                                },
-                            };
+                            let action = work.action(id, ip);
+                            let result = executor.reconcile(&work, action);
+                            observed
+                                .write()
+                                .record(id, broker_id, &work.plan, action, result);
                         }
                     })
                 })?;
@@ -585,6 +618,7 @@ impl Agent {
         loop {
             let mut reconcile = false;
             let mut incoming_report = None;
+            let mut broker_report = None;
             let mut reservation = None;
             let mut rollout = None;
             let c = &mut self.controller;
@@ -601,15 +635,8 @@ impl Agent {
                         if msg.from!=from||msg.to!=self.id||msg.term==0{continue}
                         if let Err(error)=c.receive(msg){tracing::debug!(%error,"Ignoring stale control message");}
                     }
-                    Some(Event::Incoming(_, Frame::Create(broker), _budget)) => {
-                        if let Err(error) = service.request(broker) {
-                            tracing::warn!(%error, "Rejected broker request");
-                        }
-                    }
-                    Some(Event::Incoming(id, Frame::Activate(broker, generation), _budget)) => {
-                        if c.is_leader() && service.admitted.contains_key(&broker) {
-                            let _ = c.activate(broker, id, generation);
-                        }
+                    Some(Event::Incoming(id, Frame::Broker(broker, difference), _budget)) => {
+                        broker_report = Some((id, broker, difference));
                     }
                     Some(Event::Incoming(id, Frame::Rollout(report), _budget)) => {
                         rollout = Some((id, report));
@@ -638,27 +665,34 @@ impl Agent {
                     c.reconcile(&peers.keys().copied().collect::<Vec<_>>(), &revoked)?;
                 }
                 for (&id, broker) in service.admitted.iter() {
-                    let confirmed = broker.observed.read().generation;
-                    let requested = broker.requested.load(Ordering::Acquire);
-                    // Only one change can be pending. Any other broker gets
-                    // another turn once the outstanding entry commits.
-                    if c.is_leader() {
-                        if requested {
-                            let _ = c.create(id);
+                    let difference = c.placement(id).difference(
+                        self.id,
+                        broker.requested.load(Ordering::Acquire),
+                        broker.observed.read().ready_revision,
+                    );
+                    if let Some(difference) = difference {
+                        if c.is_leader() {
+                            broker_report = Some((self.id, id, difference));
+                            break;
+                        } else if c.leader() != 0 {
+                            outbound.push((c.leader(), Frame::Broker(id, difference), false));
                         }
-                        if let Some(g) = confirmed {
-                            let _ = c.activate(id, self.id, g);
-                        }
+                    } else if c.is_leader() {
                         let _ = c.expand(id);
-                    } else if c.leader() != 0 {
-                        if requested {
-                            outbound.push((c.leader(), Frame::Create(id), false));
-                        }
-                        if let Some(g) = confirmed {
-                            outbound.push((c.leader(), Frame::Activate(id, g), false));
-                        }
                     }
                 }
+            }
+            if let Some((from, id, difference)) = broker_report
+                && c.is_leader()
+                && peers.contains_key(&from)
+                && service.admitted.contains_key(&id)
+            {
+                // The leader compares the request with its own committed placement.
+                // A pending proposal leaves the difference intact for the next tick.
+                let _ = match difference {
+                    Difference::Needed => c.create(id),
+                    Difference::Ready(revision) => c.activate(id, from, revision),
+                };
             }
             if reconcile
                 && admitted
@@ -724,9 +758,11 @@ impl Agent {
             // ready() has durably persisted the committed state before
             // anything becomes visible to management clients.
             if admitted {
-                service.directory.resolve(c.databases(), self.id);
+                service
+                    .directory
+                    .resolve(c.databases(), self.id, c.applied());
             }
-            service.reports.refresh(c.releases(), &peers);
+            service.reports.refresh(c.releases(), &peers, self.id);
             if reconcile {
                 service.rollouts.publish(if admitted {
                     Some(c.rollout_view(&peers)?)
@@ -757,7 +793,7 @@ impl Agent {
             let members = c.members()?;
             for (&id, broker) in service.admitted.iter() {
                 let plan = c.placement(id);
-                if plan.phase == Phase::Serving {
+                if plan.phase != Phase::Absent {
                     broker.requested.store(false, Ordering::Release);
                 }
                 {
@@ -872,15 +908,63 @@ mod tests {
     }
 
     #[test]
+    fn local_plan_uses_the_current_snapshot_even_when_intermediate_phases_were_missed() {
+        let ip = "127.0.0.1".parse().unwrap();
+        let mut work = Work {
+            plan: Placement::default(),
+            peers: [(1, ip), (2, ip), (4, ip)].into(),
+        };
+        assert_eq!(work.action(1, ip), Action::Withdraw);
+        assert_eq!(work.action(3, ip), Action::Fence);
+        let plan = &mut work.plan;
+        plan.source = 1;
+        plan.hosts = vec![1, 2, 3];
+        plan.phase = Phase::Expanding;
+        plan.source_token = Some("test".into());
+        assert_eq!(work.action(1, ip), Action::Preflight);
+        assert_eq!(work.action(2, ip), Action::Stage);
+        work.plan.source_token = None;
+        assert_eq!(work.action(1, ip), Action::Migrate);
+        assert_eq!(work.action(2, ip), Action::Stage);
+        work.plan.phase = Phase::Serving;
+        assert_eq!(work.action(2, ip), Action::Serve);
+        assert_eq!(work.action(4, ip), Action::Route);
+        work.plan.retiring.push(5);
+        assert_eq!(work.action(1, ip), Action::Repair);
+        work.peers.clear();
+        assert_eq!(work.action(1, ip), Action::Fence);
+    }
+
+    #[test]
+    fn broker_differences_disappear_when_the_committed_snapshot_catches_up() {
+        let mut plan = Placement::default();
+        assert_eq!(plan.difference(2, false, None), None);
+        assert_eq!(plan.difference(2, true, None), Some(Difference::Needed));
+        plan.source = 2;
+        plan.revision = 7;
+        plan.phase = Phase::Expanding;
+        assert_eq!(plan.difference(2, true, None), None);
+        assert_eq!(plan.difference(1, false, Some(7)), None);
+        assert_eq!(plan.difference(2, false, Some(6)), None);
+        assert_eq!(
+            plan.difference(2, false, Some(7)),
+            Some(Difference::Ready(7))
+        );
+        plan.phase = Phase::Serving;
+        assert_eq!(plan.difference(2, true, Some(7)), None);
+        plan.retiring.push(3);
+        assert_eq!(
+            plan.difference(2, false, Some(7)),
+            Some(Difference::Ready(7))
+        );
+    }
+
+    #[test]
     fn workspace_admits_only_the_primary_broker() {
         let brokers = Brokers::default();
         assert_eq!(brokers.primary().status().hostname, "broker.tako");
         assert!(brokers.dns_placements().is_empty());
-        assert!(brokers.request(BrokerId(1)).is_err());
-        assert!(!brokers.primary().requested.load(Ordering::Acquire));
-        brokers.request(PRIMARY).unwrap();
-        brokers.request(PRIMARY).unwrap();
-        assert!(brokers.primary().requested.load(Ordering::Acquire));
+        assert!(!brokers.admitted.contains_key(&BrokerId(1)));
         assert_eq!(brokers.admitted.len(), 1);
     }
 
