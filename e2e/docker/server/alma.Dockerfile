@@ -13,7 +13,7 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
       openssh-server \
       openssh-clients \
       procps-ng \
-      sudo \
+      sudo polkit \
       systemd systemd-resolved dbus iproute wireguard-tools nftables \
       curl \
       unzip \

@@ -30,7 +30,7 @@ RUN --mount=type=secret,id=proxy_ca,mode=0444 \
         curl \
         unzip \
         iptables \
-        sudo \
+        sudo polkitd \
         systemd systemd-sysv systemd-resolved libpam-systemd dbus iproute2 wireguard-tools nftables dbus-user-session \
         slirp4netns uidmap netavark aardvark-dns bubblewrap skopeo util-linux \
         xz-utils \
