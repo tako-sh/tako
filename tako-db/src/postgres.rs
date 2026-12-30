@@ -37,6 +37,43 @@ pub fn is_postgres(path: &Path) -> bool {
     path.extension().is_some_and(|s| s == "pg")
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL server in TAKO_POSTGRES_URL"]
+async fn truncated_returning_observes_commit_errors() -> Result<()> {
+    ensure!(external_writer()?.is_some(), "requires TAKO_POSTGRES_URL");
+    let db = Database::provision(Arc::new(Cluster::load(Path::new(""), false)?)).await?;
+    db.client()
+        .await?
+        .batch_execute("CREATE TABLE items (i int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+        .await?;
+    let good = db
+        .query(
+            "INSERT INTO items SELECT generate_series(1,1001) RETURNING i",
+            1000,
+            1 << 20,
+        )
+        .await?;
+    let late = db
+        .query(
+            "INSERT INTO items SELECT generate_series(1002,2002) UNION ALL SELECT 1002 RETURNING i",
+            1000,
+            1 << 20,
+        )
+        .await;
+    let count: i64 = db
+        .client()
+        .await?
+        .query_one("SELECT count(*) FROM items", &[])
+        .await?
+        .get(0);
+    db.remove().await?;
+    assert!(good.truncated);
+    assert_eq!(good.rows.len(), 1000);
+    assert_eq!(count, 1001);
+    assert!(late.is_err());
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Identity {
     id: String,
@@ -177,8 +214,9 @@ impl Database {
             match event {
                 SimpleQueryMessage::Row(row) => {
                     if result.rows.len() >= max {
+                        // PostgreSQL can still reject the transaction after RETURNING.
                         result.truncated = true;
-                        break;
+                        continue;
                     }
                     remaining = remaining
                         .checked_sub(result.columns.len().saturating_mul(8) + 2)
