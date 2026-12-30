@@ -300,7 +300,13 @@ async fn ready(id: &str) -> Result<()> {
 }
 
 async fn exec(id: &str, args: &[&str]) -> Result<String> {
-    let result = client::exec(id, &strings(args), vec![]).await?;
+    // Leave room for runtime cleanup inside the six-hour systemd deadline.
+    let seconds = match args {
+        ["pgbackrest", .., "backup"] => 6 * 3600 - 120,
+        ["pgbackrest", ..] => 300,
+        _ => 15,
+    };
+    let result = client::exec_with_timeout(id, &strings(args), vec![], seconds).await?;
     if result["exit_code"] != 0 {
         return Err(format!("{} failed. Check system task {id}", args[0]).into());
     }

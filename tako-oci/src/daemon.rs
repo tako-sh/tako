@@ -613,8 +613,15 @@ impl Runtime {
                 let _guard = self.installs.read().await;
                 return install::present(&data_dir(), &key, &image.id, &scope).map(Value::Bool);
             }
-            Request::Exec(id, args, input) => {
-                let result = self.task(&id)?.task.exec_input(&args, input).await?;
+            Request::Exec(id, args, input, seconds) => {
+                if !(1..=6 * 3600).contains(&seconds) {
+                    return Err("Invalid exec deadline".into());
+                }
+                let result = self
+                    .task(&id)?
+                    .task
+                    .run_exec(&args, input, Duration::from_secs(seconds))
+                    .await?;
                 return Ok(
                     json!({"exit_code":result.status.code().unwrap_or(-1),"stdout":String::from_utf8_lossy(&result.stdout),"stderr":String::from_utf8_lossy(&result.stderr)}),
                 );

@@ -41,7 +41,7 @@ impl Task {
         self.run_exec(args, Vec::new(), timeout).await
     }
 
-    async fn run_exec(
+    pub(crate) async fn run_exec(
         &self,
         args: &[String],
         input: Vec<u8>,

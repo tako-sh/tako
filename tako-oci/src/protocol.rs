@@ -36,7 +36,7 @@ pub(crate) enum Request {
     },
     GcInstalls(Vec<String>),
     Assets(String, String),
-    Exec(String, Vec<String>, Vec<u8>),
+    Exec(String, Vec<String>, Vec<u8>, u64),
 }
 
 pub(crate) type Reply = Result<serde_json::Value, String>;

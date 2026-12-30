@@ -26,6 +26,7 @@ async fn connect(request: &Request) -> Result<UnixStream, String> {
 async fn call<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, String> {
     let timeout = match &request {
         Request::Wait(_) => None,
+        Request::Exec(_, _, _, secs) => Some(secs.saturating_add(45)),
         Request::Pull(..) => Some(1800),
         Request::Import(..) | Request::Gc(..) | Request::GcInstalls(..) => Some(600),
         Request::Stop(_, grace) => Some(grace.saturating_add(30)),
@@ -149,7 +150,16 @@ pub async fn gc_installs(pins: &[String]) -> Result<(), String> {
     call(Request::GcInstalls(pins.to_vec())).await
 }
 pub async fn exec(id: &str, args: &[String], input: Vec<u8>) -> Result<Value, String> {
-    call(Request::Exec(id.into(), args.to_vec(), input)).await
+    exec_with_timeout(id, args, input, 15).await
+}
+
+pub async fn exec_with_timeout(
+    id: &str,
+    args: &[String],
+    input: Vec<u8>,
+    seconds: u64,
+) -> Result<Value, String> {
+    call(Request::Exec(id.into(), args.to_vec(), input, seconds)).await
 }
 
 pub async fn copy_assets(image: &str, source: &str) -> Result<std::fs::File, String> {
