@@ -292,48 +292,59 @@ impl Databases {
     }
 
     fn home(&self, binding: &DatabaseBinding) -> Home {
-        let server_id = self.server_id();
-        let peer_port = match binding.engine {
+        let Some(own) = self.server_id() else {
+            return Home::Local;
+        };
+        if own == binding.server {
+            return Home::Local;
+        }
+        let proxy = self.proxy.read();
+        Self::remote_home(binding, &own, |id| proxy.as_ref()?.server_address(id))
+    }
+
+    fn remote_home(
+        binding: &DatabaseBinding,
+        own: &str,
+        resolve: impl Fn(&str) -> Option<IpAddr>,
+    ) -> Home {
+        let Some(key) = &binding.peer_key else {
+            return Home::Unavailable {
+                reason: format!(
+                    "the {}'s server has not granted this app access; deploy it again from a full client",
+                    binding.engine.noun()
+                ),
+            };
+        };
+        // Membership is independent of reachability. Only current members
+        // can authorize failover through alternate gateways.
+        let Some(address) = resolve(&binding.server) else {
+            return Home::Unavailable {
+                reason: format!(
+                    "the server hosting this {} is not reachable right now",
+                    binding.engine.noun()
+                ),
+            };
+        };
+        let port = match binding.engine {
             DatabaseEngine::Sql => tako_core::DATABASE_PEER_PORT,
             DatabaseEngine::Kv => tako_core::KV_PEER_PORT,
         };
-        match server_id {
-            Some(own) if own == binding.server => Home::Local,
-            Some(own) => {
-                let proxy = self.proxy.read();
-                let mut addresses = std::iter::once(&binding.server)
-                    .chain(
-                        binding
-                            .sql_gateways
-                            .iter()
-                            .filter(|_| binding.engine == DatabaseEngine::Sql)
-                            .take(2),
-                    )
-                    .filter(|id| **id != own)
-                    .filter_map(|id| proxy.as_ref()?.server_address(id))
-                    .map(|ip| SocketAddr::new(ip, peer_port));
-                match (addresses.next(), &binding.peer_key) {
-                    (Some(upstream), Some(key)) => Home::Remote {
-                        upstream,
-                        alternates: addresses.collect(),
-                        key: key.clone(),
-                    },
-                    (_, None) => Home::Unavailable {
-                        reason: format!(
-                            "the {}'s server has not granted this app access; deploy it again from a full client",
-                            binding.engine.noun()
-                        ),
-                    },
-                    (None, _) => Home::Unavailable {
-                        reason: format!(
-                            "the server hosting this {} is not reachable right now",
-                            binding.engine.noun()
-                        ),
-                    },
-                }
-            }
-            // Outside a native network every database is local.
-            None => Home::Local,
+        let alternates = binding
+            .sql_gateways
+            .iter()
+            .filter(|id| {
+                binding.engine == DatabaseEngine::Sql
+                    && id.as_str() != own
+                    && **id != binding.server
+            })
+            .take(2)
+            .filter_map(|id| resolve(id))
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+        Home::Remote {
+            upstream: SocketAddr::new(address, port),
+            alternates,
+            key: key.clone(),
         }
     }
 
@@ -1843,6 +1854,41 @@ mod tests {
             panic!("an unknown address is unavailable");
         };
         assert!(reason.contains("not reachable"));
+    }
+
+    #[test]
+    fn sql_failover_requires_a_current_authority() {
+        let mut grant = binding("home", Some("issued"));
+        grant.sql_gateways = vec!["here".into(), "other".into()];
+        let owner = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let other = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let directory = |id: &str| match id {
+            "home" => Some(owner),
+            "other" => Some(other),
+            _ => panic!("unexpected gateway"),
+        };
+        let Home::Remote {
+            upstream,
+            alternates,
+            ..
+        } = Databases::remote_home(&grant, "here", directory)
+        else {
+            panic!("missing gateway")
+        };
+        assert_eq!(
+            upstream,
+            SocketAddr::new(owner, tako_core::DATABASE_PEER_PORT)
+        );
+        assert_eq!(
+            alternates,
+            [SocketAddr::new(other, tako_core::DATABASE_PEER_PORT)]
+        );
+        grant.engine = DatabaseEngine::Kv;
+        assert!(matches!(Databases::remote_home(&grant, "here", directory),
+            Home::Remote { alternates, .. } if alternates.is_empty()));
+        grant.engine = DatabaseEngine::Sql;
+        let revoked = Databases::remote_home(&grant, "here", |id| (id == "other").then_some(other));
+        assert!(matches!(revoked, Home::Unavailable { .. }));
     }
 
     #[test]

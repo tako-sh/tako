@@ -1065,9 +1065,12 @@ pub(crate) async fn restore(
         && Some(owner) != state.databases.server_id().as_ref()
     {
         // An expired or incomplete directory is not evidence of revocation.
-        let revoked = state.databases.proxy.read().as_ref().is_some_and(|p| {
-            tako_broker::node_id(owner).is_ok_and(|node| p.broker_peers().revoked.contains(&node))
-        });
+        let revoked = state
+            .databases
+            .proxy
+            .read()
+            .as_ref()
+            .is_some_and(|proxy| proxy.server_revoked(owner));
         if !revoked {
             return Err(format!(
                 "Fence the current database owner {owner} before restoring to a different server."

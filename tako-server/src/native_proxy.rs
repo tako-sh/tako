@@ -363,6 +363,15 @@ impl NativeProxy {
         self.directory.read().server_address_by_id(server, now())
     }
 
+    /// Only an explicit revocation of the complete device ID authorizes
+    /// recovery without a handoff from the original server.
+    pub(crate) fn server_revoked(&self, server: &str) -> bool {
+        self.directory
+            .read()
+            .revoked_servers(now())
+            .any(|id| id.to_string() == server)
+    }
+
     /// Whether a peer address belongs to an effective server.
     pub(crate) fn is_server_address(&self, peer: IpAddr) -> bool {
         self.directory.read().is_server_address(peer, now())
