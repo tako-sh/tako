@@ -330,7 +330,10 @@ pub(crate) async fn inspect_container(
     parse_container(&value, true).map(Some)
 }
 
-fn parse_container(value: &Value, development: bool) -> Result<ServiceContainer, String> {
+pub(crate) fn parse_container(
+    value: &Value,
+    development: bool,
+) -> Result<ServiceContainer, String> {
     let id = value["id"].as_str().ok_or("Container metadata has no ID")?;
     if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid Compose container ID".into());

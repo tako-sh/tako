@@ -6,6 +6,66 @@ use tako_oci::client;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
+fn broker_recovery_selects_only_live_ingresses_from_the_committed_plan() {
+    use serde_json::json;
+    let mut fixture = Fixture::new();
+    let runtime = fixture.unprepared_release(
+        "v1",
+        "services: {web: {build: .}, worker: {image: busybox}}",
+    );
+    let plan = Plan::new(
+        json!({"services": {
+            "web": {"image":"sha256:web"}, "worker": {"image":"sha256:worker"}
+        }}),
+        &runtime,
+    )
+    .unwrap();
+    let mut before = Vec::new();
+    for service in &plan.services {
+        before.push(
+            crate::engine::parse_container(
+                &json!({
+                    "id": "a".repeat(64), "state": "running", "health": "healthy",
+                    "labels": { "sh.tako.compose.service": service.name,
+                        "sh.tako.compose.fingerprint": service.fingerprint }
+                }),
+                false,
+            )
+            .unwrap(),
+        );
+    }
+    let mut rollout = Rollout {
+        runtime,
+        plan,
+        before,
+        selected: vec![],
+        readiness: Default::default(),
+    };
+    assert_eq!(
+        rollout
+            .running_ingresses()
+            .map(|c| c.service.as_str())
+            .collect::<Vec<_>>(),
+        ["web"]
+    );
+    let web = rollout
+        .before
+        .iter_mut()
+        .find(|c| c.service == "web")
+        .unwrap();
+    web.health = "unhealthy".into();
+    assert_eq!(rollout.running_ingresses().count(), 0);
+    let web = rollout
+        .before
+        .iter_mut()
+        .find(|c| c.service == "web")
+        .unwrap();
+    web.health = "healthy".into();
+    web.fingerprint = "superseded".into();
+    assert_eq!(rollout.running_ingresses().count(), 0);
+}
+
+#[test]
 fn clearing_compose_command_never_restores_image_cmd() {
     use serde_json::json;
     let image = json!({"Config": {"Entrypoint":["/app", "--prod"], "Cmd":["migrate"]}});
