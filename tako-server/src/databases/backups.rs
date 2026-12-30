@@ -1002,6 +1002,16 @@ struct PreparedCopy {
     snapshot: DatabaseSnapshot,
 }
 
+// An expired directory entry or an unreachable host is not proof of revocation.
+fn source_revoked(state: &ServerState, source: &str) -> bool {
+    state
+        .databases
+        .proxy
+        .read()
+        .as_ref()
+        .is_some_and(|proxy| proxy.server_revoked(source))
+}
+
 /// Prepare the actual database, including pg_restore or the broker import,
 /// before the old writer is touched. Promotion needs only the holder CAS.
 pub(super) async fn move_copy(
@@ -1050,22 +1060,40 @@ pub(super) async fn move_copy(
         {
             return Err("Prepared copy does not match this move.".into());
         }
-        if !activate {
-            return Ok(serde_json::json!({"prepared": true}));
-        }
-        if owner.server != own
-            || claim
+        // A pending or completed transfer is durable proof of the handoff.
+        // The source may have gone offline before its reply reached the CLI.
+        let handed_off = owner.server == own;
+        let prior = if handed_off {
+            claim
                 .holder
                 .previous
                 .as_ref()
-                .is_none_or(|p| p.server != source)
-        {
+                .ok_or("Missing previous database owner.")?
+        } else {
+            owner
+        };
+        if prior.server != source {
+            return Err("Prepared copy belongs to another source.".into());
+        }
+        let needs_fence = !handed_off && !source_revoked(state, source);
+        if !activate {
+            return Ok(serde_json::json!({"needs_fence": needs_fence}));
+        }
+        if needs_fence {
             return Err(
                 "Fence the current database owner before activating the prepared copy.".into(),
             );
         }
+        if !handed_off {
+            // Recovery after explicit revocation still uses the verified copy
+            // and closes the old broker namespace before changing ownership.
+            if stored.engine == DatabaseEngine::Kv {
+                fence_namespace(state, &stored, source.to_owned()).await?;
+            }
+            claim.reserve(remote.as_ref(), Some(&own)).await?;
+        }
         if claim.holder.pending {
-            let mut next = Holder::active(owner.clone());
+            let mut next = Holder::active(claim.holder.owner.clone());
             next.previous = claim.holder.previous.clone();
             claim.switch(remote.as_ref(), next).await?;
         }
@@ -1100,7 +1128,7 @@ pub(super) async fn move_copy(
     prepared.epoch = nanoid::nanoid!();
     prepared.prepared_for = Some(own);
     claim.switch(remote.as_ref(), prepared).await?;
-    Ok(serde_json::json!({"prepared": true}))
+    Ok(serde_json::json!({"needs_fence": !source_revoked(state, source)}))
 }
 
 /// The pending claim is proof of a completed physical fence, never an intent
@@ -1205,21 +1233,9 @@ pub(crate) async fn restore(
         && owner != DELETED_HOLDER
         && Some(owner) != state.databases.server_id().as_ref()
     {
-        // An expired or incomplete directory is not evidence of revocation.
-        let revoked = state
-            .databases
-            .proxy
-            .read()
-            .as_ref()
-            .is_some_and(|proxy| proxy.server_revoked(owner));
-        if !revoked {
-            return Err(format!(
-                "Fence the current database owner {owner} before restoring to a different server."
-            ));
-        }
-        if stored.engine == DatabaseEngine::Kv {
-            fence_namespace(state, &stored, owner.clone()).await?;
-        }
+        return Err(format!(
+            "Fence the current database owner {owner} before restoring to a different server."
+        ));
     }
     claim
         .reserve(remote.as_ref(), state.databases.server_id().as_deref())

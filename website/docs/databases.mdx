@@ -207,7 +207,7 @@ Use the hosted database's name and the name of an enrolled replacement server. T
 
 **A move permanently stops writes on the original copy.** Take a final backup before moving a healthy database. Tako restores the backup on an isolated destination before it disables writes on the original server. If a newer backup appears during preparation, retry the move. The destination can start serving only after the original server confirms that it has closed its connections. If that server was lost, isolate it and revoke its network membership first. A timeout alone never transfers ownership.
 
-Retry an interrupted move with the same destination. Removing the replacement does not reactivate the original copy. After redeploying every app, remove the old copy if its server is reachable.
+Retry an interrupted move with the same destination. After the handoff is recorded, the destination can finish the move even if the old server goes offline. Removing the replacement does not reactivate the original copy. After redeploying every app, remove the old copy if its server is reachable.
 
 ```bash
 tako db delete main --server edge-a

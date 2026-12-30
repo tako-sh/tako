@@ -1386,10 +1386,11 @@ async fn a_copy_left_by_a_move_stops_publishing_snapshots() {
     )
     .await;
     assert!(denied.contains("Fence the current"));
-    ok(&new, move_command(false)).await;
+    assert_eq!(ok(&new, move_command(false)).await["needs_fence"], true);
     handoff(&old).await;
     handoff(&old).await;
     reject_old_write(&old).await;
+    assert_eq!(ok(&new, move_command(false)).await["needs_fence"], false);
     ok(
         &new,
         Command::RestoreDatabase {

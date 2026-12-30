@@ -1233,19 +1233,26 @@ pub(crate) async fn restore(
                 .await?;
             }
         }
-        if let Some(home) = home.as_ref() {
-            send::<serde_json::Value>(
-                &target,
-                Command::RestoreDatabase {
-                    name: name.to_owned(),
-                    target: DatabaseRestoreTarget::PrepareMove {
-                        source: home.device_id.clone(),
-                        generation: record.generation.clone(),
-                    },
-                    backup_key_base64: Some(backup_key.clone()),
+        #[derive(serde::Deserialize)]
+        struct Preparation {
+            needs_fence: bool,
+        }
+        let prepared: Preparation = send(
+            &target,
+            Command::RestoreDatabase {
+                name: name.to_owned(),
+                target: DatabaseRestoreTarget::PrepareMove {
+                    source: record.server.clone(),
+                    generation: record.generation.clone(),
                 },
-            )
-            .await?;
+                backup_key_base64: Some(backup_key.clone()),
+            },
+        )
+        .await?;
+        if prepared.needs_fence {
+            let home = home.as_ref().ok_or(
+                "The destination cannot confirm revocation of the previous server. Refresh the network and retry.",
+            )?;
             send::<serde_json::Value>(
                 home,
                 Command::FenceDatabase {
@@ -1265,7 +1272,7 @@ pub(crate) async fn restore(
             &target,
             Command::RestoreDatabase {
                 name: name.to_owned(),
-                target: if moving && home.is_some() {
+                target: if moving {
                     DatabaseRestoreTarget::ActivateMove {
                         source: record.server.clone(),
                         generation: record.generation.clone(),

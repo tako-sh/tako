@@ -334,14 +334,13 @@ async fn live_namespace_move_only_serves_the_prepared_copy_after_fencing() {
         target,
         backup_key_base64: None,
     };
-    ok(
-        next,
+    let prepare = || {
         restore(DatabaseRestoreTarget::PrepareMove {
             source: "home-1".into(),
             generation: GENERATION.into(),
-        }),
-    )
-    .await;
+        })
+    };
+    assert_eq!(ok(next, prepare()).await["needs_fence"], true);
     assert_eq!(get(old, name, "key").await, json!("1"));
     let read = || KvRequest::Get { key: "key".into() };
     assert!(!query(next, name, read()).await.is_ok());
@@ -355,6 +354,7 @@ async fn live_namespace_move_only_serves_the_prepared_copy_after_fencing() {
     )
     .await;
     assert!(!query(old, name, read()).await.is_ok());
+    assert_eq!(ok(next, prepare()).await["needs_fence"], false);
     let activate = || {
         restore(DatabaseRestoreTarget::ActivateMove {
             source: "home-1".into(),
@@ -364,6 +364,7 @@ async fn live_namespace_move_only_serves_the_prepared_copy_after_fencing() {
     ok(next, activate()).await;
     assert_eq!(get(next, name, "key").await, json!("1"));
     put(next, name, "key", "2", None).await;
+    assert_eq!(ok(next, prepare()).await["needs_fence"], false);
     ok(next, activate()).await;
     assert_eq!(get(next, name, "key").await, json!("2"));
     for node in nodes {
