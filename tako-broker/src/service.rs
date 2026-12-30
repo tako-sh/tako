@@ -885,6 +885,34 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_reservations_commit_without_provisioning_jetstream() {
+        let root = tempfile::tempdir().unwrap();
+        let ip = "127.73.85.1".parse().unwrap();
+        let brokers = Brokers::default();
+        brokers
+            .start(
+                root.path().join("broker"),
+                "sql".into(),
+                1,
+                ip,
+                true,
+                Arc::new(move || PeerMap::from([(1, ip)]).into()),
+            )
+            .unwrap();
+        let engine = tako_core::DatabaseEngine::Sql;
+        let reserve =
+            |byte| brokers.reserve_database("main".into(), 0, hex::encode([byte; 16]), engine);
+        let initial = reserve(1).await.unwrap();
+        assert!(brokers.take_reservation("main", &initial, engine));
+        assert!(!brokers.take_reservation("main", &initial, engine));
+        assert_eq!(reserve(2).await.unwrap(), initial);
+        assert!(brokers.take_reservation("main", &initial, engine));
+        assert!(!brokers.primary().requested.load(Ordering::Acquire));
+        brokers.stop();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires nats-server in PATH"]
     async fn two_brokers_share_membership_but_isolate_data_across_restart() {
         let root = tempfile::tempdir().unwrap();
