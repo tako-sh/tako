@@ -1429,7 +1429,24 @@ async fn restoring_release_keeps_rollback_phase_token_marker() {
     .unwrap();
     let app = "my-app/production";
     let upload = temp.path().join("upload");
-    write_test_release_images(&upload);
+    // A Compose release with only prebuilt images has no bundled layer store.
+    // The manifest, nested model and phase marker must survive independently.
+    let file = "app/deploy/compose.yaml";
+    let model = r#"{"services":{"web":{"image":"registry.example/web:1"}}}"#;
+    std::fs::create_dir_all(upload.join("app/deploy")).unwrap();
+    std::fs::write(upload.join(file), model).unwrap();
+    std::fs::write(
+        upload.join("app.json"),
+        serde_json::json!({
+            "protocol_version": tako_core::PROTOCOL_VERSION,
+            "release_kind": "compose",
+            "app_dir": "app",
+            "compose": { "file": "deploy/compose.yaml" },
+            "idle_timeout": 300,
+        })
+        .to_string(),
+    )
+    .unwrap();
     let plan = state
         .store_uploaded_release_images(app, "v1", &upload)
         .unwrap();
@@ -1437,11 +1454,13 @@ async fn restoring_release_keeps_rollback_phase_token_marker() {
     let pending = root.join("archives/v1/pending");
     let token = r#"["rollback-token","install-key"]"#;
     std::fs::write(&pending, token).unwrap();
+    std::fs::remove_dir_all(upload).unwrap();
     std::fs::remove_dir_all(&plan.path).unwrap();
 
     let (restored, _) = state.restore_release_images(app, "v1").await.unwrap();
     assert_eq!(restored, Path::new(&plan.path));
     assert!(restored.join("app.json").is_file());
+    assert_eq!(std::fs::read_to_string(restored.join(file)).unwrap(), model);
     assert_eq!(std::fs::read_to_string(&pending).unwrap(), token);
 }
 

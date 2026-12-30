@@ -231,7 +231,7 @@ impl crate::ServerState {
         // Only the authenticated receiver constructs this tree. Publish the
         // private links and control metadata together after verification.
         let archives_root = paths.archive_root.parent().ok_or("Invalid archive path")?;
-        retained::private_dir(archives_root)?;
+        let archives = retained::private_dir(archives_root)?;
         let staged = tempfile::Builder::new()
             .prefix(".upload-")
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -244,10 +244,27 @@ impl crate::ServerState {
         }
         std::fs::write(staged.path().join("image-release"), b"oci").map_err(|e| e.to_string())?;
         std::fs::write(staged.path().join("pending"), []).map_err(|e| e.to_string())?;
+        // Sync only the small control files here. retain() handles image blobs
+        // and indexes separately and can be a no-op for prebuilt images.
+        sync_release_metadata(staged.path()).map_err(|e| format!("sync release metadata: {e}"))?;
         let store = self.runtime.data_dir.join("image-store");
         if let Err(error) = retained::retain(upload, staged.path(), &store).and_then(|()| {
+            // A first deploy can create the whole apps/project/env/archives
+            // path. Persist its parents before publishing the new entry.
+            for dir in paths
+                .app_root
+                .ancestors()
+                .take_while(|p| p.starts_with(&self.runtime.data_dir))
+            {
+                std::fs::File::open(dir)
+                    .and_then(|d| d.sync_all())
+                    .map_err(|e| format!("sync {}: {e}", dir.display()))?;
+            }
             std::fs::rename(staged.path(), &paths.archive_root)
-                .map_err(|e| format!("publish release images: {e}"))
+                .map_err(|e| format!("publish release images: {e}"))?;
+            archives
+                .sync_all()
+                .map_err(|e| format!("sync release archive: {e}"))
         }) {
             drop(staged);
             self.request_image_gc();
@@ -918,6 +935,23 @@ fn copy_release_metadata(source: &Path, dest: &Path) -> std::io::Result<()> {
         Ok(())
     }
     copy_dir(source, dest, true)
+}
+
+fn sync_release_metadata(root: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            sync_release_metadata(&entry.path())?;
+        } else if kind.is_file() {
+            std::fs::File::open(entry.path())?.sync_all()?;
+        } else {
+            return Err(std::io::Error::other(
+                "Unexpected entry in release metadata",
+            ));
+        }
+    }
+    std::fs::File::open(root)?.sync_all()
 }
 
 fn restore_release_images(paths: &ReleasePaths, active: bool) -> Result<(PathBuf, bool), String> {
