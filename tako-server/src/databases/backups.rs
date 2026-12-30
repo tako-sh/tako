@@ -100,15 +100,25 @@ impl Holder {
         }
     }
 
-    // Pending means the source was already fenced. Only a permanently
-    // removed destination can be replaced without contacting it.
-    fn can_redirect(&self, source: &str, revoked: impl FnOnce(&str) -> bool) -> bool {
-        self.pending
-            && self
-                .previous
-                .as_ref()
-                .is_some_and(|old| old.server == source)
-            && revoked(&self.owner.server)
+    // The directory can still name the fenced source even after activation.
+    // Retain its identity for the retry, but use the latest confirmed archive.
+    fn redirect(
+        &self,
+        source: &str,
+        target: &str,
+        revoked: impl FnOnce(&str) -> bool,
+    ) -> Option<Self> {
+        let old = self.previous.as_ref()?;
+        if old.server != source || self.owner.server == source || !revoked(&self.owner.server) {
+            return None;
+        }
+        let mut next = Self::active(Owner {
+            server: target.to_owned(),
+            suffix: self.owner.suffix.clone(),
+        });
+        next.previous = Some(old.clone());
+        next.pending = true;
+        Some(next)
     }
 
     fn check_writer(&self, stored: &StoredDatabase, own: Option<&str>) -> Result<(), String> {
@@ -1094,9 +1104,9 @@ pub(super) async fn move_copy(
     }
     let redirect = claim
         .holder
-        .can_redirect(source, |target| source_revoked(state, target));
+        .redirect(source, &own, |target| source_revoked(state, target));
     if activate
-        || (!redirect && (owner.server != source || claim.holder.pending))
+        || (redirect.is_none() && (owner.server != source || claim.holder.pending))
         || !recovering(&state.databases, id)?
     {
         return Err("Move requires an isolated destination and an active source.".into());
@@ -1119,10 +1129,13 @@ pub(super) async fn move_copy(
         &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    if redirect {
+    if let Some(next) = redirect {
         // Publish only after the replacement has its own durable receipt.
         // The CAS rejects a concurrent activation or a second replacement.
-        claim.reserve(remote.as_ref(), Some(&own)).await?;
+        if !claim.holder.pending && stored.engine == DatabaseEngine::Kv {
+            fence_namespace(state, &stored, claim.holder.owner.server.clone()).await?;
+        }
+        claim.switch(remote.as_ref(), next).await?;
         return Ok(serde_json::json!({"needs_fence": false}));
     }
     let mut prepared = claim.holder.clone();
@@ -1372,10 +1385,10 @@ mod tests {
             .unwrap();
         claim.reserve(&remote, Some("b")).await.unwrap();
         let mut late = Claim::read(&remote, &stored).await.unwrap();
-        assert!(!claim.holder.can_redirect("a", |_| false));
-        assert!(!claim.holder.can_redirect("other", |_| true));
-        assert!(claim.holder.can_redirect("a", |id| id == "b"));
-        claim.reserve(&remote, Some("c")).await.unwrap();
+        assert!(claim.holder.redirect("a", "c", |_| false).is_none());
+        assert!(claim.holder.redirect("other", "c", |_| true).is_none());
+        let next = claim.holder.redirect("a", "c", |id| id == "b").unwrap();
+        claim.switch(&remote, next).await.unwrap();
         assert!(
             late.switch(&remote, Holder::active(late.holder.owner.clone()))
                 .await
@@ -1384,8 +1397,19 @@ mod tests {
         let current = Claim::read(&remote, &stored).await.unwrap().holder;
         assert_eq!(current.owner.server, "c");
         assert_eq!(current.owner.suffix, "verified");
-        assert_eq!(current.previous.unwrap().server, "a");
+        assert_eq!(current.previous.as_ref().unwrap().server, "a");
         assert!(current.pending);
+
+        // Activation succeeded and another snapshot was published before
+        // the client could change the directory from a to c.
+        let mut activated = current;
+        activated.pending = false;
+        activated.owner.suffix = "newest".into();
+        assert!(activated.redirect("a", "d", |_| false).is_none());
+        let replacement = activated.redirect("a", "d", |id| id == "c").unwrap();
+        assert_eq!(replacement.owner.suffix, "newest");
+        assert_eq!(replacement.previous.unwrap().server, "a");
+        assert!(replacement.pending);
     }
 
     #[tokio::test]
