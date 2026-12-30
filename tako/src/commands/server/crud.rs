@@ -59,7 +59,7 @@ pub(super) async fn revoke_server(
             return Ok(());
         }
 
-        revoke_entry(servers.get(name).unwrap())?;
+        revoke_entry(servers.get(name).unwrap(), &servers).await?;
 
         output::success(&format!("Revoked {}", output::strong(name)));
         return Ok(());
@@ -126,7 +126,7 @@ pub(super) async fn revoke_server(
                 };
                 match confirmed {
                     Ok(true) => {
-                        revoke_entry(servers.get(&selected_name).unwrap())?;
+                        revoke_entry(servers.get(&selected_name).unwrap(), &servers).await?;
                         output::success(&format!("Revoked {}", output::strong(&selected_name)));
                         return Ok(());
                     }
@@ -169,8 +169,12 @@ fn refuse_last_server(
     .into())
 }
 
-fn revoke_entry(entry: &crate::config::ServerEntry) -> Result<(), Box<dyn std::error::Error>> {
+async fn revoke_entry(
+    entry: &crate::config::ServerEntry,
+    servers: &crate::config::ServerInventory,
+) -> Result<(), Box<dyn std::error::Error>> {
     let target = super::remove::enrolled_target(entry)?;
+    super::remove::ensure_quorum(servers, target).await?;
     tokio::task::block_in_place(|| {
         crate::network::revocation::run(&target.network, &target.server_id.to_string())?;
         if let Err(error) = crate::network::state::pull(&target.network, None) {

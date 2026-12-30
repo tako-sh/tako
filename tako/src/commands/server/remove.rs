@@ -1,7 +1,9 @@
 use crate::config::{ServerEntry, ServerInventory};
 use crate::context::Ui;
-use crate::management_http::NativeTarget;
+use crate::management_http::{ManagementClient, NativeTarget};
 use crate::output;
+use futures_util::{StreamExt, stream};
+use std::collections::BTreeSet;
 
 /// What `tako network server remove` leaves on the machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +147,11 @@ pub(super) async fn remove_server(
     remove_remote_with(
         target,
         removal,
-        async { Ok(crate::ssh::SshClient::connect_to(&server).await?) },
+        async {
+            let ssh = crate::ssh::SshClient::connect_to(&server).await?;
+            ensure_quorum(&servers, target).await?;
+            Ok(ssh)
+        },
         |target| {
             output::with_spinner(
                 "Revoking network membership",
@@ -219,6 +225,81 @@ pub(super) fn is_last_server(servers: &ServerInventory, target: &NativeTarget) -
     })
 }
 
+#[derive(serde::Deserialize, PartialEq, Eq)]
+struct ControlView {
+    voters: BTreeSet<u64>,
+    leader: Option<u64>,
+    changing_voters: bool,
+    hosts: BTreeSet<u64>,
+    generation: u64,
+    protected_source: Option<u64>,
+}
+
+fn check_survivors(target: u64, reports: &[(u64, ControlView)]) -> Result<(), &'static str> {
+    let mut voters = BTreeSet::new();
+    let mut view = None;
+    for (id, report) in reports {
+        if *id == target || !report.voters.contains(id) {
+            continue;
+        }
+        if report.changing_voters
+            || !report.leader.is_some_and(|id| report.voters.contains(&id))
+            || view.is_some_and(|previous| previous != report)
+        {
+            return Err(
+                "Control voters are changing or disagree. Wait for a stable leader and retry.",
+            );
+        }
+        view = Some(report);
+        voters.insert(*id);
+    }
+    let Some(view) = view.filter(|view| voters.len() > view.voters.len() / 2) else {
+        return Err(
+            "The remaining servers cannot confirm a control quorum. Restore offline voters or add servers until three voters are active.",
+        );
+    };
+    if view.protected_source == Some(target)
+        || (view.hosts.contains(&target)
+            && view.hosts.intersection(&voters).count() <= view.hosts.len() / 2)
+    {
+        return Err(
+            "The broker still needs this server. Wait for replication to finish and check `tako broker status`.",
+        );
+    }
+    Ok(())
+}
+
+// Even networks without JetStream have a control log. Ask the survivors
+// directly so revocation still works when the departing server is offline.
+pub(super) async fn ensure_quorum(
+    servers: &ServerInventory,
+    target: &NativeTarget,
+) -> Result<(), String> {
+    let id = tako_broker::node_id(&target.server_id.to_string()).map_err(|e| e.to_string())?;
+    let peers = servers
+        .servers
+        .values()
+        .filter_map(|entry| entry.native.as_ref())
+        .filter(|peer| peer.network.id == target.network.id && peer.server_id != target.server_id);
+    let reports = stream::iter(peers)
+        .map(|peer| async move {
+            let id = tako_broker::node_id(&peer.server_id.to_string()).ok()?;
+            let mut client = ManagementClient::for_target(peer).await.ok()?;
+            let tako_core::Response::Ok { data } =
+                client.send(&tako_core::Command::BrokerStatus).await.ok()?
+            else {
+                return None;
+            };
+            Some((id, serde_json::from_value(data).ok()?))
+        })
+        .buffer_unordered(8)
+        .filter_map(std::future::ready)
+        .collect::<Vec<_>>()
+        .await;
+    check_survivors(id, &reports)
+        .map_err(|reason| format!("Cannot revoke {}. {reason}", target.server_name))
+}
+
 /// Why `target` is, or may be, its network's last server according to freshly
 /// refreshed membership, or `None` when another effective server remains.
 pub(super) fn last_server_now(target: &NativeTarget) -> Option<String> {
@@ -255,7 +336,7 @@ pub(super) fn other_server_remains(
 
 /// The app environments deployed on `server`, sorted.
 async fn server_apps(server: &ServerEntry) -> Result<Vec<String>, String> {
-    let mut client = crate::management_http::ManagementClient::for_server(server)
+    let mut client = ManagementClient::for_server(server)
         .await
         .map_err(|error| error.to_string())?;
     let response = client

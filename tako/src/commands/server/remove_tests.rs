@@ -6,6 +6,59 @@ use crate::{
 };
 use std::cell::{Cell, RefCell};
 
+fn control(voters: &[u64]) -> ControlView {
+    ControlView {
+        voters: voters.iter().copied().collect(),
+        leader: voters.first().copied(),
+        changing_voters: false,
+        hosts: BTreeSet::new(),
+        generation: 0,
+        protected_source: None,
+    }
+}
+
+#[test]
+fn only_distinct_surviving_voters_count_even_without_a_broker() {
+    let report = || control(&[1, 2, 3]);
+    assert!(check_survivors(1, &[]).is_err());
+    assert!(check_survivors(1, &[(2, control(&[1]))]).is_err());
+    assert!(check_survivors(2, &[(1, control(&[1]))]).is_ok());
+    let insufficient = [(1, report()), (2, report()), (2, report()), (4, report())];
+    assert!(check_survivors(1, &insufficient).is_err());
+    // Revoking an unreachable leader only needs the other two voters.
+    assert!(check_survivors(1, &[(2, report()), (3, report())]).is_ok());
+}
+
+#[test]
+fn voter_changes_or_divergent_reports_stop_revocation() {
+    let report = || control(&[1, 2, 3]);
+    let mut reports = [(2, report()), (3, control(&[1, 3, 4]))];
+    assert!(check_survivors(1, &reports).is_err());
+    reports[1].1 = report();
+    reports[1].1.changing_voters = true;
+    assert!(check_survivors(1, &reports).is_err());
+    reports[1].1.changing_voters = false;
+    reports[1].1.leader = None;
+    assert!(check_survivors(1, &reports).is_err());
+}
+
+#[test]
+fn broker_source_is_protected_until_expansion_finishes() {
+    let view = |hosts, protected_source| ControlView {
+        hosts,
+        generation: 2,
+        protected_source,
+        ..control(&[1, 2, 3])
+    };
+    let single = || view([1].into(), None);
+    assert!(check_survivors(1, &[(2, single()), (3, single())]).is_err());
+    let expanding = || view([1, 2, 3].into(), Some(1));
+    assert!(check_survivors(1, &[(2, expanding()), (3, expanding())]).is_err());
+    assert!(check_survivors(2, &[(1, expanding()), (3, expanding())]).is_ok());
+    let replicated = || view([1, 2, 3].into(), None);
+    assert!(check_survivors(1, &[(2, replicated()), (3, replicated())]).is_ok());
+}
+
 fn native_server() -> ServerEntry {
     let fixture = fixture();
     ServerEntry {
