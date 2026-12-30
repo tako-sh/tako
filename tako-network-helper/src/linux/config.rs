@@ -214,24 +214,7 @@ impl Config {
             "invalid or reserved WireGuard port",
         )?;
         require(
-            !matches!(
-                self.ssh_port,
-                0 | 53
-                    | 80
-                    | 443
-                    | 9845
-                    | 9847
-                    | 9848
-                    | 9849
-                    | 9850
-                    | 9851
-                    | 9852
-                    | 9853
-                    | 9854
-                    | 9855
-                    | 9856
-                    | 9857
-            ),
+            !matches!(self.ssh_port, 0 | 53 | 80 | 443 | 9845 | 9847..=9858),
             "invalid or reserved SSH port",
         )?;
         require(self.peers.len() <= 256, "too many peers")?;
