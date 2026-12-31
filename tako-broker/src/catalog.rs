@@ -11,17 +11,6 @@ use tako_core::{RELEASE_HISTORY_LIMIT, SharedRelease};
 
 pub type Inventory = BTreeMap<String, Vec<SharedRelease>>;
 
-/// One committed source of a local image. The same version can be running
-/// on several servers, each with its own set of image digests.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ActiveImage {
-    pub app: String,
-    pub version: String,
-    pub digest: String,
-    pub manifest_sha256: String,
-    pub server: u64,
-}
-
 // Leave space in the control transport for placements, membership and framing.
 // A deployment updates independently of the size of a server's other projects.
 pub(crate) const MAX_CATALOG: usize = 4 * 1024 * 1024;
@@ -276,38 +265,6 @@ impl Reports {
         *self.visible.write() = View::default();
     }
 
-    pub(crate) fn active_images(&self, platform: &str) -> Option<Vec<ActiveImage>> {
-        let view = self.visible.read();
-        if view.peers.is_empty() || self.local.read().is_none() {
-            return None;
-        }
-        let mut images = Vec::new();
-        for (app, builds) in &view.catalog.apps {
-            for build in builds {
-                let meta = &build.metadata;
-                if meta.cache_platform.as_deref() != Some(platform) {
-                    continue;
-                }
-                let Some(artifact) = &meta.artifact else {
-                    continue;
-                };
-                for (&server, copy) in &build.copies {
-                    if !copy.current || !view.peers.contains_key(&server) {
-                        continue;
-                    }
-                    images.extend(artifact.local_digests().map(|digest| ActiveImage {
-                        app: app.clone(),
-                        version: meta.release.version.clone(),
-                        digest: digest.to_owned(),
-                        manifest_sha256: meta.manifest_sha256.clone(),
-                        server,
-                    }));
-                }
-            }
-        }
-        Some(images)
-    }
-
     pub(crate) fn deployment(&self, app: &str) -> Vec<tako_core::ReleaseReplica> {
         let view = self.visible.read();
         view.catalog
@@ -327,7 +284,7 @@ impl Reports {
 mod tests {
     use super::*;
     use crate::control::Controller;
-    use tako_core::{ReleaseArtifact, ReleaseInfo};
+    use tako_core::ReleaseInfo;
 
     const APP: &str = "shop/production";
 
@@ -344,72 +301,9 @@ mod tests {
             },
             manifest_sha256: "b".repeat(64),
             artifact: None,
-            cache_platform: None,
             git_commit: None,
             secrets_digest: Some("a".repeat(64)),
         }
-    }
-
-    fn local_image(platform: &str, digest: &str) -> SharedRelease {
-        SharedRelease {
-            cache_platform: Some(platform.into()),
-            artifact: Some(ReleaseArtifact::Local {
-                digest: digest.into(),
-            }),
-            ..release("v1")
-        }
-    }
-
-    #[test]
-    fn active_images_filter_per_copy_platform_scope_and_membership() {
-        let local = Reports::default();
-        let mut catalog = Catalog::default();
-        let platform = "linux/amd64";
-        let digest = format!("sha256:{}", "d".repeat(64));
-        let image = local_image(platform, &digest);
-        let mut scoped = image.clone();
-        scoped.cache_platform = None;
-        let mut retained = image.clone();
-        retained.release.current = false;
-        let arm = local_image("linux/arm64", &format!("sha256:{}", "e".repeat(64)));
-        let mut peers = crate::PeerMap::new();
-        for (server, release) in [
-            (1, image.clone()),
-            (2, retained),
-            (3, scoped),
-            (4, arm),
-            (5, image),
-        ] {
-            peers.insert(server, "127.0.0.1".parse().unwrap());
-            let update = Update {
-                base: 0,
-                app: APP.into(),
-                releases: vec![release],
-            };
-            assert!(update.check(&catalog, server).unwrap());
-            update.apply(&mut catalog, server, server);
-        }
-        local.refresh(&catalog, &peers, 3);
-        assert_eq!(local.active_images(platform), None);
-        local.set(Inventory::new()).unwrap();
-        let sources = |platform| {
-            local
-                .active_images(platform)
-                .unwrap()
-                .into_iter()
-                .map(|i| i.server)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(sources(platform), [1, 5]);
-        assert_eq!(sources("linux/arm64"), [4]);
-        peers.remove(&1);
-        local.refresh(&catalog, &peers, 3);
-        assert_eq!(sources(platform), [5]);
-        catalog.remove(&5);
-        local.refresh(&catalog, &peers, 3);
-        assert!(sources(platform).is_empty());
-        local.clear();
-        assert_eq!(local.active_images(platform), None);
     }
 
     #[test]
@@ -485,28 +379,9 @@ mod tests {
         let local = Reports::default();
         let mut c = open();
         c.ready().unwrap();
-        let platform = "linux/amd64";
-        let image = |hex: &str| ReleaseArtifact::Local {
-            digest: format!("sha256:{}", hex.repeat(64)),
-        };
-        let mut compose = release("v1");
-        compose.cache_platform = Some(platform.into());
-        compose.artifact = Some(ReleaseArtifact::Compose {
-            services: [
-                ("api".into(), image("1")),
-                ("worker".into(), image("1")),
-                ("web".into(), image("2")),
-                (
-                    "db".into(),
-                    ReleaseArtifact::Registry {
-                        reference: format!("example.com/db@sha256:{}", "3".repeat(64)),
-                    },
-                ),
-            ]
-            .into(),
-        });
-        local.set([(APP.into(), vec![compose])].into()).unwrap();
-        assert_eq!(local.active_images(platform), None);
+        local
+            .set([(APP.into(), vec![release("v1")])].into())
+            .unwrap();
         let first = local.pending(1).unwrap();
         let mut peer_request = raft::eraftpb::Message {
             from: 2,
@@ -520,29 +395,15 @@ mod tests {
         assert!(c.releases().revisions.is_empty());
         c.report(1, first.clone()).unwrap();
         assert!(c.releases().revisions.is_empty());
-        let peers = [(1, "127.0.0.1".parse().unwrap())].into();
-        local.refresh(c.releases(), &peers, 1);
-        assert_eq!(local.active_images(platform), Some(vec![]));
         c.ready().unwrap();
         assert_eq!(c.releases().releases(1, APP), first.releases);
+        let peers = [(1, "127.0.0.1".parse().unwrap())].into();
         local.refresh(c.releases(), &peers, 1);
-        let expected = |hex: &str| ActiveImage {
-            app: APP.into(),
-            version: "v1".into(),
-            digest: format!("sha256:{}", hex.repeat(64)),
-            manifest_sha256: "b".repeat(64),
-            server: 1,
-        };
-        assert_eq!(
-            local.active_images(platform),
-            Some(vec![expected("1"), expected("2")])
-        );
         assert!(local.pending(1).is_none());
         assert_eq!(local.deployment(APP)[0].releases, first.releases);
         assert!(local.deployment("shop/staging")[0].releases.is_empty());
         local.refresh(c.releases(), &Default::default(), 1);
         assert!(local.deployment(APP).is_empty());
-        assert_eq!(local.active_images(platform), None);
 
         drop(c);
         let mut c = open();
@@ -562,8 +423,6 @@ mod tests {
         c.ready().unwrap();
         assert!(c.releases().apps.is_empty());
         assert_eq!(c.releases().revisions[&1], revision);
-        local.refresh(c.releases(), &peers, 1);
-        assert_eq!(local.active_images(platform), Some(vec![]));
     }
 
     #[test]

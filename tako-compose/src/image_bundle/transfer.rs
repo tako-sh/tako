@@ -75,7 +75,6 @@ impl Manifest {
                         | "images"
                         | "commit_message"
                         | "git_commit"
-                        | "cache_platform"
                         | "description"
                         | "git_dirty"
                         | "container_options"

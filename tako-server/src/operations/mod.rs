@@ -10,7 +10,6 @@ mod deploy;
 mod dispatch;
 pub(crate) use dispatch::{ManagementLock, command_policy};
 mod drain;
-mod image_cache;
 mod lifecycle;
 pub(crate) mod logs;
 mod queries;

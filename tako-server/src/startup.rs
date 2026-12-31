@@ -202,7 +202,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .min_by_key(|m| (m.sequence, &m.device_id))
             .ok_or("missing broker seed identity")?;
         let id = tako_broker::node_id(&config.server_id.to_string()).map_err(|e| e.to_string())?;
-        let directory = proxy.clone();
+        let proxy = proxy.clone();
         let _entered = rt.enter();
         state
             .databases
@@ -213,11 +213,10 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 id,
                 proxy.address.into(),
                 first.device_id == config.server_id,
-                Arc::new(move || directory.broker_peers()),
+                Arc::new(move || proxy.broker_peers()),
             )
             .map_err(|e| e.to_string())?;
         state.start_release_publication();
-        state.start_image_cache(id, proxy.clone());
     }
     let database_network = native_config
         .as_ref()

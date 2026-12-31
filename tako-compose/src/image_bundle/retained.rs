@@ -14,10 +14,6 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 use tako_core::MAX_RELEASE_IMAGES_BYTES;
 use tempfile::NamedTempFile;
 
@@ -377,92 +373,6 @@ pub fn reconstruct(release: &Path, id: &str, output: &mut File) -> Result<(), St
         return Err(error("layer index differs from the reconstructed image"));
     }
     output.rewind().map_err(error)
-}
-
-/// Send one verified image as a big-endian length and the exact archive.
-/// Never include release control files, even for a multi-image release.
-pub async fn send_image<W: tokio::io::AsyncWrite + Unpin>(
-    release: &Path,
-    id: &str,
-    output: &mut W,
-) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
-
-    let release = release.to_owned();
-    let id = id.to_owned();
-    let (file, size) = tokio::task::spawn_blocking(move || {
-        let mut file = tempfile::tempfile().map_err(error)?;
-        // read_index caps the size before reconstruct writes any bytes.
-        reconstruct(&release, &id, &mut file)?;
-        let size = file.metadata().map_err(error)?.len();
-        Ok::<_, String>((file, size))
-    })
-    .await
-    .map_err(error)??;
-    output.write_u64(size).await.map_err(error)?;
-    let mut file = tokio::fs::File::from_std(file);
-    if tokio::io::copy(&mut file, output).await.map_err(error)? != size {
-        return Err(error("short image read"));
-    }
-    Ok(())
-}
-
-/// Receive one image into a fresh private release directory. The caller owns
-/// the deadline and publishes the directory only after this succeeds.
-pub async fn receive_image<R: tokio::io::AsyncRead + Unpin>(
-    input: &mut R,
-    id: &str,
-    dest: &Path,
-    store: &Path,
-) -> Result<(), String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let hex = validate_image_id(id)?;
-    let platform = super::host_platform()?;
-    let size = input.read_u64().await.map_err(error)?;
-    if !(1..=MAX_RELEASE_IMAGES_BYTES).contains(&size) {
-        return Err(error("invalid peer image size"));
-    }
-    private(directory(dest).map_err(error)?)?;
-    if dest.read_dir().map_err(error)?.next().is_some() {
-        return Err(error("expected empty peer image directory"));
-    }
-    let source = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(dest)
-        .map_err(error)?;
-    let images = source.path().join("images");
-    fs::create_dir(&images).map_err(error)?;
-    let path = images.join(format!("{hex}.tar"));
-    let mut file = tokio::fs::File::create_new(&path).await.map_err(error)?;
-    if tokio::io::copy(&mut input.take(size), &mut file)
-        .await
-        .map_err(error)?
-        != size
-    {
-        return Err(error("truncated peer image"));
-    }
-    file.flush().await.map_err(error)?;
-    drop(file);
-
-    // Dropping the future on a deadline must also stop layer decompression.
-    struct CancelVerification(Arc<AtomicBool>);
-    impl Drop for CancelVerification {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    let _guard = CancelVerification(cancel.clone());
-    let (id, dest, store) = (id.to_owned(), dest.to_owned(), store.to_owned());
-    tokio::task::spawn_blocking(move || {
-        let file = File::open(path).map_err(error)?;
-        super::verify_bundle(&file, &id, platform, super::MAX_IMAGE_BYTES, Some(&cancel))?;
-        super::check_cancellation(Some(&cancel))?;
-        retain(source.path(), &dest, &store)
-    })
-    .await
-    .map_err(error)?
 }
 
 /// Only zstd blobs may be reused by the delta protocol. Raw and gzip layer

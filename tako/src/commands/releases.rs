@@ -737,7 +737,6 @@ mod tests {
                 secrets_digest: None,
                 git_commit: None,
                 artifact: None,
-                cache_platform: None,
             }],
         };
         reports.observe(&[report.clone()]);

@@ -319,10 +319,6 @@ impl NativeProxy {
             && self.invocations.lock().accept(call)
     }
 
-    pub(crate) fn image_cache_dir(&self) -> PathBuf {
-        self.path.join("image-cache")
-    }
-
     pub(crate) fn broker_peers(&self) -> tako_broker::Membership {
         let mut membership = tako_broker::Membership::default();
         let directory = self.directory.read();

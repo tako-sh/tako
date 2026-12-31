@@ -11,7 +11,7 @@ mod local;
 #[cfg(feature = "server")]
 mod projects;
 #[cfg(feature = "server")]
-pub use catalog::{ActiveImage, Inventory};
+pub use catalog::Inventory;
 #[cfg(feature = "server")]
 mod control;
 #[cfg(feature = "server")]

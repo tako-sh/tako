@@ -47,7 +47,6 @@ struct ReleasePaths {
 impl crate::ServerState {
     #[cfg(target_os = "linux")]
     pub(crate) async fn retained_image_archives(&self, app: &str) -> Vec<PathBuf> {
-        let cached = self.peer_image_archives(app);
         let active = self
             .project_manager
             .get_project(app)
@@ -55,9 +54,7 @@ impl crate::ServerState {
         let data_dir = self.runtime.data_dir.clone();
         let app = app.to_owned();
         tokio::task::spawn_blocking(move || {
-            let mut roots = retained_image_archives(&data_dir, &app, active.as_deref());
-            roots.extend(cached);
-            roots
+            retained_image_archives(&data_dir, &app, active.as_deref())
         })
         .await
         .unwrap_or_default()
@@ -78,15 +75,13 @@ impl crate::ServerState {
         // preparation before any target runs the hook or switches traffic.
         let reinstall =
             current.is_some_and(|app| !already_active || app.config.read().install_key.is_some());
-        let cached = self.peer_image_archives(app);
         let data_dir = self.runtime.data_dir.clone();
         let app = app.to_owned();
         let result = tokio::task::spawn_blocking(move || {
             let mut plan = prepare_release_upload_inner(paths, already_active)?;
             plan.preparation_required |= reinstall;
             if plan.upload_required {
-                let mut roots = retained_image_archives(&data_dir, &app, active.as_deref());
-                roots.extend(cached);
+                let roots = retained_image_archives(&data_dir, &app, active.as_deref());
                 plan.cached_layers =
                     transfer::cached_layers_for_releases(&roots).unwrap_or_default();
             }

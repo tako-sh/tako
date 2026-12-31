@@ -63,7 +63,7 @@ fn rejects_untrusted_desired_state_and_noncanonical_keys() {
             "ssh_port",
             json!([
                 0, 53, 80, 443, 9845, 9847, 9848, 9849, 9850, 9851, 9852, 9853, 9854, 9855, 9856,
-                9857, 9858, 65536, true, "22"
+                9857, 65536, true, "22"
             ]),
         ),
         ("listen_port", json!([0, 80, 1023, 65536, true, "51820\n"])),
@@ -463,15 +463,9 @@ fn firewall_separates_replies_ssh_and_server_gossip() {
     assert!(policy.contains(&format!("{peer} tcp dport 2222 accept")));
     assert!(!policy.contains("tcp dport 22 accept"));
     assert!(!policy.contains("8787 accept"));
-    let server_ports = "{ 9847, 9848, 9849, 9850, 9851, 9852, 9853, 9854, 9855, 9856, 9857, 9858 }";
-    let deny = format!("tcp dport {server_ports} drop");
-    fn image_rules(policy: &str) -> Vec<&str> {
-        policy
-            .lines()
-            .filter(|line| line.contains("tcp dport") && line.contains("9858"))
-            .collect()
-    }
-    assert_eq!(image_rules(&policy), [deny.as_str()]);
+    assert!(policy.contains(
+        "tcp dport { 9847, 9848, 9849, 9850, 9851, 9852, 9853, 9854, 9855, 9856, 9857 } drop"
+    ));
     assert!(policy.contains("iifname \"lo\" ip6 saddr fd00:1234:5678::1 ip6 daddr fd00:1234:5678::1 tcp dport { 53, 80, 443 } accept"));
     assert!(policy.contains(&format!(
         "ip6 daddr fd00:1234:5678::1 iifname != \"{DEV}\" drop"
@@ -499,8 +493,9 @@ fn firewall_separates_replies_ssh_and_server_gossip() {
     apply(&mut h, cfg).unwrap();
     let policy = runner.borrow().policy.clone();
     assert!(!policy.contains("2222 accept"));
-    let allow = format!("{peer} tcp dport {server_ports} accept");
-    assert_eq!(image_rules(&policy), [allow.as_str(), deny.as_str()]);
+    assert!(policy.contains(&format!(
+        "{peer} tcp dport {{ 9847, 9848, 9849, 9850, 9851, 9852, 9853, 9854, 9855, 9856, 9857 }} accept"
+    )));
 }
 
 #[test]

@@ -1,55 +1,6 @@
 use super::*;
 
 #[test]
-fn network_cache_only_accepts_platforms_with_local_image_digests() {
-    let mut release: SharedRelease = serde_json::from_value(serde_json::json!({
-        "release": {"version": "v1", "current": true}, "manifest_sha256": "0".repeat(64)
-    }))
-    .unwrap();
-    assert!(release.valid_artifact());
-    assert!(
-        serde_json::to_value(&release)
-            .unwrap()
-            .get("cache_platform")
-            .is_none()
-    );
-    release.cache_platform = Some("linux/amd64".into());
-    assert!(!release.valid_artifact());
-    let external =
-        ReleaseArtifact::registry(&format!("registry.example/web@sha256:{}", "c".repeat(64)))
-            .unwrap();
-    release.artifact = Some(external.clone());
-    assert!(!release.valid_artifact());
-    release.artifact = Some(ReleaseArtifact::Local {
-        digest: "sha256:bad".into(),
-    });
-    assert!(!release.valid_artifact());
-    let a = format!("sha256:{}", "a".repeat(64));
-    let b = format!("sha256:{}", "b".repeat(64));
-    let local = ReleaseArtifact::Local { digest: b.clone() };
-    release.artifact = Some(local.clone());
-    assert!(release.valid_artifact());
-    let compose = ReleaseArtifact::Compose {
-        services: [
-            ("api".into(), local.clone()),
-            ("db".into(), external),
-            ("jobs".into(), local),
-            ("web".into(), ReleaseArtifact::Local { digest: a.clone() }),
-        ]
-        .into(),
-    };
-    assert_eq!(
-        compose.local_digests().collect::<Vec<_>>(),
-        [a.as_str(), b.as_str()]
-    );
-    release.artifact = Some(compose);
-    release.cache_platform = Some("linux/arm64".into());
-    assert!(release.valid_artifact());
-    release.cache_platform = Some("linux/386".into());
-    assert!(!release.valid_artifact());
-}
-
-#[test]
 fn restore_database_requires_the_latest_target() {
     let wire = serde_json::json!({"command":"restore_database","name":"shop","target":"latest"});
     let command: Command = serde_json::from_value(wire).unwrap();
