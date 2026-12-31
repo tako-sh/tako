@@ -126,8 +126,6 @@ pub struct ServerState {
     retiring: AtomicBool,
     pub(crate) drain_activity: parking_lot::Mutex<Option<crate::state_store::DrainLease>>,
     pub(crate) drain_observer_started: AtomicBool,
-    /// Coalesce image-store cleanup into the release maintenance loop.
-    pub(crate) image_gc_pending: Arc<AtomicBool>,
     pub(crate) proxy_requests: Arc<crate::request_drain::RequestDrain>,
     pub(crate) runtime: ServerRuntimeConfig,
     pub(crate) workflows: Arc<crate::workflows::WorkflowManager>,

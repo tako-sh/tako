@@ -421,7 +421,6 @@ impl crate::ServerState {
         }
 
         let removed = std::fs::remove_dir_all(&app_root);
-        self.request_image_gc();
         if let Err(e) = removed
             && e.kind() != std::io::ErrorKind::NotFound
         {

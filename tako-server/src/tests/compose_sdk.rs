@@ -203,11 +203,13 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
     .unwrap();
     let archive = crate::release::app_root(dir.path(), APP).join("archives/v1");
     std::fs::create_dir_all(&archive).unwrap();
-    tako_compose::image_bundle::retained::retain(
+    std::fs::create_dir_all(dir.path().join("test-bucket")).unwrap();
+    tako_compose::image_bundle::retained::publish(
         upload.path(),
         &archive,
-        &dir.path().join("image-store"),
+        &crate::network_storage::images(dir.path()).await.unwrap(),
     )
+    .await
     .unwrap();
     std::fs::rename(upload.path().join("app"), release.join("app")).unwrap();
     std::fs::write(
@@ -230,6 +232,7 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
         )]),
     )
     .unwrap()
+    .with_image_store(crate::network_storage::archive_store)
     .with_retained_archive(archive);
     let _cleanup = Cleanup(runtime.project.clone());
     runtime.prepare(&release).await.unwrap();

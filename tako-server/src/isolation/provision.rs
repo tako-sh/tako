@@ -531,11 +531,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn provisioning_keeps_retained_layers_outside_app_mounts() {
+    fn provisioning_keeps_private_files_outside_app_mounts() {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, symlink};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let store = root.join("image-store");
+        let store = root.join("private");
         let app = root.join("apps/web/production");
         let archive = app.join("archives/v1/images").join("a".repeat(64));
         let data = app.join("data/app");

@@ -2,7 +2,6 @@ mod runtime_gc;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 use tako_compose::image_bundle::{retained, transfer};
 
@@ -150,7 +149,6 @@ impl crate::ServerState {
                             "Failed to remove release archive: {error}"
                         ));
                     }
-                    self.request_image_gc();
                 } else {
                     let _ = std::fs::remove_file(paths.archive_root.join("pending"));
                 }
@@ -236,7 +234,7 @@ impl crate::ServerState {
         }
 
         // Only the authenticated receiver constructs this tree. Publish the
-        // private links and control metadata together after verification.
+        // image indexes and control metadata together after verification.
         let archives_root = paths.archive_root.parent().ok_or("Invalid archive path")?;
         let archives = retained::private_dir(archives_root)?;
         let staged = tempfile::Builder::new()
@@ -251,32 +249,32 @@ impl crate::ServerState {
         }
         std::fs::write(staged.path().join("image-release"), b"oci").map_err(|e| e.to_string())?;
         std::fs::write(staged.path().join("pending"), []).map_err(|e| e.to_string())?;
-        // Sync only the small control files here. retain() handles image blobs
-        // and indexes separately and can be a no-op for prebuilt images.
-        sync_release_metadata(staged.path()).map_err(|e| format!("sync release metadata: {e}"))?;
-        let store = self.runtime.data_dir.join("image-store");
-        if let Err(error) = retained::retain(upload, staged.path(), &store).and_then(|()| {
-            // A first deploy can create the whole apps/project/env/archives
-            // path. Persist its parents before publishing the new entry.
-            for dir in paths
-                .app_root
-                .ancestors()
-                .take_while(|p| p.starts_with(&self.runtime.data_dir))
-            {
-                std::fs::File::open(dir)
-                    .and_then(|d| d.sync_all())
-                    .map_err(|e| format!("sync {}: {e}", dir.display()))?;
-            }
-            std::fs::rename(staged.path(), &paths.archive_root)
-                .map_err(|e| format!("publish release images: {e}"))?;
-            archives
-                .sync_all()
-                .map_err(|e| format!("sync release archive: {e}"))
-        }) {
-            drop(staged);
-            self.request_image_gc();
-            return Err(error);
+        // The receiver published all blobs before dispatch. Only immutable
+        // image indexes and release metadata survive the upload.
+        let indexes = upload.join("indexes/images");
+        if indexes.is_dir() {
+            std::fs::rename(indexes, staged.path().join("images"))
+                .map_err(|e| format!("publish image indexes: {e}"))?;
+        } else if upload.join("images").is_dir() {
+            return Err("Missing verified image indexes".into());
         }
+        sync_release_metadata(staged.path()).map_err(|e| format!("sync release metadata: {e}"))?;
+        // A first deploy can create the whole apps/project/env/archives
+        // path. Persist its parents before publishing the new entry.
+        for dir in paths
+            .app_root
+            .ancestors()
+            .take_while(|p| p.starts_with(&self.runtime.data_dir))
+        {
+            std::fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| format!("sync {}: {e}", dir.display()))?;
+        }
+        std::fs::rename(staged.path(), &paths.archive_root)
+            .map_err(|e| format!("publish release images: {e}"))?;
+        archives
+            .sync_all()
+            .map_err(|e| format!("sync release archive: {e}"))?;
         restore_release_images(&paths, false)?;
         Ok(release_upload_plan(&paths.release_path, true, true))
     }
@@ -373,14 +371,12 @@ impl crate::ServerState {
                 return Ok(());
             };
             let protected = self.release_references(app).await?;
-            let gc = self.image_gc_pending.clone();
             let changes = self.state_store.release_changes.clone();
             tokio::task::spawn_blocking(move || {
                 let _lease = lease;
                 if prune_old_releases(&paths.releases_root, Some(&paths.release_path), &protected)
                     .changed
                 {
-                    gc.store(true, Ordering::Release);
                     changes.send_replace(());
                 }
                 compact_releases(&paths.releases_root, Some(&paths.release_path), &protected)
@@ -393,10 +389,6 @@ impl crate::ServerState {
             tracing::warn!(app, %error, "Could not compact inactive releases; periodic cleanup will retry");
         }
         Ok(())
-    }
-
-    pub(super) fn request_image_gc(&self) {
-        self.image_gc_pending.store(true, Ordering::Release);
     }
 
     pub(crate) async fn compact_inactive_releases(&self, disk_pressure: bool) {
@@ -446,24 +438,12 @@ impl crate::ServerState {
             }
         }
         // Reclaim ordinary deletions first. Limit pressure pruning to one
-        // release per sweep so shared layers and runtime images are collected
+        // release per sweep so runtime images are collected
         // before we measure free space and give up another rollback target.
         if let Some((candidate, app)) = oldest
-            && !self.image_gc_pending.load(Ordering::Acquire)
             && let Err(error) = self.maintain_app_releases(&app, Some(candidate)).await
         {
             tracing::warn!(%app, %error, "Could not prune release under disk pressure");
-        }
-        // Recover abandoned preparations after restarts too. A concurrent
-        // release deletion sets the flag for another blob collection pass.
-        if self.image_gc_pending.swap(false, Ordering::AcqRel) {
-            let data_dir = self.runtime.data_dir.clone();
-            if !matches!(
-                tokio::task::spawn_blocking(move || collect_image_store(&data_dir)).await,
-                Ok(true)
-            ) {
-                self.request_image_gc();
-            }
         }
         if let Err(error) = self.collect_runtime_images().await {
             tracing::warn!(%error, "Could not collect prepared images; will retry");
@@ -570,13 +550,11 @@ impl crate::ServerState {
                 .map_err(|_| {
                     "Release reference inspection timed out; deferring compaction".to_string()
                 })??;
-        let gc = self.image_gc_pending.clone();
         let changes = self.state_store.release_changes.clone();
         tokio::task::spawn_blocking(move || {
             let _guards = (lease, management, guard);
             let pruning = prune_old_releases(&releases_root, active.as_deref(), &protected);
             if pruning.changed {
-                gc.store(true, Ordering::Release);
                 changes.send_replace(());
             }
             if let Some(target) = pressure_target {
@@ -584,7 +562,6 @@ impl crate::ServerState {
                 // the timestamp, current references and rollback floor.
                 if !pruning.changed && pruning.oldest.as_ref() == Some(&target) {
                     remove_retained_release(&target.path)?;
-                    gc.store(true, Ordering::Release);
                     changes.send_replace(());
                     tracing::info!(release = %target.path.display(), "Pruned release under disk pressure");
                 }
@@ -867,24 +844,6 @@ pub(crate) fn sweep_release_staging_dirs(data_dir: &Path, mode: RecoveryMode) {
                     }
                 }
             }
-        }
-    }
-    // The abandoned staging directories above may have owned the last
-    // references. A cold boot also recovers a missed maintenance tick.
-    collect_image_store(data_dir);
-}
-
-fn collect_image_store(data_dir: &Path) -> bool {
-    match retained::collect(&data_dir.join("image-store")) {
-        Ok(removed) => {
-            if let Ok(stored_bytes) = runtime_gc::stored_bytes(&data_dir.join("image-store")) {
-                tracing::debug!(removed, stored_bytes, "Collected retained image blobs");
-            }
-            true
-        }
-        Err(error) => {
-            tracing::warn!(%error, "Could not collect unreferenced image blobs");
-            false
         }
     }
 }

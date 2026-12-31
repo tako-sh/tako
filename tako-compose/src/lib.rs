@@ -176,6 +176,7 @@ pub struct ComposeRuntime {
     source: Option<PathBuf>,
     bundled_images: BTreeMap<String, String>,
     retained_archive: Option<PathBuf>,
+    image_store: Option<image_bundle::retained::Resolver>,
     replicas: BTreeMap<String, u32>,
     stopped: bool,
     stopped_services: BTreeSet<String>,
@@ -272,6 +273,7 @@ impl ComposeRuntime {
             source: None,
             bundled_images: BTreeMap::new(),
             retained_archive: None,
+            image_store: None,
             replicas: BTreeMap::new(),
             stopped: false,
             stopped_services: BTreeSet::new(),
@@ -283,6 +285,11 @@ impl ComposeRuntime {
     }
 
     /// Service-owned release directory containing the retained image indexes and layer links.
+    pub fn with_image_store(mut self, resolve: image_bundle::retained::Resolver) -> Self {
+        self.image_store = Some(resolve);
+        self
+    }
+
     pub fn with_retained_archive(mut self, path: PathBuf) -> Self {
         self.retained_archive = Some(path);
         self
@@ -861,6 +868,7 @@ impl ComposeRuntime {
                                 let loaded = crate::image_bundle::import_image(
                                     runtime.retained_archive.as_deref().unwrap_or(release_root),
                                     id,
+                                    runtime.image_store,
                                 )
                                 .await?;
                                 image.insert(loaded)
@@ -949,7 +957,7 @@ impl ComposeRuntime {
             .clone()
             .ok_or("The retained release archive is required to restore a bundled Compose image")?;
         for (id, services) in missing {
-            let engine_id = image_bundle::import_image(&archive, id).await?;
+            let engine_id = image_bundle::import_image(&archive, id, self.image_store).await?;
             let image = inspect_prepared_image(&engine_id, None).await?;
             let fingerprint = image_fingerprint(&image)?;
             for (service, alias) in services {

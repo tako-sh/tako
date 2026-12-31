@@ -37,6 +37,7 @@ where
 fn state() -> (TempDir, Arc<ServerState>) {
     std::thread::spawn(|| {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("test-bucket")).unwrap();
         let certs = Arc::new(CertManager::new(CertManagerConfig {
             cert_dir: dir.path().join("certs"),
             ..Default::default()

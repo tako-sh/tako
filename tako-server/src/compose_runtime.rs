@@ -225,7 +225,9 @@ fn production_runtime(
         .and_then(Path::parent)
         .ok_or("Invalid app data directory")?;
     let archive = app.join("archives").join(version);
-    Ok(ComposeRuntime::new(directory, config, env)?.with_retained_archive(archive))
+    Ok(ComposeRuntime::new(directory, config, env)?
+        .with_image_store(crate::network_storage::archive_store)
+        .with_retained_archive(archive))
 }
 
 pub(crate) fn for_config(

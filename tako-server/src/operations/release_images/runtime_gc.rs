@@ -5,11 +5,10 @@ use crate::release::{validate_app_name, validate_release_version};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{self, ErrorKind},
-    os::unix::fs::MetadataExt,
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
-use tako_compose::image_bundle::{transfer, validate_image_id};
+use tako_compose::image_bundle::transfer;
 
 fn directories(root: &Path) -> Result<Vec<PathBuf>, String> {
     match root.symlink_metadata() {
@@ -86,7 +85,17 @@ pub(super) fn pins(data: &Path) -> Result<Pins, String> {
                         return Err("Retained image release identity mismatch".into());
                     }
                     if manifest.release_kind == ReleaseKind::Container {
-                        pins.insert(crate::container_runtime::release_image(&manifest)?);
+                        // Cold rollback of a build can recover it from S3.
+                        // Keep registry images, active releases and in-flight preparations.
+                        if tree == "releases"
+                            || manifest.container_image_id.is_none()
+                            || root
+                                .join("pending")
+                                .try_exists()
+                                .map_err(|e| e.to_string())?
+                        {
+                            pins.insert(crate::container_runtime::release_image(&manifest)?);
+                        }
                         // Historical archives pin image inputs only. Compaction
                         // drops the expanded tree after the last task drains.
                         if tree == "releases"
@@ -103,24 +112,6 @@ pub(super) fn pins(data: &Path) -> Result<Pins, String> {
         images: pins.into_iter().collect(),
         installs,
     })
-}
-
-// Every stored blob has a single canonical digest name. Its hard links in
-// per-release archives are pins and must not be charged once per release.
-pub(super) fn stored_bytes(store: &Path) -> io::Result<u64> {
-    let mut total = 0u64;
-    for entry in fs::read_dir(store)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if validate_image_id(&format!("sha256:{}", name.to_string_lossy())).is_err() {
-            continue;
-        }
-        let meta = entry.metadata()?;
-        if meta.is_file() {
-            total = total.saturating_add(meta.blocks().saturating_mul(512));
-        }
-    }
-    Ok(total)
 }
 
 #[cfg(test)]
@@ -174,21 +165,5 @@ mod tests {
         fs::remove_file(pending.join("app.json")).unwrap();
         symlink("../../active/app.json", pending.join("app.json")).unwrap();
         assert!(pins(root).is_err());
-    }
-
-    #[test]
-    fn counts_shared_blob_storage_once() {
-        let data = tempfile::tempdir().unwrap();
-        let store = data.path().join("image-store");
-        fs::create_dir(&store).unwrap();
-        let file = store.join("a".repeat(64));
-        fs::write(&file, vec![42; 8192]).unwrap();
-        for name in ["one", "two"] {
-            fs::hard_link(&file, data.path().join(name)).unwrap();
-        }
-        assert_eq!(
-            stored_bytes(&store).unwrap(),
-            fs::metadata(file).unwrap().blocks() * 512
-        );
     }
 }

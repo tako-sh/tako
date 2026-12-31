@@ -174,13 +174,18 @@ async fn package_and_prepare_fixture(
             .map_err(|e| e.to_string())?;
         let archive = runtime.retained_archive.as_deref().unwrap_or(release_root);
         std::fs::create_dir_all(archive).map_err(|e| e.to_string())?;
-        crate::image_bundle::retained::retain(
+        crate::image_bundle::retained::publish(
             staging.path(),
             archive,
-            &fixture.join("image-store"),
-        )?;
+            &crate::image_bundle::retained::test_store(archive).await?,
+        )
+        .await?;
     }
-    runtime.prepare(release_root).await
+    runtime
+        .clone()
+        .with_image_store(crate::image_bundle::retained::test_store)
+        .prepare(release_root)
+        .await
 }
 
 async fn prepare_fixture(runtime: &ComposeRuntime) -> Result<(), String> {
@@ -964,6 +969,7 @@ async fn pruned_bundled_image_recovers_from_the_retained_release_on_prepare_and_
     let archive = fixture.dir.path().join("retained");
     let runtime = fixture
         .unprepared_release("pruned", "services: {web: {build: .}}")
+        .with_image_store(crate::image_bundle::retained::test_store)
         .with_retained_archive(archive.clone());
     let release = runtime.directory.parent().unwrap();
     std::fs::write(
@@ -976,9 +982,7 @@ async fn pruned_bundled_image_recovers_from_the_retained_release_on_prepare_and_
     let alias = &pins["web"];
     let first = crate::inspect_prepared_image(alias, None).await.unwrap();
     let first_fingerprint = crate::image_fingerprint(&first).unwrap();
-    let store = fixture.dir.path().join("image-store");
     assert!(!release.join("images").exists());
-    assert_eq!(crate::image_bundle::retained::collect(&store).unwrap(), 0);
     // Simulate a host cutover with only the old runtime's private preparation.
     // The working copy may have disappeared during release compaction.
     let root = runtime.preparation_root().unwrap();

@@ -237,19 +237,27 @@ fn host_platform() -> Result<&'static str, String> {
 }
 
 /// Verify and load a bundled image, returning the engine's immutable image ID.
-pub async fn import_image(release: &Path, id: &str) -> Result<String, String> {
+pub async fn import_image(
+    release: &Path,
+    id: &str,
+    resolver: Option<retained::Resolver>,
+) -> Result<String, String> {
     validate_image_id(id)?;
     let platform = host_platform()?;
     let already_loaded = inspect_image(id, platform)
         .await
         .is_ok_and(|actual| actual == id);
-    let release = release.to_owned();
+    // Already imported images can start during a bucket outage.
+    if already_loaded {
+        return Ok(id.to_owned());
+    }
+    let store = resolver.ok_or("Missing network image storage")?(release).await?;
+    let staged = retained::reconstruct(release, id, &store).await?;
     let expected_id = id.to_owned();
     let cancel = process_output::cancellation_flag();
     let staged = tokio::task::spawn_blocking(move || {
         check_cancellation(cancel.as_deref())?;
-        let mut staged = tempfile::NamedTempFile::new().map_err(archive_error)?;
-        retained::reconstruct(&release, &expected_id, staged.as_file_mut())?;
+
         // Load the precise bytes that passed verification even if the
         // release is concurrently pruned or replaced during rollback.
         verify_bundle(
@@ -259,13 +267,11 @@ pub async fn import_image(release: &Path, id: &str) -> Result<String, String> {
             MAX_IMAGE_BYTES,
             cancel.as_deref(),
         )?;
-        Ok::<_, String>((!already_loaded).then_some(staged))
+        Ok::<_, String>(staged)
     })
     .await
     .map_err(|error| error.to_string())??;
-    let Some(staged) = staged else {
-        return Ok(id.to_owned());
-    };
+
     tako_oci::client::import_archive(staged.path(), id).await?;
     let actual = inspect_image(id, platform).await?;
     if actual != id {
@@ -744,7 +750,7 @@ mod tests {
     async fn offline_import_from_retained_layers_survives_engine_pruning() {
         crate::check_runtime().await.unwrap();
         let root = tempfile::tempdir().unwrap();
-        let store = root.path().join("image-store");
+
         let stage = tempfile::tempdir_in(root.path()).unwrap();
         let release = tempfile::tempdir_in(root.path()).unwrap();
 
@@ -772,16 +778,22 @@ mod tests {
             stage_archive(source.path(), platform, stage.path()).unwrap(),
             id
         );
-        retained::retain(stage.path(), release.path(), &store).unwrap();
+        let store = retained::test_store(release.path()).await.unwrap();
+        retained::publish(stage.path(), release.path(), &store)
+            .await
+            .unwrap();
         drop(stage);
         drop(source);
         for _ in 0..2 {
-            assert_eq!(retained::collect(&store).unwrap(), 0);
-            assert_eq!(import_image(release.path(), &id).await.unwrap(), id);
+            assert_eq!(
+                import_image(release.path(), &id, Some(retained::test_store))
+                    .await
+                    .unwrap(),
+                id
+            );
             tako_oci::client::remove_image(&id).await.unwrap();
         }
         drop(release);
-        assert_eq!(retained::collect(&store).unwrap(), 1);
     }
 
     #[test]

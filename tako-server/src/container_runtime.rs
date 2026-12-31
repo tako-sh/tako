@@ -129,9 +129,13 @@ pub(crate) async fn prepare_release_image(
     tako_compose::check_runtime().await?;
     manifest.container_options.validate()?;
     if let Some(id) = &manifest.container_image_id {
-        return tako_compose::image_bundle::import_image(release_dir, id)
-            .await
-            .map(|_| ());
+        return tako_compose::image_bundle::import_image(
+            release_dir,
+            id,
+            Some(crate::network_storage::archive_store),
+        )
+        .await
+        .map(|_| ());
     }
 
     let reference = manifest

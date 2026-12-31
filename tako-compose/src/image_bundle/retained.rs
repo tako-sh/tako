@@ -1,7 +1,11 @@
-//! Private server storage for verified image archives. A release owns a hard
-//! link to each distinct blob it references. Publishing or losing a release
-//! therefore never requires updating a separate reference-count database.
-
+//! Private release indexes. Image bytes live in network object storage.
+//! Only authenticated indexes authorize a layer for a deployment.
+use futures_util::{TryStreamExt, future::BoxFuture};
+use object_store::{ObjectStore, ObjectStoreExt, buffered::BufWriter, path::Path as Key};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+pub type Store = Arc<dyn ObjectStore>;
+pub type Resolver = fn(&Path) -> BoxFuture<'_, Result<Store, String>>;
 use super::transfer::{
     MAX_IMAGES,
     layers::{self as archive, Layer},
@@ -15,7 +19,6 @@ use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use tako_core::MAX_RELEASE_IMAGES_BYTES;
-use tempfile::NamedTempFile;
 
 const MAX_INDEX: u64 = 1024 * 1024;
 // Config, manifest, up to one header and one padding block per member, EOF.
@@ -34,8 +37,9 @@ struct Image {
 #[serde(deny_unknown_fields)]
 struct Pin {
     // The OCI diff ID identifies *uncompressed* bytes. Only the digest of
-    // the stored bytes is a safe filename for the canonical hard link.
+    // the stored bytes identifies a blob in the bucket.
     layer: Layer,
+    zstd: bool,
     digest: String,
 }
 
@@ -122,114 +126,143 @@ fn copy(
     Ok(())
 }
 
-/// An existing verified blob is immutable. A damaged inode may still be
-/// pinned by an older release, so repair replaces only its canonical name.
-fn reuse_or_repair(
-    store: &Path,
-    hex: &str,
-    size: u64,
-    replacement: NamedTempFile,
-) -> Result<(), String> {
-    let dir = directory(store).map_err(error)?;
-    loop {
-        let (mut current, length) = regular(&dir, hex, true)?;
-        if length == size {
-            let mut hash = Sha256::new();
-            copy(&mut current, &mut io::sink(), length, &mut hash)?;
-            if hex::encode(hash.finalize()) == hex {
-                return Ok(());
-            }
-        }
-        // Writers already hold the shared GC lock. Serialize only other
-        // repairs of this inode, then recheck after a competing rename.
-        current.lock().map_err(error)?;
-        let damaged = current.metadata().map_err(error)?;
-        let canonical = store.join(hex);
-        let live = canonical.symlink_metadata().map_err(error)?;
-        if (damaged.dev(), damaged.ino()) != (live.dev(), live.ino()) {
-            continue;
-        }
-        replacement.persist(canonical).map_err(error)?;
-        return Ok(());
-    }
+fn blob_key(digest: &str) -> Result<Key, String> {
+    Ok(Key::from(format!(
+        "blobs/sha256/{}",
+        validate_image_id(digest)?
+    )))
 }
 
-fn pin(store: &Path, target: &Path, source: &mut File, layer: Layer) -> Result<Pin, String> {
-    let mut temp = NamedTempFile::new_in(target).map_err(error)?;
+// Split out only tar headers, config and padding. The layers stay in the
+// verified upload file until all their immutable objects have been published.
+fn index(mut file: File, id: String, size: u64) -> Result<(File, Image, Vec<u8>), String> {
+    let mut layers = archive::all(&file, &id)?;
+    layers.sort_unstable_by_key(|l| l.offset);
+    file.rewind().map_err(error)?;
+    let mut metadata = Vec::new();
     let mut hash = Sha256::new();
-    copy(source, temp.as_file_mut(), layer.length, &mut hash)?;
-    let digest = digest(hash);
-    let hex = validate_image_id(&digest)?;
-    let canonical = store.join(hex);
-    seal(temp.as_file())?;
-    if let Err(e) = temp.persist_noclobber(&canonical) {
-        if e.error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error(e));
-        }
-        reuse_or_repair(store, hex, layer.length, e.file)?;
-    }
-    match fs::hard_link(&canonical, target.join(hex)) {
-        Ok(()) => (),
-        // A Docker image may reference the same layer more than once.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let a = canonical.symlink_metadata().map_err(error)?;
-            let b = target.join(hex).symlink_metadata().map_err(error)?;
-            if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
-                return Err(error("conflicting image layer pin"));
-            }
-        }
-        Err(e) => return Err(error(e)),
-    }
-    Ok(Pin { layer, digest })
-}
-
-fn retain_image(
-    mut source: File,
-    id: String,
-    size: u64,
-    target: &Path,
-    store: &Path,
-) -> Result<(), String> {
-    let mut layers = archive::all(&source, &id)?;
-    layers.sort_unstable_by_key(|layer| layer.offset);
-    source.rewind().map_err(error)?;
-    let target_dir = private_dir(target)?;
-    let mut metadata = File::create_new(target.join("metadata")).map_err(error)?;
-    let mut hash = Sha256::new();
+    let mut pins = Vec::new();
     let mut pos = 0;
-    let mut pins = Vec::with_capacity(layers.len());
     for layer in layers {
         let gap = layer
             .offset
             .checked_sub(pos)
             .ok_or("Overlapping image layers")?;
-        copy(&mut source, &mut metadata, gap, &mut hash)?;
-        pos = layer.offset + layer.length; // archive::all checked member bounds
-        pins.push(pin(store, target, &mut source, layer)?);
+        if metadata.len() as u64 + gap > MAX_SIDECAR {
+            return Err(error("oversized metadata"));
+        }
+        copy(&mut file, &mut metadata, gap, &mut hash)?;
+        pos = layer.offset + layer.length;
+        let mut layer_hash = Sha256::new();
+        let mut magic = [0u8; 4];
+        let n = layer.length.min(4) as usize;
+        file.read_exact(&mut magic[..n]).map_err(error)?;
+        layer_hash.update(&magic[..n]);
+        copy(
+            &mut file,
+            &mut io::sink(),
+            layer.length - n as u64,
+            &mut layer_hash,
+        )?;
+        pins.push(Pin {
+            layer,
+            digest: digest(layer_hash),
+            zstd: magic == [0x28, 0xb5, 0x2f, 0xfd],
+        });
     }
-    copy(
-        &mut source,
-        &mut metadata,
-        size.checked_sub(pos).ok_or("Truncated image")?,
-        &mut hash,
-    )?;
-    seal(&metadata)?;
-    let index = Image {
-        id,
-        size,
-        metadata_digest: digest(hash),
-        layers: pins,
-    };
-    let mut file = File::create_new(target.join("index.json")).map_err(error)?;
-    file.write_all(&serde_json::to_vec(&index).map_err(error)?)
-        .map_err(error)?;
-    seal(&file)?;
-    target_dir.sync_all().map_err(error)
+    let rest = size.checked_sub(pos).ok_or("truncated archive")?;
+    if metadata.len() as u64 + rest > MAX_SIDECAR {
+        return Err(error("oversized metadata"));
+    }
+    copy(&mut file, &mut metadata, rest, &mut hash)?;
+    Ok((
+        file,
+        Image {
+            id,
+            size,
+            metadata_digest: digest(hash),
+            layers: pins,
+        },
+        metadata,
+    ))
 }
 
-/// Split the authenticated, verified upload before publishing the release.
-/// The shared lock covers both CAS publication and creation of the last pin.
-pub fn retain(source: &Path, dest: &Path, store: &Path) -> Result<(), String> {
+async fn exists(store: &Store, key: &Key, size: u64) -> Result<bool, String> {
+    match store.head(key).await {
+        Ok(meta) if meta.size == size => Ok(true),
+        Ok(_) => Err(error("stored object has unexpected length")),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(e) => Err(error(e)),
+    }
+}
+
+async fn put_small(store: &Store, key: Key, bytes: Vec<u8>) -> Result<(), String> {
+    if !exists(store, &key, bytes.len() as u64).await? {
+        store.put(&key, bytes.into()).await.map_err(error)?;
+    }
+    Ok(())
+}
+
+async fn publish_image(
+    store: &Store,
+    file: File,
+    id: String,
+    size: u64,
+    target: &Path,
+) -> Result<(), String> {
+    let (file, image, metadata) = tokio::task::spawn_blocking(move || index(file, id, size))
+        .await
+        .map_err(error)??;
+    let mut file = tokio::fs::File::from_std(file);
+    for pin in &image.layers {
+        let key = blob_key(&pin.digest)?;
+        if exists(store, &key, pin.layer.length).await? {
+            continue;
+        }
+        file.seek(std::io::SeekFrom::Start(pin.layer.offset))
+            .await
+            .map_err(error)?;
+        let mut writer =
+            BufWriter::with_capacity(store.clone(), key, 8 * 1024 * 1024).with_max_concurrency(2);
+        let mut range = (&mut file).take(pin.layer.length);
+        let result = async {
+            if tokio::io::copy(&mut range, &mut writer)
+                .await
+                .map_err(error)?
+                != pin.layer.length
+            {
+                return Err(error("upload layer truncated"));
+            }
+            writer.shutdown().await.map_err(error)
+        }
+        .await;
+        if let Err(e) = result {
+            let _ = writer.abort().await;
+            return Err(e);
+        }
+    }
+    put_small(store, blob_key(&image.metadata_digest)?, metadata).await?;
+    let bytes = serde_json::to_vec(&image).map_err(error)?;
+    if bytes.len() as u64 > MAX_INDEX {
+        return Err(error("oversized index"));
+    }
+    let manifest = hex::encode(Sha256::digest(&bytes));
+    put_small(
+        store,
+        Key::from(format!("manifests/sha256/{manifest}")),
+        bytes.clone(),
+    )
+    .await?;
+    let dir = private_dir(target)?;
+    let mut index = File::create_new(target.join("index.json")).map_err(error)?;
+    index.write_all(&bytes).map_err(error)?;
+    seal(&index)?;
+    dir.sync_all().map_err(error)
+}
+
+/// Complete the object writes before allowing the caller to publish local
+/// indexes. Failed attempts leave at most unreferenced immutable objects.
+pub async fn publish(source: &Path, dest: &Path, store: &Store) -> Result<(), String> {
     let source_root = directory(source).map_err(error)?;
     let images = match child(&source_root, "images", OFlags::DIRECTORY) {
         Ok(dir) => dir,
@@ -237,8 +270,7 @@ pub fn retain(source: &Path, dest: &Path, store: &Path) -> Result<(), String> {
         Err(e) => return Err(error(e)),
     };
     let dest_dir = directory(dest).map_err(error)?;
-    let lock = private_dir(store)?;
-    lock.lock_shared().map_err(error)?;
+
     let staged = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(dest)
@@ -259,9 +291,9 @@ pub fn retain(source: &Path, dest: &Path, store: &Path) -> Result<(), String> {
         remaining = remaining
             .checked_sub(size)
             .ok_or("Retained images exceed the release size limit")?;
-        retain_image(file, id, size, &staged.path().join(hex), store)?;
+        publish_image(store, file, id, size, &staged.path().join(hex)).await?;
     }
-    lock.sync_all().map_err(error)?;
+
     directory(staged.path())
         .map_err(error)?
         .sync_all()
@@ -282,11 +314,6 @@ fn image_dir(release: &Path, id: &str) -> Result<File, String> {
     let root = directory(release).map_err(error)?;
     let images = private(child(&root, "images", OFlags::DIRECTORY).map_err(error)?)?;
     private(child(&images, hex, OFlags::DIRECTORY).map_err(error)?)
-}
-
-/// Open a retained layer for a resumable upload, anchored to its release.
-pub(crate) fn open_link(release: &Path, id: &str, digest: &str) -> Result<(File, u64), String> {
-    regular(&image_dir(release, id)?, validate_image_id(digest)?, true)
 }
 
 fn read_index(release: &Path, id: &str) -> Result<(File, Image, u64), String> {
@@ -329,98 +356,90 @@ fn read_index(release: &Path, id: &str) -> Result<(File, Image, u64), String> {
     Ok((dir, image, metadata))
 }
 
-fn blob(dir: &File, pin: &Pin) -> Result<File, String> {
-    let (file, size) = regular(dir, validate_image_id(&pin.digest)?, true)?;
-    if size != pin.layer.length {
-        return Err(error("stored layer size mismatch"));
+pub(crate) async fn download(
+    store: &Store,
+    digest: &str,
+    length: u64,
+    out: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> Result<(), String> {
+    let object = store.get(&blob_key(digest)?).await.map_err(error)?;
+    if object.meta.size != length {
+        return Err(error("stored object length mismatch"));
     }
-    Ok(file)
+    let mut stream = object.into_stream();
+    let mut hash = Sha256::new();
+    let mut remaining = length;
+    while let Some(bytes) = stream.try_next().await.map_err(error)? {
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or("oversized layer")?;
+        hash.update(&bytes);
+        out.write_all(&bytes).await.map_err(error)?;
+    }
+    if remaining != 0 || format!("sha256:{}", hex::encode(hash.finalize())) != digest {
+        return Err(error("image object digest mismatch"));
+    }
+    Ok(())
 }
 
-/// Reassemble the exact upload into a private, readable scratch file. Verify
-/// stored bytes here. The importer also verifies the uncompressed diff IDs.
-pub fn reconstruct(release: &Path, id: &str, output: &mut File) -> Result<(), String> {
-    let (dir, image, expected) = read_index(release, id)?;
-    let (mut metadata, size) = regular(&dir, "metadata", true)?;
-    if size != expected {
-        return Err(error("truncated or oversized image metadata"));
-    }
-    output.set_len(0).map_err(error)?;
-    output.rewind().map_err(error)?;
-    let mut hash = Sha256::new();
+pub async fn reconstruct(
+    release: &Path,
+    id: &str,
+    store: &Store,
+) -> Result<tempfile::NamedTempFile, String> {
+    let (_, image, expected) = read_index(release, id)?;
+    let mut metadata = Vec::new();
+    download(store, &image.metadata_digest, expected, &mut metadata).await?;
+    let staged = tempfile::NamedTempFile::new().map_err(error)?;
+    let mut output = tokio::fs::File::from_std(staged.reopen().map_err(error)?);
     let mut pos = 0;
+    let mut offset = 0;
     for pin in &image.layers {
-        copy(&mut metadata, output, pin.layer.offset - pos, &mut hash)?;
-        let mut layer_hash = Sha256::new();
-        copy(
-            &mut blob(&dir, pin)?,
-            output,
-            pin.layer.length,
-            &mut layer_hash,
-        )?;
-        if digest(layer_hash) != pin.digest {
-            return Err(error("stored layer digest mismatch"));
-        }
+        let next = offset + (pin.layer.offset - pos) as usize;
+        output
+            .write_all(&metadata[offset..next])
+            .await
+            .map_err(error)?;
+        download(store, &pin.digest, pin.layer.length, &mut output).await?;
+        offset = next;
         pos = pin.layer.offset + pin.layer.length;
     }
-    copy(&mut metadata, output, image.size - pos, &mut hash)?;
-    if digest(hash) != image.metadata_digest {
-        return Err(error("image metadata digest mismatch"));
-    }
-    let mut actual = archive::all(output, id)?;
-    actual.sort_unstable_by_key(|layer| layer.offset);
-    if actual.iter().ne(image.layers.iter().map(|pin| &pin.layer)) {
-        return Err(error("layer index differs from the reconstructed image"));
-    }
-    output.rewind().map_err(error)
+    output.write_all(&metadata[offset..]).await.map_err(error)?;
+    output.flush().await.map_err(error)?;
+    drop(output);
+    tokio::task::spawn_blocking(move || {
+        let mut actual = archive::all(staged.as_file(), &image.id)?;
+        actual.sort_unstable_by_key(|layer| layer.offset);
+        if actual.iter().ne(image.layers.iter().map(|pin| &pin.layer)) {
+            return Err(error("layer index differs from the reconstructed image"));
+        }
+        Ok(staged)
+    })
+    .await
+    .map_err(error)?
 }
 
-/// Only zstd blobs may be reused by the delta protocol. Raw and gzip layer
-/// members are still pinned and checked on ordinary reconstruction.
 pub(crate) fn layers(release: &Path, id: &str) -> Result<Vec<(String, String, u64)>, String> {
-    let (dir, image, _) = read_index(release, id)?;
-    let mut result = Vec::new();
-    for pin in image.layers {
-        let mut file = blob(&dir, &pin)?;
-        let mut magic = [0; 4];
-        if pin.layer.length >= 4 {
-            file.read_exact(&mut magic).map_err(error)?;
-            if magic == [0x28, 0xb5, 0x2f, 0xfd] {
-                result.push((pin.layer.id, pin.digest, pin.layer.length));
-            }
-        }
-    }
-    Ok(result)
-}
-
-/// A successful hard link is already a durable pin. The exclusive directory
-/// lock excludes the window between publication and linking in all writers.
-pub fn collect(store: &Path) -> Result<u64, String> {
-    let lock = match directory(store) {
-        Ok(file) => private(file)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(error(e)),
-    };
-    lock.lock().map_err(error)?;
-    let mut removed = 0;
-    for entry in store.read_dir().map_err(error)? {
-        let entry = entry.map_err(error)?;
-        let name = entry.file_name();
-        let Some(hex) = name.to_str() else { continue };
-        if validate_image_id(&format!("sha256:{hex}")).is_err() {
-            continue;
-        }
-        let meta = entry.metadata().map_err(error)?;
-        if meta.is_file() && owned(&meta, 0o400) && meta.nlink() == 1 {
-            at::unlinkat(&lock, hex, at::AtFlags::empty()).map_err(error)?;
-            removed += 1;
-        }
-    }
-    if removed > 0 {
-        lock.sync_all().map_err(error)?;
-    }
-    Ok(removed)
+    let (_, image, _) = read_index(release, id)?;
+    Ok(image
+        .layers
+        .into_iter()
+        .filter(|p| p.zstd)
+        .map(|p| (p.layer.id, p.digest, p.layer.length))
+        .collect())
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn test_store(release: &Path) -> BoxFuture<'_, Result<Store, String>> {
+    Box::pin(async move {
+        let root = release.parent().unwrap().join("test-bucket");
+        fs::create_dir_all(&root).map_err(error)?;
+        Ok(
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(root).map_err(error)?)
+                as Store,
+        )
+    })
+}

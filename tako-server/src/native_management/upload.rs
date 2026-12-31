@@ -112,6 +112,10 @@ where
         );
     };
     let data_dir = &state.runtime_config().data_dir;
+    let store = match crate::network_storage::images(data_dir).await {
+        Ok(store) => store,
+        Err(reason) => return error(StatusCode::SERVICE_UNAVAILABLE, &reason),
+    };
     let upload_dir = data_dir.join("tmp/uploads");
     if confined_directory(&upload_dir).is_err()
         || std::fs::create_dir_all(data_dir.join("tmp")).is_err()
@@ -193,6 +197,7 @@ where
             &metadata.version,
             metadata.size,
             &roots,
+            store.clone(),
             metadata.expanded_size,
         )
         .await
@@ -243,6 +248,29 @@ where
             );
         }
     };
+    // Keep S3 traffic out of the management lock. No release can reference
+    // these objects until the authorization recheck below succeeds.
+    let indexes = staging.path().join("indexes");
+    let publish = async {
+        tako_compose::image_bundle::retained::private_dir(&indexes)?;
+        tako_compose::image_bundle::retained::publish(staging.path(), &indexes, &store).await
+    };
+    match tokio::time::timeout(timeout, publish).await {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => {
+            tracing::warn!(%reason,"Image storage failed");
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Image publication to network storage failed",
+            );
+        }
+        Err(_) => {
+            return error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Image publication to network storage timed out",
+            );
+        }
+    }
     match tokio::spawn(async move {
         let guard = state.management_lock.clone().lock_owned().await;
         if state.is_draining() {

@@ -65,3 +65,38 @@ pub(crate) async fn backup_credentials(
     }
     Ok(current)
 }
+
+use tako_compose::image_bundle::retained::Store;
+
+pub(crate) async fn images(data: &Path) -> Result<Store, String> {
+    #[cfg(test)]
+    if data.join("test-bucket").is_dir() {
+        return Ok(std::sync::Arc::new(tako_storage::local(
+            &data.join("test-bucket"),
+        )?));
+    }
+    let binding = resolve(data).await?;
+    let store = tako_storage::s3(&binding)?;
+    let prefix = format!("tako/{}/images", tako_storage::network_id(&binding)?);
+    Ok(std::sync::Arc::new(object_store::prefix::PrefixStore::new(
+        store, prefix,
+    )))
+}
+
+/// Both standalone and Compose cold imports receive an agent-owned path
+/// <data>/apps/<project>/<environment>/archives/<version>.
+pub(crate) fn archive_store(
+    archive: &Path,
+) -> futures_util::future::BoxFuture<'_, Result<Store, String>> {
+    Box::pin(async move {
+        let mut ancestors = archive.ancestors().skip(1);
+        let archives = ancestors.next().ok_or("Missing archive root")?;
+        let apps = ancestors.nth(2).ok_or("Missing apps root")?;
+        if archives.file_name() != Some("archives".as_ref())
+            || apps.file_name() != Some("apps".as_ref())
+        {
+            return Err("Invalid release archive location".into());
+        }
+        images(apps.parent().ok_or("Missing server root")?).await
+    })
+}

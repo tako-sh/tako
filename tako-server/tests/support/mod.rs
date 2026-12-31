@@ -427,13 +427,30 @@ pub fn package_bun_fixture(app_dir: &Path, main: &str, idle_timeout: u32) {
     };
     let id = tako_compose::image_bundle::stage_archive(&raw, platform, context.path()).unwrap();
     fs::create_dir_all(&archive).unwrap();
-    let store = archive
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("image-store");
-    tako_compose::image_bundle::retained::retain(context.path(), &archive, &store).unwrap();
+    // Seed the runtime as a completed deploy would, without a network control plane.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let bucket: tako_compose::image_bundle::retained::Store =
+                            std::sync::Arc::new(object_store::memory::InMemory::new());
+                        tako_compose::image_bundle::retained::publish(
+                            context.path(),
+                            &archive,
+                            &bucket,
+                        )
+                        .await
+                        .unwrap();
+                        tako_oci::client::import_archive(&raw, &id).await.unwrap();
+                    });
+            })
+            .join()
+            .unwrap();
+    });
     let body = serde_json::json!({
         "protocol_version": tako_core::PROTOCOL_VERSION,
         "release_kind": "container",

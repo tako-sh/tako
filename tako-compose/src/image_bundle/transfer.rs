@@ -333,6 +333,7 @@ pub async fn receive_from_releases(
     version: &str,
     size: u64,
     roots: &[PathBuf],
+    store: super::retained::Store,
     expanded_size: u64,
 ) -> io::Result<PendingImages> {
     receive_inner(
@@ -341,7 +342,7 @@ pub async fn receive_from_releases(
         app,
         version,
         size,
-        Some(Inventory::Retained(roots.to_vec())),
+        Some(Inventory::Retained(roots.to_vec(), store)),
         expanded_size,
     )
     .await

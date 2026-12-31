@@ -199,7 +199,6 @@ impl ServerState {
             drain_requested,
             drain_activity,
             drain_observer_started: AtomicBool::new(false),
-            image_gc_pending: Arc::new(AtomicBool::new(false)),
             retiring: AtomicBool::new(false),
             proxy_requests,
             server_mode: AsyncRwLock::new(server_mode),

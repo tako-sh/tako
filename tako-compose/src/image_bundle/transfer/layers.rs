@@ -7,13 +7,14 @@ use crate::image_bundle::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -71,14 +72,14 @@ const MAX_ADVERTISED: usize = 8192;
 
 pub(super) enum Inventory {
     Local(PathBuf),
-    Retained(Vec<PathBuf>),
+    Retained(Vec<PathBuf>, retained::Store),
 }
 
 impl Inventory {
     fn load(self) -> Result<Cache, String> {
         match self {
-            Self::Local(root) => Cache::scan(&[root], true),
-            Self::Retained(roots) => Cache::scan(&roots, false),
+            Self::Local(root) => Cache::scan(&[root], true, None),
+            Self::Retained(roots, store) => Cache::scan(&roots, false, Some(store)),
         }
     }
 }
@@ -88,11 +89,8 @@ enum Source {
         file: Arc<File>,
         offset: u64,
     },
-    // Reopen each authorized release link lazily, so an inventory of
-    // thousands of layers does not exhaust the server's file descriptors.
     Blob {
-        root: PathBuf,
-        image: String,
+        store: Option<retained::Store>,
         digest: String,
     },
 }
@@ -107,35 +105,13 @@ impl Source {
                     return Err(io::Error::other("truncated layer"));
                 }
             }
-            Self::Blob {
-                root,
-                image: id,
-                digest,
-            } => {
-                let (root, id, stored) = (root.clone(), id.clone(), digest.clone());
-                let (file, size) =
-                    tokio::task::spawn_blocking(move || retained::open_link(&root, &id, &stored))
-                        .await?
-                        .map_err(io::Error::other)?;
-                if size != length {
-                    return Err(io::Error::other("Invalid retained layer length"));
-                }
-                let mut file = tokio::fs::File::from_std(file);
-                let mut remaining = length;
-                let mut hash = Sha256::new();
-                let mut buffer = vec![0; length.min(128 * 1024) as usize];
-                while remaining > 0 {
-                    let n = remaining.min(buffer.len() as u64) as usize;
-                    file.read_exact(&mut buffer[..n]).await?;
-                    hash.update(&buffer[..n]);
-                    image.write_all(&buffer[..n]).await?;
-                    remaining -= n as u64;
-                }
-                if format!("sha256:{}", hex::encode(hash.finalize())) != *digest {
-                    return Err(io::Error::other(
-                        "retained layer digest verification failed",
-                    ));
-                }
+            Self::Blob { store, digest } => {
+                let store = store
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("Missing image storage"))?;
+                retained::download(store, digest, length, image)
+                    .await
+                    .map_err(io::Error::other)?;
             }
         }
         Ok(())
@@ -162,7 +138,11 @@ impl Cache {
         }
     }
 
-    fn scan(roots: &[PathBuf], allow_archives: bool) -> Result<Self, String> {
+    fn scan(
+        roots: &[PathBuf],
+        allow_archives: bool,
+        store: Option<retained::Store>,
+    ) -> Result<Self, String> {
         let mut cache = Self::default();
         for root in roots {
             let dir = root.join("images");
@@ -206,8 +186,7 @@ impl Cache {
                         (
                             length,
                             Source::Blob {
-                                root: root.clone(),
-                                image: id.clone(),
+                                store: store.clone(),
                                 digest,
                             },
                         )
@@ -304,25 +283,22 @@ pub fn cached_layers(root: &Path) -> Result<BTreeMap<String, u64>, String> {
     Ok(Inventory::Local(root.to_owned()).load()?.advertised())
 }
 
-/// Inventory only the release-local links authorized by the caller. Never
+/// Inventory only the release-local indexes authorized by the caller. Never
 /// enumerate or fall back to the global content-addressed store.
 pub fn cached_layers_for_releases(roots: &[PathBuf]) -> Result<BTreeMap<String, u64>, String> {
-    Ok(Cache::scan(roots, false)?.advertised())
+    Ok(Cache::scan(roots, false, None)?.advertised())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
     fn response_is_bounded_even_when_every_layer_is_unique() {
         let mut cache = Cache::default();
         for i in 0..=MAX_ADVERTISED {
             let source = Source::Blob {
-                root: PathBuf::new(),
-                image: String::new(),
+                store: None,
                 digest: String::new(),
             };
             cache.0.insert(
@@ -333,70 +309,5 @@ mod tests {
         let advertised = cache.advertised();
         assert_eq!(advertised.len(), MAX_ADVERTISED);
         assert!(serde_json::to_vec(&advertised).unwrap().len() < 700 * 1024);
-    }
-
-    #[tokio::test]
-    async fn restore_rechecks_links_after_inventory_and_never_falls_back_to_shared_store() {
-        let temp = tempfile::tempdir().unwrap();
-        let release = temp.path().join("release");
-        let images = release.join("images");
-        let image = images.join("a".repeat(64));
-        fs::create_dir(&release).unwrap();
-        retained::private_dir(&images).unwrap();
-        retained::private_dir(&image).unwrap();
-
-        let bytes = b"compressed bytes";
-        let hash = hex::encode(Sha256::digest(bytes));
-        let shared = temp.path().join(&hash);
-        let pin = image.join(&hash);
-        fs::write(&shared, bytes).unwrap();
-        fs::set_permissions(&shared, fs::Permissions::from_mode(0o400)).unwrap();
-        fs::hard_link(&shared, &pin).unwrap();
-
-        let layer = Layer {
-            id: format!("sha256:{}", "b".repeat(64)),
-            length: bytes.len() as u64,
-            offset: 512,
-        };
-        let mut cache = Cache::default();
-        let source = Source::Blob {
-            root: release.clone(),
-            image: format!("sha256:{}", "a".repeat(64)),
-            digest: format!("sha256:{hash}"),
-        };
-        cache.0.insert(layer.id.clone(), (layer.length, source));
-        let mut dest = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
-        let mut inventory = None;
-        cache
-            .restore(&mut inventory, &layer, &mut dest)
-            .await
-            .unwrap();
-
-        // Cleanup removes a release link, while another release pins the blob.
-        fs::remove_file(&pin).unwrap();
-        let err = cache
-            .restore(&mut inventory, &layer, &mut dest)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().starts_with(CACHE_MISS));
-        // A sealed replacement of identical size must still match the hash.
-        fs::write(&pin, vec![0; bytes.len()]).unwrap();
-        fs::set_permissions(&pin, fs::Permissions::from_mode(0o400)).unwrap();
-        let err = cache
-            .restore(&mut inventory, &layer, &mut dest)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("digest verification"));
-
-        fs::remove_file(&pin).unwrap();
-        fs::hard_link(&shared, &pin).unwrap();
-        let moved = release.join("moved");
-        fs::rename(&images, &moved).unwrap();
-        symlink(&moved, &images).unwrap();
-        let err = cache
-            .restore(&mut inventory, &layer, &mut dest)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().starts_with(CACHE_MISS));
     }
 }

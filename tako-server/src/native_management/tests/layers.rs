@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+
 use std::path::{Path, PathBuf};
 use tako_compose::image_bundle::{retained, stage_archive, transfer};
 use tokio::io::AsyncReadExt;
@@ -47,27 +47,18 @@ impl Image {
         Self { stage, id, diff }
     }
 
-    fn assert_reconstructs(&self, archive: &Path) {
-        let mut output = tempfile::NamedTempFile::new().unwrap();
-        retained::reconstruct(archive, &self.id, output.as_file_mut()).unwrap();
+    async fn assert_reconstructs(&self, archive: &Path) {
+        let store = crate::network_storage::archive_store(archive)
+            .await
+            .unwrap();
+        let output = retained::reconstruct(archive, &self.id, &store)
+            .await
+            .unwrap();
         let bundle = format!("images/{}.tar", self.id.strip_prefix("sha256:").unwrap());
         assert_eq!(
             fs::read(output.path()).unwrap(),
             fs::read(self.stage.path().join(bundle)).unwrap()
         );
-    }
-
-    fn layer_pin(&self, archive: &Path) -> PathBuf {
-        let dir = archive
-            .join("images")
-            .join(self.id.strip_prefix("sha256:").unwrap());
-        let pins: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.file_name().unwrap().len() == 64)
-            .collect();
-        assert_eq!(pins.len(), 1);
-        pins.into_iter().next().unwrap()
     }
 
     async fn upload(
@@ -146,7 +137,7 @@ impl Image {
             .join(version);
         // Complete publication without launching OCI runtime in a transport test.
         fs::remove_file(archive.join("pending")).unwrap();
-        self.assert_reconstructs(&archive);
+        self.assert_reconstructs(&archive).await;
         archive
     }
 }
@@ -223,9 +214,9 @@ async fn signed_upload_reuses_older_releases_only_within_the_same_app_and_enviro
 }
 
 #[tokio::test]
-async fn disk_pressure_prunes_one_global_oldest_and_collects_only_unshared_layers() {
+async fn disk_pressure_prunes_local_indexes_without_deleting_shared_bucket_objects() {
     let (dir, state) = state();
-    let store = dir.path().join("image-store");
+    let store = dir.path().join("test-bucket/blobs/sha256");
     let shared = Image::new(17, "shared");
     let unique = Image::new(18, "unique");
     let other = "other/staging";
@@ -244,54 +235,25 @@ async fn disk_pressure_prunes_one_global_oldest_and_collects_only_unshared_layer
                 .await;
         }
     }
-    let blob = store.join(unique.layer_pin(&archives[1]).file_name().unwrap());
+    let count = store.read_dir().unwrap().count();
+    assert!(!dir.path().join("image-store").exists());
     state.compact_inactive_releases(false).await;
-    assert!(blob.exists());
+    assert!(count > 0);
     assert!(archives.iter().all(|archive| archive.exists()));
 
     state.compact_inactive_releases(true).await;
     assert!(!archives[1].exists());
-    assert!(!blob.exists());
-    shared.assert_reconstructs(&archives[0]);
+    assert_eq!(store.read_dir().unwrap().count(), count);
+    shared.assert_reconstructs(&archives[0]).await;
 
     state.compact_inactive_releases(true).await;
     assert!(!archives[0].exists());
     state.compact_inactive_releases(true).await;
     for archive in archives {
         for version in ["v2", "v3", "v4"] {
-            shared.assert_reconstructs(&archive.with_file_name(version));
+            shared
+                .assert_reconstructs(&archive.with_file_name(version))
+                .await;
         }
     }
-}
-
-#[tokio::test]
-async fn collecting_one_apps_layers_preserves_another_apps_shared_pin() {
-    let (dir, state) = state();
-    let store = dir.path().join("image-store");
-    let image = Image::new(11, "first");
-    let other = Image::new(11, "other");
-    let first = image.publish(&state, APP, "v1", &Inventory::new()).await;
-    Image::new(12, "private")
-        .publish(&state, APP, "v2", &Inventory::new())
-        .await;
-    let second = other
-        .publish(&state, "other/production", "v1", &Inventory::new())
-        .await;
-    let first_pin = image.layer_pin(&first);
-    let second_pin = other.layer_pin(&second);
-    let blob = store.join(first_pin.file_name().unwrap());
-    let identity = |path: &Path| {
-        let stat = path.symlink_metadata().unwrap();
-        assert!(stat.is_file());
-        (stat.dev(), stat.ino())
-    };
-    assert_eq!(identity(&first_pin), identity(&blob));
-    assert_eq!(identity(&second_pin), identity(&blob));
-    fs::remove_dir_all(first.parent().unwrap()).unwrap();
-    assert_eq!(retained::collect(&store).unwrap(), 1);
-    assert_eq!(identity(&second_pin), identity(&blob));
-    other.assert_reconstructs(&second);
-    fs::remove_dir_all(second).unwrap();
-    assert_eq!(retained::collect(&store).unwrap(), 1);
-    assert!(!blob.exists());
 }
