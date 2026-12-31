@@ -88,7 +88,7 @@ pub(super) fn environment(key_id: String, rows: &Rows) -> Result<EnvironmentSecr
                 env.storages
                     .insert(row.key.name.clone(), serde_json::from_str(&row.value)?);
             }
-            RecordKind::Database | RecordKind::DatabaseKey => {}
+            RecordKind::Database | RecordKind::DatabaseKey | RecordKind::NetworkStorage => {}
         }
     }
     Ok(env)

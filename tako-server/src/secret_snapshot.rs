@@ -126,7 +126,7 @@ impl Resolved {
                         (stored.access_key_id.value, stored.secret_access_key.value),
                     );
                 }
-                RecordKind::Database | RecordKind::DatabaseKey => {}
+                RecordKind::Database | RecordKind::DatabaseKey | RecordKind::NetworkStorage => {}
             }
         }
         Ok(Self {
@@ -264,7 +264,7 @@ pub(crate) async fn resolve(
     }
 }
 
-async fn read(
+pub(crate) async fn read(
     data_dir: &Path,
     scope: &tako_network::ProjectEnv,
     published: &[PublishedVersion],

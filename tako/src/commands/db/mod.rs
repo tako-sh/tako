@@ -469,12 +469,17 @@ impl Context {
         &self,
         record: &DatabaseRecord,
         source: Option<tako_core::BackupDestination>,
-    ) -> Result<tako_core::StorageBinding, Box<dyn std::error::Error>> {
-        Ok(choose_backup_storage(
+    ) -> Result<Option<tako_core::StorageBinding>, Box<dyn std::error::Error>> {
+        let candidates = self.backup_storages(record)?;
+        if candidates.is_empty() {
+            // The destination server resolves the network credentials.
+            return Ok(None);
+        }
+        Ok(Some(choose_backup_storage(
             &record.name,
-            self.backup_storages(record)?,
+            candidates,
             source,
-        )?)
+        )?))
     }
 }
 
@@ -1214,7 +1219,7 @@ pub(crate) async fn restore(
                         name: name.to_owned(),
                         generation: record.generation.clone(),
                         backup_key_base64: backup_key.clone(),
-                        backup: Some(backup),
+                        backup,
                         recovery: true,
                     },
                 )
@@ -1226,7 +1231,7 @@ pub(crate) async fn restore(
                     &target,
                     Command::ConfigureDatabaseBackup {
                         name: name.to_owned(),
-                        backup: Some(backup),
+                        backup,
                         recovery_generation: Some(record.generation.clone()),
                     },
                 )

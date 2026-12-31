@@ -168,6 +168,13 @@ impl crate::ServerState {
     }
 
     pub(crate) async fn check_deploy_space(&self, min_free_bytes: u64) -> Response {
+        let binding = match crate::network_storage::resolve(&self.runtime.data_dir).await {
+            Ok(binding) => binding,
+            Err(error) => return Response::error(error),
+        };
+        if let Err(error) = tako_storage::check_network(&binding).await {
+            return Response::error(error);
+        }
         match available_bytes(&self.runtime_config().data_dir) {
             Ok(available) if available >= min_free_bytes => Response::ok(serde_json::json!({
                 "available_bytes": available

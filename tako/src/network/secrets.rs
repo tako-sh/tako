@@ -344,7 +344,7 @@ fn merge_remote(
             record.address.scope == record.address.kind.scope_for(scope)
                 && !matches!(
                     record.address.kind,
-                    RecordKind::Database | RecordKind::DatabaseKey
+                    RecordKind::Database | RecordKind::DatabaseKey | RecordKind::NetworkStorage
                 )
                 && (record.address.readable(permissions)
                     || (read_app && record.address.kind == RecordKind::WorkspaceSecret))

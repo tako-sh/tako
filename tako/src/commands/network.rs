@@ -1,4 +1,5 @@
 mod client;
+mod storage;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,9 @@ use crate::output;
 
 #[derive(Subcommand)]
 pub enum NetworkCommands {
+    /// Configure private S3 storage for releases and backups
+    #[command(subcommand)]
+    Storage(storage::Commands),
     /// Refresh membership and the local cache of encrypted secrets
     Sync { network: Option<String> },
     /// Manage servers in a network
@@ -78,6 +82,7 @@ pub fn run(ctx: &Ctx, command: NetworkCommands) -> Result<()> {
                 serde_json::json!({"network":alias.alias,"dry_run":ctx.is_dry_run()}),
             )
         }
+        NetworkCommands::Storage(command) => storage::run(ctx, command),
         NetworkCommands::Server(command) => super::server::run(ctx, command),
         NetworkCommands::Client(command) => client::run(ctx, command),
         NetworkCommands::Join {

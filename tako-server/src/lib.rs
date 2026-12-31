@@ -39,6 +39,7 @@ mod native_management_policy;
 mod native_proxy;
 mod native_services;
 mod network_bootstrap;
+mod network_storage;
 mod operations;
 #[cfg(unix)]
 mod pairing;

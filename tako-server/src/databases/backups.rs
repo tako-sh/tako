@@ -809,12 +809,16 @@ pub(crate) fn status(state: &ServerState, stored: &StoredDatabase) -> Option<Dat
     })
 }
 
-fn require_backup(stored: &StoredDatabase) -> Result<StorageBinding, String> {
-    stored
+async fn require_backup(
+    state: &ServerState,
+    stored: &StoredDatabase,
+) -> Result<StorageBinding, String> {
+    let destination = stored
         .secrets
         .backup
-        .clone()
-        .ok_or_else(|| format!("Backups are not configured for database {}.", stored.name))
+        .as_ref()
+        .ok_or_else(|| format!("Backups are not configured for database {}.", stored.name))?;
+    crate::network_storage::backup_credentials(state, destination).await
 }
 
 /// Read configuration under the database lock, since a caller may have
@@ -873,7 +877,7 @@ pub(super) async fn backup_locked(
     stored: &StoredDatabase,
     reason: SnapshotReason,
 ) -> Result<DatabaseSnapshot, String> {
-    let backup = require_backup(stored)?;
+    let backup = require_backup(state, stored).await?;
     let source = match stored.engine {
         DatabaseEngine::Sql => {
             let id = DatabaseId::parse(&stored.name)?;
@@ -918,7 +922,7 @@ pub(crate) async fn list_command(
     id: &str,
 ) -> Result<serde_json::Value, String> {
     let stored = state.hosted_database(id)?;
-    let remote = store(&require_backup(&stored)?)?;
+    let remote = store(&require_backup(state, &stored).await?)?;
     let claim = Claim::read(remote.as_ref(), &stored).await?;
     let snapshots: Vec<_> = archive::latest(remote.as_ref(), &stored, &claim.holder.owner)
         .await?
@@ -928,11 +932,14 @@ pub(crate) async fn list_command(
     Ok(serde_json::json!({"database":stored.name,"snapshots":snapshots}))
 }
 
-pub(crate) async fn delete_all(stored: &StoredDatabase) -> Result<usize, String> {
+pub(crate) async fn delete_all(
+    state: &ServerState,
+    stored: &StoredDatabase,
+) -> Result<usize, String> {
     let Some(backup) = &stored.secrets.backup else {
         return Ok(0);
     };
-    let remote = store(backup)?;
+    let remote = store(&crate::network_storage::backup_credentials(state, backup).await?)?;
     // First, and kept: a copy on a server the delete could not reach stops
     // uploading, also when it comes back after the delete.
     put_json_object(
@@ -1119,7 +1126,7 @@ pub(super) async fn move_copy(
         return Err("The restore key differs from the database's encryption key.".into());
     }
     let _exclusive = state.databases.start_deleting(id)?;
-    let remote = store(&require_backup(&stored)?)?;
+    let remote = store(&require_backup(state, &stored).await?)?;
     let mut claim = Claim::read(remote.as_ref(), &stored).await?;
     let path = state.databases.database_dir(id).join("prepared-move");
     let owner = &claim.holder.owner;
@@ -1249,7 +1256,7 @@ pub(super) async fn fence_for_move(
     {
         return Err("invalid database generation or move target".into());
     }
-    let remote = store(&require_backup(&stored)?)?;
+    let remote = store(&require_backup(state, &stored).await?)?;
     let mut claim = Claim::read(remote.as_ref(), &stored).await?;
     if claim.holder.owner.server == target && fenced(&state.databases, id)? {
         return Ok(());
@@ -1306,7 +1313,7 @@ pub(crate) async fn restore(
     // Read under the lock: a delete and create, or a change of backups, may
     // have finished while this waited for it.
     let stored = state.hosted_database(id)?;
-    let backup = require_backup(&stored)?;
+    let backup = require_backup(state, &stored).await?;
     if fenced(&state.databases, id)? {
         return Err("this copy was fenced for a move. Remove it before recovering here".into());
     }

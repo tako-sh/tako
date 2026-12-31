@@ -141,3 +141,41 @@ fn validate_relative(path: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Check a private deployment destination without enumerating unrelated
+/// objects or requiring permission to delete retained history.
+pub async fn check_network(binding: &StorageBinding) -> Result<(), String> {
+    use object_store::ObjectStoreExt;
+    let store = s3(binding)?;
+    let path = ObjectPath::from(format!("tako/{}/storage", network_id(binding)?));
+    const MARKER: &[u8] = b"tako-network-storage";
+    store.put(&path, MARKER.into()).await.map_err(
+        |_| "Network storage write failed. Check the S3 endpoint, bucket and write permissions.",
+    )?;
+    let object = store
+        .get(&path)
+        .await
+        .map_err(|_| "Network storage read failed. Check S3 read permissions.")?;
+    if object.meta.size != MARKER.len() as u64
+        || object
+            .bytes()
+            .await
+            .map_err(|_| "Could not read network storage probe.")?
+            .as_ref()
+            != MARKER
+    {
+        return Err("Network storage probe returned different bytes.".into());
+    }
+    Ok(())
+}
+
+pub fn network_id(binding: &StorageBinding) -> Result<&str, String> {
+    let id = required(&binding.resource, "network ID")?;
+    if !id
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err("Invalid network ID".into());
+    }
+    Ok(id)
+}

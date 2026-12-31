@@ -129,6 +129,8 @@ pub enum RecordKind {
     WorkspaceSecret,
     Credential,
     Storage,
+    /// Sealed infrastructure credentials, never an application binding.
+    NetworkStorage,
     /// A Tako-hosted database of the network, named by its name under
     /// [`DATABASE_SCOPE`]: its home server and generation. Not secret; every
     /// member that may deploy can read it, so deploys resolve databases by
@@ -151,6 +153,8 @@ impl RecordKind {
 /// The scope of database records. Not an app environment: database records
 /// belong to the network, and only administrators may write them.
 pub const DATABASE_SCOPE: &str = "tako/databases";
+pub const STORAGE_SCOPE: &str = "tako/storage";
+pub const NETWORK_STORE: &str = "default";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,6 +166,11 @@ pub struct RecordAddress {
 
 impl RecordAddress {
     pub fn validate(&self) -> RuntimeResult<()> {
+        if self.kind == RecordKind::NetworkStorage
+            && (self.scope.as_str() != STORAGE_SCOPE || self.name != NETWORK_STORE)
+        {
+            return Err(RuntimeError::Invalid("network storage address"));
+        }
         if self.kind == RecordKind::WorkspaceSecret && project(&self.scope) != "workspace" {
             return Err(RuntimeError::Invalid("workspace scope"));
         }

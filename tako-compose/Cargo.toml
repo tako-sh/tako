@@ -11,6 +11,8 @@ flate2.workspace = true
 tar.workspace = true
 zstd.workspace = true
 tako-core = { path = "../tako-core" }
+object_store.workspace = true
+futures-util = "0.3"
 tokio.workspace = true
 serde_json.workspace = true
 serde_yaml_ng = "0.10"

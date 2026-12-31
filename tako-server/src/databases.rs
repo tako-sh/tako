@@ -1176,9 +1176,7 @@ impl ServerState {
         tako_core::validate_database_name(&id)?;
         tako_core::validate_database_generation(&generation)?;
         let key = decode_backup_key(&backup_key_base64)?;
-        if let Some(backup) = &backup {
-            validate_backup_storage(backup)?;
-        }
+        let backup = self.backup_destination(backup).await?;
         if engine == DatabaseEngine::Kv && self.databases.kv.uses_broker() {
             self.databases
                 .brokers
@@ -1471,7 +1469,7 @@ impl ServerState {
         // Deleting the snapshots deletes them for every copy of this
         // generation, also one that a move left holding them, and fences the
         // prefix so none publishes again; removing only a copy keeps them.
-        let deleted = backups::delete_all(&stored).await;
+        let deleted = backups::delete_all(self, &stored).await;
         match deleted {
             Ok(0) => {}
             Ok(count) => {
@@ -1562,9 +1560,7 @@ impl ServerState {
         recovery_generation: Option<&str>,
     ) -> Result<serde_json::Value, String> {
         self.hosted_database(id)?;
-        if let Some(backup) = &backup {
-            validate_backup_storage(backup)?;
-        }
+        let backup = self.backup_destination(backup).await?;
         // Waits for a restore or a transfer in progress.
         let lock = self.databases.lock(id);
         let _guard = lock.lock().await;

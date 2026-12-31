@@ -17,6 +17,7 @@ pub(crate) mod databases;
 pub(crate) mod diagnose;
 pub(crate) mod identity;
 pub(crate) mod local_access;
+pub(crate) mod records;
 pub(crate) mod revocation;
 pub(crate) mod secrets;
 pub(crate) mod server_access;

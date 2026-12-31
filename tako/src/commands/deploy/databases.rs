@@ -199,8 +199,7 @@ async fn run(prep: &Preparation<'_>) -> Result<Prepared, Box<dyn std::error::Err
 
     if prep.administrator {
         for planned in bound.values() {
-            // Without a backup storage the server stops backing up the
-            // database.
+            // No override means the home server resolves network storage.
             let storage = crate::commands::storage::decrypt_database_backup_storage(
                 prep.env,
                 prep.config,
