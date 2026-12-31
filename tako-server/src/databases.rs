@@ -1945,7 +1945,7 @@ pub(crate) fn decode_backup_key(value: &str) -> Result<[u8; 32], String> {
 }
 
 pub(crate) fn validate_backup_storage(storage: &StorageBinding) -> Result<(), String> {
-    if storage.provider != StorageProvider::S3 {
+    if storage.provider != StorageProvider::ObjectStorage {
         return Err("Database backup storage must be S3-compatible.".into());
     }
     if storage.public_base_url.is_some() {

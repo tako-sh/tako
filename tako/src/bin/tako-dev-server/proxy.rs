@@ -36,7 +36,7 @@ struct AppRoute {
     images: tako_images::ImagesConfig,
     channel_store_key: String,
     store_auth: Option<StoreAuth>,
-    local_storage: Option<Arc<tako_cli::dev_s3::LocalS3>>,
+    local_storage: Option<Arc<tako_cli::dev_object_storage::LocalObjectStorage>>,
 }
 
 #[derive(Clone)]
@@ -148,7 +148,11 @@ impl Routes {
         }
     }
 
-    pub(crate) fn set_local_storage(&self, app_id: &str, storage: tako_cli::dev_s3::LocalS3) {
+    pub(crate) fn set_local_storage(
+        &self,
+        app_id: &str,
+        storage: tako_cli::dev_object_storage::LocalObjectStorage,
+    ) {
         if let Some(route) = self.apps.lock().unwrap().get_mut(app_id) {
             route.local_storage = Some(Arc::new(storage));
         }

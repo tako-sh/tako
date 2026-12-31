@@ -356,7 +356,7 @@ impl StorageResourceConfig {
 }
 
 fn default_storage_provider() -> tako_core::StorageProvider {
-    tako_core::StorageProvider::S3
+    tako_core::StorageProvider::ObjectStorage
 }
 
 pub(super) fn default_idle_timeout() -> u32 {

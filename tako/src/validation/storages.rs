@@ -23,7 +23,7 @@ pub fn validate_storages_for_deployment(
     };
 
     let mut assigned_resources = HashSet::new();
-    let mut validated_s3_resources = HashSet::new();
+    let mut validated_resources = HashSet::new();
     for (binding_name, resource_name) in &env.storages {
         assigned_resources.insert(resource_name.as_str());
         let Some(resource) = config.storage_resource_for_env(env_name, resource_name) else {
@@ -37,13 +37,13 @@ pub fn validate_storages_for_deployment(
             tako_core::StorageProvider::Local => {
                 if env_name != "development" {
                     result.error(format!(
-                        "Storage '{binding_name}' uses local storage. For deployments, use S3 storage."
+                        "Storage '{binding_name}' uses local storage. For deployments, use object storage."
                     ));
                 }
             }
-            tako_core::StorageProvider::S3 => {
-                if validated_s3_resources.insert(resource_name.as_str()) {
-                    validate_s3_storage_credentials(
+            tako_core::StorageProvider::ObjectStorage => {
+                if validated_resources.insert(resource_name.as_str()) {
+                    validate_object_storage_credentials(
                         &mut result,
                         secrets,
                         env_name,
@@ -68,9 +68,9 @@ pub fn validate_storages_for_deployment(
             tako_core::StorageProvider::Local => result.error(format!(
                 "Environment '{env_name}' backup uses local storage, but backups require S3-compatible storage"
             )),
-            tako_core::StorageProvider::S3 => {
-                if validated_s3_resources.insert(backup.storage.as_str()) {
-                    validate_s3_storage_credentials(
+            tako_core::StorageProvider::ObjectStorage => {
+                if validated_resources.insert(backup.storage.as_str()) {
+                    validate_object_storage_credentials(
                         &mut result,
                         secrets,
                         env_name,
@@ -95,7 +95,7 @@ pub fn validate_storages_for_deployment(
     result
 }
 
-fn validate_s3_storage_credentials(
+fn validate_object_storage_credentials(
     result: &mut ValidationResult,
     secrets: &SecretsStore,
     env_name: &str,
@@ -105,10 +105,10 @@ fn validate_s3_storage_credentials(
     let Some(credentials) = secrets.get_storage_credentials(env_name, resource_name) else {
         result.error(match usage {
             StorageCredentialUse::AppBinding { binding_name } => format!(
-                "Storage '{binding_name}' uses S3 resource '{resource_name}' but credentials are missing for environment '{env_name}'"
+                "Storage '{binding_name}' uses object storage resource '{resource_name}' but credentials are missing for environment '{env_name}'"
             ),
             StorageCredentialUse::Backup => format!(
-                "Backup uses S3 resource '{resource_name}' but credentials are missing for environment '{env_name}'"
+                "Backup uses object storage resource '{resource_name}' but credentials are missing for environment '{env_name}'"
             ),
         });
         return;
@@ -228,7 +228,7 @@ backup = { storage = "backups" }
     }
 
     #[test]
-    fn deploy_validation_fails_when_s3_credentials_are_missing() {
+    fn deploy_validation_fails_when_object_storage_credentials_are_missing() {
         let config = config_with_production_storage();
         let secrets = SecretsStore::default();
         let result = validate_storages_for_deployment(&config, &secrets, "production");
@@ -295,7 +295,7 @@ backup = { storage = "backups" }
 
         assert!(result.has_errors());
         assert!(result.errors.iter().any(|error| {
-            error.contains("Backup uses S3 resource 'backups'")
+            error.contains("Backup uses object storage resource 'backups'")
                 && error.contains("credentials are missing")
         }));
     }
@@ -335,7 +335,7 @@ storages = { uploads = "local" }
     }
 
     #[test]
-    fn deploy_validation_fails_when_s3_credentials_are_expired() {
+    fn deploy_validation_fails_when_object_storage_credentials_are_expired() {
         let config = config_with_production_storage();
         let mut secrets = SecretsStore::default();
         secrets
@@ -366,7 +366,7 @@ storages = { uploads = "local" }
     }
 
     #[test]
-    fn deploy_validation_warns_when_s3_credentials_expire_soon() {
+    fn deploy_validation_warns_when_object_storage_credentials_expire_soon() {
         let config = config_with_production_storage();
         let mut secrets = SecretsStore::default();
         secrets

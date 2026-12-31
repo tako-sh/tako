@@ -30,7 +30,7 @@ pub(crate) enum Access {
 pub(crate) struct StorageBinding {
     pub binding: String,
     pub resource: String,
-    /// Whether an S3 resource has credentials; `None` for local storage or
+    /// Whether an object storage resource has credentials; `None` for local storage or
     /// when this device can't see them.
     pub credentials: Option<bool>,
 }

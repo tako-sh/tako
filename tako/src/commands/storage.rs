@@ -39,7 +39,7 @@ pub enum StorageCommands {
         /// Secret access key. Prompted when omitted.
         #[arg(long)]
         secret_access_key: Option<String>,
-        /// Optional expiry date for S3 credentials. Use YYYY-MM-DD or "in 30 days".
+        /// Optional expiry date for object storage credentials. Use YYYY-MM-DD or "in 30 days".
         #[arg(long)]
         expires_on: Option<String>,
         /// Use path-style bucket URLs instead of virtual-hosted bucket URLs
@@ -50,7 +50,7 @@ pub enum StorageCommands {
         public_base_url: Option<String>,
     },
 
-    /// Set S3 credentials for a storage resource without adding an app binding
+    /// Set credentials for object storage without adding an app binding
     Credentials {
         /// Storage resource name from [storages.<resource>]
         resource: String,
@@ -63,7 +63,7 @@ pub enum StorageCommands {
         /// Secret access key. Prompted when omitted.
         #[arg(long)]
         secret_access_key: Option<String>,
-        /// Optional expiry date for S3 credentials. Use YYYY-MM-DD or "in 30 days".
+        /// Optional expiry date for object storage credentials. Use YYYY-MM-DD or "in 30 days".
         #[arg(long)]
         expires_on: Option<String>,
     },
@@ -72,7 +72,8 @@ pub enum StorageCommands {
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub enum StorageProviderArg {
     Local,
-    S3,
+    #[value(name = "s3")]
+    ObjectStorage,
 }
 
 pub fn run(ctx: &Ctx, cmd: StorageCommands) -> Result<(), Box<dyn std::error::Error>> {
@@ -176,12 +177,12 @@ fn add_storage(input: StorageAddInput<'_>) -> Result<(), Box<dyn std::error::Err
                 || input.force_path_style
                 || input.public_base_url.is_some()
             {
-                return Err("S3 storage options cannot be used with local storage.".into());
+                return Err("Object storage options cannot be used with local storage.".into());
             }
             resource_name = BUILTIN_LOCAL_STORAGE_RESOURCE_NAME;
             None
         }
-        StorageProviderArg::S3 => {
+        StorageProviderArg::ObjectStorage => {
             resource_name = input.resource.as_deref().unwrap_or(&input.name);
             validate_storage_name(resource_name)?;
             if let Some(public_base_url) = &input.public_base_url {
@@ -191,7 +192,7 @@ fn add_storage(input: StorageAddInput<'_>) -> Result<(), Box<dyn std::error::Err
             let endpoint = required_option(input.endpoint, "Endpoint")?;
             validate_endpoint(&endpoint)?;
             Some(StorageResourceConfig {
-                provider: tako_core::StorageProvider::S3,
+                provider: tako_core::StorageProvider::ObjectStorage,
                 bucket: Some(bucket),
                 endpoint: Some(trim_trailing_slash(&endpoint)),
                 region: Some(input.region.unwrap_or_else(|| "auto".to_string())),
@@ -211,7 +212,7 @@ fn add_storage(input: StorageAddInput<'_>) -> Result<(), Box<dyn std::error::Err
         resource.as_ref(),
     )?;
 
-    if matches!(input.provider, StorageProviderArg::S3) {
+    if matches!(input.provider, StorageProviderArg::ObjectStorage) {
         write_storage_credentials(
             &TakoToml::load_from_file(input.config_path)?,
             StorageCredentialsInput {
@@ -249,7 +250,7 @@ fn set_storage_credentials(
             input.resource
         )
     })?;
-    if resource.provider != tako_core::StorageProvider::S3 {
+    if resource.provider != tako_core::StorageProvider::ObjectStorage {
         return Err("Only S3-compatible storage resources use credentials.".into());
     }
 
@@ -306,7 +307,7 @@ fn required_option(
 ) -> Result<String, Box<dyn std::error::Error>> {
     match value {
         Some(value) if !value.trim().is_empty() => Ok(value),
-        _ => Err(format!("{label} is required for S3 storage.").into()),
+        _ => Err(format!("{label} is required for object storage.").into()),
     }
 }
 
@@ -341,7 +342,7 @@ fn trim_trailing_slash(value: &str) -> String {
     value.trim_end_matches('/').to_string()
 }
 
-/// An environment's storage bindings for a deploy: S3 bindings name their
+/// An environment's storage bindings for a deploy: object storage bindings name their
 /// resource and carry no access keys, which the server fills in.
 pub(crate) fn plain_storage_bindings(
     env: &str,
@@ -360,10 +361,10 @@ pub(crate) fn plain_storage_bindings(
         };
         let binding = match resource.provider {
             tako_core::StorageProvider::Local => return Err(format!(
-                "Storage {binding_name} uses local storage. Choose an S3 resource for deployment."
+                "Storage {binding_name} uses local storage. Choose an object storage resource for deployment."
             )
             .into()),
-            tako_core::StorageProvider::S3 => plain_s3_storage_binding(resource_name, &resource),
+            tako_core::StorageProvider::ObjectStorage => plain_object_storage_binding(resource_name, &resource),
         };
         bindings.insert(binding_name.clone(), binding);
     }
@@ -384,13 +385,13 @@ fn local_storage_binding() -> tako_core::StorageBinding {
     }
 }
 
-/// An S3 binding without its access keys.
-pub(crate) fn plain_s3_storage_binding(
+/// An object storage binding without its access keys.
+pub(crate) fn plain_object_storage_binding(
     resource_name: &str,
     resource: &StorageResourceConfig,
 ) -> tako_core::StorageBinding {
     tako_core::StorageBinding {
-        provider: tako_core::StorageProvider::S3,
+        provider: tako_core::StorageProvider::ObjectStorage,
         resource: Some(resource_name.to_string()),
         bucket: resource.bucket.clone(),
         endpoint: resource.endpoint.clone(),
@@ -423,7 +424,7 @@ pub(crate) fn decrypt_storage_bindings(
         };
         let binding = match resource.provider {
             tako_core::StorageProvider::Local => local_storage_binding(),
-            tako_core::StorageProvider::S3 => decrypt_s3_storage_binding(
+            tako_core::StorageProvider::ObjectStorage => decrypt_object_storage_binding(
                 env,
                 resource_name,
                 &resource,
@@ -437,7 +438,7 @@ pub(crate) fn decrypt_storage_bindings(
     Ok(decrypted)
 }
 
-fn decrypt_s3_storage_binding(
+fn decrypt_object_storage_binding(
     env: &str,
     resource_name: &str,
     resource: &StorageResourceConfig,
@@ -460,7 +461,7 @@ fn decrypt_s3_storage_binding(
             loaded
         }
     };
-    let mut binding = plain_s3_storage_binding(resource_name, resource);
+    let mut binding = plain_object_storage_binding(resource_name, resource);
     binding.access_key_id = Some(crate::crypto::decrypt(
         &encrypted.access_key_id.value,
         &key,
@@ -512,14 +513,16 @@ pub(crate) fn decrypt_database_backup_storage(
         .storages
         .get(&resource_name)
         .ok_or_else(|| format!("{setting} references missing storage '{resource_name}'"))?;
-    if resource.provider != tako_core::StorageProvider::S3 || resource.public_base_url.is_some() {
+    if resource.provider != tako_core::StorageProvider::ObjectStorage
+        || resource.public_base_url.is_some()
+    {
         return Err(format!(
             "{setting} storage '{resource_name}' must be private S3-compatible storage"
         )
         .into());
     }
     let mut key_cache = None;
-    let mut binding = decrypt_s3_storage_binding(
+    let mut binding = decrypt_object_storage_binding(
         env,
         &resource_name,
         resource,

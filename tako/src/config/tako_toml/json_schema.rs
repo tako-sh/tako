@@ -53,7 +53,7 @@ pub(super) fn generate() -> Value {
     let storage_provider = definitions
         .get_mut("StorageProvider")
         .expect("StorageProvider definition");
-    storage_provider["enum"] = json!([tako_core::StorageProvider::S3]);
+    storage_provider["enum"] = json!([tako_core::StorageProvider::ObjectStorage]);
 
     let worker_definition = definitions
         .get_mut("WorkflowWorkerConfig")

@@ -266,7 +266,7 @@ async fn backup_clients_validate_the_storage_certificate() {
             }
         }
     });
-    let result = tako_storage::s3(&storage_binding(&endpoint))
+    let result = tako_storage::open(&storage_binding(&endpoint))
         .unwrap()
         .get(&ObjectPath::from("missing"))
         .await;
@@ -293,7 +293,7 @@ async fn backup_request_deadline_covers_a_stalled_response_body() {
             .unwrap();
         let _ = stream.read(&mut [0]).await;
     });
-    let store = tako_storage::s3_builder(&storage_binding("https://localhost"))
+    let store = tako_storage::builder(&storage_binding("https://localhost"))
         .unwrap()
         .with_endpoint(url)
         .with_allow_http(true)

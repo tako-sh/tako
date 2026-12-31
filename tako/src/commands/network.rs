@@ -17,7 +17,7 @@ use crate::output;
 
 #[derive(Subcommand)]
 pub enum NetworkCommands {
-    /// Configure private S3 storage for releases and backups
+    /// Configure private object storage for releases and backups
     #[command(subcommand)]
     Storage(storage::Commands),
     /// Refresh membership and the local cache of encrypted secrets

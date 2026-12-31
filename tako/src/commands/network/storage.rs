@@ -37,7 +37,7 @@ fn credentials(mut input: impl Read) -> Result<(String, String)> {
         {
             Ok((id.into(), secret.into()))
         }
-        _ => Err("Expected the S3 access key ID and secret key on two lines.".into()),
+        _ => Err("Expected the object storage access key ID and secret key on two lines.".into()),
     }
 }
 
@@ -67,12 +67,12 @@ pub fn run(ctx: &Ctx, cmd: Commands) -> Result<()> {
                 credentials(std::io::stdin().lock())?
             } else {
                 (
-                    output::password_field("S3 access key ID")?,
-                    output::password_field("S3 secret access key")?,
+                    output::password_field("Object storage access key ID")?,
+                    output::password_field("Object storage secret access key")?,
                 )
             };
             let binding = StorageBinding {
-                provider: StorageProvider::S3,
+                provider: StorageProvider::ObjectStorage,
                 resource: Some(profile.snapshot().network.id.to_string()),
                 bucket: Some(bucket),
                 endpoint: Some(endpoint.trim_end_matches('/').into()),
@@ -82,7 +82,7 @@ pub fn run(ctx: &Ctx, cmd: Commands) -> Result<()> {
                 secret_access_key: Some(secret),
                 public_base_url: None,
             };
-            tako_storage::s3(&binding)?;
+            tako_storage::open(&binding)?;
             if !ctx.is_dry_run() {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()

@@ -576,7 +576,7 @@ fn bootstrap() -> Fixture {
     let storages = HashMap::from([(
         "uploads".to_string(),
         StorageBinding {
-            provider: StorageProvider::S3,
+            provider: StorageProvider::ObjectStorage,
             resource: None,
             bucket: Some("demo-uploads".into()),
             endpoint: Some("https://s3.example.com".into()),

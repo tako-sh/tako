@@ -104,7 +104,7 @@ pub(crate) fn with_sdk(
     let storages: HashMap<_, _> = sdk
         .storages
         .iter()
-        .filter(|(_, binding)| binding.provider == tako_core::StorageProvider::S3)
+        .filter(|(_, binding)| binding.provider == tako_core::StorageProvider::ObjectStorage)
         .map(|(name, binding)| (name.clone(), binding.clone()))
         .collect();
     let envelope = tako_core::bootstrap::envelope_string(

@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-test("local S3 accepts SDK signatures, persists objects and denies anonymous reads", async () => {
+test("local object storage accepts SDK signatures, persists objects and denies anonymous reads", async () => {
   const root = resolve(import.meta.dir, "../../..");
   const cli = process.env["TAKO_BIN"] ?? join(root, "target/debug/tako");
   const project = await mkdtemp(join(tmpdir(), "s3-run-"));

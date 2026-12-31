@@ -140,7 +140,7 @@ async fn failed_deploy_does_not_persist_credentials_for_unregistered_app() {
     let storages: HashMap<String, tako_core::StorageBinding> = [(
         "uploads".to_string(),
         tako_core::StorageBinding {
-            provider: tako_core::StorageProvider::S3,
+            provider: tako_core::StorageProvider::ObjectStorage,
             resource: None,
             bucket: None,
             endpoint: None,

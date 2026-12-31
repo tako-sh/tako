@@ -435,7 +435,7 @@ fn validate_database_resource(
                 "[{section}.{name}].backup references missing storage resource '{storage}'"
             )));
         };
-        if resource.provider != tako_core::StorageProvider::S3 {
+        if resource.provider != tako_core::StorageProvider::ObjectStorage {
             return Err(ConfigError::Validation(format!(
                 "[{section}.{name}].backup storage '{storage}' must use provider 's3'"
             )));
@@ -468,7 +468,7 @@ fn validate_backup_config(config: &TakoToml, env_name: &str, backup: &BackupConf
             "Environment '{env_name}' backup references missing storage resource '{resource_name}'"
         )));
     };
-    if resource.provider != tako_core::StorageProvider::S3 {
+    if resource.provider != tako_core::StorageProvider::ObjectStorage {
         return Err(ConfigError::Validation(format!(
             "Environment '{env_name}' backup storage resource '{resource_name}' must use provider 's3'"
         )));
@@ -495,7 +495,7 @@ fn validate_storage_resource(name: &str, resource: &StorageResourceConfig) -> Re
                 "Storage resource '{name}' cannot set provider 'local'; use storages = {{ <binding> = \"local\" }} to select built-in local storage"
             )));
         }
-        tako_core::StorageProvider::S3 => {
+        tako_core::StorageProvider::ObjectStorage => {
             validate_required_storage_field(name, "bucket", resource.bucket.as_deref())?;
             validate_required_storage_field(name, "endpoint", resource.endpoint.as_deref())?;
             validate_required_storage_field(name, "region", resource.region.as_deref())?;

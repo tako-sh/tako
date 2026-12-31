@@ -130,7 +130,7 @@ pub(super) async fn register_app(
             ),
         });
     }
-    let local_s3 = tako_cli::dev_s3::start(
+    let local_object_storage = tako_cli::dev_object_storage::start(
         &mut storages,
         Path::new(&project_dir),
         Path::new(&config_file),
@@ -351,7 +351,7 @@ pub(super) async fn register_app(
         );
         s.routes
             .set_store_auth(&route_id, format!("{}.tako", app_name), bootstrap_token);
-        if let Some(server) = local_s3 {
+        if let Some(server) = local_object_storage {
             s.routes.set_local_storage(&route_id, server);
         }
         if let Some(ref mut mdns) = s.mdns {

@@ -248,7 +248,7 @@ where
             );
         }
     };
-    // Keep S3 traffic out of the management lock. No release can reference
+    // Keep bucket transfers out of the management lock. No release can reference
     // these objects until the authorization recheck below succeeds.
     let indexes = staging.path().join("indexes");
     let publish = async {

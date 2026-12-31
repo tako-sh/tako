@@ -52,7 +52,7 @@ fn storages_add_parses_required_binding_options() {
     assert_eq!(name, "uploads");
     assert_eq!(env, "production");
     assert_eq!(resource.as_deref(), Some("prod_uploads"));
-    assert!(matches!(provider, StorageProviderArg::S3));
+    assert!(matches!(provider, StorageProviderArg::ObjectStorage));
     assert_eq!(bucket.as_deref(), Some("app-uploads"));
     assert_eq!(
         endpoint.as_deref(),

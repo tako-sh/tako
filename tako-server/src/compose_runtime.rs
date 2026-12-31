@@ -161,7 +161,7 @@ pub(crate) fn prepare_socket_dir(
 }
 
 /// The Tako runtime of a group's `sdk: true` services: group identity and
-/// token, all group secrets, S3 storages and application database bindings.
+/// token, all group secrets, object storage bindings and application database bindings.
 pub(crate) fn sdk_runtime(
     config: &crate::instances::ProjectConfig,
 ) -> Option<tako_compose::SdkRuntime> {
@@ -177,7 +177,7 @@ pub(crate) fn sdk_runtime(
     let storages: HashMap<_, _> = config
         .storages
         .iter()
-        .filter(|(_, binding)| binding.provider == tako_core::StorageProvider::S3)
+        .filter(|(_, binding)| binding.provider == tako_core::StorageProvider::ObjectStorage)
         .map(|(name, binding)| (name.clone(), binding.clone()))
         .collect();
     let project = tako_core::bootstrap::project_secrets(&config.secrets);

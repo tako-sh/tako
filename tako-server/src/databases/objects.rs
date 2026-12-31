@@ -20,7 +20,7 @@ pub(crate) fn backup_store(
         .with_connect_timeout(Duration::from_secs(5));
     #[cfg(test)]
     let options = options.with_root_certificate(failure_tests::fixture_store_certificate());
-    tako_storage::s3_builder(binding)?
+    tako_storage::builder(binding)?
         .with_client_options(options)
         .build()
         .map_err(|e| format!("configure backup storage: {e}"))

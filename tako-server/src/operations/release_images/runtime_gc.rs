@@ -85,7 +85,7 @@ pub(super) fn pins(data: &Path) -> Result<Pins, String> {
                         return Err("Retained image release identity mismatch".into());
                     }
                     if manifest.release_kind == ReleaseKind::Container {
-                        // Cold rollback of a build can recover it from S3.
+                        // Cold rollback of a build can recover it from object storage.
                         // Keep registry images, active releases and in-flight preparations.
                         if tree == "releases"
                             || manifest.container_image_id.is_none()

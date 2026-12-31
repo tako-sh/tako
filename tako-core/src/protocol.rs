@@ -319,7 +319,7 @@ pub enum Command {
         /// release dir.
         #[serde(default)]
         secrets_digest: Option<String>,
-        /// Storage bindings injected into app processes at spawn time. S3
+        /// Storage bindings injected into app processes at spawn time. Object storage
         /// bindings name their storage resource and carry no access keys.
         /// When `None`, the server keeps existing storage bindings for this app.
         #[serde(default)]
@@ -356,7 +356,7 @@ pub enum Command {
         generation: String,
         /// 32-byte key, base64, that encrypts the database's snapshots.
         backup_key_base64: String,
-        /// Private S3 storage that receives snapshots.
+        /// Private object storage override. Omit to use the network bucket.
         #[serde(default)]
         backup: Option<StorageBinding>,
         /// A move creates an empty copy that must not publish until restored.
@@ -398,7 +398,7 @@ pub enum Command {
         target: String,
     },
 
-    /// Set or clear where a database's snapshots are uploaded.
+    /// Select a snapshot destination. Omitting the override restores the network default.
     ConfigureDatabaseBackup {
         name: String,
         backup: Option<StorageBinding>,

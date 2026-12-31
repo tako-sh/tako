@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StorageBinding {
     pub provider: StorageProvider,
-    /// The S3 storage resource whose access keys the server fills in from
+    /// The object storage resource whose access keys the server fills in from
     /// the app environment's secrets. Clients never send the keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
@@ -28,5 +28,7 @@ pub struct StorageBinding {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum StorageProvider {
     Local,
-    S3,
+    // The protocol identifier is shared by R2, AWS and other compatible providers.
+    #[serde(rename = "s3")]
+    ObjectStorage,
 }

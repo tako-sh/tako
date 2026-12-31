@@ -37,7 +37,7 @@ fn storage_edits_write_the_s3_provider_explicitly() {
     let path = temp.path().join("tako.toml");
     std::fs::write(&path, "[envs.production]\nroute = 'demo.example.com'\n").unwrap();
     let resource = StorageResourceConfig {
-        provider: tako_core::StorageProvider::S3,
+        provider: tako_core::StorageProvider::ObjectStorage,
         bucket: Some("demo".into()),
         endpoint: Some("https://s3.example.com".into()),
         region: Some("auto".into()),

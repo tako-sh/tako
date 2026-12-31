@@ -155,13 +155,13 @@ impl Resolved {
         }
     }
 
-    /// Supply an S3 binding's access keys from its storage resource.
+    /// Supply an object storage binding's access keys from its storage resource.
     pub(crate) fn fill_storage(
         &self,
         name: &str,
         binding: &mut StorageBinding,
     ) -> Result<(), String> {
-        if binding.provider != tako_core::StorageProvider::S3 {
+        if binding.provider != tako_core::StorageProvider::ObjectStorage {
             return Ok(());
         }
         let resource = binding
@@ -402,9 +402,9 @@ mod tests {
 
     const APP: &str = "shop/production";
 
-    fn s3(resource: &str) -> StorageBinding {
+    fn object_binding(resource: &str) -> StorageBinding {
         StorageBinding {
-            provider: tako_core::StorageProvider::S3,
+            provider: tako_core::StorageProvider::ObjectStorage,
             resource: Some(resource.into()),
             bucket: Some("bucket".into()),
             endpoint: Some("https://s3.example.test".into()),
@@ -438,14 +438,14 @@ mod tests {
         resolved.fill_ssl(&mut ssl);
         assert_eq!(ssl.cloudflare_api_token.as_deref(), Some("cf-token"));
 
-        let mut storages = HashMap::from([("uploads".to_string(), s3("r2"))]);
+        let mut storages = HashMap::from([("uploads".to_string(), object_binding("r2"))]);
         resolved.fill_storages(&mut storages).unwrap();
         assert_eq!(storages["uploads"].access_key_id.as_deref(), Some("access"));
         assert_eq!(
             storages["uploads"].secret_access_key.as_deref(),
             Some("secret")
         );
-        let mut missing = HashMap::from([("files".to_string(), s3("other"))]);
+        let mut missing = HashMap::from([("files".to_string(), object_binding("other"))]);
         assert!(
             resolved
                 .fill_storages(&mut missing)
@@ -509,7 +509,7 @@ mod tests {
             }],
         };
         let resolved = Resolved::from_scope(APP, storage(Some("2000-01-01"))).unwrap();
-        let mut storages = HashMap::from([("uploads".to_string(), s3("r2"))]);
+        let mut storages = HashMap::from([("uploads".to_string(), object_binding("r2"))]);
         for error in [
             resolved.refuse_expired().unwrap_err(),
             resolved.fill_storages(&mut storages).unwrap_err(),

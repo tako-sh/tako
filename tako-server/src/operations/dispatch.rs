@@ -606,7 +606,7 @@ fn strip_secret_parts(
         .iter_mut()
         .flat_map(|storages| storages.values_mut())
     {
-        if binding.provider == tako_core::StorageProvider::S3 {
+        if binding.provider == tako_core::StorageProvider::ObjectStorage {
             binding.access_key_id = None;
             binding.secret_access_key = None;
         }
@@ -678,7 +678,7 @@ impl crate::ServerState {
                 .get_storages(app)
                 .map_err(|error| format!("Failed to read storages: {error}"))?;
             for (name, binding) in storages.iter_mut() {
-                if binding.provider != tako_core::StorageProvider::S3 {
+                if binding.provider != tako_core::StorageProvider::ObjectStorage {
                     continue;
                 }
                 let previous = applied

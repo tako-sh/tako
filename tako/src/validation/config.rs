@@ -109,46 +109,7 @@ pub fn validate_tako_toml(config: &TakoToml) -> ValidationResult {
     {
         result.warn(warning);
     }
-    for warning in databases_without_backups(config) {
-        result.warn(warning);
-    }
-
     result
-}
-
-/// Databases that deployed environments bind without a backup storage, so
-/// their deploys configure no backups.
-fn databases_without_backups(config: &TakoToml) -> Vec<String> {
-    let mut envs: Vec<_> = config
-        .envs
-        .iter()
-        .filter(|(name, _)| name.as_str() != "development")
-        .collect();
-    envs.sort_by(|a, b| a.0.cmp(b.0));
-    let mut warnings = Vec::new();
-    for (env, env_config) in envs {
-        let mut databases: Vec<&String> = env_config.databases.values().collect();
-        databases.sort();
-        databases.dedup();
-        for database in databases {
-            if crate::commands::storage::database_backup_setting(config, env, database).is_none() {
-                warnings.push(format!(
-                    "Database '{database}' gets no backups in '{env}'. Set [envs.{env}].backup.storage, or `backup = \"<storage>\"` in [db.{database}], to a private S3 storage."
-                ));
-            }
-        }
-        let mut stores: Vec<&String> = env_config.kv.values().collect();
-        stores.sort();
-        stores.dedup();
-        for store in stores {
-            if crate::commands::storage::database_backup_setting(config, env, store).is_none() {
-                warnings.push(format!(
-                    "KV store '{store}' gets no backups in '{env}'. Set [envs.{env}].backup.storage, or `backup = \"<storage>\"` in [kv.{store}], to a private S3 storage."
-                ));
-            }
-        }
-    }
-    warnings
 }
 
 /// Database bindings that some environments declare and others do not. App
@@ -345,40 +306,16 @@ mod tests {
     }
 
     #[test]
-    fn databases_bound_without_a_backup_storage_warn() {
-        let backup_warnings = |config: &TakoToml| -> Vec<String> {
-            validate_tako_toml(config)
-                .warnings
-                .into_iter()
-                .filter(|w| w.contains("gets no backups"))
-                .collect()
-        };
+    fn network_backup_defaults_need_no_project_storage_override() {
         let mut config = TakoToml::default();
-        config
-            .envs
-            .insert("production".into(), env_with_databases(&[("main", "shop")]));
-        config
-            .envs
-            .get_mut("production")
-            .unwrap()
-            .kv
-            .insert("session".into(), "sessions".into());
-        // Development databases use local storage without remote backups.
-        config.envs.insert(
-            "development".into(),
-            env_with_databases(&[("main", "shop")]),
+        let mut env = env_with_databases(&[("main", "shop")]);
+        env.kv.insert("cache".into(), "sessions".into());
+        config.envs.insert("production".into(), env);
+        let warnings = validate_tako_toml(&config).warnings;
+        assert!(
+            !warnings.iter().any(|w| w.contains("backup")),
+            "{warnings:?}"
         );
-        assert_eq!(
-            backup_warnings(&config),
-            [
-                "Database 'shop' gets no backups in 'production'. Set [envs.production].backup.storage, or `backup = \"<storage>\"` in [db.shop], to a private S3 storage.",
-                "KV store 'sessions' gets no backups in 'production'. Set [envs.production].backup.storage, or `backup = \"<storage>\"` in [kv.sessions], to a private S3 storage."
-            ]
-        );
-        config.envs.get_mut("production").unwrap().backup = Some(crate::config::BackupConfig {
-            storage: "private_backups".into(),
-        });
-        assert!(backup_warnings(&config).is_empty());
     }
 
     #[test]

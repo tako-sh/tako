@@ -254,7 +254,7 @@ fetch_route_path() {
     "http://${server_host}:8080${route_path}"
 }
 
-run_s3_checks() {
+run_object_storage_checks() {
   local server_host=$1 route_host=$2 status upload download
   local body_file="$TMP_ROOT/storage-urls.json"
   status=$(fetch_route_path "$server_host" "$route_host" /storage/urls "$TMP_ROOT/storage-headers" "$body_file")
@@ -1599,12 +1599,12 @@ start_fixture_bucket() {
   local dir=$TMP_ROOT/$1 port=$2
   mkdir -p "$dir"
   printf 'name = "fixture-%s"\nruntime = "bun"\n[envs.development]\nstorages = { objects = "local" }\n' "$1" >"$dir/tako.toml"
-  (cd "$dir" && exec "$TAKO_BIN" --ci run -- node "$WORKSPACE/e2e/docker/runner/s3.mjs" "$port") &
+  (cd "$dir" && exec "$TAKO_BIN" --ci run -- node "$WORKSPACE/e2e/docker/runner/object-storage.mjs" "$port") &
   for _ in {1..100}; do
     if [[ -s "$dir/credentials" ]]; then return; fi
     sleep 0.1
   done
-  echo "S3 fixture did not start" >&2
+  echo "Object storage fixture did not start" >&2
   exit 1
 }
 
@@ -1843,7 +1843,7 @@ for entry in "${SERVERS[@]}"; do
     run_go_image_rollback_check "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/node" ]]; then
-    run_s3_checks "$server" "$ROUTE_HOST"
+    run_object_storage_checks "$server" "$ROUTE_HOST"
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
     run_channels_workflows_checks "$server" "$ROUTE_HOST"

@@ -1,4 +1,4 @@
-//! One loopback S3 endpoint per active project environment. Only objects
+//! One loopback object storage endpoint per active project environment. Only objects
 //! persist between sessions. Applications use exactly the deployed S3 API.
 use hyper::{
     Method, Request, Response,
@@ -15,8 +15,8 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-pub struct LocalS3(JoinHandle<()>);
-impl Drop for LocalS3 {
+pub struct LocalObjectStorage(JoinHandle<()>);
+impl Drop for LocalObjectStorage {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -30,7 +30,7 @@ pub async fn start(
     file: &Path,
     env: &str,
     variant: Option<&str>,
-) -> Result<Option<LocalS3>, String> {
+) -> Result<Option<LocalObjectStorage>, String> {
     if !bindings
         .values()
         .any(|b| b.provider == StorageProvider::Local)
@@ -62,7 +62,8 @@ pub async fn start(
     getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
     let key = hex::encode(&bytes[..16]);
     let secret = hex::encode(&bytes[16..]);
-    let fs = s3s_fs::FileSystem::new(root).map_err(|e| format!("start local S3: {e:?}"))?;
+    let fs =
+        s3s_fs::FileSystem::new(root).map_err(|e| format!("start local object storage: {e:?}"))?;
     let mut builder = S3ServiceBuilder::new(fs);
     builder.set_auth(SimpleAuth::from_single(key.clone(), secret.clone()));
     let service = builder.build();
@@ -70,7 +71,7 @@ pub async fn start(
         .values_mut()
         .filter(|b| b.provider == StorageProvider::Local)
     {
-        binding.provider = StorageProvider::S3;
+        binding.provider = StorageProvider::ObjectStorage;
         binding.endpoint = Some(endpoint.clone());
         binding.force_path_style = true;
         binding.bucket = Some(BUCKET.into());
@@ -96,7 +97,7 @@ pub async fn start(
             }
         }
     });
-    Ok(Some(LocalS3(task)))
+    Ok(Some(LocalObjectStorage(task)))
 }
 
 async fn serve(

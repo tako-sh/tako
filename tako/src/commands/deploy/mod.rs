@@ -63,7 +63,7 @@ struct DeployConfig {
     /// The app environment's secret snapshot, pinned by the leader server.
     /// Servers resolve secret values from it; the client never sends them.
     secrets_digest: Option<String>,
-    /// S3 bindings name their resource and carry no access keys.
+    /// Object storage bindings name their resource and carry no access keys.
     storages: HashMap<String, tako_core::StorageBinding>,
     ssl: tako_core::SslBinding,
     /// Database bindings, sent with the release command and the deploy.

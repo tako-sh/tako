@@ -3,7 +3,7 @@ use std::{fs, sync::Arc};
 use tako_compose::image_bundle::{retained, stage_archive};
 
 #[tokio::test]
-async fn multipart_image_recovers_from_s3_after_the_source_and_first_client_are_gone() {
+async fn multipart_image_recovers_from_object_storage_after_the_source_and_first_client_are_gone() {
     let root = tempfile::tempdir().unwrap();
     let archive = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
@@ -50,7 +50,7 @@ async fn multipart_image_recovers_from_s3_after_the_source_and_first_client_are_
     assert_eq!(Sha256::digest(fs::read(output.path()).unwrap()), digest);
 }
 
-async fn open_bucket(root: &Path) -> (LocalS3, retained::Store) {
+async fn open_bucket(root: &Path) -> (LocalObjectStorage, retained::Store) {
     let marker = serde_json::from_str(r#"{"provider":"local"}"#).unwrap();
     let mut bindings = HashMap::from([("uploads".into(), marker)]);
     let server = start(

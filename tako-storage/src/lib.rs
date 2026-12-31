@@ -45,17 +45,17 @@ fn create_directory(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Build an S3 backend using only the explicit binding, never ambient credentials.
-pub fn s3(binding: &StorageBinding) -> Result<AmazonS3, String> {
-    s3_builder(binding)?
+/// Open object storage using only the explicit binding, never ambient credentials.
+pub fn open(binding: &StorageBinding) -> Result<AmazonS3, String> {
+    builder(binding)?
         .build()
-        .map_err(|e| format!("configure s3 storage: {e}"))
+        .map_err(|e| format!("configure object storage: {e}"))
 }
 
 /// Apply Tako's explicit credentials and bounded retries before client customization.
-pub fn s3_builder(binding: &StorageBinding) -> Result<AmazonS3Builder, String> {
-    if binding.provider != StorageProvider::S3 {
-        return Err("storage binding is not configured for s3".into());
+pub fn builder(binding: &StorageBinding) -> Result<AmazonS3Builder, String> {
+    if binding.provider != StorageProvider::ObjectStorage {
+        return Err("expected a remote object storage binding".into());
     }
     let endpoint = required(&binding.endpoint, "endpoint")?;
     let mut endpoint_url =
@@ -114,16 +114,16 @@ fn required<'a>(field: &'a Option<String>, name: &str) -> Result<&'a str, String
 /// objects or requiring permission to delete retained history.
 pub async fn check_network(binding: &StorageBinding) -> Result<(), String> {
     use object_store::ObjectStoreExt;
-    let store = s3(binding)?;
+    let store = open(binding)?;
     let path = ObjectPath::from(format!("tako/{}/storage", network_id(binding)?));
     const MARKER: &[u8] = b"tako-network-storage";
     store.put(&path, MARKER.into()).await.map_err(
-        |_| "Network storage write failed. Check the S3 endpoint, bucket and write permissions.",
+        |_| "Network storage write failed. Check the object storage endpoint, bucket and write permissions.",
     )?;
     let object = store
         .get(&path)
         .await
-        .map_err(|_| "Network storage read failed. Check S3 read permissions.")?;
+        .map_err(|_| "Network storage read failed. Check object storage read permissions.")?;
     if object.meta.size != MARKER.len() as u64
         || object
             .bytes()

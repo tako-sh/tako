@@ -286,7 +286,7 @@ mod tests {
         );
         let mut secrets = database.secrets.clone();
         secrets.backup = Some(tako_core::StorageBinding {
-            provider: tako_core::StorageProvider::S3,
+            provider: tako_core::StorageProvider::ObjectStorage,
             resource: None,
             bucket: Some("b".into()),
             endpoint: Some("https://s3.example.test".into()),

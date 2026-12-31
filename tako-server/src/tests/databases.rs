@@ -31,7 +31,7 @@ fn state(temp: &TempDir) -> Arc<ServerState> {
 
 fn backup(bucket: &str) -> StorageBinding {
     StorageBinding {
-        provider: StorageProvider::S3,
+        provider: StorageProvider::ObjectStorage,
         resource: None,
         bucket: Some(bucket.into()),
         endpoint: Some("https://s3.example.test".into()),

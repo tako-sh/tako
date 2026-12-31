@@ -254,7 +254,7 @@ async fn kv_stores_are_created_queried_and_deleted() {
 
 fn backup(bucket: &str) -> tako_core::StorageBinding {
     tako_core::StorageBinding {
-        provider: tako_core::StorageProvider::S3,
+        provider: tako_core::StorageProvider::ObjectStorage,
         resource: None,
         bucket: Some(bucket.into()),
         endpoint: Some("https://s3.example.test".into()),

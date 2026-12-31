@@ -5,7 +5,7 @@ use tako_core::{StorageBinding, StorageProvider};
 
 fn binding(force_path_style: bool) -> StorageBinding {
     StorageBinding {
-        provider: StorageProvider::S3,
+        provider: StorageProvider::ObjectStorage,
         resource: None,
         bucket: Some("uploads".into()),
         endpoint: Some("https://s3.example.com/root".into()),
@@ -45,7 +45,7 @@ async fn local_create_is_atomic_and_another_handle_reads_the_published_value() {
 async fn library_signer_preserves_bucket_style_and_encodes_object_keys() {
     use object_store::signer::Signer;
     for path_style in [true, false] {
-        let store = tako_storage::s3(&binding(path_style)).unwrap();
+        let store = tako_storage::open(&binding(path_style)).unwrap();
         let url = store
             .signed_url(
                 http::Method::GET,
@@ -81,8 +81,8 @@ async fn library_signer_preserves_bucket_style_and_encodes_object_keys() {
 fn missing_or_invalid_s3_configuration_never_falls_back_to_local_or_ambient_credentials() {
     let mut config = binding(true);
     config.secret_access_key = None;
-    assert!(tako_storage::s3(&config).is_err());
+    assert!(tako_storage::open(&config).is_err());
     config = binding(true);
     config.endpoint = Some("http://s3.example.com".into());
-    assert!(tako_storage::s3(&config).is_err());
+    assert!(tako_storage::open(&config).is_err());
 }

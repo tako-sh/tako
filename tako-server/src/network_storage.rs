@@ -7,7 +7,7 @@ use tako_core::StorageBinding;
 use tako_network::shared::{NETWORK_STORE, RecordKind, STORAGE_SCOPE};
 
 const MISSING: &str =
-    "Connect a private S3 bucket with `tako network storage set` before deploying.";
+    "Connect a private object storage bucket with `tako network storage set` before deploying.";
 
 pub(crate) async fn resolve(data: &Path) -> Result<StorageBinding, String> {
     let scope = STORAGE_SCOPE.parse().map_err(|_| "Invalid storage scope")?;
@@ -89,7 +89,7 @@ pub(crate) async fn images(data: &Path) -> Result<Store, String> {
         )?));
     }
     let binding = resolve(data).await?;
-    let store = tako_storage::s3(&binding)?;
+    let store = tako_storage::open(&binding)?;
     let prefix = format!("tako/{}/images", tako_storage::network_id(&binding)?);
     Ok(std::sync::Arc::new(object_store::prefix::PrefixStore::new(
         store, prefix,

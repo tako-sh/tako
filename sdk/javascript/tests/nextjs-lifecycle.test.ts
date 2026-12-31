@@ -220,7 +220,16 @@ describe("managed Next.js lifecycle", () => {
       JSON.stringify({
         token: "next-token",
         secretNames: [],
-        storages: { files: { secret_access_key: "x".repeat(150000) } },
+        storages: {
+          files: {
+            provider: "s3",
+            bucket: "files",
+            region: "auto",
+            endpoint: "https://example.r2.cloudflarestorage.com",
+            access_key_id: "example",
+            secret_access_key: "x".repeat(150000),
+          },
+        },
       }),
     );
     try {

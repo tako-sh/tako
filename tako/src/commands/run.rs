@@ -30,7 +30,7 @@ pub fn run(
     )?;
 
     // Keep the executor alive for the lifetime of the child process.
-    let _s3 = if storages
+    let _object_storage = if storages
         .values()
         .any(|b| b.provider == tako_core::StorageProvider::Local)
     {
@@ -38,7 +38,7 @@ pub fn run(
             .worker_threads(1)
             .enable_all()
             .build()?;
-        let server = runtime.block_on(tako_cli::dev_s3::start(
+        let server = runtime.block_on(tako_cli::dev_object_storage::start(
             &mut storages,
             &context.project_dir,
             &context.config_path,

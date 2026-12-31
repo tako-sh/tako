@@ -374,7 +374,7 @@ fn validate_storages(
             .any(|binding| binding.provider == StorageProvider::Local)
     }) {
         return Err(Denial(
-            "Local storage is only available in development. Deploy with an S3 resource.",
+            "Local storage is only available in development. Deploy with an object storage resource.",
         ));
     }
     Ok(())
@@ -974,7 +974,7 @@ mod tests {
                 "command": name,
                 "routes": ["new.example.test", "*.example.test"],
                 "ssl": {"provider": "cloudflare"},
-                "storages": {"media": s3()},
+                "storages": {"media": object_binding()},
             }));
             assert_eq!(f.authorize(&command), Ok(()), "{name}");
             assert_eq!(
@@ -1147,7 +1147,7 @@ mod tests {
         }
     }
 
-    fn s3() -> tako_core::StorageBinding {
+    fn object_binding() -> tako_core::StorageBinding {
         serde_json::from_value(json!({
             "provider":"s3","resource":"media","bucket":"demo-media","endpoint":"https://storage.example.test"
         }))
@@ -1170,7 +1170,7 @@ mod tests {
         f.permissions = Permissions::Full;
         let command = f.decode_command(json!({"command":"deploy", "routes":["new.example.test"],
             "ssl":{"provider":"cloudflare","cloudflare_api_token":"admin-token"},
-            "storages":{"files":s3()}}));
+            "storages":{"files":object_binding()}}));
         assert_eq!(f.authorize(&command), Ok(()));
         assert_eq!(
             f.authorize(

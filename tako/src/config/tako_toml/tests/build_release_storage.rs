@@ -176,7 +176,7 @@ storages = { uploads = "prod_uploads", cache = "local" }
     );
 
     let uploads = config.storages.get("prod_uploads").unwrap();
-    assert_eq!(uploads.provider, tako_core::StorageProvider::S3);
+    assert_eq!(uploads.provider, tako_core::StorageProvider::ObjectStorage);
     assert_eq!(uploads.bucket.as_deref(), Some("demo-prod-uploads"));
     assert!(uploads.force_path_style);
     assert_eq!(
