@@ -22,13 +22,33 @@ pub fn run(
     let config = TakoToml::load_from_file(&context.config_path)?;
     let secrets_store = context.load_secrets_for_environment(ctx.ui, Some(env))?;
     let secrets = decrypt_run_secrets(env, &secrets_store, Some(&context.project_dir))?;
-    let storages = crate::commands::storage::decrypt_storage_bindings(
+    let mut storages = crate::commands::storage::decrypt_storage_bindings(
         env,
         &config,
         &secrets_store,
         Some(&context.project_dir),
     )?;
 
+    // Keep the executor alive for the lifetime of the child process.
+    let _s3 = if storages
+        .values()
+        .any(|b| b.provider == tako_core::StorageProvider::Local)
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let server = runtime.block_on(tako_cli::dev_s3::start(
+            &mut storages,
+            &context.project_dir,
+            &context.config_path,
+            env,
+            None,
+        ))?;
+        Some((server, runtime))
+    } else {
+        None
+    };
     let runtime = resolve_local_build_adapter(&context.project_dir, &config)?;
     let mut child_env = build_command_env(&config, env, runtime);
     inject_run_data_dir(&context.project_dir, &mut child_env)?;

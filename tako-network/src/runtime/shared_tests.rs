@@ -1013,3 +1013,21 @@ fn workspace_bindings_isolate_projects_and_pin_only_relevant_records() {
     publish(&mut runtime, None, 12);
     assert!(runtime.scope_secrets(&shop, &[]).unwrap().values.is_empty());
 }
+
+#[test]
+fn network_storage_is_sealed_and_scoped_to_the_server_and_full_members() {
+    use crate::shared::{STORAGE_SCOPE, NETWORK_STORE, RecordKind};
+    let fixture=Fixture::new();
+    let mut runtime=fixture.open();
+    let mutation=secret_mutation(&fixture, STORAGE_SCOPE, RecordKind::NetworkStorage, NETWORK_STORE, Some("private bucket"));
+    fixture.call(&mut runtime,&fixture.admin,RpcRequest::PublishRecord(Box::new(mutation)),10).unwrap();
+    let record=fixture.store.0.borrow().shared.records[0].clone();
+    assert!(record.plaintext.is_none());
+    let project:crate::ProjectEnv="shop/production".parse().unwrap();
+    assert!(!record.address.readable(&Permissions::deploy([project.clone()])));
+    assert!(runtime.scope_secrets(&project,&[]).unwrap().values.is_empty());
+    let scope=STORAGE_SCOPE.parse().unwrap();
+    let values=runtime.scope_secrets(&scope,&[]).unwrap().values;
+    assert_eq!(values.len(),1);
+    assert_eq!(&*values[0].content.value,"private bucket");
+}

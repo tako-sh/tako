@@ -140,26 +140,23 @@ describe("storage URLs", () => {
     expect((error as Error).message).toContain("private storage image srcsets");
   });
 
-  test("creates local storage URLs for implicit local bindings", async () => {
-    const storages = createStorageBag(
-      {
-        uploads: {
-          provider: "local",
-          path: "storage/uploads",
-          signing_key: "test-signing-key",
-        },
-      },
-      { now: fixedClock },
+  test("uses SigV4 for loopback S3 and requires HTTPS elsewhere", async () => {
+    const uploads = (endpoint: string) =>
+      requireUploads(
+        createStorageBag(
+          {
+            uploads: { ...binding, endpoint, force_path_style: true },
+          },
+          { now: fixedClock },
+        ),
+      );
+    const url = new URL(
+      await uploads("http://127.0.0.1:12345").createUploadUrl("avatars/u 123.png"),
     );
-    const uploads = requireUploads(storages);
-
-    const url = await uploads.createUploadUrl("avatars/u_123.png");
-    const parsed = new URL(url, "https://app.test");
-
-    expect(parsed.pathname).toBe("/_tako/storages/uploads/avatars/u_123.png");
-    expect(parsed.searchParams.get("expires")).toBe(
-      String(Math.floor(fixedClock().getTime() / 1000) + 3600),
+    expect(url.pathname).toBe("/app-uploads/avatars/u%20123.png");
+    expect(url.searchParams.get("X-Amz-Signature")).toMatch(/^[0-9a-f]{64}$/);
+    await expect(uploads("http://s3.example.com").createDownloadUrl("file")).rejects.toThrow(
+      "https",
     );
-    expect(parsed.searchParams.get("token")).toMatch(/^[0-9a-f]{64}$/);
   });
 });

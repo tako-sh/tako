@@ -33,7 +33,8 @@ tako-socket = { path = "../tako-socket" }
 tako-storage = { path = "../tako-storage" }
 s3s = { version = "0.17", default-features = false }
 s3s-fs = "0.17"
-hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tako-spawn = { path = "../tako-spawn" }
 tako-workflows = { path = "../tako-workflows" }
 clap = { version = "4.6", features = ["derive", "env"] }

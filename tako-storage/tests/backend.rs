@@ -14,8 +14,6 @@ fn binding(force_path_style: bool) -> StorageBinding {
         secret_access_key: Some("test-secret".into()),
         force_path_style,
         public_base_url: None,
-        path: None,
-        signing_key: None,
     }
 }
 

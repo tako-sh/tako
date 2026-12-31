@@ -199,7 +199,6 @@ struct Deployment {
     tcp_port: Option<u16>,
     on_demand: bool,
     images: tako_images::ImagesConfig,
-    local_storage: BTreeMap<String, tako_core::StorageBinding>,
     endpoints: BTreeMap<String, Endpoint>,
 }
 
@@ -237,17 +236,6 @@ impl Snapshot {
                         ))
                     })
                     .collect();
-                let local_storage = config
-                    .storages
-                    .iter()
-                    .filter(|(_, binding)| binding.provider == tako_core::StorageProvider::Local)
-                    .map(|(name, binding)| {
-                        let mut local = binding.clone();
-                        local.access_key_id = None;
-                        local.secret_access_key = None;
-                        (name.clone(), local)
-                    })
-                    .collect();
                 apps.insert(
                     id.clone(),
                     Deployment {
@@ -262,7 +250,6 @@ impl Snapshot {
                         tcp_port: config.container_options.tcp_port,
                         on_demand: config.min_instances == 0,
                         images: config.images.clone(),
-                        local_storage,
                         endpoints,
                     },
                 );
@@ -340,7 +327,7 @@ impl View {
                 source_ip: app.source_ip,
                 images: app.images,
                 compose: app.compose,
-                storages: app.local_storage.into_iter().collect(),
+                storages: Default::default(),
                 min_instances: u32::from(!app.on_demand),
                 observe_http: true,
                 ..Default::default()

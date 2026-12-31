@@ -480,61 +480,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_http_serves_signed_storage_from_the_selected_app() {
-        use tako_core::{StorageBinding, StorageProvider};
-        let target = "data/production/web";
-        let f = fixture("web", target).await;
-        let binding = StorageBinding {
-            provider: StorageProvider::Local,
-            resource: None,
-            bucket: None,
-            endpoint: None,
-            region: None,
-            access_key_id: None,
-            secret_access_key: None,
-            force_path_style: false,
-            public_base_url: None,
-            path: Some("storage/uploads".into()),
-            signing_key: Some("test-signing-key".into()),
-        };
-        let app = f
-            .state
-            .project_manager
-            .get_project("data/production")
-            .unwrap();
-        app.config
-            .write()
-            .storages
-            .insert("uploads".into(), binding);
-        let paths = crate::release::app_runtime_data_paths(f._data.path(), "data/production");
-        let root = paths.tako.join("storages/objects/storage/uploads/avatars");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("a b.txt"), "hello").unwrap();
-
-        let (mut client, relay) = UnixStream::pair().unwrap();
-        client.write_u16(target.len() as u16).await.unwrap();
-        client.write_all(target.as_bytes()).await.unwrap();
-        client.write_all(b"GET /_tako/storages/uploads/avatars/a%20b.txt?expires=4102444800&token=970ee037d59e09374aca4ce2cea30fe57b397bed8e40ecd921dc49496cf05eb9 HTTP/1.1\r\nHost: sibling.internal\r\nConnection: close\r\n\r\n").await.unwrap();
-        timeout(
-            Duration::from_secs(5),
-            handle(
-                f.proxy,
-                f.state.clone(),
-                PrivateHttp::new(&f.state, None).unwrap(),
-                relay,
-                None,
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let mut response = String::new();
-        client.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(response.ends_with("hello"));
-    }
-
-    #[tokio::test]
     async fn remote_http_releases_idle_requests_and_drains_event_streams() {
         let target = "data/production/web";
         let mut f = fixture("web", target).await;

@@ -1,17 +1,14 @@
-//! Tako binding configuration and HTTP authorization around Apache object_store.
+//! Tako object storage configuration around Apache object_store.
 
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 use object_store::{
-    ClientOptions, ObjectStore, RetryConfig,
+    ClientOptions, RetryConfig,
     aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut},
     local::LocalFileSystem,
     path::Path as ObjectPath,
 };
 use tako_core::{StorageBinding, StorageProvider};
-
-#[cfg(feature = "http")]
-pub mod local_http;
 
 /// A local backend with atomic publication and synced data and directory entries.
 /// The caller must supply a root that untrusted application processes cannot mutate.
@@ -106,40 +103,11 @@ pub fn s3_builder(binding: &StorageBinding) -> Result<AmazonS3Builder, String> {
         ))
 }
 
-/// Open a configured binding. Local paths are relative to a Tako-managed root.
-pub fn from_binding(
-    binding: &StorageBinding,
-    local_root: &Path,
-) -> Result<Arc<dyn ObjectStore>, String> {
-    match binding.provider {
-        StorageProvider::S3 => Ok(Arc::new(s3(binding)?)),
-        StorageProvider::Local => {
-            let path = required(&binding.path, "path")?;
-            validate_relative(path)?;
-            Ok(Arc::new(local(
-                &local_root.join(ObjectPath::from(path).as_ref()),
-            )?))
-        }
-    }
-}
-
 fn required<'a>(field: &'a Option<String>, name: &str) -> Result<&'a str, String> {
     field
         .as_deref()
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| format!("storage is missing {name}"))
-}
-
-fn validate_relative(path: &str) -> Result<(), String> {
-    if path.is_empty()
-        || path.contains('\\')
-        || path
-            .split('/')
-            .any(|p| p.is_empty() || p == "." || p == ".." || p.contains('\0'))
-    {
-        return Err("storage path must be a non-empty relative path without dot segments".into());
-    }
-    Ok(())
 }
 
 /// Check a private deployment destination without enumerating unrelated

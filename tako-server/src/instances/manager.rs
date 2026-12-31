@@ -72,10 +72,6 @@ impl ProjectManager {
         self.projects.get(name).map(|entry| entry.value().clone())
     }
 
-    pub fn data_dir(&self) -> &PathBuf {
-        &self.data_dir
-    }
-
     /// Remove a project
     pub fn remove_project(&self, name: &str) -> Option<Arc<Project>> {
         let removed = self.projects.remove(name).map(|(_, v)| v);

@@ -398,8 +398,7 @@ async fn run_async(
     tracing::debug!("{}", format_servers_summary(&server_names));
 
     if configure_bindings {
-        let storage_result =
-            validate_storages_for_deployment(&tako_config, &secrets, &env, server_names.len());
+        let storage_result = validate_storages_for_deployment(&tako_config, &secrets, &env);
         if storage_result.has_errors() {
             return Err(
                 format!("Storage errors:\n  {}", storage_result.errors.join("\n  ")).into(),
@@ -436,7 +435,6 @@ async fn run_async(
             &secrets,
             &app_name,
             &env,
-            server_names.len(),
             configure_bindings,
         );
         if final_validation.has_errors() {

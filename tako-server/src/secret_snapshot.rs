@@ -413,8 +413,6 @@ mod tests {
             secret_access_key: None,
             force_path_style: false,
             public_base_url: None,
-            path: None,
-            signing_key: None,
         }
     }
 

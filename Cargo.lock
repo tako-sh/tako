@@ -7143,6 +7143,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "hickory-proto",
+ "hyper",
  "hyper-util",
  "ignore",
  "indicatif",
@@ -7525,22 +7526,11 @@ dependencies = [
 name = "tako-storage"
 version = "0.0.0"
 dependencies = [
- "futures-util",
- "hex",
- "hmac 0.13.0",
  "http",
  "object_store",
- "openssl",
- "percent-encoding",
- "pingora-core",
- "pingora-http",
- "pingora-proxy",
- "serde_json",
- "sha2 0.11.0",
  "tako-core",
  "tempfile",
  "tokio",
- "tracing",
  "url",
 ]
 

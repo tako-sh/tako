@@ -15,12 +15,6 @@
     "DATABASE_URL"
   ],
   "storages": {
-    "files": {
-      "force_path_style": false,
-      "path": "/var/lib/tako/apps/demo/storage/files",
-      "provider": "local",
-      "signing_key": "signing-example"
-    },
     "uploads": {
       "access_key_id": "AKIAEXAMPLE",
       "bucket": "demo-uploads",

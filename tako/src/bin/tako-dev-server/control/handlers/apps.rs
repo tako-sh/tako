@@ -99,7 +99,7 @@ pub(super) async fn register_app(
         env,
         secrets,
         images,
-        storages,
+        mut storages,
         databases,
         kv,
         client_pid,
@@ -130,6 +130,14 @@ pub(super) async fn register_app(
             ),
         });
     }
+    let local_s3 = tako_cli::dev_s3::start(
+        &mut storages,
+        Path::new(&project_dir),
+        Path::new(&config_file),
+        &environment,
+        variant.as_deref(),
+    )
+    .await?;
     let compose = compose
         .map(|config| {
             let directory = Path::new(&project_dir)
@@ -227,11 +235,6 @@ pub(super) async fn register_app(
     let app_secrets = secrets.clone();
     let app_databases = databases.clone();
     let app_env = env.clone();
-    let data_dir = env
-        .get("TAKO_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(&project_dir).join(".tako/data/app"));
-
     {
         let s = state.lock().unwrap();
         if let Some(existing) = s.apps.get(&config_path)
@@ -348,26 +351,9 @@ pub(super) async fn register_app(
         );
         s.routes
             .set_store_auth(&route_id, format!("{}.tako", app_name), bootstrap_token);
-        s.routes.set_local_storage(
-            &route_id,
-            tako_storage::local_http::LocalStorage {
-                bindings: app_storages.clone(),
-                root: {
-                    use sha2::{Digest, Sha256};
-                    let config = Path::new(&config_file)
-                        .strip_prefix(Path::new(&project_dir))
-                        .unwrap_or_else(|_| Path::new(&config_file));
-                    let identity =
-                        format!("{}\n{}", config.display(), variant.as_deref().unwrap_or(""));
-                    data_dir
-                        .parent()
-                        .unwrap_or(&data_dir)
-                        .join("tako/storages")
-                        .join(hex::encode(Sha256::digest(identity.as_bytes())))
-                        .join("objects")
-                },
-            },
-        );
+        if let Some(server) = local_s3 {
+            s.routes.set_local_storage(&route_id, server);
+        }
         if let Some(ref mut mdns) = s.mdns {
             for host in &old_hosts {
                 mdns.unpublish(split_route_pattern(host).0);

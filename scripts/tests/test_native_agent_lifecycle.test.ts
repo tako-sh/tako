@@ -24,30 +24,19 @@ const DIRECTORY_SETUP = SOURCE.slice(
   SOURCE.indexOf('echo "OK prepared data and socket directories"'),
 );
 
-function retainedLayer(home: string): { layer: string; archive: string } {
-  const store = join(home, "image-store");
-  const archive = join(home, "apps/web/production/archives");
-  const image = join(archive, "v1/images", "a".repeat(64));
-  mkdirSync(store, { recursive: true, mode: 0o700 });
-  chmodSync(store, 0o700);
-  mkdirSync(archive, { recursive: true, mode: 0o700 });
-  chmodSync(archive, 0o700);
-  mkdirSync(image, { recursive: true });
-  const layer = join(store, "b".repeat(64));
-  writeFile(layer, "compressed layer");
-  chmodSync(layer, 0o600);
-  linkSync(layer, join(image, "b".repeat(64)));
-  return { layer, archive };
-}
-
 describe("NativeAgentLifecycleTests", () => {
-  test("reinstall keeps retained layers private and linked", () => {
+  test("reinstall preserves private release indexes", () => {
     const tmp = tempDir();
     try {
       const home = join(tmp, "tako");
       mkdirSync(home);
-      const { layer, archive } = retainedLayer(home);
-      const before = statSync(layer);
+      const archive = join(home, "apps/web/production/archives");
+      const image = join(archive, "v1/images", "a".repeat(64));
+      mkdirSync(image, { recursive: true, mode: 0o700 });
+      const index = join(image, "index.json");
+      writeFile(index, "{}");
+      chmodSync(index, 0o400);
+      const before = statSync(index);
       const result = sh(`chown() { printf "%s\\n" "$*"; }\n${DIRECTORY_SETUP}`, [], {
         env: { TAKO_USER: "tako", TAKO_HOME: home, socket_dir: `${tmp}/run/tako` },
         timeout: 5000,
@@ -57,12 +46,9 @@ describe("NativeAgentLifecycleTests", () => {
         `tako:tako-app ${home}`,
         `tako:tako ${tmp}/run/tako`,
       ]);
-      for (const path of [join(home, "image-store"), archive]) {
-        expect(statSync(path).mode & 0o777).toBe(0o700);
-      }
-      expect(statSync(layer).mode & 0o777).toBe(0o600);
-      expect(statSync(layer).ino).toBe(before.ino);
-      expect(statSync(layer).nlink).toBe(2);
+      expect(statSync(archive).mode & 0o777).toBe(0o700);
+      expect(statSync(index).mode & 0o777).toBe(0o400);
+      expect(statSync(index).ino).toBe(before.ino);
     } finally {
       removeTemp(tmp);
     }
@@ -77,7 +63,7 @@ describe("NativeAgentLifecycleTests", () => {
     failAgent?: boolean;
     resetState?: string;
     failCleanup?: boolean;
-    withLayer?: boolean;
+    withIndex?: boolean;
   }) {
     const root = tempDir();
     for (const directory of [
@@ -92,9 +78,15 @@ describe("NativeAgentLifecycleTests", () => {
     ]) {
       mkdirSync(join(root, directory), { recursive: true });
     }
-    if (options.withLayer) {
-      const { layer } = retainedLayer(join(root, "opt/tako"));
-      linkSync(layer, join(root, "probe"));
+    if (options.withIndex) {
+      const index = join(
+        root,
+        "opt/tako/apps/web/production/archives/v1/images",
+        "a".repeat(64),
+        "index.json",
+      );
+      writeFile(index, "{}");
+      linkSync(index, join(root, "probe"));
     }
     writeFile(
       join(root, "usr/local/libexec/tako/install-settings"),
@@ -141,7 +133,9 @@ ${script}`,
       try {
         expectOk(result, result.stderr);
         expect(result.stdout.split("\n").filter(Boolean)).toEqual([
-          action === "reload" ? "systemctl reload tako-proxy.service" : "systemctl restart tako-agent.service",
+          action === "reload"
+            ? "systemctl reload tako-proxy.service"
+            : "systemctl restart tako-agent.service",
         ]);
         expect(existsSync(join(root, "etc/systemd/system/tako-network-agent.service"))).toBe(true);
       } finally {
@@ -209,13 +203,13 @@ ${script}`,
     }
   });
 
-  test("only explicit removal unlinks both copies of retained layer", () => {
+  test("only explicit removal unlinks the release index", () => {
     for (const action of ["restart", "reload", "reset", "implode"]) {
-      const { root, result } = maintenance({ action, withLayer: true });
+      const { root, result } = maintenance({ action, withIndex: true });
       try {
         expectOk(result, result.stderr);
         const probe = join(root, "probe");
-        expect(statSync(probe).nlink).toBe(action === "reset" || action === "implode" ? 1 : 3);
+        expect(statSync(probe).nlink).toBe(action === "reset" || action === "implode" ? 1 : 2);
         expect(bytes(probe).length).toBeGreaterThan(0);
       } finally {
         removeTemp(root);
@@ -292,7 +286,13 @@ ${script}`,
     expect(SOURCE).not.toContain("NOPASSWD");
     const policy = SOURCE.split("polkit.addRule(")[1].split("\nEOF")[0];
     expect(policy).toContain("org.freedesktop.systemd1.manage-units");
-    for (const action of ["reset","implode","tako-network.service","tako-provision","start-transient-unit"]) {
+    for (const action of [
+      "reset",
+      "implode",
+      "tako-network.service",
+      "tako-provision",
+      "start-transient-unit",
+    ]) {
       expect(policy).not.toContain(action);
     }
   });

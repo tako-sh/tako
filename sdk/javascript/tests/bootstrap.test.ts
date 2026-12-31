@@ -144,7 +144,7 @@ describe("mounted container bootstrap", () => {
           if (process.env.TAKO_BOOTSTRAP_DATA) throw new Error("unconsumed marker");
           reads++;
           return JSON.stringify({
-            token: "token", secretNames: ["KEY"], storages:{files:{provider:"local",path:"/tmp",signing_key:"x".repeat(150000)}},
+            token: "token", secretNames: ["KEY"], storages:{files:{provider:"s3",secret_access_key:"x".repeat(150000)}},
             databases: { main: { url: "http://127.0.0.1:1234", authToken: "db" } },
           });
         };

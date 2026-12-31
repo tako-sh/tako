@@ -254,23 +254,17 @@ fetch_route_path() {
     "http://${server_host}:8080${route_path}"
 }
 
-run_local_storage_checks() {
+run_s3_checks() {
   local server_host=$1 route_host=$2 status upload download
   local body_file="$TMP_ROOT/storage-urls.json"
   status=$(fetch_route_path "$server_host" "$route_host" /storage/urls "$TMP_ROOT/storage-headers" "$body_file")
   if [[ "$status" != 200 ]]; then echo "Storage URL creation failed ($status)" >&2; exit 1; fi
   upload=$(jq -er '.upload' "$body_file")
   download=$(jq -er '.download' "$body_file")
-  status=$(curl -sS --connect-timeout 3 --max-time 10 -o "$TMP_ROOT/storage-put" -w '%{http_code}' \
-    -H "Host: $route_host" -H 'X-Forwarded-Proto: https' -H 'Forwarded: proto=https' -H 'Connection: close' \
-    -X PUT --data-binary 'object-storage-roundtrip' "http://${server_host}:8080${upload}")
-  if [[ "$status" != 204 ]]; then echo "Rust local storage upload failed ($status)" >&2; exit 1; fi
-  status=$(fetch_route_path "$server_host" "$route_host" "$download" "$TMP_ROOT/storage-headers" "$TMP_ROOT/storage-get")
-  if [[ "$status" != 200 || "$(cat "$TMP_ROOT/storage-get")" != object-storage-roundtrip ]]; then
-    echo "Rust local storage download did not match upload ($status)" >&2; exit 1
-  fi
-  status=$(fetch_route_path "$server_host" "$route_host" "${download%%\?*}" "$TMP_ROOT/storage-headers" "$TMP_ROOT/storage-unsigned")
-  if [[ "$status" != 403 ]]; then echo "Unsigned local storage request was not rejected ($status)" >&2; exit 1; fi
+  curl -fsS --max-time 10 -X PUT --data-binary 'object-storage-roundtrip' "$upload"
+  [[ "$(curl -fsS --max-time 10 "$download")" == object-storage-roundtrip ]]
+  status=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "${download%%\?*}")
+  [[ "$status" == 403 ]]
 }
 
 require_http_ok() {
@@ -837,7 +831,7 @@ verify_image_release_layout() {
   # Release directories carry control data and an optional static cache.
   # All test projects build at least one local image, including Compose stacks.
   ssh_exec "$host" "/usr/local/bun/bin/bun - '$archive' '$release_root'" <<'TYPESCRIPT' || return
-import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const [archive, release] = process.argv.slice(2) as [string, string];
@@ -851,25 +845,9 @@ check(imageEntries.length > 0, "No bundled images");
 for (const entry of imageEntries) {
   check(/^[0-9a-f]{64}$/.test(entry.name) && entry.isDirectory(), `bad image ${entry.name}`);
   const image = join(archive, "images", entry.name);
-  check(
-    statSync(join(image, "index.json")).size > 0 &&
-      statSync(join(image, "metadata")).size > 0,
-    `missing metadata for ${entry.name}`,
-  );
-  const layers = readdirSync(image).filter(
-    (name) => name !== "index.json" && name !== "metadata",
-  );
-  check(layers.length > 0, `No layer pins for ${image}`);
-  for (const pin of layers) {
-    check(/^[0-9a-f]{64}$/.test(pin), pin);
-    const path = join(image, pin);
-    const link = lstatSync(path);
-    check(!link.isSymbolicLink(), pin);
-    check(link.isFile(), pin);
-    const actual = statSync(path, { bigint: true });
-    const stored = statSync(join("/opt/tako/image-store", pin), { bigint: true });
-    check(actual.ino === stored.ino && actual.dev === stored.dev, pin);
-  }
+  check(readdirSync(image).join() === "index.json", "image bytes retained on server");
+  const index = JSON.parse(readFileSync(join(image, "index.json"), "utf8"));
+  check(index.id === `sha256:${entry.name}` && index.layers.length > 0, "invalid image index");
 }
 TYPESCRIPT
   if jq -e '.release_kind == "compose"' <<< "$manifest" >/dev/null; then
@@ -1615,9 +1593,39 @@ run_admin_recovery_checks() {
   echo "Host recovery passed on Ubuntu and AlmaLinux"
 }
 
+# Each bucket gets its own ephemeral keys and S3 server. Trust only this
+# run's CA in these disposable test machines, before starting S3 clients.
+start_fixture_bucket() {
+  local dir=$TMP_ROOT/$1 port=$2
+  mkdir -p "$dir"
+  printf 'name = "fixture-%s"\nruntime = "bun"\n[envs.development]\nstorages = { objects = "local" }\n' "$1" >"$dir/tako.toml"
+  (cd "$dir" && exec "$TAKO_BIN" --ci run -- node "$WORKSPACE/e2e/docker/runner/s3.mjs" "$port") &
+  for _ in {1..100}; do
+    if [[ -s "$dir/credentials" ]]; then return; fi
+    sleep 0.1
+  done
+  echo "S3 fixture did not start" >&2
+  exit 1
+}
+
 # Wait for SSH on all servers
 ssh_wait server-ubuntu
 ssh_wait server-alma
+
+runner_ip=$(ssh_exec server-ubuntu 'echo "${SSH_CONNECTION%% *}"')
+export NO_PROXY="${NO_PROXY:-},$runner_ip"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=tako-e2e \
+  -keyout "$TMP_ROOT/ca.key" -out "$TMP_ROOT/ca.crt" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj /CN=tako-storage \
+  -keyout "$TMP_ROOT/key.pem" -out "$TMP_ROOT/cert.csr" 2>/dev/null
+openssl x509 -req -days 1 -in "$TMP_ROOT/cert.csr" -CA "$TMP_ROOT/ca.crt" \
+  -CAkey "$TMP_ROOT/ca.key" -CAcreateserial -extfile <(echo "subjectAltName=IP:$runner_ip") \
+  -out "$TMP_ROOT/cert.pem"
+install -m644 "$TMP_ROOT/ca.crt" /usr/local/share/ca-certificates/tako-storage.crt
+update-ca-certificates >/dev/null
+ssh_admin server-ubuntu 'sudo tee /usr/local/share/ca-certificates/tako-storage.crt >/dev/null && sudo update-ca-certificates >/dev/null' <"$TMP_ROOT/ca.crt"
+ssh_admin server-alma 'sudo tee /etc/pki/ca-trust/source/anchors/tako-storage.crt >/dev/null && sudo update-ca-trust' <"$TMP_ROOT/ca.crt"
+start_fixture_bucket network 9443
 
 # Exercise native enrollment and pinned HTTPS.
 HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci network create e2e
@@ -1627,6 +1635,10 @@ enroll_tako_server server-ubuntu
 ACTIVE_SERVERS+=("server-ubuntu:gnu")
 enroll_tako_server server-alma
 ACTIVE_SERVERS+=("server-alma:gnu")
+
+HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci network storage set --network e2e \
+  --endpoint "https://$runner_ip:9443" --region us-east-1 --bucket tako-local --path-style \
+  --credentials-stdin <"$TMP_ROOT/network/credentials"
 
 # Perform remote maintenance using only the paired workstation's signed HTTPS access.
 HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci network server drain server-ubuntu --network e2e --timeout 60
@@ -1751,6 +1763,15 @@ if [[ -z "$APP_NAME" ]]; then
   exit 1
 fi
 
+if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/node" ]]; then
+  start_fixture_bucket uploads 9444
+  mapfile -t keys <"$TMP_ROOT/uploads/credentials"
+  bind_fixture_target "$PROJECT_DIR/tako.toml" server-ubuntu
+  HOME="$HOME_DIR" TAKO_HOME="$TAKO_HOME" "$TAKO_BIN" --ci --file "$PROJECT_DIR/tako.toml" \
+    storage add uploads --env production --provider s3 --bucket tako-local --force-path-style \
+    --endpoint "https://$runner_ip:9444" --region us-east-1 --access-key-id "${keys[0]}" --secret-access-key "${keys[1]}"
+  unset keys
+fi
 seed_fixture_secrets
 DATABASE_SERVER=${SERVERS[0]%%:*}
 
@@ -1822,7 +1843,7 @@ for entry in "${SERVERS[@]}"; do
     run_go_image_rollback_check "$server" "$ROUTE_HOST" "$CURRENT_VERSION"
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/node" ]]; then
-    run_local_storage_checks "$server" "$ROUTE_HOST"
+    run_s3_checks "$server" "$ROUTE_HOST"
   fi
   if [[ "$FIXTURE_REL" == "e2e/fixtures/javascript/channels-workflows" ]]; then
     run_channels_workflows_checks "$server" "$ROUTE_HOST"

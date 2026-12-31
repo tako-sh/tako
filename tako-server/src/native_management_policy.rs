@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Component, Path};
-use tako_core::{Command, CommandClass, DatabaseBinding, StorageBinding, StorageProvider};
+use tako_core::{Command, CommandClass, DatabaseBinding, StorageProvider};
 use tako_network::{Permissions, ProjectEnv};
 
 /// The database bindings this server holds for one app environment. Never
@@ -177,10 +177,8 @@ pub(crate) fn authorize_command(
             {
                 return Err(DATABASES_DENIED);
             }
+            validate_storages(storages.as_ref())?;
             if !permissions.is_full() {
-                if let Some(storages) = storages {
-                    validate_local_storages(context.data_dir, scope, storages)?;
-                }
                 // Scoped clients assert provisioned targets; they cannot grant or remove one.
                 if let Some(requested) = databases.as_ref().filter(|set| !set.is_empty()) {
                     let current = provisioned_app(context, scope)?.databases;
@@ -217,6 +215,7 @@ pub(crate) fn authorize_command(
             if databases.contains_key("@channels") {
                 return Err(DATABASES_DENIED);
             }
+            validate_storages(storages.as_ref())?;
             if !permissions.is_full() && storages.is_some() {
                 return Err(Denial("Release hooks use provisioned storage bindings."));
             }
@@ -366,35 +365,17 @@ fn validate_version_path(data_dir: &Path, releases: &Path, version: &str) -> Res
     validate_managed_directories(data_dir, &releases.join(version))
 }
 
-fn validate_local_storages(
-    data_dir: &Path,
-    scope: &ProjectEnv,
-    storages: &HashMap<String, StorageBinding>,
+fn validate_storages(
+    storages: Option<&HashMap<String, tako_core::StorageBinding>>,
 ) -> Result<(), Denial> {
-    let denied = Denial(
-        "Local storage must use a relative path inside this app/environment's data directory, without traversal or symlink redirection.",
-    );
-    for binding in storages.values() {
-        match binding.provider {
-            StorageProvider::S3 => {}
-            StorageProvider::Local => {
-                let path = binding.path.as_deref().ok_or(denied)?;
-                // The SDK resolves this path against TAKO_DATA_DIR. Absolute
-                // paths or '..' would select a root outside this deployment.
-                if path.is_empty()
-                    || Path::new(path).is_absolute()
-                    || path.contains('\\')
-                    || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-                {
-                    return Err(denied);
-                }
-                let relative = Path::new("apps")
-                    .join(scope.as_str())
-                    .join("data/app")
-                    .join(path);
-                validate_managed_directories(data_dir, &relative).map_err(|_| denied)?;
-            }
-        }
+    if storages.is_some_and(|items| {
+        items
+            .values()
+            .any(|binding| binding.provider == StorageProvider::Local)
+    }) {
+        return Err(Denial(
+            "Local storage is only available in development. Deploy with an S3 resource.",
+        ));
     }
     Ok(())
 }
@@ -993,7 +974,7 @@ mod tests {
                 "command": name,
                 "routes": ["new.example.test", "*.example.test"],
                 "ssl": {"provider": "cloudflare"},
-                "storages": {"files": storage(), "media": s3()},
+                "storages": {"media": s3()},
             }));
             assert_eq!(f.authorize(&command), Ok(()), "{name}");
             assert_eq!(
@@ -1166,14 +1147,7 @@ mod tests {
         }
     }
 
-    fn storage() -> StorageBinding {
-        serde_json::from_value(
-            json!({"provider":"local","path":"storage/files","signing_key":"key"}),
-        )
-        .unwrap()
-    }
-
-    fn s3() -> StorageBinding {
+    fn s3() -> tako_core::StorageBinding {
         serde_json::from_value(json!({
             "provider":"s3","resource":"media","bucket":"demo-media","endpoint":"https://storage.example.test"
         }))
@@ -1181,41 +1155,13 @@ mod tests {
     }
 
     #[test]
-    fn deploy_client_local_storage_stays_inside_its_data_directory() {
-        let f = Fixture::new();
-        for path in [
-            "/etc",
-            "/managed/other/production",
-            "../other",
-            "storage/../../other",
-            "",
-            "storage/./files",
-            "storage\\other",
-        ] {
-            let mut binding = storage();
-            binding.path = Some(path.into());
-            let command =
-                f.decode_command(json!({"command":"deploy","storages":{"files":binding}}));
-            let error = f.authorize(&command).unwrap_err();
-            assert!(error.to_string().starts_with("Local storage"), "{path}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn deploy_client_local_storage_cannot_follow_a_cross_app_symlink() {
-        let f = Fixture::new();
-        let root = f.dir.path().join("apps/demo/staging/data/app/storage");
-        std::fs::create_dir_all(&root).unwrap();
-        std::os::unix::fs::symlink(f.dir.path().join("apps/other/staging"), root.join("files"))
-            .unwrap();
-        let command = f.decode_command(json!({"command":"deploy","storages":{"files":storage()}}));
-        assert!(
-            f.authorize(&command)
-                .unwrap_err()
-                .to_string()
-                .starts_with("Local storage")
-        );
+    fn local_storage_is_only_available_in_dev() {
+        let mut f = Fixture::new();
+        let command =
+            f.decode_command(json!({"command":"deploy","storages":{"files":{"provider":"local"}}}));
+        assert!(f.authorize(&command).is_err());
+        f.permissions = Permissions::Full;
+        assert!(f.authorize(&command).is_err());
     }
 
     #[test]
@@ -1224,7 +1170,7 @@ mod tests {
         f.permissions = Permissions::Full;
         let command = f.decode_command(json!({"command":"deploy", "routes":["new.example.test"],
             "ssl":{"provider":"cloudflare","cloudflare_api_token":"admin-token"},
-            "storages":{"files":storage()}}));
+            "storages":{"files":s3()}}));
         assert_eq!(f.authorize(&command), Ok(()));
         assert_eq!(
             f.authorize(

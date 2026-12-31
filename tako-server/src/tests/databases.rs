@@ -40,8 +40,6 @@ fn backup(bucket: &str) -> StorageBinding {
         secret_access_key: Some("secret".into()),
         force_path_style: true,
         public_base_url: None,
-        path: None,
-        signing_key: None,
     }
 }
 

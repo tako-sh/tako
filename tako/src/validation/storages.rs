@@ -13,7 +13,6 @@ pub fn validate_storages_for_deployment(
     config: &TakoToml,
     secrets: &SecretsStore,
     env_name: &str,
-    server_count: usize,
 ) -> ValidationResult {
     let mut result = ValidationResult::new();
     let Some(env) = config.envs.get(env_name) else {
@@ -36,18 +35,9 @@ pub fn validate_storages_for_deployment(
 
         match resource.provider {
             tako_core::StorageProvider::Local => {
-                if config
-                    .compose
-                    .as_ref()
-                    .is_some_and(|compose| compose.has_sdk_services())
-                {
+                if env_name != "development" {
                     result.error(format!(
-                        "Storage '{binding_name}' uses local storage, which Compose sdk: true services cannot reach; use S3 storage"
-                    ));
-                }
-                if env_name != "development" && server_count != 1 {
-                    result.error(format!(
-                        "Storage '{binding_name}' uses local storage in environment '{env_name}', but local storage requires exactly one server"
+                        "Storage '{binding_name}' uses local storage. For deployments, use S3 storage."
                     ));
                 }
             }
@@ -241,7 +231,7 @@ backup = { storage = "backups" }
     fn deploy_validation_fails_when_s3_credentials_are_missing() {
         let config = config_with_production_storage();
         let secrets = SecretsStore::default();
-        let result = validate_storages_for_deployment(&config, &secrets, "production", 1);
+        let result = validate_storages_for_deployment(&config, &secrets, "production");
         assert!(result.has_errors());
         assert!(result.errors[0].contains("credentials are missing"));
     }
@@ -265,7 +255,7 @@ backup = { storage = "backups" }
             )
             .unwrap();
 
-        let result = validate_storages_for_deployment(&config, &secrets, "production", 1);
+        let result = validate_storages_for_deployment(&config, &secrets, "production");
         assert!(result.has_errors());
         assert!(result.errors.iter().any(|error| {
             error.contains("old_uploads") && error.contains("no storage binding uses")
@@ -291,7 +281,7 @@ backup = { storage = "backups" }
             )
             .unwrap();
 
-        let result = validate_storages_for_deployment(&config, &secrets, "production", 1);
+        let result = validate_storages_for_deployment(&config, &secrets, "production");
 
         assert!(!result.has_errors(), "{:?}", result.errors);
     }
@@ -301,7 +291,7 @@ backup = { storage = "backups" }
         let config = config_with_backup_storage();
         let secrets = SecretsStore::default();
 
-        let result = validate_storages_for_deployment(&config, &secrets, "production", 1);
+        let result = validate_storages_for_deployment(&config, &secrets, "production");
 
         assert!(result.has_errors());
         assert!(result.errors.iter().any(|error| {
@@ -322,12 +312,12 @@ storages = { uploads = "uploads" }
         )
         .unwrap();
         let result =
-            validate_storages_for_deployment(&config, &SecretsStore::default(), "development", 0);
+            validate_storages_for_deployment(&config, &SecretsStore::default(), "development");
         assert!(!result.has_errors(), "{:?}", result.errors);
     }
 
     #[test]
-    fn deploy_validation_allows_implicit_production_local_storage() {
+    fn deploy_validation_rejects_production_local_storage() {
         let config = TakoToml::parse(
             r#"
 name = "demo"
@@ -340,48 +330,8 @@ storages = { uploads = "local" }
         )
         .unwrap();
         let result =
-            validate_storages_for_deployment(&config, &SecretsStore::default(), "production", 1);
-        assert!(!result.has_errors(), "{:?}", result.errors);
-    }
-
-    #[test]
-    fn deploy_validation_rejects_local_storage_for_compose_sdk_services() {
-        let mut config = TakoToml::parse(
-            r#"
-name = "demo"
-
-[compose]
-file = "compose.yaml"
-
-[envs.production]
-servers = ["prod-a"]
-storages = { uploads = "local" }
-"#,
-        )
-        .unwrap();
-        let mut services: std::collections::BTreeMap<
-            String,
-            tako_core::compose::ComposeServiceConfig,
-        > = serde_json::from_value(serde_json::json!({"web": {"http": true}})).unwrap();
-        config.compose = Some(tako_core::compose::ComposeConfig {
-            file: "compose.yaml".into(),
-            services: services.clone(),
-        });
-        let plain =
-            validate_storages_for_deployment(&config, &SecretsStore::default(), "production", 1);
-        assert!(!plain.has_errors(), "{:?}", plain.errors);
-        services.get_mut("web").unwrap().sdk = true;
-        config.compose.as_mut().unwrap().services = services;
-        let result =
-            validate_storages_for_deployment(&config, &SecretsStore::default(), "production", 1);
-        assert!(
-            result
-                .errors
-                .iter()
-                .any(|error| error.contains("use S3 storage")),
-            "{:?}",
-            result.errors
-        );
+            validate_storages_for_deployment(&config, &SecretsStore::default(), "production");
+        assert!(result.has_errors(), "{:?}", result.errors);
     }
 
     #[test]
@@ -403,7 +353,7 @@ storages = { uploads = "local" }
             )
             .unwrap();
 
-        let result = validate_storages_for_deployment(&config, &secrets, "production", 1);
+        let result = validate_storages_for_deployment(&config, &secrets, "production");
 
         assert!(result.has_errors());
         assert!(
@@ -434,7 +384,7 @@ storages = { uploads = "local" }
             )
             .unwrap();
 
-        let result = validate_storages_for_deployment(&config, &secrets, "production", 1);
+        let result = validate_storages_for_deployment(&config, &secrets, "production");
 
         assert!(!result.has_errors(), "{:?}", result.errors);
         assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);

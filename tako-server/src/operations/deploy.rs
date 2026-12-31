@@ -176,11 +176,7 @@ impl crate::ServerState {
                 Err(error) => return Response::error(format!("Failed to read secrets: {error}")),
             }
         };
-        let storages = if let Some(mut new_storages) = storages {
-            match self.state_store.get_storages(app_name) {
-                Ok(previous) => keep_local_signing_keys(&mut new_storages, &previous),
-                Err(error) => return Response::error(format!("Failed to read storages: {error}")),
-            }
+        let storages = if let Some(new_storages) = storages {
             new_storages
         } else {
             match self.state_store.get_storages(app_name) {
@@ -587,125 +583,5 @@ impl crate::ServerState {
             response["warm_instance"] = true.into();
         }
         Response::ok(response)
-    }
-}
-
-/// Signed local-storage URLs must outlive a deploy, but every deploy brings a
-/// fresh key. Keep the key a local binding already has while it serves the
-/// same path; a new path starts with the new key.
-pub(super) fn keep_local_signing_keys(
-    storages: &mut HashMap<String, tako_core::StorageBinding>,
-    previous: &HashMap<String, tako_core::StorageBinding>,
-) {
-    for (name, binding) in storages.iter_mut() {
-        let Some(old) = previous.get(name) else {
-            continue;
-        };
-        if binding.provider == tako_core::StorageProvider::Local
-            && old.provider == tako_core::StorageProvider::Local
-            && binding.path == old.path
-            && let Some(key) = old.signing_key.as_ref().filter(|key| !key.is_empty())
-        {
-            binding.signing_key = Some(key.clone());
-        }
-    }
-}
-
-#[cfg(test)]
-mod signing_key_tests {
-    use super::*;
-
-    fn local(path: &str, key: &str) -> tako_core::StorageBinding {
-        tako_core::StorageBinding {
-            provider: tako_core::StorageProvider::Local,
-            resource: None,
-            bucket: None,
-            endpoint: None,
-            region: None,
-            access_key_id: None,
-            secret_access_key: None,
-            force_path_style: false,
-            public_base_url: None,
-            path: Some(path.into()),
-            signing_key: Some(key.into()),
-        }
-    }
-
-    #[test]
-    fn deploys_keep_a_local_bindings_signing_key_while_its_path_is_unchanged() {
-        let previous = HashMap::from([
-            ("files".to_string(), local("storage/files", "old")),
-            ("moved".to_string(), local("storage/before", "old")),
-        ]);
-        let mut next = HashMap::from([
-            ("files".to_string(), local("storage/files", "new")),
-            ("moved".to_string(), local("storage/after", "new")),
-            ("added".to_string(), local("storage/added", "new")),
-        ]);
-        keep_local_signing_keys(&mut next, &previous);
-        let key = |name: &str| next[name].signing_key.as_deref().unwrap();
-        assert_eq!(key("files"), "old", "issued URLs keep verifying");
-        assert_eq!(key("moved"), "new");
-        assert_eq!(key("added"), "new");
-    }
-
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    #[tokio::test]
-    async fn image_hook_uses_the_signing_key_the_next_release_will_keep() {
-        let temp = crate::isolation::fixture::TestDataDir::new().unwrap();
-        let state = crate::ServerState::new(
-            temp.path().to_path_buf(),
-            std::sync::Arc::new(crate::tls::CertManager::new(
-                crate::tls::CertManagerConfig {
-                    cert_dir: temp.path().join("certs"),
-                    ..Default::default()
-                },
-            )),
-            None,
-            Default::default(),
-        )
-        .unwrap();
-        let app_id = "hook/production";
-        let version = "v2";
-        state
-            .state_store
-            .commit_deployment(
-                &ProjectConfig {
-                    name: "hook".into(),
-                    environment: "production".into(),
-                    version: "v1".into(),
-                    storages: HashMap::from([("files".into(), local("storage/files", "previous"))]),
-                    ..Default::default()
-                },
-                &[],
-                None,
-                None,
-            )
-            .unwrap();
-        let path = crate::release::app_release_root(temp.path(), app_id, version);
-        crate::tests::write_release_manifest(&path, "container", "", &["/bin/true"], None, 300);
-        crate::tests::mutate_release_manifest(&path, |manifest| {
-            manifest["hook"] = serde_json::json!([
-                "/bin/sh",
-                "-c",
-                r#"case "$TAKO_BOOTSTRAP_DATA" in *'"signing_key":"previous"'*) exit 0;; *) exit 1;; esac"#,
-            ]);
-        });
-
-        let result = state
-            .run_release(super::super::releases::ReleaseRun {
-                app_name: app_id,
-                version,
-                path: path.to_str().unwrap(),
-                vars: HashMap::new(),
-                secrets: HashMap::new(),
-                databases: HashMap::new(),
-                storages: Some(HashMap::from([(
-                    "files".into(),
-                    local("storage/files", "new"),
-                )])),
-            })
-            .await;
-        assert!(matches!(result, Response::Ok { .. }));
     }
 }

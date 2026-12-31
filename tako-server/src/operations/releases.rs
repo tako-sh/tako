@@ -248,16 +248,14 @@ impl crate::ServerState {
             return Response::error(format!("SQL gateway did not confirm the release: {error}"));
         }
         let storages = if manifest.container_options.sdk {
-            let applied = match self.state_store.get_storages(app_name) {
-                Ok(storages) => storages,
-                Err(error) => return Response::error(format!("Failed to read storages: {error}")),
-            };
             match storages {
-                Some(mut requested) => {
-                    super::deploy::keep_local_signing_keys(&mut requested, &applied);
-                    requested
-                }
-                None => applied,
+                Some(requested) => requested,
+                None => match self.state_store.get_storages(app_name) {
+                    Ok(applied) => applied,
+                    Err(error) => {
+                        return Response::error(format!("Failed to read storages: {error}"));
+                    }
+                },
             }
         } else {
             HashMap::new()

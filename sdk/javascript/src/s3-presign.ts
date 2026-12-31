@@ -72,7 +72,9 @@ function objectUrl(binding: TakoStorageBinding, key: string): URL {
   assertS3Binding(binding);
   const encodedKey = encodeObjectKey(key);
   const endpoint = new URL(binding.endpoint);
-  if (endpoint.protocol !== "https:") {
+  const loopback =
+    endpoint.protocol === "http:" && endpoint.hostname === "127.0.0.1" && binding.force_path_style;
+  if (endpoint.protocol !== "https:" && !loopback) {
     throw new TypeError("storage endpoint must use https");
   }
 

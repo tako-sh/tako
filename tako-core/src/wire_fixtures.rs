@@ -573,40 +573,20 @@ fn bootstrap() -> Fixture {
         ),
         ("API_KEY".to_string(), "key-123".to_string()),
     ]);
-    let storages = HashMap::from([
-        (
-            "uploads".to_string(),
-            StorageBinding {
-                provider: StorageProvider::S3,
-                resource: None,
-                bucket: Some("demo-uploads".into()),
-                endpoint: Some("https://s3.example.com".into()),
-                region: Some("auto".into()),
-                access_key_id: Some("AKIAEXAMPLE".into()),
-                secret_access_key: Some("secret-example".into()),
-                force_path_style: true,
-                public_base_url: Some("https://cdn.example.com".into()),
-                path: None,
-                signing_key: None,
-            },
-        ),
-        (
-            "files".to_string(),
-            StorageBinding {
-                provider: StorageProvider::Local,
-                resource: None,
-                bucket: None,
-                endpoint: None,
-                region: None,
-                access_key_id: None,
-                secret_access_key: None,
-                force_path_style: false,
-                public_base_url: None,
-                path: Some("/var/lib/tako/apps/demo/storage/files".into()),
-                signing_key: Some("signing-example".into()),
-            },
-        ),
-    ]);
+    let storages = HashMap::from([(
+        "uploads".to_string(),
+        StorageBinding {
+            provider: StorageProvider::S3,
+            resource: None,
+            bucket: Some("demo-uploads".into()),
+            endpoint: Some("https://s3.example.com".into()),
+            region: Some("auto".into()),
+            access_key_id: Some("AKIAEXAMPLE".into()),
+            secret_access_key: Some("secret-example".into()),
+            force_path_style: true,
+            public_base_url: Some("https://cdn.example.com".into()),
+        },
+    )]);
     let databases = HashMap::from([(
         "main".to_string(),
         DatabaseConnection {

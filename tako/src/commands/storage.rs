@@ -2,8 +2,6 @@ use clap::Subcommand;
 use std::collections::HashMap;
 use std::path::Path;
 
-use base64::Engine;
-
 use crate::config::{
     BUILTIN_LOCAL_STORAGE_RESOURCE_NAME, EncryptedStorageCredentials, StorageResourceConfig,
     TakoToml, validate_storage_name,
@@ -361,7 +359,10 @@ pub(crate) fn plain_storage_bindings(
             .into());
         };
         let binding = match resource.provider {
-            tako_core::StorageProvider::Local => local_storage_binding(resource_name)?,
+            tako_core::StorageProvider::Local => return Err(format!(
+                "Storage {binding_name} uses local storage. Choose an S3 resource for deployment."
+            )
+            .into()),
             tako_core::StorageProvider::S3 => plain_s3_storage_binding(resource_name, &resource),
         };
         bindings.insert(binding_name.clone(), binding);
@@ -369,10 +370,8 @@ pub(crate) fn plain_storage_bindings(
     Ok(bindings)
 }
 
-fn local_storage_binding(
-    resource_name: &str,
-) -> Result<tako_core::StorageBinding, Box<dyn std::error::Error>> {
-    Ok(tako_core::StorageBinding {
+fn local_storage_binding() -> tako_core::StorageBinding {
+    tako_core::StorageBinding {
         provider: tako_core::StorageProvider::Local,
         resource: None,
         bucket: None,
@@ -382,9 +381,7 @@ fn local_storage_binding(
         secret_access_key: None,
         force_path_style: false,
         public_base_url: None,
-        path: Some(format!("storage/{resource_name}")),
-        signing_key: Some(generate_local_storage_signing_key()?),
-    })
+    }
 }
 
 /// An S3 binding without its access keys.
@@ -402,8 +399,6 @@ pub(crate) fn plain_s3_storage_binding(
         secret_access_key: None,
         force_path_style: resource.force_path_style,
         public_base_url: resource.public_base_url.clone(),
-        path: None,
-        signing_key: None,
     }
 }
 
@@ -427,7 +422,7 @@ pub(crate) fn decrypt_storage_bindings(
             .into());
         };
         let binding = match resource.provider {
-            tako_core::StorageProvider::Local => local_storage_binding(resource_name)?,
+            tako_core::StorageProvider::Local => local_storage_binding(),
             tako_core::StorageProvider::S3 => decrypt_s3_storage_binding(
                 env,
                 resource_name,
@@ -534,12 +529,6 @@ pub(crate) fn decrypt_database_backup_storage(
     )?;
     binding.public_base_url = None;
     Ok(Some(binding))
-}
-
-fn generate_local_storage_signing_key() -> Result<String, getrandom::Error> {
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes)?;
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
 #[cfg(test)]

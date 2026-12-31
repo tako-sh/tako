@@ -287,3 +287,28 @@ fn network_rename_parses_and_use_is_gone() {
     assert_eq!((network.as_str(), alias.as_str()), ("work", "acme"));
     assert!(Cli::try_parse_from(["tako", "network", "use", "staging"]).is_err());
 }
+
+#[test]
+fn network_storage_uses_the_global_network_selector() {
+    for command in ["show", "set"] {
+        let mut args = vec![
+            "tako",
+            "network",
+            "storage",
+            command,
+            "--network",
+            "production",
+        ];
+        if command == "set" {
+            args.extend([
+                "--endpoint",
+                "https://s3.example.com",
+                "--bucket",
+                "private",
+                "--credentials-stdin",
+            ]);
+        }
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert_eq!(cli.network_flag.as_deref(), Some("production"));
+    }
+}

@@ -12,8 +12,6 @@ pub enum Commands {
     /// Connect a private bucket or rotate its access keys
     Set {
         #[arg(long)]
-        network: Option<String>,
-        #[arg(long)]
         endpoint: String,
         #[arg(long)]
         bucket: String,
@@ -26,10 +24,7 @@ pub enum Commands {
         credentials_stdin: bool,
     },
     /// Show the connected destination without credentials
-    Show {
-        #[arg(long)]
-        network: Option<String>,
-    },
+    Show,
 }
 
 fn credentials(mut input: impl Read) -> Result<(String, String)> {
@@ -47,15 +42,12 @@ fn credentials(mut input: impl Read) -> Result<(String, String)> {
 }
 
 pub fn run(ctx: &Ctx, cmd: Commands) -> Result<()> {
-    let name = match &cmd {
-        Commands::Show { network } | Commands::Set { network, .. } => network.as_deref(),
-    };
-    let alias = network::resolve_network(ctx.ui, name)?;
+    let alias = network::resolve_network(ctx.ui, None)?;
     let profile = network::load_profile(&alias)?;
     super::require_full_client(&profile)?;
     let kind = RecordKind::NetworkStorage;
     let binding = match cmd {
-        Commands::Show { .. } => {
+        Commands::Show => {
             let mut values = records::read(&alias, kind, ctx.is_dry_run())?;
             let value = values
                 .remove(NETWORK_STORE)
@@ -68,7 +60,6 @@ pub fn run(ctx: &Ctx, cmd: Commands) -> Result<()> {
             region,
             path_style,
             credentials_stdin,
-            ..
         } => {
             let (access, secret) = if ctx.is_dry_run() {
                 ("dry-run".into(), "dry-run".into())
@@ -89,8 +80,6 @@ pub fn run(ctx: &Ctx, cmd: Commands) -> Result<()> {
                 force_path_style: path_style,
                 access_key_id: Some(access),
                 secret_access_key: Some(secret),
-                signing_key: None,
-                path: None,
                 public_base_url: None,
             };
             tako_storage::s3(&binding)?;

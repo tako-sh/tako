@@ -6,8 +6,6 @@ mod image;
 mod native;
 mod policy;
 mod static_handler;
-#[cfg(test)]
-mod storage_tests;
 
 pub(crate) use backend::{BackendResolution, resolve_app_backend, resolve_service_backend};
 #[cfg(target_os = "linux")]

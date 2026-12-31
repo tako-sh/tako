@@ -7,13 +7,11 @@ use tako_network::{LocalDeviceKeys, ProjectEnv, RequestId};
 use zeroize::Zeroizing;
 
 use super::Result;
+use super::databases::DatabaseRecord;
 use crate::config::LocalNetwork;
 
 /// How long a publication may be retried before it expires.
 const PUBLICATION_SECONDS: u64 = 10 * 60;
-
-/// Where a database lives.
-use super::databases::DatabaseRecord;
 
 fn scope(kind: RecordKind) -> Result<ProjectEnv> {
     Ok(match kind {

@@ -6,14 +6,7 @@ import {
   type ImageUrlOptions,
 } from "./images";
 import { presignS3Url } from "./s3-presign";
-import {
-  DEFAULT_STORAGE_URL_EXPIRES_SECONDS,
-  encodeObjectKey,
-  hmacHex,
-  joinUrlPath,
-  utf8,
-  validateStorageUrlExpires,
-} from "./storage-utils";
+import { encodeObjectKey, joinUrlPath } from "./storage-utils";
 import { getStorageBindings } from "./tako/secrets";
 
 /** Project-specific storage bindings. Augmented by generated `tako.d.ts`. */
@@ -22,7 +15,7 @@ export interface TakoStorages {}
 /** Runtime storage binding metadata delivered by Tako at process startup. */
 export interface TakoStorageBinding {
   /** Storage provider kind. */
-  provider: "local" | "s3";
+  provider: "s3";
   /** S3-compatible bucket name. */
   bucket?: string | undefined;
   /** S3-compatible endpoint URL. */
@@ -37,10 +30,6 @@ export interface TakoStorageBinding {
   force_path_style?: boolean | undefined;
   /** Public object base URL used when `public: true` is requested. */
   public_base_url?: string | undefined;
-  /** Local storage root path. */
-  path?: string | undefined;
-  /** Local storage URL signing key. */
-  signing_key?: string | undefined;
 }
 
 /** Options for {@link TakoStorage.createDownloadUrl}. */
@@ -137,7 +126,7 @@ export function createStorageBag<T = TakoStorages>(
 
   for (const [name, raw] of Object.entries(bindings)) {
     const binding = parseBinding(name, raw);
-    storages.set(name, createStorage(name, binding, now));
+    storages.set(name, createStorage(binding, now));
   }
 
   return new Proxy(Object.create(null) as Record<string, TakoStorage>, {
@@ -163,12 +152,9 @@ export function createStorageBag<T = TakoStorages>(
   }) as TakoStorageBag<T>;
 }
 
-function createStorage(name: string, binding: TakoStorageBinding, now: () => Date): TakoStorage {
+function createStorage(binding: TakoStorageBinding, now: () => Date): TakoStorage {
   return Object.freeze({
     createDownloadUrl(key: string, options: CreateDownloadUrlOptions = {}) {
-      if (binding.provider === "local") {
-        return localStorageUrl(name, binding, "GET", key, options.expiresInSeconds, now);
-      }
       const publicUrl = publicObjectUrl(binding, key, options.public ?? false);
       if (publicUrl) return Promise.resolve(publicUrl);
 
@@ -184,9 +170,6 @@ function createStorage(name: string, binding: TakoStorageBinding, now: () => Dat
     },
 
     createUploadUrl(key: string, options: CreateUploadUrlOptions = {}) {
-      if (binding.provider === "local") {
-        return localStorageUrl(name, binding, "PUT", key, options.expiresInSeconds, now);
-      }
       return presignS3Url({
         binding,
         key,
@@ -200,12 +183,6 @@ function createStorage(name: string, binding: TakoStorageBinding, now: () => Dat
 
     async createImageUrl(key: string, options: CreateImageUrlOptions = {}) {
       const { expiresInSeconds, public: usePublic, ...imageOptions } = options;
-      if (binding.provider === "local") {
-        if (hasImageTransformOptions(imageOptions)) {
-          throw new TypeError("local storage image transforms require public storage for now");
-        }
-        return localStorageUrl(name, binding, "GET", key, expiresInSeconds, now);
-      }
       const publicUrl = publicObjectUrl(binding, key, usePublic ?? false);
       if (publicUrl) {
         return imageUrl(publicUrl, imageOptions);
@@ -247,21 +224,8 @@ function parseBinding(name: string, raw: unknown): TakoStorageBinding {
     throw new TypeError(`invalid storage binding ${name}: expected object`);
   }
   const binding = raw as Partial<TakoStorageBinding>;
-  if (binding.provider !== "local" && binding.provider !== "s3") {
-    throw new TypeError(`invalid storage binding ${name}: provider must be local or s3`);
-  }
-
-  if (binding.provider === "local") {
-    for (const field of ["path", "signing_key"] as const) {
-      if (typeof binding[field] !== "string" || binding[field]?.trim() === "") {
-        throw new TypeError(`invalid storage binding ${name}: missing ${field}`);
-      }
-    }
-    return {
-      provider: "local",
-      path: binding.path as string,
-      signing_key: binding.signing_key as string,
-    };
+  if (binding.provider !== "s3") {
+    throw new TypeError(`invalid storage binding ${name}: provider must be s3`);
   }
 
   for (const field of [
@@ -300,28 +264,6 @@ function publicObjectUrl(
   const url = new URL(binding.public_base_url);
   url.pathname = joinUrlPath(url.pathname, encodeObjectKey(key));
   return url.toString();
-}
-
-function localStorageUrl(
-  name: string,
-  binding: TakoStorageBinding,
-  method: "GET" | "PUT",
-  key: string,
-  expiresInSeconds: number | undefined,
-  now: () => Date,
-): Promise<string> {
-  if (binding.provider !== "local" || !binding.path || !binding.signing_key) {
-    throw new TypeError("storage binding is not configured for local storage");
-  }
-  const expires =
-    Math.floor(now().getTime() / 1000) +
-    validateStorageUrlExpires(expiresInSeconds ?? DEFAULT_STORAGE_URL_EXPIRES_SECONDS);
-  const encodedKey = encodeObjectKey(key);
-  const signingKey = binding.signing_key;
-  const payload = `${method}\n${name}\n${encodedKey}\n${expires}`;
-  return hmacHex(utf8(signingKey), payload).then((token) => {
-    return `/_tako/storages/${encodeURIComponent(name)}/${encodedKey}?expires=${expires}&token=${token}`;
-  });
 }
 
 function responseOverrideQuery(options: CreateDownloadUrlOptions): Record<string, string> {

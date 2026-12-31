@@ -37,6 +37,7 @@ impl ServerState {
             crate::databases::validate_backup_storage(&binding)?;
             return Ok(Some(binding));
         }
+        #[cfg(test)]
         if self.native_services.get().is_none() {
             return Ok(None);
         }

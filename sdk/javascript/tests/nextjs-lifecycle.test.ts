@@ -220,7 +220,7 @@ describe("managed Next.js lifecycle", () => {
       JSON.stringify({
         token: "next-token",
         secretNames: [],
-        storages: { files: { signing_key: "x".repeat(150000) } },
+        storages: { files: { secret_access_key: "x".repeat(150000) } },
       }),
     );
     try {

@@ -96,15 +96,6 @@ describe("handleTakoEndpoint", () => {
     expect(response).toBeNull();
   });
 
-  test("leaves local storage requests to the Rust proxy", async () => {
-    const response = await handleTakoEndpoint(
-      new Request("http://example.com/_tako/storages/uploads/file.txt"),
-      mockStatus,
-      channels,
-    );
-    expect(response).toBeNull();
-  });
-
   describe("internal host /status", () => {
     test("returns status JSON", async () => {
       const request = new Request("http://test-app.tako/status", {

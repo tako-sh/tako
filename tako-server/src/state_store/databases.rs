@@ -295,8 +295,6 @@ mod tests {
             secret_access_key: Some("s".into()),
             force_path_style: false,
             public_base_url: None,
-            path: None,
-            signing_key: None,
         });
         store
             .set_database_secrets(&database.name, &secrets)

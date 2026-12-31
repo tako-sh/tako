@@ -251,7 +251,6 @@ pub(super) fn validate_release_secret_snapshot(
     secrets: &SecretsStore,
     project: &str,
     env: &str,
-    server_count: usize,
     configure_bindings: bool,
 ) -> crate::validation::ValidationResult {
     let mut result = crate::validation::validate_secrets_for_deployment(secrets, project, env);
@@ -263,10 +262,7 @@ pub(super) fn validate_release_secret_snapshot(
             env,
         ));
         result.merge(crate::validation::validate_storages_for_deployment(
-            config,
-            secrets,
-            env,
-            server_count,
+            config, secrets, env,
         ));
     }
     result

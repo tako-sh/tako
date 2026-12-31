@@ -155,7 +155,6 @@ static POLICIES: &[CommandPolicy] = &[
         signal: SignalPolicy::Ignore,
         ..local(&["preview"]).exclude_from_mcp()
     },
-    local(&["build"]),
     local(&["generate"]).generic_json(),
     local(&["uninstall"]).exclude_from_mcp().generic_json(),
     local(&["auth", "login"]).exclude_from_mcp(),
@@ -166,6 +165,12 @@ static POLICIES: &[CommandPolicy] = &[
     networked(&["network", "sync"]).dry_run(),
     networked(&["network", "join"]).dry_run(),
     networked(&["network", "create"]).dry_run(),
+    networked(&["network", "storage", "set"])
+        .exclude_from_mcp()
+        .dry_run(),
+    networked(&["network", "storage", "show"])
+        .dry_run()
+        .read_only(),
     networked(&["network", "status"]).dry_run().read_only(),
     networked(&["network", "export"]).dry_run(),
     networked(&["network", "list"]).dry_run().read_only(),
