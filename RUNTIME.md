@@ -47,9 +47,9 @@ supervisor is unavailable long enough to fill its pipe.
 
 ## Storage and isolation
 
-The private release store deduplicates compressed distribution bytes. The
+The network bucket deduplicates compressed distribution bytes. The
 upload protocol only advertises reuse from the authorized deployment's
-history. Release-local hard links pin the bytes needed to restore uploaded images.
+history. Release indexes identify the bucket objects needed for cold imports.
 Prepared images and named volumes live under the service account’s
 `~/.local/share/tako-runtime`. Bundled images can be reconstituted from
 retained layers. For registry releases, transient systemd user units run Skopeo as the

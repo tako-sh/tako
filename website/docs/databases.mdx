@@ -145,7 +145,7 @@ tako db query main "SELECT count(*) FROM orders" --json
 
 ## Back up and restore
 
-Backups go to a private S3-compatible storage resource (no `public_base_url`): the `backup.storage` of the environment that binds the database, or `[db.<name>].backup` when set:
+Backups go to [network storage](/storage/#network-storage) by default. Optionally override the destination with a private object storage resource for an environment or a single database.
 
 ```toml
 [envs.production]
@@ -168,7 +168,7 @@ tako storage credentials private_backups --env production
 tako deploy --env production
 ```
 
-A full client's deploy sends the destination and credentials to the database's server. Use the same storage in every environment that binds the database. Removing the destination and deploying stops backups. Without backup storage, losing the server loses the database.
+A full client’s deployment applies the backup settings. Keep the same destination in every environment that binds this database. Removing the override selects the network bucket again. Changing a destination does not copy previous backups. Take and verify a fresh backup.
 
 ### Check the latest backup
 

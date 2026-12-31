@@ -66,7 +66,7 @@ Public `/_tako/*` paths are reserved after a request matches an app route:
 
 - `/_tako/channels/ws` serves shared WebSocket channels and Presence; `/_tako/channels/ws/<name>` serves dedicated WebSockets, and `/_tako/channels/sse/<name>` serves dedicated SSE streams.
 - `/_tako/image` serves the public image optimizer.
-- `/_tako/storages/<binding>/<key>` is served directly by the Rust proxy for signed local storage uploads and downloads, independently of app workers. The SDK creates URLs and does not perform storage file I/O.
+- The SDK signs uploads and downloads for direct transfer to the app’s S3 bucket. Local development uses a loopback S3 server.
 
 Channels are broadcast streams for app events. All authorized subscribers to the same channel and params can read the same messages, each subscriber keeps its own cursor, and receiving a message does not remove it for other subscribers.
 

@@ -3,12 +3,12 @@ title: "Backups"
 description: "Recover hosted PostgreSQL databases and KV stores from their latest confirmed backups."
 ---
 
-Choose a backup plan for each kind of data.
+Hosted databases and KV stores use [network storage](/storage/#network-storage) by default. Application file bindings and separately operated broker snapshots have their own access settings.
 
 | Data                                                   | Protection                                         | Configure                                             |
 | ------------------------------------------------------ | -------------------------------------------------- | ----------------------------------------------------- |
-| [Hosted databases](/databases/) | Latest confirmed encrypted PostgreSQL dump | `[envs.<env>].backup.storage` or `[db.<name>].backup` |
-| [KV stores](/kv/)                                      | Latest confirmed encrypted snapshot         | `[envs.<env>].backup.storage` or `[kv.<name>].backup` |
+| [Hosted databases](/databases/) | Latest confirmed encrypted PostgreSQL dump | Network bucket or `[db.<name>].backup` |
+| [KV stores](/kv/)                                      | Latest confirmed encrypted snapshot         | Network bucket or `[kv.<name>].backup` |
 | [Workflow history](/workflows/#storage-and-multiple-servers) | Replication and optional encrypted snapshots | [Broker recovery](#recover-broker-history) |
 | Files in `TAKO_DATA_DIR` and `TAKO_SHARED_DATA_DIR`    | Copy them yourself or use S3 [storage](/storage/). | —                                                     |
 | Compose named volumes, external databases, S3 contents | Protect separately                                 | —                                                     |
@@ -18,7 +18,7 @@ Use [release rollback](/operations/#logs-and-releases) to recover code and a bac
 
 ## Back up hosted databases
 
-Set the environment's `backup.storage` (or `[db.<name>].backup` for one database) to a private S3-compatible storage resource and deploy.
+To choose a different bucket for an environment, set `backup.storage` and deploy. The following override assumes a resource called `private_backups`.
 
 ```toml
 [envs.production]
@@ -36,6 +36,8 @@ tako db backups main --json
 For an independent copy use [`tako db export`](/databases/#import-and-export). Protect the unencrypted PostgreSQL dump. [Channel replay and Store invalidations](/channels/#deploy-replay-storage) live in JetStream and are outside the PostgreSQL backup and restore scope.
 
 ## Configure the destination
+
+Skip this section to use the network bucket.
 
 ```toml
 [envs.production]
@@ -57,7 +59,7 @@ The environment's `backup.storage` is the default destination of every hosted da
 
 ## Files in the data directories
 
-`TAKO_DATA_DIR` is private to an app/environment. `TAKO_SHARED_DATA_DIR` is shared by apps on one server, including different environments on that server. Both are local disk, not network filesystems. Tako does not back up, discover, or capture anything in them: files there, including database files and [local storage](/storage/) objects, are lost with the server. Copy them yourself if they must survive, or keep them in a hosted database or an S3 storage.
+`TAKO_DATA_DIR` is private to an app/environment. `TAKO_SHARED_DATA_DIR` is shared by apps on one server, including different environments on that server. Both are local disk, not network filesystems. Tako does not back up, discover, or capture anything in them: files there, including database files, are lost with the server. Copy them yourself if they must survive, or keep them in a hosted database or an object storage bucket.
 
 Apps retain separate Unix users. Tako grants shared-directory access through their common group; apps must create shared files and directories writable by that group. Never put app-private secrets in the shared directory.
 

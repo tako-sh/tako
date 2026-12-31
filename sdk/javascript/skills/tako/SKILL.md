@@ -142,7 +142,7 @@ Read `networks` before enrollment or network maintenance. On the Linux server, r
 `tako network create`, enroll a server with `tako network server add --network <alias>`,
 and paste the token at the prompt. In automation, pass `--token-stdin` and supply the protected token through stdin. Verify the server with `tako network sync <alias>` and `tako status --network <alias>` before deploying. `[envs.<env>].network` in `tako.toml` stores the stable network ID,
 not a local alias. Set it explicitly or let the first deploy record it.
-Commit the config. A project command picks the
+Commit the config. Before deploying, a full client connects a private S3 bucket with `tako network storage set --endpoint <https-url> --bucket <bucket> --region <region>`. Enter keys at the prompts. Check `tako network storage show` for the network destination used by release layers and database and KV backups. A project command picks the
 network from the global `--network <alias-or-id>`, then the recorded network, then
 this machine's only network, then a terminal prompt; without a terminal it fails
 and lists the aliases. Inside a project, pass only `--env`. `tako deploy` records

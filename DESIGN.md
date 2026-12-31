@@ -397,7 +397,7 @@ How tako-server handles incoming requests, as a loop of real request types besid
 
 - **Request line:** a 44px log line on the deep ground with a hairline border and 3px radius: the method in the band accent at 700, the URL typed in paper text, the reply in the band accent at the right.
 - **Server:** "your server" as a 13px muted label inside a dashed strong-hairline outline, around a tako-server box (strong hairline, deep ground) whose head carries two stage chips, `:443 TLS → route`, that light in the band accent as a request passes them.
-- **Routes:** a text tree of `public/`, your app, `/_tako/image`, `/_tako/channels` and `/_tako/storages`, each with a 13px muted description. The matched row tints 12% band accent, its branch and path turn the band accent, and its status code lands in the band accent at 700. The app row carries a mint instance status ("1 running", "idle, scaled to 0", "starting").
+- **Routes:** a text tree of `public/`, your app, `/_tako/image`, `/_tako/channels` and `object storage`, each with a 13px muted description. The matched row tints 12% band accent, its branch and path turn the band accent, and its status code lands in the band accent at 700. The app row carries a mint instance status ("1 running", "idle, scaled to 0", "starting").
 - **Background:** secrets, workflows, backups, and logs and metrics as a two-column definition list (13px paper names, 12px muted notes) under a hairline.
 - **Loop:** GET /, logo.svg 304, an `/_tako/image` resize, a channels 101 upgrade, a storages PUT, five idle minutes and a scale to 0, then a cold start. It loops only while the figure is on screen. There is no Replay, and without JS or under reduced motion it holds still on the first request, already answered.
 

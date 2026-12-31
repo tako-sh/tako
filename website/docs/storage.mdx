@@ -7,13 +7,32 @@ Storage bindings let an app issue upload and download URLs without exposing stor
 
 The signed-URL helpers below are currently JavaScript/TypeScript APIs. Go and Rust do not provide equivalent storage-signing helpers. Native and container apps in all three languages can use the app-owned data directory shown below; a storage binding is a separate facility.
 
+## Network storage
+
+Each network uses one private object storage bucket for image layers and backups. Connect it before the first deployment. Cloudflare R2, Amazon S3 and other providers with an S3-compatible API use the same setup. Use a full client after pairing the first server. Create the bucket with your provider, block public access, and substitute its details below.
+
+```bash
+tako network storage set --network production --endpoint https://s3.us-east-1.amazonaws.com --region us-east-1 --bucket my-private-bucket
+tako network storage show --network production
+```
+
+For Cloudflare R2 use `https://<account-id>.r2.cloudflarestorage.com` with `--region auto`. The `s3` identifier in project bindings selects the API used to talk to the provider.
+
+Enter the access key ID and secret key at the prompts. Automation can supply them as two lines with `--credentials-stdin`. Use `--path-style` if your provider requires it. The region defaults to `auto`. Both the configuring client and the servers must reach the endpoint over HTTPS.
+
+Grant read, write, list, multipart upload and delete permissions for the dedicated bucket. Tako probes a write and read before publishing credentials and during deployment. Check multipart and delete permissions separately. The network stores sealed credentials. Deploy-only clients and applications never receive them. Use a separate app binding below for user files.
+
+Tako stores release data under `tako/<network-id>/images/` and encrypted database and KV [backups](/backups/) under `_tako/databases/`. Protect the bucket against accidental deletion. Avoid expiration policies on these prefixes. Old and new releases can share layers. You can expire incomplete multipart uploads.
+
+To rotate credentials, run `set` again for the same destination and allow the servers to sync before revoking the old keys. Tako refuses destination changes to keep existing releases and backups reachable. `show` reports the destination without printing credentials.
+
 ## Choose where data lives
 
 | Need                                     | Use                                      | Boundary                                                                |
 | ---------------------------------------- | ---------------------------------------- | ----------------------------------------------------------------------- |
-| Files uploaded or downloaded by clients  | A local or S3-compatible storage binding | Local storage requires a single production server and is not backed up. |
-| Relational app data                      | A [hosted database](/databases/)         | Bound by name with optional backups to private S3 storage.              |
-| Short-lived values every server must see | A [KV store](/kv/)                       | JSON values with optional expiry and backups to private S3 storage.     |
+| Files uploaded or downloaded by clients | An S3-compatible app binding | Use `local` for development and dedicated credentials for production. |
+| Relational app data                      | A [hosted database](/databases/)         | Encrypted backups default to the network bucket.              |
+| Short-lived values every server must see | A [KV store](/kv/)                       | JSON values with optional expiry and encrypted backups.     |
 | App-owned local files                    | `tako.dataDir` / `TAKO_DATA_DIR`         | Per server and not backed up; container releases receive it as a mount. |
 | Disposable computed JSON                 | [Cache](/cache/)                         | Cache entries live on one server and are never backed up.               |
 
@@ -119,15 +138,13 @@ const downloadUrl = await uploads.createDownloadUrl("avatars/user-123.png", {
 
 Return the appropriate URL to the authorized browser. Upload with `PUT` and, for a signed S3 content type, send the same `Content-Type` used when creating the URL. Download with `GET`. Both default to a one-hour lifetime; supported lifetimes are 1–604800 seconds.
 
-S3 URLs target the storage provider. Local storage returns a relative signed `/_tako/storages/<binding>/<key>` URL, served by Tako. Use the app's origin to resolve it. A signed URL grants the matching operation until it expires; the application must enforce ownership before issuing one. Configure the S3 provider's CORS policy separately for direct browser uploads.
+Both modes use S3 Signature Version 4. With `local`, `tako dev` and `tako run` start a loopback S3 server on demand. Objects persist under `.tako/data/tako/storages/` by project file, environment and variant. The endpoint and credentials change each time you start it. Generate new URLs after restarting.
 
-Local uploads and downloads are served by the Rust proxy in development and production, even when no app worker is running. The JavaScript SDK only creates signed URLs. Tako uses Apache `object_store` for atomic local publication and enables file and directory fsync before acknowledging an upload. Uploads are streamed and limited to 128 MiB.
-
-Local objects live in Tako's private data area, separately from `tako.dataDir`. Development storage is scoped to the registered config; production storage is scoped to the deployed app and environment. Local filesystem key restrictions still apply. Local objects belong to their server and are not backed up: use an S3-compatible storage when objects must survive losing the server.
+Loopback URLs work only on the development machine. For remote browsers, tunnels or containers with separate networking, use a reachable object storage resource. Deployed apps require a remote bucket even on a single server.
 
 ## Public files and images
 
-Set `public_base_url` on an S3 resource only when objects are intentionally public. `createDownloadUrl(key, { public: true })` returns the public URL instead of signing it. Setting this field does not change bucket permissions or create a CDN.
+Set `public_base_url` on an object storage resource only when objects are intentionally public. `createDownloadUrl(key, { public: true })` returns the public URL instead of signing it. Setting this field does not change bucket permissions or create a CDN.
 
 Public storage can also feed [image optimization](/images/). Private object download URLs remain direct signed downloads; private image transformations are not supported.
 

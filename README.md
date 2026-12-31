@@ -62,7 +62,13 @@ tako network server add --network production --name edge
 tako network status production --json
 ```
 
-Deploy your app:
+Connect a private S3-compatible bucket for release layers and encrypted database and KV backups. Supply the keys at the prompts.
+
+```bash
+tako network storage set --network production --endpoint https://s3.us-east-1.amazonaws.com --region us-east-1 --bucket my-private-bucket
+```
+
+Deploy from the app directory.
 
 ```bash
 tako init    # creates the Tako project file (tako.toml) and offers wildcard HTTPS setup

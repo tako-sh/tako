@@ -119,7 +119,7 @@ failure. The container engine controls retries and intervals. For an ad hoc chec
 
 ## Use the Tako SDK in Compose services
 
-A Compose service whose image runs a Tako SDK can use the same app-level features as a standalone [container](/docker/), including secrets, S3 storage, `tako.dataDir`, channels and workflows. Enable these features with `sdk: true`.
+A Compose service whose image runs a Tako SDK can use the same app-level features as a standalone [container](/docker/), including secrets, object storage, `tako.dataDir`, channels and workflows. Enable these features with `sdk: true`.
 
 ```yaml compose.yaml
 services:
@@ -186,7 +186,7 @@ Tako installs the new release's workflow runtime before it starts the release's 
 ### Limits
 
 - In production, the SDK uses the group’s private sockets for [hosted databases](/databases/) and [KV stores](/kv/). Every SDK service shares these bindings. Plain services receive neither the credentials nor the sockets.
-- Local storage bindings are rejected in groups with SDK services; use S3 storage.
+- Use an object storage binding for deployed services. The development loopback endpoint is only reachable on the host.
 - No scale-to-zero or cold starts.
 - In `tako dev`, SDK services reach the dev server through a mounted Unix socket. This works with Docker Engine on Linux; Docker Desktop on macOS and Windows may not forward host Unix sockets into its VM.
 - Inbound network calls from other apps into a Compose group are unavailable. SDK services can call other apps.

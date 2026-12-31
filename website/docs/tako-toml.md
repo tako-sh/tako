@@ -250,9 +250,9 @@ force_path_style = false
 public_base_url = "https://cdn.example.com/uploads"
 ```
 
-Top-level storage resources store non-secret metadata. S3 resources require `bucket`, `endpoint`, and `region`; endpoints and public base URLs must use HTTPS. Set `force_path_style = true` when your S3-compatible provider needs path-style bucket URLs instead of virtual-hosted bucket URLs. Credentials are set by `tako storage add` or `tako storage credentials` and stored encrypted in ignored `.tako/state.local.json` and encrypted network state.
+Top-level storage resources store non-secret metadata. Object storage resources require `bucket`, `endpoint`, and `region`; endpoints and public base URLs must use HTTPS. Set `force_path_style = true` when your S3-compatible provider needs path-style bucket URLs instead of virtual-hosted bucket URLs. Credentials are set by `tako storage add` or `tako storage credentials` and stored encrypted in ignored `.tako/state.local.json` and encrypted network state.
 
-`local` is a built-in resource name. Bind to it with `storages = { uploads = "local" }`; do not declare `[storages.local]`. Local storage deploys only to single-server environments. In `development`, undeclared storage resources default to local storage.
+`local` is built in for development. Bind it with `storages = { uploads = "local" }` in `[envs.development]`. Undeclared resource names in development also resolve to local object storage. Deployed environments require an explicit object storage resource.
 
 ## Databases
 
@@ -274,7 +274,7 @@ backup = "private_backups"
 
 | Field    | Purpose                                                                                                                                                                                                                                                                                         |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `backup` | Private S3 storage resource that receives the database's encrypted PostgreSQL backups, instead of the deploying environment's `backup.storage`. It must use provider `s3` and no `public_base_url`. Without either, the database is not backed up; removing them and deploying stops its backups. |
+| `backup` | Private object storage resource that receives the database's encrypted PostgreSQL backups, instead of the deploying environment's `backup.storage`. It must use provider `s3` and no `public_base_url`. Without either, the database is not backed up; removing them and deploying stops its backups. |
 
 `id`, `server`, and `access` are rejected: run `tako db list` to see where databases live. Binding and database names start with a lowercase letter and contain lowercase letters, digits, `-`, and `_`, at most 63 characters. SQL migrations live in `migrations/` (see [Migrations](/databases/#migrations)). Production SQL bindings require the SDK. In Compose, enable it with `x-tako.sdk: true` on each service that needs access. See [Databases](/databases/).
 
@@ -304,7 +304,7 @@ backup = "private_backups"
 
 Development uses `[envs.development].kv` when it is set; otherwise it binds every `kv` name used by any environment, taking the store from the first environment in name order. `tako dev` and `tako run` share local JetStream namespaces. `.tako/data/kv/<store-name>/namespace` records the namespace ID.
 
-`[kv.<name>]` is optional and has one field, `backup`: the private S3 storage resource that receives the store's encrypted snapshots, instead of the deploying environment's `backup.storage`, with the same rules as `[db.<name>].backup`. A name cannot have both a `[db.<name>]` and a `[kv.<name>]` table. `tako kv delete` removes a deleted store's bindings and `[kv.<name>]` table and preserves the rest of the file. Production KV bindings require the SDK. In Compose, enable it with `x-tako.sdk: true` on each service that needs access. See [KV stores](/kv/).
+`[kv.<name>]` is optional and has one field, `backup`: the private object storage resource that receives the store's encrypted snapshots, instead of the deploying environment's `backup.storage`, with the same rules as `[db.<name>].backup`. A name cannot have both a `[db.<name>]` and a `[kv.<name>]` table. `tako kv delete` removes a deleted store's bindings and `[kv.<name>]` table and preserves the rest of the file. Production KV bindings require the SDK. In Compose, enable it with `x-tako.sdk: true` on each service that needs access. See [KV stores](/kv/).
 
 ## Backups
 
@@ -319,7 +319,7 @@ endpoint = "https://example.r2.cloudflarestorage.com"
 region = "auto"
 ```
 
-`backup` names the default backup storage of the hosted databases and KV stores the environment binds, unless `[db.<name>].backup` or `[kv.<name>].backup` names another. Files in the app's data directories are not backed up. See [Backups](/backups/) for SQL and KV recovery commands.
+Backups default to [network storage](/storage/#network-storage). Set `backup.storage` for an environment or use `[db.<name>].backup` or `[kv.<name>].backup` for an individual resource. The most specific setting wins.
 
 Backup storage must be private S3-compatible storage. `public_base_url` and local storage are rejected for backups. Backup resources are not exposed to `tako.storages` unless they are also listed in `[envs.<env>].storages`.
 

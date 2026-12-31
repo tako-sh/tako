@@ -243,7 +243,7 @@ tako deploy --env production --dry-run --json
 
 [Project settings](/deployment/#build-images) determine which images to build or pull. The CLI sends built images directly to the target servers. To use a prebuilt image, set `image` in `tako.toml` or on the service in the Compose file.
 
-`tako deploy` uses the environment's [network](#choosing-a-network) and records its ID in `[envs.<env>].network` in the selected project file; in an interactive terminal it offers to add a server when that network has none yet. Builds images on the client, transfers them over signed HTTPS, prepares every mapped server, runs the optional release command on the leader, rolls instances, and finalizes the release. Before a release command, Tako requests a backup of each bound [database](/databases/) and [KV store](/kv/) with backup storage configured. `--env` defaults to `production`. `development` is reserved for `tako dev`. Deploy requires the CLI, server, and release manifest to use the same protocol version; a mismatch fails before release commands, workflows, or app processes start. `--yes` skips confirmation.
+`tako deploy` uses the environment's [network](#choosing-a-network) and records its ID in `[envs.<env>].network` in the selected project file; in an interactive terminal it offers to add a server when that network has none yet. Builds images on the client, transfers them over signed HTTPS, prepares every mapped server, runs the optional release command on the leader, rolls instances, and finalizes the release. Before a release command, Tako requests a backup of each bound [database](/databases/) and [KV store](/kv/) using the network bucket or an explicit backup override. `--env` defaults to `production`. `development` is reserved for `tako dev`. Deploy requires the CLI, server, and release manifest to use the same protocol version; a mismatch fails before release commands, workflows, or app processes start. `--yes` skips confirmation.
 
 On a network with one trusted server, a full client's deploy can create missing app SQL databases. A successful JSON deploy reports each new database in `created_databases` with its name and server. With multiple trusted servers, choose a home using `tako db create <name> --server <server>`. A restricted deploy client needs a full client to provision database access first.
 
@@ -307,8 +307,12 @@ Rollback checks each target's local archive, keeps its currently applied secrets
 
 ## Networks
 
+Use a full client to connect [network storage](/storage/#network-storage) after server pairing. The CLI prompts for both key fields. For automation, supply two lines over standard input with `--credentials-stdin`. The region defaults to `auto`.
+
 ```bash
 tako network create <name> [--alias <alias>]
+tako network storage set --endpoint <https-url> --bucket <bucket> [--region <region>] [--path-style] [--credentials-stdin] [--network <alias-or-id>]
+tako network storage show [--network <alias-or-id>]
 tako network client add <name> [--network <alias-or-id>] [--deploy <app/env>]... [--expires-in <seconds>] [--identity] [--yes]
 tako network client list [--network <alias-or-id>] [--all]
 tako network client revoke <name> [--network <alias-or-id>] [--include-invited] [--yes]
@@ -422,9 +426,9 @@ tako storage add <binding> [--env <env>] [--resource <resource>] [--provider s3|
 tako storage credentials <resource> [--env <env>] [--access-key-id <value>] [--secret-access-key <value>] [--expires-on <when>]
 ```
 
-Storage commands default to `--env production` and `--provider s3`.
+Storage commands default to `--env production` and `--provider s3`. The latter selects the S3-compatible protocol, including for Cloudflare R2. Use `--provider local` for development.
 
-`storage add` writes the app binding to `tako.toml`. For S3 resources it also writes resource metadata and encrypted credentials. `storage credentials` rotates credentials for an existing top-level S3 resource without adding an app binding, which is useful for backup-only resources.
+`storage add` writes the app binding to `tako.toml`. For object storage it also writes resource metadata and encrypted credentials. `storage credentials` rotates credentials for an existing object storage resource without adding an app binding, which is useful for backup-only resources.
 
 ## Databases
 

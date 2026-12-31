@@ -164,7 +164,7 @@ backup = { storage = "backups" }
 backup = "kv-backups" # overrides [envs.production].backup.storage for this store
 ```
 
-A full client's deploy configures the store's backups. The server checks for changes every 10 seconds. Without backup storage, losing every replica loses the store.
+The server checks for changes every 10 seconds. Backups use [network storage](/storage/#network-storage) unless a full client deploys an explicit override.
 
 Use the store name (`auth-sessions`) to update the backup now and check the latest confirmed backup.
 

@@ -211,10 +211,8 @@ const uploadUrl = await tako.storages.uploads.createUploadUrl("avatars/u_123.png
 });
 ```
 
-Storage URLs are private by default. S3-compatible bindings use SigV4; local
-bindings use signed app-local GET/PUT routes under `/_tako/storages/<binding>/<key>`.
-Local objects belong to their server and are not backed up; use S3-compatible
-storage when objects must survive losing the server.
+Storage URLs are private by default. Use `local` for loopback S3 in development and an explicit app S3 binding for deployment. Both use SigV4. Keep the private network storage credentials out of app bindings.
+
 `createImageUrl(key, { public: true, width })` uses the storage `public_base_url`
 and the public image optimizer. `createImageSrcSet(key, { public: true, width,
 layout })` returns responsive public image attributes. Private storage image

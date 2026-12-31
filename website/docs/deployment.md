@@ -11,7 +11,7 @@ Provision a supported Linux host and enroll private management access using [Ser
 
 ## Add A Server
 
-Use [Native networks](/networks/) to create a network and enroll a host.
+Use [Native networks](/networks/) to enroll a host and connect [network storage](/storage/#network-storage). Deployment preflight checks that each target can write and read the bucket.
 
 ## Configure An Environment
 
@@ -109,13 +109,11 @@ The CLI counts release metadata and the compressed archives of all distinct imag
 
 ### Retained image layers
 
-For builds from source, run `tako deploy` from your checkout or CI runner. The CLI sends the build directly to each selected server. You can deploy without an image registry, an object storage bucket or a Tako Platform account.
+The CLI sends the build to each selected server using the signed deployment connection. The server verifies the upload and writes compressed layers and reconstruction metadata to the private network bucket. Identical bytes share one SHA-256 object. Deployments only advertise reusable layers from the same app and environment.
 
-Each server stores identical layer bytes once in a private, content-addressed store. Different apps can share those bytes on disk. Uploads can only reuse layers from the authorized app and environment. A new app still uploads its layers even when another app has the same base image.
+A server retains a small release index, the active runtime image and any persistent volumes. Cold imports download and verify the referenced objects. A bucket outage blocks deployments, cold imports and backups. Running containers and already loaded images remain available.
 
-Each retained release keeps its own image index and hard links to its layers. Rollback can reconstruct an uploaded image after the runtime cache is cleared. Removing an old release frees a layer for garbage collection only after the last release using it is gone. Keep the image store and app archives on the same filesystem with hard link support.
-
-The network shares release IDs, image digests and server locations through Raft. Each server keeps the image bytes locally. If a server fails, another target that already received the release can use its own copy. A new server needs a deployment from the project or a configured image. Losing the only copy of a local build requires a rebuild or restoration from backup.
+Raft carries release metadata. New servers still need a deployment. No peer image port, external registry account or Tako Platform subscription is required. Local release pruning leaves shared bucket objects intact. There is currently no automatic garbage collection of completed image objects.
 
 ### Generated images
 
@@ -248,7 +246,7 @@ Cleanup moves a directory out of the reusable release path before deleting its c
 
 Tako normally keeps up to 10 finalized releases per app and environment, including the active release. Inactive releases expire after 30 days. Active releases and releases still in use stay protected. Pending preparations do not count toward the limit. An abandoned preparation becomes eligible for cleanup after 30 days, even if the first deployment never registered the app.
 
-When the filesystem holding the server data directory falls below 15% available space, Tako prunes the oldest eligible release across all apps and environments. Each minute it removes at most one extra release, collects unused layers and checks space again on the next sweep. It stops at 20% available space or when no eligible releases remain. This extra cleanup preserves the three newest finalized releases per app and environment. The usual 30-day expiration still applies.
+When the filesystem holding the server data directory falls below 15% available space, Tako prunes the oldest eligible release across all apps and environments. Each minute it removes at most one extra release and checks space again on the next sweep. It stops at 20% available space or when no eligible releases remain. This extra cleanup preserves the three newest finalized releases per app and environment. The usual 30-day expiration still applies.
 
 Run `tako release list --env production` to check which versions remain available for rollback. Rollback requires retained image metadata. Directory-only releases are unsupported, and their inactive working directories are eligible for cleanup.
 

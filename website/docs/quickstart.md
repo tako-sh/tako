@@ -73,6 +73,13 @@ tako status --network production --json
 
 Allow inbound HTTPS (TCP 443 by default) and WireGuard (UDP 51820 by default) on your server and provider firewall. If the server is behind NAT, configure the reachable endpoints when running the installer. See [Server setup](/servers/#server-setup).
 
+Connect a private [S3-compatible bucket](/storage/#network-storage) once per network. Substitute your endpoint, region and bucket name. A full client enters the access key ID and secret key at the prompts.
+
+```bash
+tako network storage set --network production --endpoint https://s3.us-east-1.amazonaws.com --region us-east-1 --bucket my-private-bucket
+tako network storage show --network production
+```
+
 ## First deployment
 
 Run the following commands from your app directory.
