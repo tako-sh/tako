@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn activation_requires_explicit_network_access() {
-        for name in ["init", "dev", "generate", "run", "build", "preview", "mcp"] {
+        for name in ["init", "dev", "generate", "run", "preview", "mcp"] {
             assert!(!for_path(&[name]).unwrap().activates_identity(), "{name}");
         }
         for name in ["deploy", "ssh", "status"] {

@@ -119,3 +119,6 @@ async fn serve(
     headers.insert("access-control-expose-headers", "ETag".parse().unwrap());
     Ok(response)
 }
+
+#[cfg(test)]
+mod tests;

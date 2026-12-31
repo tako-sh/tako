@@ -2,6 +2,7 @@
 //! database descriptor, application environment or deployment client.
 use crate::ServerState;
 use std::path::Path;
+use tako_compose::image_bundle::retained::Store;
 use tako_core::StorageBinding;
 use tako_network::shared::{NETWORK_STORE, RecordKind, STORAGE_SCOPE};
 
@@ -41,11 +42,18 @@ impl ServerState {
         if self.native_services.get().is_none() {
             return Ok(None);
         }
-        let mut network = resolve(&self.runtime.data_dir).await?;
-        network.access_key_id = None;
-        network.secret_access_key = None;
-        Ok(Some(network))
+        Ok(Some(backup_reference(
+            resolve(&self.runtime.data_dir).await?,
+        )))
     }
+}
+
+// Keep the exact destination for restore and fencing. Scheduled operations
+// resolve the current credentials, including rotations after the last deploy.
+fn backup_reference(mut binding: StorageBinding) -> StorageBinding {
+    binding.access_key_id = None;
+    binding.secret_access_key = None;
+    binding
 }
 
 pub(crate) async fn backup_credentials(
@@ -55,7 +63,13 @@ pub(crate) async fn backup_credentials(
     if destination.access_key_id.is_some() {
         return Ok(destination.clone());
     }
-    let current = resolve(&state.runtime.data_dir).await?;
+    check_destination(destination, resolve(&state.runtime.data_dir).await?)
+}
+
+fn check_destination(
+    destination: &StorageBinding,
+    current: StorageBinding,
+) -> Result<StorageBinding, String> {
     if destination.resource != current.resource
         || !tako_core::same_backup_destination(destination, &current)
     {
@@ -66,8 +80,6 @@ pub(crate) async fn backup_credentials(
     }
     Ok(current)
 }
-
-use tako_compose::image_bundle::retained::Store;
 
 pub(crate) async fn images(data: &Path) -> Result<Store, String> {
     #[cfg(test)]
@@ -100,4 +112,31 @@ pub(crate) fn archive_store(
         }
         images(apps.parent().ok_or("Missing server root")?).await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_storage_rotates_backup_keys_without_redirecting_an_existing_backup() {
+        let mut binding: StorageBinding = serde_json::from_value(serde_json::json!({
+            "resource":"fleet","provider":"s3","bucket":"private",
+            "region":"us-east-1","endpoint":"https://s3.example.test",
+            "access_key_id":"example","secret_access_key":"old"
+        }))
+        .unwrap();
+        let destination = backup_reference(binding.clone());
+        assert!(destination.access_key_id.is_none() && destination.secret_access_key.is_none());
+        binding.secret_access_key = Some("new".into());
+        assert_eq!(
+            check_destination(&destination, binding.clone()).unwrap(),
+            binding
+        );
+        let mut other = binding.clone();
+        other.resource = Some("another-network".into());
+        assert!(check_destination(&destination, other).is_err());
+        binding.bucket = Some("other".into());
+        assert!(check_destination(&destination, binding).is_err());
+    }
 }
