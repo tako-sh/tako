@@ -1,4 +1,6 @@
 mod process;
+#[cfg(target_os = "linux")]
+mod sandbox;
 use std::{sync::LazyLock, time::Duration};
 use tako_images::{
     ImageError, TransformLimits, TransformOptions, TransformedImage,
@@ -26,6 +28,8 @@ pub fn serve(path: &std::path::Path) -> Result<(), String> {
     socket
         .set_write_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    sandbox::deny_new_sockets().map_err(|e| format!("Install image worker socket filter: {e}"))?;
     tako_images::worker::serve(&socket, &socket)
 }
 

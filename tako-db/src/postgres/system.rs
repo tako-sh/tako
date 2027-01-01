@@ -405,10 +405,7 @@ mod tests {
         assert_eq!(spec.mounts[0].source, init.mounts[0].source);
         assert_eq!(spec.labels["sh.tako.version"], IMAGE);
         let mut spoof = writer(INSTANCE);
-        spoof.labels.retain(|(key, _)| key != "sh.tako.kind");
-        spoof
-            .labels
-            .push(("sh.tako.compose.project".into(), INSTANCE.into()));
+        spoof.volume_project = Some("tako-other-project".into());
         assert!(Spec::try_from(spoof).is_err());
     }
 }
