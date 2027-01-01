@@ -163,7 +163,7 @@ pub(super) fn spawn_management_socket(
     socket_listener: std::os::unix::net::UnixListener,
     config: Option<&tako_network::NodeConfig>,
 ) {
-    use crate::socket::{LocalRequest, Response};
+    use crate::socket::{DirectoryAction, LocalRequest, Response};
     let identity = config.map(|c| (c.network.id.clone(), c.server_id.clone()));
     rt.spawn(async move {
         if let Err(e) = SocketServer::serve(socket_listener, move |cmd| {
@@ -182,9 +182,19 @@ pub(super) fn spawn_management_socket(
                         }
                         // Never acquire the management lock here. Its holder
                         // may itself be waiting for a local directory read.
-                        match state.databases.brokers.confirm(request.decision).await {
-                            Ok(()) => Response::ok(()),
-                            Err(error) => Response::error(error.to_string()),
+                        let brokers = &state.databases.brokers;
+                        match request.action {
+                            DirectoryAction::Confirm(change) => match brokers.confirm(change).await
+                            {
+                                Ok(()) => Response::ok(()),
+                                Err(error) => Response::error(error.to_string()),
+                            },
+                            DirectoryAction::RecordsSince(index) => Response::ok(
+                                brokers
+                                    .records_since(index)
+                                    .as_ref()
+                                    .map(|(at, records)| (*at, records.as_slice())),
+                            ),
                         }
                     }
                 }

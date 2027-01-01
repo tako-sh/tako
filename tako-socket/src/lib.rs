@@ -93,11 +93,30 @@ where
     Fut: Future<Output = Resp>,
     InvalidResp: Fn(std::io::Error) -> Resp,
 {
+    serve_jsonl_connection_with_limit(stream, DEFAULT_MAX_LINE_BYTES, handler, invalid_response)
+        .await
+}
+
+/// The private agent socket also accepts sealed directory records containing
+/// a wrapped key per recipient. Keep all other protocols at the default bound.
+pub async fn serve_jsonl_connection_with_limit<Req, Resp, F, Fut, InvalidResp>(
+    stream: UnixStream,
+    max_bytes: usize,
+    handler: F,
+    invalid_response: InvalidResp,
+) -> std::io::Result<()>
+where
+    Req: DeserializeOwned,
+    Resp: Serialize,
+    F: Fn(Req) -> Fut,
+    Fut: Future<Output = Resp>,
+    InvalidResp: Fn(std::io::Error) -> Resp,
+{
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
 
     loop {
-        let Some(req) = (match read_json_line::<_, Req>(&mut reader).await {
+        let Some(req) = (match read_json_line_with_limit::<_, Req>(&mut reader, max_bytes).await {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 let resp = invalid_response(e);

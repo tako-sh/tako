@@ -44,7 +44,9 @@ impl From<PeerMap> for Membership {
 pub type Members = Arc<dyn Fn() -> Membership + Send + Sync>;
 const CONTROL: u16 = 9851;
 // Compacted control snapshots include base64 and placement credentials.
-const MAX_FRAME: usize = 8 * 1024 * 1024;
+// A snapshot contains up to 8 MiB of sealed records plus placements,
+// claims and Raft framing. The protobuf is base64 encoded on the wire.
+const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_ORDINARY: usize = 512 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -155,18 +157,32 @@ impl Brokers {
     }
 
     pub async fn confirm(&self, decision: crate::Decision) -> Result<()> {
-        if let crate::Decision::Retire(target) = decision {
-            for broker in self.admitted.values() {
-                let status = broker.status();
-                if status.phase == Phase::Serving
-                    && status.hosts.contains(&target)
-                    && !broker.replicas_ready(&status, Some(target)).await
-                {
-                    return Err("surviving JetStream replicas are not current".into());
+        // The private caller has a six-second read deadline. A slow replica
+        // probe must not start a removal after that caller has given up.
+        timeout(Duration::from_secs(5), async {
+            if let crate::Decision::Retire(target) = decision {
+                for broker in self.admitted.values() {
+                    let status = broker.status();
+                    if status.phase == Phase::Serving
+                        && status.hosts.contains(&target)
+                        && !broker.replicas_ready(&status, Some(target)).await
+                    {
+                        return Err("surviving JetStream replicas are not current".into());
+                    }
                 }
             }
-        }
-        self.writer.confirm(decision).await
+            self.writer.confirm(decision).await
+        })
+        .await
+        .map_err(|_| "could not confirm the directory change with a quorum")?
+    }
+
+    /// Only the local, authenticated network writer reads this projection.
+    pub fn records_since(
+        &self,
+        index: u64,
+    ) -> Option<(u64, Arc<Vec<tako_network::shared::SharedRecord>>)> {
+        self.writer.since(index)
     }
 
     pub fn take_reservation(
@@ -1016,7 +1032,7 @@ async fn listen(ip: IpAddr, members: Members, tx: mpsc::Sender<Event>) -> Result
                 stream.read_exact(&mut data).await?;
                 let frame = serde_json::from_slice(&data)?;
                 match &frame {
-                    Frame::Raft(_) => {}
+                    Frame::Raft(_) | Frame::Decide(crate::Decision::Publish { .. }) => {}
                     Frame::Report(report)
                         if len <= crate::catalog::MAX_REPORT && report.valid() => {}
                     Frame::Report(_) => return Err("invalid deployment report".into()),
@@ -1166,10 +1182,11 @@ mod tests {
         assert!(!brokers.take_reservation("main", &initial, engine));
         assert_eq!(reserve(2).await.unwrap(), initial);
         assert!(brokers.take_reservation("main", &initial, engine));
-        let delete = crate::Decision::Vacate {
-            name: "main".into(),
-            revision: 2,
-        };
+        brokers
+            .confirm(crate::decisions::database("main", 1))
+            .await
+            .unwrap();
+        let delete = crate::decisions::database("main", 2);
         brokers.confirm(delete.clone()).await.unwrap();
         assert!(reserve(3).await.is_err());
         let next = brokers
@@ -1179,16 +1196,8 @@ mod tests {
         assert_ne!(next, initial);
         brokers.confirm(delete).await.unwrap();
         assert!(brokers.take_reservation("main", &next, engine));
-        brokers
-            .confirm(crate::Decision::Storage([1; 32]))
-            .await
-            .unwrap();
-        assert!(
-            brokers
-                .confirm(crate::Decision::Storage([2; 32]))
-                .await
-                .is_err()
-        );
+        brokers.confirm(crate::decisions::storage(1)).await.unwrap();
+        assert!(brokers.confirm(crate::decisions::storage(2)).await.is_err());
         assert!(!brokers.primary().requested.load(Ordering::Acquire));
         brokers.stop();
     }

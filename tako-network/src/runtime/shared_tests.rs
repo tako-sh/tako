@@ -129,17 +129,75 @@ fn populated_observed_secrets_repair_replication_in_one_snapshot() {
 }
 
 #[test]
+fn lost_quorum_reply_retries_the_same_ciphertext_after_restart() {
+    use crate::shared::{RecordKind, SharedRecord};
+    static COMMITTED: std::sync::Mutex<Option<SharedRecord>> = std::sync::Mutex::new(None);
+    let fixture = Fixture::new();
+    let mutation = secret_mutation(
+        &fixture,
+        "shop/production",
+        RecordKind::WorkspaceSecret,
+        "TOKEN",
+        Some("sealed on the issuer"),
+    );
+    let publish = || RpcRequest::PublishRecord(Box::new(mutation.clone()));
+    let mut runtime = fixture.open();
+    runtime.confirm = |_, change| {
+        let DirectoryChange::Publish {
+            record,
+            storage: None,
+        } = change
+        else {
+            panic!("expected sealed publication")
+        };
+        assert!(
+            !serde_json::to_string(record)
+                .unwrap()
+                .contains("sealed on the issuer")
+        );
+        *COMMITTED.lock().unwrap() = Some(record.clone());
+        Err(RuntimeError::Transport)
+    };
+    assert!(matches!(
+        fixture.call(&mut runtime, &fixture.admin, publish(), 10),
+        Err(RuntimeError::Transport)
+    ));
+    drop(runtime);
+    assert!(fixture.store.0.borrow().shared.records.is_empty());
+    let mut runtime = fixture.open();
+    runtime.confirm = |_, change| {
+        let DirectoryChange::Publish { record, .. } = change else {
+            unreachable!()
+        };
+        assert_eq!(COMMITTED.lock().unwrap().as_ref(), Some(record));
+        Ok(())
+    };
+    fixture
+        .call(&mut runtime, &fixture.admin, publish(), 11)
+        .unwrap();
+    assert_eq!(
+        fixture.store.0.borrow().shared.records,
+        vec![COMMITTED.lock().unwrap().take().unwrap()]
+    );
+}
+
+#[test]
 fn directory_conflicts_leave_no_signed_record_or_success_receipt() {
     use crate::shared::{DATABASE_SCOPE, NETWORK_STORE, RecordKind, STORAGE_SCOPE};
     let fixture = Fixture::new();
     let mut runtime = fixture.open();
     runtime.confirm = |_, change| {
         match change {
-            DirectoryChange::Storage("binding")
-            | DirectoryChange::Vacate {
-                name: "shop",
-                revision: 1,
+            DirectoryChange::Publish {
+                storage: Some("binding"),
+                ..
             } => {}
+            DirectoryChange::Publish {
+                record,
+                storage: None,
+            } if record.address.name == "shop"
+                && record.revision == 1
+                && record.plaintext.is_none() => {}
             _ => panic!("unexpected decision"),
         }
         Err(RuntimeError::Conflict("directory"))
@@ -1046,7 +1104,10 @@ fn workspace_bindings_isolate_projects_and_pin_only_relevant_records() {
     assert!(!shared.contains(secret));
     drop(runtime);
     let mut runtime = fixture.open();
-    assert_eq!(runtime.scope_secrets(&shop, &[]).unwrap().digest, old.digest);
+    assert_eq!(
+        runtime.scope_secrets(&shop, &[]).unwrap().digest,
+        old.digest
+    );
     assert!(
         runtime
             .scope_secrets(&other, &[])
@@ -1068,18 +1129,41 @@ fn workspace_bindings_isolate_projects_and_pin_only_relevant_records() {
 
 #[test]
 fn network_storage_is_sealed_and_scoped_to_the_server_and_full_members() {
-    use crate::shared::{STORAGE_SCOPE, NETWORK_STORE, RecordKind};
-    let fixture=Fixture::new();
-    let mut runtime=fixture.open();
-    let mutation=secret_mutation(&fixture, STORAGE_SCOPE, RecordKind::NetworkStorage, NETWORK_STORE, Some("private bucket"));
-    fixture.call(&mut runtime,&fixture.admin,RpcRequest::PublishRecord(Box::new(mutation)),10).unwrap();
-    let record=fixture.store.0.borrow().shared.records[0].clone();
+    use crate::shared::{NETWORK_STORE, RecordKind, STORAGE_SCOPE};
+    let fixture = Fixture::new();
+    let mut runtime = fixture.open();
+    let mutation = secret_mutation(
+        &fixture,
+        STORAGE_SCOPE,
+        RecordKind::NetworkStorage,
+        NETWORK_STORE,
+        Some("private bucket"),
+    );
+    fixture
+        .call(
+            &mut runtime,
+            &fixture.admin,
+            RpcRequest::PublishRecord(Box::new(mutation)),
+            10,
+        )
+        .unwrap();
+    let record = fixture.store.0.borrow().shared.records[0].clone();
     assert!(record.plaintext.is_none());
-    let project:crate::ProjectEnv="shop/production".parse().unwrap();
-    assert!(!record.address.readable(&Permissions::deploy([project.clone()])));
-    assert!(runtime.scope_secrets(&project,&[]).unwrap().values.is_empty());
-    let scope=STORAGE_SCOPE.parse().unwrap();
-    let values=runtime.scope_secrets(&scope,&[]).unwrap().values;
-    assert_eq!(values.len(),1);
-    assert_eq!(&*values[0].content.value,"private bucket");
+    let project: crate::ProjectEnv = "shop/production".parse().unwrap();
+    assert!(
+        !record
+            .address
+            .readable(&Permissions::deploy([project.clone()]))
+    );
+    assert!(
+        runtime
+            .scope_secrets(&project, &[])
+            .unwrap()
+            .values
+            .is_empty()
+    );
+    let scope = STORAGE_SCOPE.parse().unwrap();
+    let values = runtime.scope_secrets(&scope, &[]).unwrap().values;
+    assert_eq!(values.len(), 1);
+    assert_eq!(&*values[0].content.value, "private bucket");
 }

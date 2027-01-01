@@ -283,29 +283,9 @@ impl<S: RegistryStore> ServerRuntime<S> {
             if SHARED_PUBLICATIONS.count(&txn)? >= MAX_PUBLICATION_RECEIPTS {
                 return Err(RuntimeError::Capacity("publication receipts"));
             }
-            // Only confirmed changes enter the durable outbox. A retry can
-            // finish publishing that exact revision without another proposal.
-            match mutation.address.kind {
-                crate::shared::RecordKind::NetworkStorage => {
-                    let binding = content.as_ref().ok_or(RuntimeError::Invalid(
-                        "network storage cannot be disconnected",
-                    ))?;
-                    (self.confirm)(&self.config, DirectoryChange::Storage(&binding.value))?;
-                }
-                crate::shared::RecordKind::Database
-                    if content.is_none()
-                        && mutation.address.scope.as_str() == crate::shared::DATABASE_SCOPE =>
-                {
-                    (self.confirm)(
-                        &self.config,
-                        DirectoryChange::Vacate {
-                            name: &mutation.address.name,
-                            revision,
-                        },
-                    )?;
-                }
-                _ => {}
-            }
+            // Journal the exact ciphertext before proposing. A timeout can
+            // mean the quorum committed and the reply was lost. Pending
+            // entries are private and never enter read or replication paths.
             SHARED_PUBLICATIONS.put(
                 &txn,
                 &id,
@@ -316,8 +296,31 @@ impl<S: RegistryStore> ServerRuntime<S> {
             publication
         };
         if let Some(record) = &publication.pending {
-            // The durable outbox commit precedes publication. After a lost
-            // response, retry uses the original revision and ciphertext.
+            // The destination hash, any claim release and the sealed value
+            // become authoritative in the same entry. Credentials stay here.
+            let binding = if record.address.kind == crate::shared::RecordKind::NetworkStorage {
+                let bytes = record
+                    .open(
+                        &SharedSnapshot::empty(self.config.network.id.clone()),
+                        &self.keys,
+                        &self.config.server_id,
+                    )?
+                    .ok_or(RuntimeError::Invalid(
+                        "network storage cannot be disconnected",
+                    ))?;
+                Some(serde_json::from_slice::<crate::shared::RecordContent>(
+                    &bytes,
+                )?)
+            } else {
+                None
+            };
+            (self.confirm)(
+                &self.config,
+                DirectoryChange::Publish {
+                    record,
+                    storage: binding.as_ref().map(|content| content.value.as_str()),
+                },
+            )?;
             self.store.append_record(record)?;
             let state = self.shared_snapshot()?;
             if state

@@ -15,7 +15,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use crate::unix::AcceptBackoff;
 
-use tako_socket::serve_jsonl_connection;
+use tako_socket::serve_jsonl_connection_with_limit;
 
 // Re-export protocol types from tako-core for shared use
 pub use tako_core::{
@@ -29,7 +29,13 @@ pub use tako_core::{
 pub(crate) struct DirectoryRequest {
     pub network: tako_network::NetworkId,
     pub server: tako_network::DeviceId,
-    pub decision: tako_broker::Decision,
+    pub action: DirectoryAction,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum DirectoryAction {
+    Confirm(tako_broker::Decision),
+    RecordsSince(u64),
 }
 
 #[derive(serde::Deserialize)]
@@ -228,8 +234,9 @@ where
     F: Fn(C) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response> + Send + 'static,
 {
-    serve_jsonl_connection(
+    serve_jsonl_connection_with_limit(
         stream,
+        tako_network::shared::MAX_SHARED_BYTES + 4096,
         move |cmd| {
             let handler = handler.clone();
             async move {
@@ -258,7 +265,7 @@ mod tests {
         let identity = DirectoryRequest {
             network: tako_network::NetworkId::random().unwrap(),
             server: "ab".repeat(32).parse().unwrap(),
-            decision: tako_broker::Decision::Retire(7),
+            action: DirectoryAction::Confirm(tako_broker::Decision::Retire(7)),
         };
         let frame = serde_json::to_vec(&identity).unwrap();
         assert!(serde_json::from_slice::<Command>(&frame).is_err());
@@ -267,7 +274,7 @@ mod tests {
         };
         assert_eq!(decoded.network, identity.network);
         assert_eq!(decoded.server, identity.server);
-        assert_eq!(decoded.decision, identity.decision);
+        assert_eq!(decoded.action, identity.action);
         let frame = serde_json::to_vec(&Command::List).unwrap();
         assert!(matches!(
             serde_json::from_slice(&frame).unwrap(),

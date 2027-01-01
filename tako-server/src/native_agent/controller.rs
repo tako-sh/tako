@@ -31,7 +31,6 @@ fn confirm_change(
     config: &RuntimeConfig,
     change: tako_network::runtime::DirectoryChange<'_>,
 ) -> tako_network::api::RuntimeResult<()> {
-    use std::io::{BufRead, BufReader, Read, Write};
     use tako_broker::Decision;
     use tako_network::runtime::DirectoryChange;
     let decision = match change {
@@ -39,34 +38,46 @@ fn confirm_change(
             tako_broker::node_id(&target.to_string())
                 .map_err(|_| RuntimeError::Invalid("server identity"))?,
         ),
-        DirectoryChange::Storage(value) => {
-            Decision::Storage(storage_fingerprint(&config.network.id, value)?)
-        }
-        DirectoryChange::Vacate { name, revision } => Decision::Vacate {
-            name: name.to_string(),
-            revision,
+        DirectoryChange::Publish { record, storage } => Decision::Publish {
+            record: Box::new(record.clone()),
+            destination: storage
+                .map(|value| storage_fingerprint(&config.network.id, value))
+                .transpose()?,
         },
     };
-    let request = crate::socket::DirectoryRequest {
+    directory_call(&crate::socket::DirectoryRequest {
         network: config.network.id.clone(),
         server: config.server_id.clone(),
-        decision,
-    };
+        action: crate::socket::DirectoryAction::Confirm(decision),
+    })
+    .map(|_| ())
+}
+
+fn directory_call(
+    request: &crate::socket::DirectoryRequest,
+) -> tako_network::api::RuntimeResult<serde_json::Value> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let projection = matches!(
+        request.action,
+        crate::socket::DirectoryAction::RecordsSince(_)
+    );
     let exchange = || -> std::io::Result<tako_core::Response> {
         let mut socket =
             std::os::unix::net::UnixStream::connect(crate::socket::installed_socket()?)?;
-        socket.set_read_timeout(Some(Duration::from_secs(6)))?;
+        socket.set_read_timeout(Some(Duration::from_secs(if projection { 1 } else { 6 })))?;
         socket.set_write_timeout(Some(Duration::from_secs(1)))?;
-        serde_json::to_writer(&socket, &request)?;
-        socket.write_all(b"\n")?;
+        let mut message = serde_json::to_vec(request)?;
+        message.push(b'\n');
+        socket.write_all(&message)?;
         let mut line = String::new();
-        BufReader::new(socket.take(4096)).read_line(&mut line)?;
+        BufReader::new(socket.take(tako_network::shared::MAX_SHARED_BYTES as u64 + 4096))
+            .read_line(&mut line)?;
         Ok(serde_json::from_str(&line)?)
     };
     match exchange().map_err(|_| RuntimeError::Transport)? {
-        tako_core::Response::Ok { .. } => Ok(()),
+        tako_core::Response::Ok { data } => Ok(data),
         tako_core::Response::Error { message, .. } => {
-            tracing::warn!(%message, "Directory change not confirmed");
+            tracing::debug!(%message, "Directory change not confirmed");
             Err(RuntimeError::Conflict("network control decision"))
         }
     }
@@ -123,12 +134,17 @@ pub(super) fn worker(
             }
         };
     let mut next = Instant::now();
+    let mut directory_index = 0;
     while !stop.load(Ordering::Acquire) {
         control.progressed.store(true, Ordering::Release);
         if Instant::now() >= next {
             controller.reconcile_or_isolate();
             controller.refresh_services();
             if controller.ready {
+                if let Err(error) = controller.refresh_directory(&mut directory_index) {
+                    controller.note_journal_error(&error);
+                    tracing::debug!(%error,"Waiting for committed directory");
+                }
                 if let Err(error) = now().and_then(|time| {
                     controller
                         .runtime
@@ -292,6 +308,23 @@ impl Controller {
             journal_failed: std::cell::Cell::new(false),
         })
     }
+    // Reuse the network worker's tick. An unavailable agent must not
+    // interrupt membership enforcement or reads of already applied records.
+    fn refresh_directory(&mut self, index: &mut u64) -> tako_network::api::RuntimeResult<()> {
+        let data = directory_call(&crate::socket::DirectoryRequest {
+            network: self.config.network.id.clone(),
+            server: self.config.server_id.clone(),
+            action: crate::socket::DirectoryAction::RecordsSince(*index),
+        })?;
+        if let Some((revision, records)) =
+            serde_json::from_value::<Option<(u64, Vec<tako_network::shared::SharedRecord>)>>(data)?
+        {
+            self.runtime.merge_committed_records(records)?;
+            *index = revision;
+        }
+        Ok(())
+    }
+
     fn note_journal_error(&self, error: &RuntimeError) {
         if error.journal_needs_reopen() {
             self.journal_failed.set(true);

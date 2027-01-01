@@ -243,6 +243,7 @@ impl Controller {
         if !members.voters.contains(&from) && !members.learners.contains(&from) {
             return Ok(());
         }
+        self.decisions().validate_next(&request)?;
         if let crate::Decision::Retire(target) = request {
             // The CLI preflight is advisory. Recheck the actual configuration
             // at the point where only one removal can enter the log.
@@ -585,7 +586,7 @@ impl Controller {
                         Change::Decision(request) => {
                             self.state
                                 .decisions
-                                .apply(request, &mut self.state.databases);
+                                .apply(request, &mut self.state.databases, e.index);
                         }
                         Change::Database(claim) => {
                             self.state
@@ -751,7 +752,8 @@ mod tests {
     }
     #[test]
     fn competing_retirements_and_destinations_have_one_durable_winner() {
-        use crate::Decision::{Retire, Storage};
+        use crate::{Decision::Retire, decisions::storage};
+        let destination = storage(1);
         let dir = tempfile::tempdir().unwrap();
         let open = || -> Nodes {
             (1..=3)
@@ -768,7 +770,7 @@ mod tests {
         for _ in 0..70 {
             tick(&mut nodes);
         }
-        for (first, second) in [(Retire(2), Retire(3)), (Storage([1; 32]), Storage([2; 32]))] {
+        for (first, second) in [(Retire(2), Retire(3)), (destination.clone(), storage(2))] {
             let leader = nodes[&1].leader();
             let node = nodes.get_mut(&leader).unwrap();
             node.decide(1, first.clone()).unwrap();
@@ -791,8 +793,9 @@ mod tests {
         let leader = nodes[&1].leader();
         let node = nodes.get_mut(&leader).unwrap();
         assert!(node.decide(1, Retire(3)).is_err());
-        assert!(node.decide(1, Storage([2; 32])).is_err());
-        node.decide(1, Storage([1; 32])).unwrap();
+        assert!(node.decide(1, storage(2)).is_err());
+        node.decide(1, destination.clone()).unwrap();
+        assert!(node.decisions().confirmed(&destination).unwrap());
         assert!(node.decisions().confirmed(&Retire(2)).unwrap());
     }
 

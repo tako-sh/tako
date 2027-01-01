@@ -37,8 +37,14 @@ yet returns it without the reader's key, and the client asks another server for
 it. The issuing server consumes each single-use invitation. Only full members
 can read or publish secret records.
 
-Secret deletion publishes a tombstone. Publication retries reuse the original
-revision and ciphertext from the durable outbox until the request expires.
+The writer journals the proposed revision and ciphertext privately before
+requesting a Raft commit. Only one successor of each directory revision can
+commit. The writer publishes the record and issues its receipt after quorum
+confirmation. Retries reuse the exact proposal until the request expires.
+Each network worker imports the latest committed records from its local agent
+when the applied directory index changes. This recovers a committed write if
+the issuer dies before publishing it. Recipient key additions still merge
+through peer replication. Secret deletion commits a tombstone.
 See [shared-record publication](tako-network/src/runtime/shared.rs) and the
 [secrets guide](website/docs/secrets.mdx). Host recovery uses
 [`sudo /usr/local/libexec/tako/tako-agent client invite`](website/docs/networks.md#recover-access),
@@ -163,7 +169,7 @@ and executable releases. It rechecks authorization before
 atomically publishing the control metadata and image indexes. The server
 reconstructs `app.json` and the optional Compose model from the control record.
 
-A full client publishes a sealed `NetworkStorage` record at scope `tako/storage`, name `default`. Before publication the native writer has the local agent confirm a Raft decision over its private socket. The decision binds the network to the SHA-256 digest of the serialized `BackupDestination` (provider, bucket, endpoint, region and path style). A different destination or a deletion is rejected. Repeating that destination can rotate the credentials. Servers resolve the sealed binding independently. Deployment preflight writes and reads a marker under `tako/<network-id>/storage`. Only full members can read or rotate the binding.
+A full client publishes a sealed `NetworkStorage` record at scope `tako/storage`, name `default`. The same Raft entry commits the sealed credentials and binds the network to the SHA-256 digest of the serialized `BackupDestination` (provider, bucket, endpoint, region and path style). A different destination or a deletion is rejected. Repeating that destination can rotate the credentials. Servers resolve the sealed binding independently. Deployment preflight writes and reads a marker under `tako/<network-id>/storage`. Only full members can read or rotate the binding.
 
 Within `tako/<network-id>/images/`, each server pins an immutable image index at `manifests/<server-id-sha256>/<index-sha256>` before uploading or reusing compressed layers and reconstruction metadata at `blobs/sha256/<generation>/<digest>`. These SHA-256 digests identify stored bytes. The wire diff ID identifies uncompressed bytes. Each index includes a unique publication ID and the chosen generation. The server seals that same index in `images/<config-digest-hex>/index.json` in the release archive. Cold imports check object digests, config, platform and decompressed layers before runtime import.
 
@@ -689,7 +695,7 @@ also verify a selected Tako revision using its `tako_ref` workflow input.
 
 ## Hosted databases
 
-`ReserveDatabase` claims a name at a vacant directory revision. Before publishing a database deletion, the writer commits the deletion revision through the same control log. This frees the active claim and fences delayed requests for earlier revisions. A retry of the deletion cannot release a later generation. SQL-only networks need no JetStream process for these operations.
+`ReserveDatabase` claims a name at a vacant directory revision. A single entry commits the database tombstone and its deletion revision. This frees the active claim and fences delayed requests for earlier revisions. A retry of the deletion cannot release a later generation. SQL-only networks need no JetStream process for these operations.
 
 One home server owns the routing record for a PostgreSQL database. A database in the network has a generation and a unique name across SQL and KV. The server stores a restricted login in `databases/<name>/database.pg/postgres.json`. A server can start a local PostgreSQL 19 container or connect to the local writer endpoint specified by `TAKO_POSTGRES_URL`. The administrative connection is private to the host.
 
@@ -705,7 +711,7 @@ Full-access clients send `CreateBroker` or `BrokerStatus`. Creation is idempoten
 
 Each workspace admits one broker. The control log keys placements by broker ID. Native DNS reserves `broker.tako` for the default broker and `broker-<name>.tako` for future named brokers. The protected local service export includes `brokers`, a map from each connected, serving broker hostname to one or three sorted, unique, nonzero Raft IDs. The network agent derives AAAA records only from enforced server membership. Records expire with the local export (15 seconds) or membership, whichever expires first. Broker records never enter application leases, Compose DNS, or HTTP routing.
 
-Each server runs a raft-rs controller. The original server initializes the group. The control listener accepts only effective server peers on their private addresses at TCP 9851. Each connection carries a big-endian u32 byte length, a JSON frame and a one-byte receipt. Raft frames carry base64 protobufs up to an 8 MiB encoded frame limit to accommodate snapshots. Release reports are limited to 4 MiB and other frames to 512 KiB. A receipt confirms queueing. A Raft commit requires a voting majority. The receiver checks the Raft sender and destination against the WireGuard peer and local IDs. A redb transaction persists the applied snapshot, vote, term, commit and remaining log suffix before messages are sent. Membership changes admit learners before promoting two caught-up servers together through joint consensus. Extra servers stay learners.
+Each server runs a raft-rs controller. The original server initializes the group. The control listener accepts only effective server peers on their private addresses at TCP 9851. Each connection carries a big-endian u32 byte length, a JSON frame and a one-byte receipt. Raft frames carry base64 protobufs. Raft snapshots and directory proposals have a 16 MiB frame limit to accommodate the 8 MiB shared directory and control state. Release reports are limited to 4 MiB and other frames to 512 KiB. A receipt confirms queueing. A Raft commit requires a voting majority. The receiver checks the Raft sender and destination against the WireGuard peer and local IDs. A redb transaction persists the applied snapshot, vote, term, commit and remaining log suffix before messages are sent. Membership changes admit learners before promoting two caught-up servers together through joint consensus. Extra servers stay learners.
 
 A server revocation requires a committed removal decision before the writer can publish it. The writer checks each serving JetStream stream for current replicas on the surviving hosts. The leader checks the surviving control majority, protects the expansion source and admits one target at a time. A new voter cannot replace an original broker replica in this check until the repair coordinator confirms every stream has caught up. An update and removal cannot take different nodes offline together. A lost update owner can itself be retired. The same target can retry. The decision stays in force until the corresponding membership removal commits. Replacing a voter requires a caught-up learner. A pending removal prevents promotion of that learner if it is the target.
 

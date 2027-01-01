@@ -112,8 +112,10 @@ enum RegistryOperation {
 /// the caller. Replicas consume the resulting signed records as usual.
 pub enum DirectoryChange<'a> {
     Retire(&'a DeviceId),
-    Storage(&'a str),
-    Vacate { name: &'a str, revision: u64 },
+    Publish {
+        record: &'a crate::shared::SharedRecord,
+        storage: Option<&'a str>,
+    },
 }
 
 pub type ConfirmChange = fn(&RuntimeConfig, DirectoryChange<'_>) -> RuntimeResult<()>;
@@ -167,6 +169,19 @@ impl ServerRuntime<RedbStore> {
         Self::open_with_store(keys, config, state_path, confirm, |db| {
             RedbStore::open(db.clone(), bootstrap, initialized)
         })
+    }
+
+    /// Recover the current committed directory even if the issuer died
+    /// before projecting its own write or answering the client.
+    pub fn merge_committed_records(
+        &mut self,
+        records: Vec<crate::shared::SharedRecord>,
+    ) -> RuntimeResult<()> {
+        self.store
+            .merge_replica_shared(&crate::shared::SharedSnapshot {
+                network: self.config.network.id.clone(),
+                records,
+            })
     }
 
     pub fn merge_replica(&mut self, incoming: ReplicaSnapshot) -> RuntimeResult<()> {

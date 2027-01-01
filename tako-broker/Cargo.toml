@@ -10,7 +10,7 @@ publish = false
 default = ["server"]
 server = [
     "dep:getrandom", "dep:libc", "dep:protobuf", "dep:raft", "dep:redb",
-    "dep:serde", "dep:slog", "dep:tako-core", "dep:roka-oci", "dep:tracing",
+    "dep:serde", "dep:slog", "dep:tako-core", "dep:tako-network", "dep:roka-oci", "dep:tracing",
 ]
 testing = ["server"]
 local = ["dep:getrandom", "dep:serde", "dep:tempfile"]
@@ -22,6 +22,7 @@ required-features = ["testing"]
 [dependencies]
 roka-oci = { workspace = true, optional = true }
 tako-core = { path = "../tako-core", optional = true }
+tako-network = { path = "../tako-network", optional = true }
 bytes = "1"
 tempfile = { workspace = true, optional = true }
 async-nats = "0.53"
