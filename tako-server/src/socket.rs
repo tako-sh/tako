@@ -22,8 +22,25 @@ pub use tako_core::{
     BuildStatus, Command, InstanceState, InstanceStatus, ProjectState, ProjectStatus, Response,
 };
 
+/// The native network writer shares the agent's private 0600 socket.
+/// This is deliberately outside the public management command protocol.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DirectoryRequest {
+    pub network: tako_network::NetworkId,
+    pub server: tako_network::DeviceId,
+    pub decision: tako_broker::Decision,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum LocalRequest {
+    Directory(DirectoryRequest),
+    Command(Command),
+}
+
 /// The installer records the service user, home and socket on separate lines.
-fn installed_socket() -> std::io::Result<String> {
+pub(crate) fn installed_socket() -> std::io::Result<String> {
     use std::io::{Error, ErrorKind};
     match std::fs::read_to_string("/usr/local/libexec/tako/install-settings") {
         Ok(settings) => settings
@@ -50,7 +67,7 @@ pub async fn request(path: Option<String>) -> std::io::Result<()> {
         Some(path) => path,
         None => installed_socket()?,
     };
-    let input: Value = read_json_line(&mut BufReader::new(tokio::io::stdin()))
+    let input: Command = read_json_line(&mut BufReader::new(tokio::io::stdin()))
         .await?
         .ok_or_else(|| Error::new(ErrorKind::UnexpectedEof, "missing socket request"))?;
     let reply: Value = tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -146,12 +163,13 @@ impl SocketServer {
     /// Run the accept loop on a pre-bound std listener, dispatching each
     /// connection to `handler`. Converts to tokio internally (must be called
     /// from within a Tokio runtime context).
-    pub async fn serve<F, Fut>(
+    pub async fn serve<C, F, Fut>(
         std_listener: std::os::unix::net::UnixListener,
         handler: F,
     ) -> Result<(), std::io::Error>
     where
-        F: Fn(Command) -> Fut + Send + Sync + 'static,
+        C: serde::de::DeserializeOwned + Send + 'static,
+        F: Fn(C) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Response> + Send + 'static,
     {
         let listener = UnixListener::from_std(std_listener)?;
@@ -201,12 +219,13 @@ impl SocketServer {
     }
 }
 
-async fn handle_connection<F, Fut>(
+async fn handle_connection<C, F, Fut>(
     stream: UnixStream,
     handler: std::sync::Arc<F>,
 ) -> Result<(), std::io::Error>
 where
-    F: Fn(Command) -> Fut + Send + Sync + 'static,
+    C: serde::de::DeserializeOwned + Send + 'static,
+    F: Fn(C) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response> + Send + 'static,
 {
     serve_jsonl_connection(
@@ -233,6 +252,28 @@ mod tests {
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::sleep;
+
+    #[test]
+    fn directory_decisions_are_local_to_the_agent_socket() {
+        let identity = DirectoryRequest {
+            network: tako_network::NetworkId::random().unwrap(),
+            server: "ab".repeat(32).parse().unwrap(),
+            decision: tako_broker::Decision::Retire(7),
+        };
+        let frame = serde_json::to_vec(&identity).unwrap();
+        assert!(serde_json::from_slice::<Command>(&frame).is_err());
+        let LocalRequest::Directory(decoded) = serde_json::from_slice(&frame).unwrap() else {
+            panic!("expected local directory change");
+        };
+        assert_eq!(decoded.network, identity.network);
+        assert_eq!(decoded.server, identity.server);
+        assert_eq!(decoded.decision, identity.decision);
+        let frame = serde_json::to_vec(&Command::List).unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&frame).unwrap(),
+            LocalRequest::Command(Command::List)
+        ));
+    }
 
     #[test]
     #[cfg(unix)]

@@ -262,7 +262,7 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     spawn_workflow_retries(&rt, state.clone());
     spawn_idle_monitoring(&rt, state.clone());
     spawn_certificate_renewals(&rt, state.clone(), args.renewal_interval_hours);
-    spawn_management_socket(&rt, state.clone(), socket_listener);
+    spawn_management_socket(&rt, state.clone(), socket_listener, native_config.as_ref());
     #[cfg(target_os = "linux")]
     if let Some(handoff) = native_handoff {
         let management = rt.block_on(crate::native_management_listener::prepare(

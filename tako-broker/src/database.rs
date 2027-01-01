@@ -28,7 +28,7 @@ impl Reservation {
     pub fn decide(mut self, claims: &Claims, server: u64) -> Result<Option<Claim>> {
         tako_core::validate_database_name(&self.name)?;
         tako_core::validate_database_generation(&self.generation)?;
-        // Bound compacted control snapshots, including the release catalog.
+        // Bound the number of active database claims in a compacted snapshot.
         if claims.len() >= 4096 && !claims.contains_key(&self.name) {
             return Err("database directory capacity reached".into());
         }
@@ -106,7 +106,13 @@ impl Directory {
 
     // Executed only after persisting committed Raft entries. A retry on the
     // same host resumes the original generation and its original backup key.
-    pub fn resolve(&self, claims: &Claims, server: u64, raft_index: u64) {
+    pub fn resolve(
+        &self,
+        claims: &Claims,
+        deleted: &BTreeMap<String, u64>,
+        server: u64,
+        raft_index: u64,
+    ) {
         self.local.lock().retain(|name, (generation, _)| {
             claims.get(name).is_some_and(|claim| {
                 claim.server == server && claim.reservation.generation == *generation
@@ -117,6 +123,16 @@ impl Directory {
         let mut i = 0;
         while i < pending.len() {
             let proposed = &pending[i].reservation;
+            if deleted
+                .get(&proposed.name)
+                .is_some_and(|&r| r > proposed.vacant_revision)
+            {
+                let _ = pending
+                    .swap_remove(i)
+                    .reply
+                    .send(Err("database deleted, sync the network and retry".into()));
+                continue;
+            }
             let Some(claim) = claims.get(&proposed.name) else {
                 i += 1;
                 continue;

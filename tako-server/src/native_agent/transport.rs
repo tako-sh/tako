@@ -365,6 +365,7 @@ mod replication_tests {
                 limits: RuntimeLimits::default(),
             },
             &dir.path().join("runtime.redb"),
+            |_, _| Ok(()),
         )
         .unwrap();
         let state = |value: &str, id: RequestId| ReplicaSnapshot {

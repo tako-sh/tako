@@ -333,6 +333,7 @@ fn actual_method_path_and_nonce_are_checked_by_guarded_runtime() {
         fixture.keys,
         config,
         &temp.path().join("runtime.redb"),
+        |_, _| Ok(()),
     )
     .unwrap();
     let signed = tako_network::api::SignedRequest::sign(
@@ -417,6 +418,7 @@ fn guarded_runtime_retries_exact_durable_denial_after_local_store_recovers() {
                 limits: RuntimeLimits::default(),
             },
             &temp.path().join("runtime.redb"),
+            |_, _| Ok(()),
         )
         .unwrap()
     };
@@ -560,6 +562,7 @@ fn trusted_authority_recheck_does_not_replay_or_consume_the_original_nonce() {
             limits: RuntimeLimits::default(),
         },
         &temp.path().join("runtime.redb"),
+        |_, _| Ok(()),
     )
     .unwrap();
     let signed = SignedRequest::sign(

@@ -6,6 +6,10 @@ mod catalog;
 mod config;
 #[cfg(feature = "server")]
 mod database;
+#[cfg(feature = "server")]
+mod decisions;
+#[cfg(feature = "server")]
+pub use decisions::Decision;
 #[cfg(feature = "local")]
 mod local;
 #[cfg(feature = "server")]

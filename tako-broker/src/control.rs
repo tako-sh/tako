@@ -26,6 +26,7 @@ type Placements = BTreeMap<BrokerId, Placement>;
 #[derive(Serialize, Deserialize)]
 enum Change {
     Database(crate::database::Claim),
+    Decision(crate::Decision),
     Rollout(rollout::State),
     Placement {
         broker: BrokerId,
@@ -37,6 +38,7 @@ enum Change {
 struct State {
     placements: Placements,
     databases: crate::database::Claims,
+    decisions: crate::decisions::Decisions,
     rollout: rollout::State,
 }
 
@@ -229,6 +231,49 @@ impl Controller {
         &self.state.databases
     }
 
+    pub(crate) fn decisions(&self) -> &crate::decisions::Decisions {
+        &self.state.decisions
+    }
+
+    pub(crate) fn decide(&mut self, from: u64, request: crate::Decision) -> Result<()> {
+        if !self.idle() || self.decisions().confirmed(&request)? {
+            return Ok(());
+        }
+        let members = self.members()?;
+        if !members.voters.contains(&from) && !members.learners.contains(&from) {
+            return Ok(());
+        }
+        if let crate::Decision::Retire(target) = request {
+            // The CLI preflight is advisory. Recheck the actual configuration
+            // at the point where only one removal can enter the log.
+            let surviving = |id: &&u64| {
+                **id != target
+                    && members.voters.contains(id)
+                    && (**id == self.node.raft.id
+                        || self
+                            .node
+                            .raft
+                            .prs()
+                            .get(**id)
+                            .is_some_and(|p| p.recent_active && p.matched >= self.applied))
+            };
+            if !members.voters_outgoing.is_empty()
+                || !(members.voters.contains(&target) || members.learners.contains(&target))
+                || members.voters.iter().filter(surviving).count() <= members.voters.len() / 2
+                || self.state.placements.values().any(|p| {
+                    (p.phase == Phase::Expanding && p.source == target)
+                        || (p.hosts.contains(&target)
+                            && p.hosts.iter().filter(surviving).count() <= p.hosts.len() / 2)
+                })
+            {
+                return Ok(());
+            }
+        }
+        self.node
+            .propose(vec![], serde_json::to_vec(&Change::Decision(request))?)?;
+        Ok(())
+    }
+
     pub(crate) fn reserve_database(
         &mut self,
         server: u64,
@@ -239,6 +284,14 @@ impl Controller {
         }
         let members = self.members()?;
         if !members.voters.contains(&server) && !members.learners.contains(&server) {
+            return Ok(());
+        }
+        if self
+            .decisions()
+            .deleted
+            .get(&request.name)
+            .is_some_and(|&r| r > request.vacant_revision)
+        {
             return Ok(());
         }
         if let Some(claim) = request.decide(&self.state.databases, server)? {
@@ -361,6 +414,7 @@ impl Controller {
             .filter(|id| {
                 servers.contains(id)
                     && !revoked.contains(id)
+                    && self.decisions().retiring != Some(*id)
                     && self
                         .node
                         .raft
@@ -514,6 +568,11 @@ impl Controller {
             if !e.data.is_empty() {
                 match e.get_entry_type() {
                     EntryType::EntryNormal => match serde_json::from_slice(&e.data)? {
+                        Change::Decision(request) => {
+                            self.state
+                                .decisions
+                                .apply(request, &mut self.state.databases);
+                        }
                         Change::Database(claim) => {
                             self.state
                                 .databases
@@ -533,6 +592,9 @@ impl Controller {
                         let conf = self.node.apply_conf_change(&change)?;
                         for member in change.get_changes() {
                             if member.get_change_type() == ConfChangeType::RemoveNode {
+                                if self.state.decisions.retiring == Some(member.node_id) {
+                                    self.state.decisions.retiring = None;
+                                }
                                 self.state.rollout.removed(member.node_id, e.index);
                                 // Never expire a create on a timeout. A committed
                                 // removal permanently retires this identity.
@@ -673,6 +735,81 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn competing_retirements_and_destinations_have_one_durable_winner() {
+        use crate::Decision::{Retire, Storage};
+        let dir = tempfile::tempdir().unwrap();
+        let open = || -> Nodes {
+            (1..=3)
+                .map(|id| {
+                    (
+                        id,
+                        Controller::open(&dir.path().join(id.to_string()), "test", id, id == 1)
+                            .unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let mut nodes = open();
+        for _ in 0..70 {
+            tick(&mut nodes);
+        }
+        for (first, second) in [(Retire(2), Retire(3)), (Storage([1; 32]), Storage([2; 32]))] {
+            let leader = nodes[&1].leader();
+            let node = nodes.get_mut(&leader).unwrap();
+            node.decide(1, first.clone()).unwrap();
+            node.decide(2, second.clone()).unwrap();
+            // A proposal or a transport receipt cannot authorize publication.
+            assert!(!node.decisions().confirmed(&first).unwrap());
+            for _ in 0..25 {
+                tick(&mut nodes);
+            }
+            for node in nodes.values() {
+                assert!(node.decisions().confirmed(&first).unwrap());
+                assert!(node.decisions().confirmed(&second).is_err());
+            }
+        }
+        drop(nodes);
+        let mut nodes = open();
+        for _ in 0..70 {
+            tick(&mut nodes);
+        }
+        let leader = nodes[&1].leader();
+        let node = nodes.get_mut(&leader).unwrap();
+        assert!(node.decide(1, Retire(3)).is_err());
+        assert!(node.decide(1, Storage([2; 32])).is_err());
+        node.decide(1, Storage([1; 32])).unwrap();
+        assert!(node.decisions().confirmed(&Retire(2)).unwrap());
+    }
+
+    #[test]
+    fn cannot_retire_the_only_voter_and_a_removed_learner_releases_the_slot() {
+        use crate::Decision::Retire;
+        let dir = tempfile::tempdir().unwrap();
+        let mut nodes: Nodes = (1..=2)
+            .map(|id| {
+                (
+                    id,
+                    Controller::open(&dir.path().join(id.to_string()), "test", id, id == 1)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        for _ in 0..40 {
+            tick(&mut nodes);
+        }
+        let node = nodes.get_mut(&1).unwrap();
+        node.decide(2, Retire(1)).unwrap();
+        node.ready().unwrap();
+        assert!(!node.decisions().confirmed(&Retire(1)).unwrap());
+        node.decide(1, Retire(2)).unwrap();
+        node.ready().unwrap();
+        assert!(node.decisions().confirmed(&Retire(2)).unwrap());
+        node.reconcile(&[1], &[2].into()).unwrap();
+        node.ready().unwrap();
+        assert!(node.decisions().retiring.is_none());
+    }
+
     #[test]
     fn concurrent_database_creates_share_one_winner_across_restart_and_recreate() {
         let dir = tempfile::tempdir().unwrap();

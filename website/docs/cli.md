@@ -376,7 +376,7 @@ Maintenance commands accept the exact selector shown by `network server list --j
 
 Non-interactive removal requires `--yes`. Use `--dry-run` to preview without revoking membership or deleting data. The JSON result includes `network`, `server`, `apps`, and `uninstalled`. If the CLI cannot list the apps, `apps` is `null`. A preview includes `dry_run: true` and describes the planned result.
 
-Before `remove`, the CLI checks that a majority of control voters will remain reachable and agree on membership. A learner has no vote. To remove the original server in a two-server network, add a third server first. Wait for three voters and, if you use a broker, for replication to finish. The CLI protects the original copy during migration. Remove one server at a time and check `tako broker status` before the next removal. `--yes` skips confirmation only.
+Before `remove`, the CLI checks that a majority of control voters will remain reachable and agree on membership. A learner has no vote. To remove the original server in a two-server network, add a third server first. Wait for three voters and, if you use a broker, for replication to finish. The CLI protects the original copy during migration. Raft admits one removal at a time. Retry the same target after an interruption. Check `tako broker status` for a replacement voter before the next removal. `--yes` skips confirmation only.
 
 ## Secrets
 

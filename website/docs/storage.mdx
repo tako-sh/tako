@@ -20,6 +20,8 @@ For Cloudflare R2 use `https://<account-id>.r2.cloudflarestorage.com` with `--re
 
 Enter the access key ID and secret key at the prompts. Automation can supply them as two lines with `--credentials-stdin`. Use `--path-style` if your provider requires it. The region defaults to `auto`. Both the configuring client and the servers must reach the endpoint over HTTPS.
 
+The first connection requires a control quorum and fixes the bucket, endpoint, region and path style for the network. Repeat `tako network storage set` with the same settings to rotate credentials. If two clients try to connect different destinations, only one can succeed.
+
 Grant read, write, list, multipart upload and delete permissions for the dedicated bucket. Tako probes a write and read before publishing credentials and during deployment. Check multipart and delete permissions separately. The network stores sealed credentials. Deploy-only clients and applications never receive them. Use a separate app binding below for user files.
 
 Tako stores release data under `tako/<network-id>/images/` and encrypted database and KV [backups](/backups/) under `_tako/databases/`. Protect the bucket against accidental deletion. Avoid expiration policies on these prefixes. Old and new releases can share layers. You can expire incomplete multipart uploads.

@@ -4,6 +4,27 @@ use parking_lot::RwLock;
 use std::{sync::Arc, time::Duration};
 use tako_broker::{Brokers, PeerMap, stream::Stream};
 
+// stop() signals the workers. Keep their files until the owner lease
+// confirms the control loop and the NATS process have both exited.
+async fn wait_for_shutdown(root: &std::path::Path, owners: &[&str]) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for owner in owners {
+            let lease = std::fs::File::open(root.join(owner).join("owner.lock")).unwrap();
+            loop {
+                match lease.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await
+                    }
+                    Err(error) => panic!("checking {owner} shutdown: {error}"),
+                }
+            }
+        }
+    })
+    .await
+    .expect("broker workers did not stop");
+}
+
 /// Stream elections are independent. A successful KV write does not
 /// establish that the workflow leader has been elected yet.
 async fn wait_for_record(stream: &Stream, sequence: u64) -> Vec<u8> {
@@ -248,6 +269,7 @@ async fn grow_while_preserving_data() {
     );
     recovered.stop();
     nodes[2].stop();
+    wait_for_shutdown(root.path(), &["1", "2", "3"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -302,6 +324,7 @@ async fn many_small_apps_and_restart() {
     let wf = broker.primary().bus.workflows("project0/prod");
     assert_eq!(wf.next(10).unwrap().unwrap().bytes, vec![9; 1024 * 1024]);
     broker.stop();
+    wait_for_shutdown(root.path(), &["broker"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -359,9 +382,16 @@ async fn replace_revoked_voter_and_rebuild_the_third_replica() {
     let four = start(4);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(one.primary().status().voters.contains(&3));
+    // The target is offline. The survivors can commit its retirement but
+    // cannot approve a competing removal before the replacement joins.
+    one.confirm(tako_broker::Decision::Retire(3)).await.unwrap();
+    assert!(two.confirm(tako_broker::Decision::Retire(1)).await.is_err());
     members.write().revoked.insert(3);
     ready(four.clone(), 4).await;
     assert_eq!(four.primary().status().hosts, [1, 2, 4]);
+    four.confirm(tako_broker::Decision::Retire(1))
+        .await
+        .unwrap();
     one.stop();
     assert_eq!(
         wait_for_record(&four.primary().bus.workflows("orders"), 1).await,
@@ -369,4 +399,5 @@ async fn replace_revoked_voter_and_rebuild_the_third_replica() {
     );
     two.stop();
     four.stop();
+    wait_for_shutdown(root.path(), &["1", "2", "3", "4"]).await;
 }

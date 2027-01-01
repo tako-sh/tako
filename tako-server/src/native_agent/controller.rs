@@ -27,6 +27,66 @@ use tako_network::{
 };
 use zeroize::Zeroizing;
 
+fn confirm_change(
+    config: &RuntimeConfig,
+    change: tako_network::runtime::DirectoryChange<'_>,
+) -> tako_network::api::RuntimeResult<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use tako_broker::Decision;
+    use tako_network::runtime::DirectoryChange;
+    let decision = match change {
+        DirectoryChange::Retire(target) => Decision::Retire(
+            tako_broker::node_id(&target.to_string())
+                .map_err(|_| RuntimeError::Invalid("server identity"))?,
+        ),
+        DirectoryChange::Storage(value) => {
+            Decision::Storage(storage_fingerprint(&config.network.id, value)?)
+        }
+        DirectoryChange::Vacate { name, revision } => Decision::Vacate {
+            name: name.to_string(),
+            revision,
+        },
+    };
+    let request = crate::socket::DirectoryRequest {
+        network: config.network.id.clone(),
+        server: config.server_id.clone(),
+        decision,
+    };
+    let exchange = || -> std::io::Result<tako_core::Response> {
+        let mut socket =
+            std::os::unix::net::UnixStream::connect(crate::socket::installed_socket()?)?;
+        socket.set_read_timeout(Some(Duration::from_secs(6)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(1)))?;
+        serde_json::to_writer(&socket, &request)?;
+        socket.write_all(b"\n")?;
+        let mut line = String::new();
+        BufReader::new(socket.take(4096)).read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    };
+    match exchange().map_err(|_| RuntimeError::Transport)? {
+        tako_core::Response::Ok { .. } => Ok(()),
+        tako_core::Response::Error { message, .. } => {
+            tracing::warn!(%message, "Directory change not confirmed");
+            Err(RuntimeError::Conflict("network control decision"))
+        }
+    }
+}
+
+fn storage_fingerprint(
+    network: &tako_network::NetworkId,
+    value: &str,
+) -> tako_network::api::RuntimeResult<[u8; 32]> {
+    let invalid = || RuntimeError::Invalid("network storage binding");
+    let binding: tako_core::StorageBinding = serde_json::from_str(value).map_err(|_| invalid())?;
+    crate::databases::validate_backup_storage(&binding).map_err(|_| invalid())?;
+    if tako_storage::network_id(&binding).map_err(|_| invalid())? != network.to_string() {
+        return Err(invalid());
+    }
+    tako_storage::builder(&binding).map_err(|_| invalid())?;
+    let destination = tako_core::BackupDestination::of(&binding);
+    Ok(Sha256::digest(serde_json::to_vec(&destination)?).into())
+}
+
 pub(super) struct Work {
     pub request: AgentCommand,
     pub reply: tokio::sync::oneshot::Sender<AgentResponse>,
@@ -195,6 +255,7 @@ impl Controller {
                 limits: RuntimeLimits::default(),
             },
             &root.join(JOURNAL),
+            confirm_change,
         )?;
         let known = runtime.snapshot()?;
         let revoked = !serving(&config, &known, now()?)?;
@@ -817,6 +878,32 @@ fn verify_existing_journal(directory: &Directory, root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_identity_excludes_credentials_but_includes_the_entire_destination() {
+        let network = tako_network::NetworkId::random().unwrap();
+        let mut binding = tako_core::StorageBinding {
+            provider: tako_core::StorageProvider::ObjectStorage,
+            resource: Some(network.to_string()),
+            bucket: Some("backups".into()),
+            endpoint: Some("https://objects.example.org".into()),
+            region: Some("us-east-1".into()),
+            force_path_style: true,
+            access_key_id: Some("a".into()),
+            secret_access_key: Some("b".into()),
+            public_base_url: None,
+        };
+        let identity =
+            |binding: &_| storage_fingerprint(&network, &serde_json::to_string(binding).unwrap());
+        let first = identity(&binding).unwrap();
+        binding.access_key_id = Some("next".into());
+        binding.secret_access_key = Some("rotated".into());
+        assert_eq!(identity(&binding).unwrap(), first);
+        binding.bucket = Some("different".into());
+        assert_ne!(identity(&binding).unwrap(), first);
+        binding.resource = Some(tako_network::NetworkId::random().unwrap().to_string());
+        assert!(identity(&binding).is_err());
+    }
 
     fn healthy_dns() -> DnsStatus {
         DnsStatus {

@@ -108,7 +108,18 @@ enum RegistryOperation {
     Mutation,
 }
 
+/// Only the local writer may publish these changes, after authenticating
+/// the caller. Replicas consume the resulting signed records as usual.
+pub enum DirectoryChange<'a> {
+    Retire(&'a DeviceId),
+    Storage(&'a str),
+    Vacate { name: &'a str, revision: u64 },
+}
+
+pub type ConfirmChange = fn(&RuntimeConfig, DirectoryChange<'_>) -> RuntimeResult<()>;
+
 pub struct ServerRuntime<S: RegistryStore> {
+    confirm: ConfirmChange,
     store: S,
     keys: LocalDeviceKeys,
     config: RuntimeConfig,
@@ -151,8 +162,9 @@ impl ServerRuntime<RedbStore> {
         keys: LocalDeviceKeys,
         config: RuntimeConfig,
         state_path: &Path,
+        confirm: ConfirmChange,
     ) -> RuntimeResult<Self> {
-        Self::open_with_store(keys, config, state_path, |db| {
+        Self::open_with_store(keys, config, state_path, confirm, |db| {
             RedbStore::open(db.clone(), bootstrap, initialized)
         })
     }
@@ -224,14 +236,16 @@ impl<S: RegistryStore> ServerRuntime<S> {
         keys: LocalDeviceKeys,
         config: RuntimeConfig,
         state_path: &Path,
+        confirm: ConfirmChange,
     ) -> RuntimeResult<Self> {
-        Self::open_with_store(keys, config, state_path, |_| Ok(store))
+        Self::open_with_store(keys, config, state_path, confirm, |_| Ok(store))
     }
 
     fn open_with_store(
         keys: LocalDeviceKeys,
         config: RuntimeConfig,
         state_path: &Path,
+        confirm: ConfirmChange,
         build_store: impl FnOnce(&Arc<Database>) -> RuntimeResult<S>,
     ) -> RuntimeResult<Self> {
         config.limits.validate()?;
@@ -254,6 +268,7 @@ impl<S: RegistryStore> ServerRuntime<S> {
         )?);
         let store = build_store(&db)?;
         let mut runtime = Self {
+            confirm,
             store,
             keys,
             config,
@@ -642,6 +657,11 @@ impl<S: RegistryStore> ServerRuntime<S> {
                     &self.keys,
                     self.config.server_id.clone(),
                 )?;
+                if revocation.captured_servers.contains(&target)
+                    && !snapshot.revocations.contains(&revocation)
+                {
+                    (self.confirm)(&self.config, DirectoryChange::Retire(&target))?;
+                }
                 let mut observed = snapshot;
                 if !observed.revocations.contains(&revocation) {
                     observed.revocations.push(revocation.clone());
@@ -1918,6 +1938,7 @@ mod tests {
                 LocalDeviceKeys::load(&keys_path).unwrap(),
                 config.clone(),
                 &persisted,
+                |_, _| Ok(()),
             )
             .unwrap()
         };
@@ -2064,6 +2085,7 @@ mod tests {
                 LocalDeviceKeys::load(&self.dir.path().join("keys")).unwrap(),
                 self.config.clone(),
                 &self.journal(),
+                |_, _| Ok(()),
             )
             .unwrap()
         }
@@ -2233,6 +2255,7 @@ mod tests {
                 LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
                 fixture.config.clone(),
                 &fixture.journal(),
+                |_, _| Ok(()),
             )
             .unwrap()
         };
@@ -2777,6 +2800,7 @@ mod tests {
                 LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
                 config,
                 &fixture.journal(),
+                |_, _| Ok(()),
             )
         };
         assert!(matches!(
@@ -3115,6 +3139,7 @@ mod tests {
             LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
             fixture.config.clone(),
             &fixture.journal(),
+            |_, _| Ok(()),
         );
         assert!(matches!(
             result,

@@ -114,6 +114,7 @@ impl Broker {
 pub struct Brokers {
     reports: crate::catalog::Reports,
     directory: crate::database::Directory,
+    writer: crate::decisions::Writer,
     pub rollouts: crate::rollout::Rollouts,
     admitted: Arc<BTreeMap<BrokerId, Broker>>,
     stop: watch::Sender<bool>,
@@ -139,6 +140,7 @@ impl Brokers {
         Self {
             reports: Default::default(),
             directory: Default::default(),
+            writer: Default::default(),
             rollouts: Default::default(),
             admitted: Arc::new(admitted),
             stop: watch::channel(false).0,
@@ -150,6 +152,10 @@ impl Brokers {
     /// independently of whether anyone has created a JetStream broker.
     pub fn publish_releases(&self, local: crate::Inventory) -> Result<()> {
         self.reports.set(local)
+    }
+
+    pub async fn confirm(&self, decision: crate::Decision) -> Result<()> {
+        self.writer.confirm(decision).await
     }
 
     pub fn take_reservation(
@@ -214,6 +220,7 @@ enum Frame {
     Raft(#[serde(with = "crate::binary")] Vec<u8>),
     Report(crate::catalog::Snapshot),
     Reserve(crate::database::Reservation),
+    Decide(crate::Decision),
     Rollout(crate::rollout::Report),
     Broker(BrokerId, Difference),
 }
@@ -662,6 +669,7 @@ impl Agent {
             let mut incoming_report = None;
             let mut broker_report = None;
             let mut reservation = None;
+            let mut decision = None;
             let mut rollout = None;
             let c = &mut self.controller;
             tokio::select! {
@@ -683,6 +691,9 @@ impl Agent {
                     Some(Event::Incoming(id, Frame::Rollout(report), _budget)) => {
                         rollout = Some((id, report));
                     }
+                    Some(Event::Incoming(id, Frame::Decide(request), _budget)) => {
+                        decision = Some((id, request));
+                    }
                     Some(Event::Incoming(id, Frame::Reserve(request), _budget)) => {
                         reservation = Some((id, request));
                     }
@@ -702,6 +713,23 @@ impl Agent {
                 peers.clear();
             }
             let mut outbound = vec![];
+            if reconcile
+                && admitted
+                && c.leader() != 0
+                && let Some(request) = service.writer.pending()
+            {
+                if c.is_leader() {
+                    decision = Some((self.id, request));
+                } else {
+                    outbound.push((c.leader(), Frame::Decide(request), false));
+                }
+            }
+            if let Some((from, request)) = decision
+                && peers.contains_key(&from)
+                && let Err(error) = c.decide(from, request)
+            {
+                tracing::debug!(%error, "Rejected directory decision");
+            }
             if reconcile && admitted {
                 if c.is_leader() {
                     c.reconcile(&peers.keys().copied().collect::<Vec<_>>(), &revoked)?;
@@ -806,9 +834,13 @@ impl Agent {
             // ready() has durably persisted the committed state before
             // anything becomes visible to management clients.
             if admitted {
-                service
-                    .directory
-                    .resolve(c.databases(), self.id, c.applied());
+                service.directory.resolve(
+                    c.databases(),
+                    &c.decisions().deleted,
+                    self.id,
+                    c.applied(),
+                );
+                service.writer.resolve(c.decisions());
             }
             if reconcile {
                 service.rollouts.publish(if admitted {
@@ -1115,6 +1147,29 @@ mod tests {
         assert!(!brokers.take_reservation("main", &initial, engine));
         assert_eq!(reserve(2).await.unwrap(), initial);
         assert!(brokers.take_reservation("main", &initial, engine));
+        let delete = crate::Decision::Vacate {
+            name: "main".into(),
+            revision: 2,
+        };
+        brokers.confirm(delete.clone()).await.unwrap();
+        assert!(reserve(3).await.is_err());
+        let next = brokers
+            .reserve_database("main".into(), 2, hex::encode([4; 16]), engine)
+            .await
+            .unwrap();
+        assert_ne!(next, initial);
+        brokers.confirm(delete).await.unwrap();
+        assert!(brokers.take_reservation("main", &next, engine));
+        brokers
+            .confirm(crate::Decision::Storage([1; 32]))
+            .await
+            .unwrap();
+        assert!(
+            brokers
+                .confirm(crate::Decision::Storage([2; 32]))
+                .await
+                .is_err()
+        );
         assert!(!brokers.primary().requested.load(Ordering::Acquire));
         brokers.stop();
     }

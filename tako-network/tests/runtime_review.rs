@@ -166,6 +166,7 @@ impl Fixture {
             LocalDeviceKeys::load(&self.dir.path().join("keys")).unwrap(),
             self.config.clone(),
             &self.dir.path().join("runtime.redb"),
+            |_, _| Ok(()),
         )
         .unwrap()
     }
@@ -422,6 +423,7 @@ fn observed_authority_cannot_be_replaced_after_reopen() {
         LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
         fixture.config.clone(),
         &fixture.dir.path().join("runtime.redb"),
+        |_, _| Ok(()),
     )
     .unwrap();
     // The conflicting replicated row is quarantined; the accepted authority
@@ -449,6 +451,7 @@ fn oversized_store_delivery_is_quarantined_without_wedging_other_records() {
         LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
         fixture.config.clone(),
         &fixture.dir.path().join("runtime.redb"),
+        |_, _| Ok(()),
     )
     .unwrap();
     assert_eq!(
@@ -514,6 +517,7 @@ fn failed_denial_publication_retains_local_intent_and_retries_after_reopen() {
         LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
         fixture.config.clone(),
         &fixture.dir.path().join("runtime.redb"),
+        |_, _| Ok(()),
     )
     .unwrap();
     let request = RpcRequest::Revoke {
@@ -595,6 +599,7 @@ fn candidate_capacity_rejection_does_not_latch_the_runtime() {
             LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
             fixture.config.clone(),
             &fixture.dir.path().join("runtime.redb"),
+            |_, _| Ok(()),
         )
         .unwrap();
         fixture.establish_tunnel(&mut runtime, 9);
@@ -681,6 +686,7 @@ fn capacity_in_denial_or_ack_publication_isolated_without_global_latch() {
             LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
             fixture.config.clone(),
             &fixture.dir.path().join("runtime.redb"),
+            |_, _| Ok(()),
         )
         .unwrap();
         let command = RpcRequest::Revoke {
@@ -812,6 +818,42 @@ fn rereview_full_ordinary_pool_still_allows_administrative_revocation() {
 }
 
 #[test]
+fn a_refused_server_retirement_never_enters_the_registry() {
+    let fixture = Fixture::new(None);
+    fixture.add_second_server();
+    let mut runtime = ServerRuntime::open(
+        fixture.store.clone(),
+        LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
+        fixture.config.clone(),
+        &fixture.dir.path().join("runtime.redb"),
+        |config, change| {
+            assert!(
+                matches!(change, tako_network::runtime::DirectoryChange::Retire(target)
+                if *target == config.server_id)
+            );
+            Err(RuntimeError::Conflict("removal pending"))
+        },
+    )
+    .unwrap();
+    let request = RpcRequest::Revoke {
+        id: RevocationId::random().unwrap(),
+        target: fixture.config.server_id.clone(),
+    };
+    assert!(matches!(
+        fixture.call(&mut runtime, &fixture.admin, request.clone(), 10, 10),
+        Err(RuntimeError::Conflict("removal pending"))
+    ));
+    assert!(runtime.snapshot().unwrap().revocations.is_empty());
+    assert!(fixture.store.0.borrow().revocations.is_empty());
+    drop(runtime);
+    let mut runtime = fixture.open();
+    assert!(matches!(
+        fixture.call(&mut runtime, &fixture.admin, request, 11, 11),
+        Ok(RpcResponse::Revoked(_))
+    ));
+}
+
+#[test]
 fn failed_serving_server_denial_rolls_back_and_can_retry() {
     struct FailPublication(Store);
     impl RegistryStore for FailPublication {
@@ -840,6 +882,7 @@ fn failed_serving_server_denial_rolls_back_and_can_retry() {
         LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
         fixture.config.clone(),
         &fixture.dir.path().join("runtime.redb"),
+        |_, _| Ok(()),
     )
     .unwrap();
     let signed = SignedRequest::sign(
@@ -903,6 +946,7 @@ fn snapshot_read_capacity_failure_does_not_latch_other_operations() {
         LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
         fixture.config.clone(),
         &fixture.dir.path().join("runtime.redb"),
+        |_, _| Ok(()),
     )
     .unwrap();
     assert!(matches!(
@@ -919,6 +963,7 @@ fn snapshot_read_capacity_failure_does_not_latch_other_operations() {
         LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
         fixture.config.clone(),
         &fixture.dir.path().join("runtime.redb"),
+        |_, _| Ok(()),
     );
     assert!(runtime.is_ok());
 }
@@ -970,6 +1015,7 @@ fn failed_publication_rolls_back_and_republication_restores_exact_denial() {
         LocalDeviceKeys::load(&fixture.dir.path().join("keys")).unwrap(),
         fixture.config.clone(),
         &fixture.dir.path().join("runtime.redb"),
+        |_, _| Ok(()),
     )
     .unwrap();
     let id = RevocationId::random().unwrap();

@@ -160,7 +160,7 @@ roka-runtime runtime-ctl list | jq '.[] | select(.running) | {name, id, runtime,
 
 **Removing a server permanently deletes its local apps, releases, volumes, databases, backups and network identity. It also uninstalls Tako Server and its runtime.** To pause traffic temporarily, use `tako network server drain`.
 
-Move workloads and verify their data on the replacement first. Remove one server at a time. The remaining servers must confirm quorum. You cannot remove the last server because the network needs a server to [recover client access](/networks/#recover-access).
+Move workloads and verify their data on the replacement first. The remaining servers must confirm quorum. The network accepts one removal at a time. If the connection drops, retry the same server. After removing a voter, wait for a replacement to catch up and join the voting group before the next removal. You cannot remove the last server because the network needs a server to [recover client access](/networks/#recover-access).
 
 ```bash
 tako network server remove production/edge --dry-run

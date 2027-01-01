@@ -161,11 +161,34 @@ pub(super) fn spawn_management_socket(
     rt: &Runtime,
     state: Arc<ServerState>,
     socket_listener: std::os::unix::net::UnixListener,
+    config: Option<&tako_network::NodeConfig>,
 ) {
+    use crate::socket::{LocalRequest, Response};
+    let identity = config.map(|c| (c.network.id.clone(), c.server_id.clone()));
     rt.spawn(async move {
         if let Err(e) = SocketServer::serve(socket_listener, move |cmd| {
             let state = state.clone();
-            async move { crate::management_rpc::handle_rpc_command(state, cmd).await }
+            let identity = identity.clone();
+            async move {
+                match cmd {
+                    LocalRequest::Command(command) => {
+                        crate::management_rpc::handle_rpc_command(state, command).await
+                    }
+                    LocalRequest::Directory(request) => {
+                        if identity != Some((request.network, request.server))
+                            || state.is_draining()
+                        {
+                            return Response::error("network writer unavailable");
+                        }
+                        // Never acquire the management lock here. Its holder
+                        // may itself be waiting for a local directory read.
+                        match state.databases.brokers.confirm(request.decision).await {
+                            Ok(()) => Response::ok(()),
+                            Err(error) => Response::error(error.to_string()),
+                        }
+                    }
+                }
+            }
         })
         .await
         {

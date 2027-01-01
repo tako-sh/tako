@@ -129,6 +129,58 @@ fn populated_observed_secrets_repair_replication_in_one_snapshot() {
 }
 
 #[test]
+fn directory_conflicts_leave_no_signed_record_or_success_receipt() {
+    use crate::shared::{DATABASE_SCOPE, NETWORK_STORE, RecordKind, STORAGE_SCOPE};
+    let fixture = Fixture::new();
+    let mut runtime = fixture.open();
+    runtime.confirm = |_, change| {
+        match change {
+            DirectoryChange::Storage("binding")
+            | DirectoryChange::Vacate {
+                name: "shop",
+                revision: 1,
+            } => {}
+            _ => panic!("unexpected decision"),
+        }
+        Err(RuntimeError::Conflict("directory"))
+    };
+    for mutation in [
+        secret_mutation(
+            &fixture,
+            STORAGE_SCOPE,
+            RecordKind::NetworkStorage,
+            NETWORK_STORE,
+            Some("binding"),
+        ),
+        secret_mutation(&fixture, DATABASE_SCOPE, RecordKind::Database, "shop", None),
+    ] {
+        let request = RpcRequest::PublishRecord(Box::new(mutation));
+        assert!(matches!(
+            fixture.call(&mut runtime, &fixture.admin, request, 10),
+            Err(RuntimeError::Conflict("directory"))
+        ));
+        assert!(fixture.store.0.borrow().shared.records.is_empty());
+    }
+    let mutation = secret_mutation(
+        &fixture,
+        STORAGE_SCOPE,
+        RecordKind::NetworkStorage,
+        NETWORK_STORE,
+        Some("binding"),
+    );
+    let publish = || RpcRequest::PublishRecord(Box::new(mutation.clone()));
+    runtime.confirm = |_, _| Ok(());
+    fixture
+        .call(&mut runtime, &fixture.admin, publish(), 11)
+        .unwrap();
+    runtime.confirm = |_, _| panic!("a durable receipt needs no further confirmation");
+    fixture
+        .call(&mut runtime, &fixture.admin, publish(), 12)
+        .unwrap();
+    assert_eq!(fixture.store.0.borrow().shared.records.len(), 1);
+}
+
+#[test]
 fn publication_window_tolerates_authenticated_client_clock_skew() {
     let fixture = Fixture::new();
     let mut runtime = fixture.open();

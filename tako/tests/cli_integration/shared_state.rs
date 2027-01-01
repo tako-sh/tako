@@ -262,6 +262,7 @@ impl ApiServer {
                         limits: RuntimeLimits::default(),
                     },
                     &db,
+                    |_, _| Ok(()),
                 )
                 .unwrap();
                 while !stop.load(Ordering::Relaxed) {

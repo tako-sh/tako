@@ -188,14 +188,16 @@ impl<S: RegistryStore> ServerRuntime<S> {
             if state.records.iter().any(|record| record.id == mutation.id) {
                 return Err(RuntimeError::Conflict("record operation issuer"));
             }
-            if mutation.address.kind == crate::shared::RecordKind::Database
-                && state
-                    .latest()?
-                    .get(&mutation.address)
-                    .is_some_and(|record| record.revision > mutation.observed_revision)
+            if matches!(
+                mutation.address.kind,
+                crate::shared::RecordKind::Database | crate::shared::RecordKind::NetworkStorage
+            ) && state
+                .latest()?
+                .get(&mutation.address)
+                .is_some_and(|record| record.revision > mutation.observed_revision)
             {
                 return Err(RuntimeError::Conflict(
-                    "database directory entry changed, sync first",
+                    "directory entry changed, sync first",
                 ));
             }
             let revision = state
@@ -217,8 +219,11 @@ impl<S: RegistryStore> ServerRuntime<S> {
                     )
                 })
                 .transpose()?;
-            if let Some(plaintext) = &plaintext {
-                let content: crate::shared::RecordContent = serde_json::from_slice(plaintext)?;
+            let content = plaintext
+                .as_deref()
+                .map(|bytes| serde_json::from_slice::<crate::shared::RecordContent>(bytes))
+                .transpose()?;
+            if let Some(content) = &content {
                 content.validate()?;
             }
             if mutation.address.kind == crate::shared::RecordKind::WorkspaceSecret {
@@ -277,6 +282,29 @@ impl<S: RegistryStore> ServerRuntime<S> {
             OperationBindings::open(&txn, now, MAX_RECENT_OPERATIONS)?.bind(&id, &address)?;
             if SHARED_PUBLICATIONS.count(&txn)? >= MAX_PUBLICATION_RECEIPTS {
                 return Err(RuntimeError::Capacity("publication receipts"));
+            }
+            // Only confirmed changes enter the durable outbox. A retry can
+            // finish publishing that exact revision without another proposal.
+            match mutation.address.kind {
+                crate::shared::RecordKind::NetworkStorage => {
+                    let binding = content.as_ref().ok_or(RuntimeError::Invalid(
+                        "network storage cannot be disconnected",
+                    ))?;
+                    (self.confirm)(&self.config, DirectoryChange::Storage(&binding.value))?;
+                }
+                crate::shared::RecordKind::Database
+                    if content.is_none()
+                        && mutation.address.scope.as_str() == crate::shared::DATABASE_SCOPE =>
+                {
+                    (self.confirm)(
+                        &self.config,
+                        DirectoryChange::Vacate {
+                            name: &mutation.address.name,
+                            revision,
+                        },
+                    )?;
+                }
+                _ => {}
             }
             SHARED_PUBLICATIONS.put(
                 &txn,
