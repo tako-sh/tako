@@ -456,6 +456,44 @@ fn local_export_excludes_stale_or_future_heartbeats() {
 }
 
 #[test]
+fn a_full_local_export_keeps_broker_dns_and_the_bounded_app_list() {
+    use tako_network::services::{MAX_LEASE_BYTES, MAX_SERVICES};
+    let mut export = LocalServices {
+        observed_at: 10,
+        brokers: [("broker.tako".to_owned(), vec![1])].into(),
+        apps: (0..=MAX_SERVICES)
+            .map(|i| format!("app{i:03}/prod").parse().unwrap())
+            .collect(),
+    };
+    assert!(export.validate(10).is_err());
+    export.limit_apps();
+    assert!(export.validate(10).is_ok());
+    assert!(serde_json::to_vec(&export).unwrap().len() <= MAX_LEASE_BYTES);
+    assert_eq!(export.apps.len(), MAX_SERVICES);
+    assert_eq!(export.brokers["broker.tako"], [1]);
+}
+
+#[test]
+fn conflicting_application_leases_leave_enforced_membership_available() {
+    let (registry, keys, mut directory) = fixture();
+    let initial = lease(&registry, &keys, &["api/prod"], 10);
+    let conflict = lease(&registry, &keys, &["other/prod"], 10);
+    directory.replace(&registry, &[initial], 10).unwrap();
+    directory.replace(&registry, &[conflict], 10).unwrap();
+    assert!(
+        directory
+            .placements(&"api/prod".parse().unwrap(), 10)
+            .is_empty()
+    );
+    assert!(
+        directory
+            .placements(&"other/prod".parse().unwrap(), 10)
+            .is_empty()
+    );
+    assert_eq!(directory.server_addresses(10).len(), 1);
+}
+
+#[test]
 fn remote_placements_rotate_and_wireguard_peers_cannot_hop() {
     let (mut registry, local_keys, mut directory) = fixture();
     let admin = registry.network.initial_admin.clone();
@@ -493,14 +531,14 @@ fn remote_placements_rotate_and_wireguard_peers_cannot_hop() {
 }
 
 #[test]
-fn private_service_address_books_fail_loudly_when_full() {
+fn a_full_private_address_book_preserves_existing_ips_and_other_environments() {
     use tako_network::node_config::protected::Directory;
     let (registry, keys, mut directory) = fixture();
     let dir = crate::isolation::fixture::private_tempdir();
     let root = dir.path().canonicalize().unwrap();
     let files = Directory::open(&root, true).unwrap();
     files
-        .write("environment-slots.json", br#"{"production":1}"#)
+        .write("environment-slots.json", br#"{"production":1,"staging":2}"#)
         .unwrap();
     let apps: BTreeSet<ServiceTarget> = (0..127)
         .map(|i| format!("app{i}/production").parse().unwrap())
@@ -512,29 +550,50 @@ fn private_service_address_books_fail_loudly_when_full() {
         serde_json::from_slice(&files.read("service-addresses-1.json", 65536).unwrap()).unwrap();
     assert_eq!(book.len(), 127);
     assert_eq!(directory.view.as_ref().unwrap().hosts.len(), 127);
+    let production = "172.30.1.1".parse().unwrap();
+    let staging = "172.30.2.1".parse().unwrap();
+    let existing = directory
+        .scoped_address(production, "app1.internal", 10)
+        .unwrap()
+        .0;
 
-    let mut apps: BTreeSet<ServiceTarget> = (0..127)
+    let mut apps: BTreeSet<ServiceTarget> = (1..127)
         .map(|i| format!("app{i}/production").parse().unwrap())
         .collect();
     apps.insert("overflow/production".parse().unwrap());
+    apps.insert("api/staging".parse().unwrap());
     let lease = ServiceLease::sign(&keys, registry.network.id.clone(), apps, 11).unwrap();
     directory.replace(&registry, &[lease], 11).unwrap();
-    let error = directory.allocate_services(&files).unwrap_err();
-    assert!(
-        error.contains("production") && error.contains("full"),
-        "{error}"
-    );
+    directory.allocate_services(&files).unwrap();
     let unchanged: Vec<(String, u16)> =
         serde_json::from_slice(&files.read("service-addresses-1.json", 65536).unwrap()).unwrap();
-    assert_eq!(unchanged.len(), 127);
-    assert!(
-        !directory
-            .view
-            .as_ref()
+    assert_eq!(unchanged, book);
+    assert_eq!(
+        directory
+            .scoped_address(production, "app1.internal", 11)
             .unwrap()
-            .hosts
-            .contains_key(&"overflow/production".parse().unwrap())
+            .0,
+        existing
     );
+    assert!(
+        directory
+            .scoped_address(production, "app0.internal", 11)
+            .is_none()
+    );
+    assert!(
+        directory
+            .scoped_address(production, "overflow.internal", 11)
+            .is_none()
+    );
+    assert_eq!(
+        directory
+            .scoped_address(staging, "api.internal", 11)
+            .unwrap()
+            .0
+            .octets(),
+        [172, 30, 2, 128]
+    );
+    assert_eq!(directory.server_addresses(11).len(), 1);
 }
 
 #[test]

@@ -138,6 +138,79 @@ fn broker_dns_follows_the_protected_export_without_changing_app_leases() {
 }
 
 #[test]
+fn broken_private_dns_allocation_keeps_membership_and_broker_dns() {
+    let f = Fixture::new();
+    let temp = prepared(&f);
+    let shared = Shared::open(&f.config, temp.path()).unwrap();
+    let (mut control, _, _) = Control::new();
+    control.attach_services(shared.clone());
+    let value = snapshot(&f, 10);
+    let id = tako_broker::node_id(&f.config.server_id.to_string()).unwrap();
+    let export = LocalServices {
+        observed_at: 10,
+        apps: apps(),
+        brokers: [("broker.tako".to_owned(), vec![id])].into(),
+    };
+    shared
+        .files
+        .write(LOCAL_FILE, &serde_json::to_vec(&export).unwrap())
+        .unwrap();
+    shared
+        .files
+        .write("environment-slots.json", b"{broken")
+        .unwrap();
+    assert!(control.publish_enforced(&value.registry));
+    control.publish_services(&value, 10).unwrap();
+
+    let directory = shared.directory.read();
+    assert_eq!(directory.server_addresses(10).len(), 1);
+    assert_eq!(directory.broker_placements("broker.tako", 10).len(), 1);
+    assert!(directory.server_addresses(25).is_empty());
+    let persisted: ServiceSnapshot = serde_json::from_slice(
+        &shared
+            .files
+            .read(SNAPSHOT_FILE, MAX_SNAPSHOT_BYTES)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(persisted.observed_at, 10);
+    assert_eq!(persisted.leases, value.leases);
+}
+
+#[test]
+fn oversized_application_lease_section_publishes_expiring_membership() {
+    let f = Fixture::new();
+    let temp = prepared(&f);
+    let shared = Shared::open(&f.config, temp.path()).unwrap();
+    let (mut control, _, _) = Control::new();
+    control.attach_services(shared.clone());
+    let mut value = snapshot(&f, 10);
+    value
+        .leases
+        .resize(MAX_SERVICE_PUBLISHERS + 1, value.leases[0].clone());
+    assert!(control.publish_enforced(&value.registry));
+    control.publish_services(&value, 10).unwrap();
+
+    let directory = shared.directory.read();
+    assert_eq!(directory.server_addresses(10).len(), 1);
+    assert!(
+        directory
+            .placements(&"api/prod".parse().unwrap(), 10)
+            .is_empty()
+    );
+    assert!(directory.server_addresses(25).is_empty());
+    let persisted: ServiceSnapshot = serde_json::from_slice(
+        &shared
+            .files
+            .read(SNAPSHOT_FILE, MAX_SNAPSHOT_BYTES)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(persisted.observed_at, 10);
+    assert!(persisted.leases.is_empty());
+}
+
+#[test]
 fn publication_requires_enforcement_and_withdrawal_clears_file_and_memory() {
     let f = Fixture::new();
     let temp = prepared(&f);

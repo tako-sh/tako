@@ -12,10 +12,17 @@ use std::{
     net::{IpAddr, Ipv6Addr},
     time::{Duration, Instant},
 };
-use tako_network::services::{MAX_LEASE_SECONDS, ServiceHost, ServiceLease, classify_host};
-use tako_network::{DeviceId, MemberKind, NetworkId, ProjectEnv, RegistrySnapshot, ServiceTarget};
+use tako_network::services::{
+    MAX_LEASE_BYTES, MAX_LEASE_SECONDS, ServiceHost, ServiceLease, classify_host,
+};
+use tako_network::{
+    DeviceId, Member, MemberKind, NetworkId, ProjectEnv, RegistrySnapshot, ServiceTarget,
+};
 
-const MAX_SERVERS: usize = 256;
+pub(crate) const MAX_SERVICE_PUBLISHERS: usize = 256;
+pub(crate) const MAX_SNAPSHOT_BYTES: usize = tako_network::registry_store::MAX_REGISTRY_BYTES
+    + MAX_SERVICE_PUBLISHERS * MAX_LEASE_BYTES
+    + 1024;
 const MAX_PRIVATE_SERVICES_PER_ENV: usize = 127;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,9 +150,8 @@ impl ServiceDirectory {
             return Err("service clock moved backwards".into());
         }
         self.clock_floor = now;
-        self.latest.retain(|_, (lease, _)| lease.expires_at > now);
-        if registry.network.id != self.network || leases.len() > MAX_SERVERS {
-            return Err("invalid service snapshot network or size".into());
+        if registry.network.id != self.network {
+            return Err("invalid service snapshot network".into());
         }
         let effective = registry.effective_members(now).map_err(|e| e.to_string())?;
         let local = effective
@@ -188,6 +194,53 @@ impl ServiceDirectory {
                 valid_until = valid_until.min(expiry);
             }
         }
+        #[cfg(any(target_os = "linux", test))]
+        server_names.retain(|label, _| !ambiguous.contains(label));
+        // Only signed denials of a server identity count. A member missing
+        // from a snapshot or a server with no current leases is not retired.
+        let mut revoked = BTreeMap::new();
+        for denial in &registry.revocations {
+            if denial.captured_servers.contains(&denial.target)
+                && !effective.contains_key(&denial.target)
+            {
+                let since = revoked.entry(denial.target.clone()).or_insert(0);
+                *since = (*since).max(denial.created_at);
+            }
+        }
+        self.view = Some(View {
+            names: BTreeMap::new(),
+            slots: BTreeMap::new(),
+            hosts: BTreeMap::new(),
+            address,
+            peers,
+            revoked,
+            servers,
+            #[cfg(any(target_os = "linux", test))]
+            server_names,
+            #[cfg(any(target_os = "linux", test))]
+            broker_dns: BTreeMap::new(),
+            placements: BTreeMap::new(),
+            observed_at: now,
+            valid_until,
+            deadline: Instant::now() + Duration::from_secs(valid_until.saturating_sub(now)),
+        });
+        if let Err(error) = self.install_leases(leases, &effective, now) {
+            tracing::warn!(%error, "Application service leases unavailable");
+        }
+        Ok(())
+    }
+
+    fn install_leases(
+        &mut self,
+        leases: &[ServiceLease],
+        effective: &BTreeMap<DeviceId, &Member>,
+        now: u64,
+    ) -> Result<(), String> {
+        if leases.len() > MAX_SERVICE_PUBLISHERS {
+            return Err("too many service publishers".into());
+        }
+        let view = self.view.as_mut().expect("replace installed membership");
+        self.latest.retain(|_, (lease, _)| lease.expires_at > now);
         let mut placements: BTreeMap<ServiceTarget, Vec<Placement>> = BTreeMap::new();
         let mut next = BTreeMap::new();
         for lease in leases {
@@ -223,7 +276,7 @@ impl ServiceDirectory {
                 placements.entry(app.clone()).or_default().push(Placement {
                     server_id: lease.server_id.clone(),
                     address,
-                    expires_at: lease.expires_at.min(valid_until),
+                    expires_at: lease.expires_at.min(view.valid_until),
                     deadline,
                 });
             }
@@ -234,7 +287,7 @@ impl ServiceDirectory {
             .chain(next.keys())
             .collect::<BTreeSet<_>>()
             .len()
-            > MAX_SERVERS
+            > MAX_SERVICE_PUBLISHERS
         {
             return Err("too many observed service publishers".into());
         }
@@ -242,8 +295,6 @@ impl ServiceDirectory {
         for placements in placements.values_mut() {
             placements.sort_by_key(|p| p.address);
         }
-        #[cfg(any(target_os = "linux", test))]
-        server_names.retain(|label, _| !ambiguous.contains(label));
         // A service can move between servers without changing its address.
         // Reject conflicting ports during a mixed rollout. An app owns its
         // short name even if a Compose project also exports that label.
@@ -270,34 +321,8 @@ impl ServiceDirectory {
                 names.entry(key).or_insert(target);
             }
         }
-        // Only signed denials of a server identity count. A member missing
-        // from a snapshot or a server with no current leases is not retired.
-        let mut revoked = BTreeMap::new();
-        for denial in &registry.revocations {
-            if denial.captured_servers.contains(&denial.target)
-                && !effective.contains_key(&denial.target)
-            {
-                let since = revoked.entry(denial.target.clone()).or_insert(0);
-                *since = (*since).max(denial.created_at);
-            }
-        }
-        self.view = Some(View {
-            names,
-            slots: Default::default(),
-            hosts: Default::default(),
-            address,
-            peers,
-            revoked,
-            servers,
-            #[cfg(any(target_os = "linux", test))]
-            server_names,
-            #[cfg(any(target_os = "linux", test))]
-            broker_dns: BTreeMap::new(),
-            placements,
-            observed_at: now,
-            valid_until,
-            deadline: Instant::now() + Duration::from_secs(valid_until.saturating_sub(now)),
-        });
+        view.names = names;
+        view.placements = placements;
         Ok(())
     }
 
@@ -415,75 +440,24 @@ impl ServiceDirectory {
         &mut self,
         files: &tako_network::node_config::protected::Directory,
     ) -> Result<(), String> {
-        let slots = crate::compose_runtime::read_slots(files)?;
         let view = self.view.as_mut().ok_or("missing private service view")?;
-        let mut updates = Vec::new();
-        let mut hosts = BTreeMap::new();
-        let mut slot_envs = Vec::new();
-        for (env, slot) in slots {
-            let filename = format!("service-addresses-{slot}.json");
-            let mut book: Vec<(String, u16)> = if files
-                .exists(&filename)
-                .map_err(|e| e.to_string())?
-            {
-                serde_json::from_slice(&files.read(&filename, 65536).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?
-            } else {
-                Vec::new()
-            };
-            let old = book.len();
-            let mut index = BTreeMap::new();
-            for (i, (name, port)) in book.iter().enumerate() {
-                let target = name
-                    .parse::<ServiceTarget>()
-                    .map_err(|_| "invalid service allocation")?;
-                if i >= MAX_PRIVATE_SERVICES_PER_ENV
-                    || target.environment() != env
-                    || target.tcp_port().unwrap_or(80) != *port
-                    || index.insert(target, 128 + i as u8).is_some()
-                {
-                    return Err("invalid private address book".into());
-                }
-            }
-            let env_targets: Vec<ServiceTarget> = view
+        view.slots.clear();
+        view.hosts.clear();
+        for (env, slot) in crate::compose_runtime::read_slots(files)? {
+            let targets = view
                 .placements
                 .keys()
-                .filter(|target| target.environment() == env)
-                .cloned()
-                .collect();
-            let new_targets = env_targets
-                .iter()
-                .filter(|target| !index.contains_key(*target))
-                .count();
-            if book.len() + new_targets > MAX_PRIVATE_SERVICES_PER_ENV {
-                return Err(format!(
-                    "private service address space for environment '{env}' is full (maximum {MAX_PRIVATE_SERVICES_PER_ENV} services)"
-                ));
+                .filter(|target| target.environment() == env);
+            match allocate_environment(files, &env, slot, targets) {
+                Ok(hosts) => {
+                    view.slots.insert(slot, env);
+                    view.hosts.extend(hosts);
+                }
+                Err(error) => {
+                    tracing::warn!(environment = %env, %error, "Private service allocation failed")
+                }
             }
-            for target in env_targets {
-                let host = if let Some(host) = index.get(&target) {
-                    *host
-                } else {
-                    book.push((target.clone().into(), target.tcp_port().unwrap_or(80)));
-                    127 + book.len() as u8
-                };
-                hosts.insert(target, host);
-            }
-            if book.len() != old {
-                updates.push((
-                    filename,
-                    serde_json::to_vec(&book).map_err(|e| e.to_string())?,
-                ));
-            }
-            slot_envs.push((slot, env));
         }
-        for (filename, bytes) in updates {
-            files.write(&filename, &bytes).map_err(|e| e.to_string())?;
-        }
-        for (slot, env) in slot_envs {
-            view.slots.insert(slot, env);
-        }
-        view.hosts.extend(hosts);
         Ok(())
     }
 
@@ -677,6 +651,64 @@ impl ServiceDirectory {
         }
         PrivateRoute::Unavailable
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn allocate_environment<'a>(
+    files: &tako_network::node_config::protected::Directory,
+    env: &str,
+    slot: u8,
+    targets: impl Iterator<Item = &'a ServiceTarget>,
+) -> Result<BTreeMap<ServiceTarget, u8>, String> {
+    let filename = format!("service-addresses-{slot}.json");
+    let mut book: Vec<(String, u16)> = if files.exists(&filename).map_err(|e| e.to_string())? {
+        serde_json::from_slice(&files.read(&filename, 65536).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    let old_count = book.len();
+    let mut index = BTreeMap::new();
+    for (i, (name, port)) in book.iter().enumerate() {
+        let target = name
+            .parse::<ServiceTarget>()
+            .map_err(|_| "invalid service allocation")?;
+        if i >= MAX_PRIVATE_SERVICES_PER_ENV
+            || target.environment() != env
+            || target.tcp_port().unwrap_or(80) != *port
+            || index.insert(target, 128 + i as u8).is_some()
+        {
+            return Err("invalid private address book".into());
+        }
+    }
+
+    let mut hosts = BTreeMap::new();
+    let mut omitted = 0;
+    for target in targets {
+        let host = if let Some(host) = index.get(target) {
+            *host
+        } else if book.len() < MAX_PRIVATE_SERVICES_PER_ENV {
+            let host = 128 + book.len() as u8;
+            book.push((target.clone().into(), target.tcp_port().unwrap_or(80)));
+            host
+        } else {
+            omitted += 1;
+            continue;
+        };
+        hosts.insert(target.clone(), host);
+    }
+    if book.len() != old_count {
+        let bytes = serde_json::to_vec(&book).map_err(|e| e.to_string())?;
+        files.write(&filename, &bytes).map_err(|e| e.to_string())?;
+    }
+    if omitted != 0 {
+        tracing::warn!(
+            environment = env,
+            omitted,
+            "Private service address space is full"
+        );
+    }
+    Ok(hosts)
 }
 
 #[cfg(test)]

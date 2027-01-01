@@ -14,7 +14,9 @@ use tako_network::node_config::protected::Directory;
 use tako_network::{MemberKind, NodeConfig};
 
 use crate::ServerState;
-use crate::native_services::{LocalServices, PrivateRoute, ServiceDirectory, ServiceSnapshot};
+use crate::native_services::{
+    LocalServices, MAX_SNAPSHOT_BYTES, PrivateRoute, ServiceDirectory, ServiceSnapshot,
+};
 
 pub(crate) struct NativeProxy {
     directory: RwLock<ServiceDirectory>,
@@ -241,21 +243,12 @@ impl NativeProxy {
     fn refresh(&self, state: &ServerState, draining: bool) -> Result<(), String> {
         let now = now();
         let directory = Directory::open(&self.path, true).map_err(|error| error.to_string())?;
-        let published = if let Some(owner) = &self.export_owner {
-            let mut export = local_services(state.project_manager().as_ref(), draining, now);
-            if !draining {
-                export.brokers = state.databases.brokers.dns_placements();
+        let published = match self.export(&directory, state, draining, now) {
+            Ok(published) => published,
+            Err(error) => {
+                tracing::warn!(%error, "Local service export unavailable");
+                false
             }
-            export.validate(now).map_err(str::to_string)?;
-            let bytes = serde_json::to_vec(&export).map_err(|error| error.to_string())?;
-            let published =
-                publish_export(&directory, owner, &bytes).map_err(|error| error.to_string())?;
-            if !published && !self.export_replaced.swap(true, Ordering::AcqRel) {
-                tracing::info!("Native service export now belongs to a replacement server");
-            }
-            published
-        } else {
-            false
         };
         let observed = self.import(&directory, now)?;
         let peers = self.directory.read().server_addresses(now);
@@ -272,9 +265,34 @@ impl NativeProxy {
         Ok(())
     }
 
+    fn export(
+        &self,
+        directory: &Directory,
+        state: &ServerState,
+        draining: bool,
+        now: u64,
+    ) -> Result<bool, String> {
+        let Some(owner) = &self.export_owner else {
+            return Ok(false);
+        };
+        let mut export = local_services(state.project_manager().as_ref(), draining, now);
+        if !draining {
+            export.brokers = state.databases.brokers.dns_placements();
+        }
+        export.limit_apps();
+        export.validate(now).map_err(str::to_string)?;
+        let bytes = serde_json::to_vec(&export).map_err(|error| error.to_string())?;
+        let published =
+            publish_export(directory, owner, &bytes).map_err(|error| error.to_string())?;
+        if !published && !self.export_replaced.swap(true, Ordering::AcqRel) {
+            tracing::info!("Native service export now belongs to a replacement server");
+        }
+        Ok(published)
+    }
+
     fn import(&self, directory: &Directory, now: u64) -> Result<Option<u64>, String> {
         let projection = directory
-            .read("services.json", 32 * 1024 * 1024 + 1024)
+            .read("services.json", MAX_SNAPSHOT_BYTES)
             .map_err(|error| error.to_string())?;
         match serde_json::from_slice::<Option<ServiceSnapshot>>(&projection)
             .map_err(|error| error.to_string())?
@@ -699,6 +717,34 @@ pub(crate) mod tests {
         let export: LocalServices =
             serde_json::from_slice(&directory.read("local-services.json", 4096).unwrap()).unwrap();
         assert!(export.apps.is_empty());
+    }
+
+    #[test]
+    fn a_failed_local_export_does_not_block_broker_membership_import() {
+        let temp = crate::isolation::fixture::private_tempdir();
+        let files = Directory::open(temp.path(), true).unwrap();
+        claim_export(&files, "primary").unwrap();
+        let _busy = files.lock("local-services-export.lock").unwrap();
+        let (registry, _, directory) = crate::native_services::tests::fixture();
+        let id = tako_broker::node_id(&registry.members[0].device_id.to_string()).unwrap();
+        let snapshot = ServiceSnapshot {
+            observed_at: now(),
+            registry,
+            leases: vec![],
+        };
+        files
+            .write("services.json", &serde_json::to_vec(&snapshot).unwrap())
+            .unwrap();
+        let agent = NativeProxy {
+            directory: RwLock::new(directory),
+            ..proxy(temp.path(), Some("primary"))
+        };
+        let data = crate::isolation::fixture::TestDataDir::new().unwrap();
+        let state = state(&data);
+        assert!(agent.broker_peers().peers.is_empty());
+        agent.refresh(&state, false).unwrap();
+        assert!(agent.broker_peers().peers.contains_key(&id));
+        assert!(!files.exists("local-services.json").unwrap());
     }
 
     #[test]

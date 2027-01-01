@@ -1,19 +1,19 @@
 //! Agent-owned discovery projection and signed local service leases.
 use super::{AgentError, Result};
-use crate::native_services::{LocalServices, ServiceDirectory, ServiceSnapshot};
+use crate::native_services::{
+    LocalServices, MAX_SERVICE_PUBLISHERS, MAX_SNAPSHOT_BYTES, ServiceDirectory, ServiceSnapshot,
+};
 use parking_lot::{Mutex, RwLock};
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 use tako_network::{
     LocalDeviceKeys, MemberKind, NodeConfig, RegistrySnapshot, ServiceTarget,
     node_config::protected::Directory,
-    registry_store::MAX_REGISTRY_BYTES,
     services::{MAX_LEASE_BYTES, RENEW_SECONDS, ServiceLease},
 };
 
 pub(super) const LOCAL_FILE: &str = "local-services.json";
 pub(super) const SNAPSHOT_FILE: &str = "services.json";
 const JOURNAL_FILE: &str = "service-publication.json";
-pub(super) const MAX_SNAPSHOT_BYTES: usize = MAX_REGISTRY_BYTES + 256 * MAX_LEASE_BYTES + 1024;
 
 fn read_local(files: &Directory, now: u64) -> Option<LocalServices> {
     let bytes = files.read(LOCAL_FILE, MAX_LEASE_BYTES).ok()?;
@@ -53,7 +53,26 @@ impl Shared {
     /// Caller holds the enforced-membership read gate through this operation.
     pub fn publish(&self, snapshot: &ServiceSnapshot, now: u64) -> Result<()> {
         let _publication = self.publication.lock();
-        let bytes = serde_json::to_vec(snapshot)?;
+        let full = if snapshot.leases.len() <= MAX_SERVICE_PUBLISHERS {
+            Some(serde_json::to_vec(snapshot)?)
+        } else {
+            None
+        };
+        let membership;
+        let (snapshot, bytes) = match full {
+            Some(bytes) if bytes.len() <= MAX_SNAPSHOT_BYTES => (snapshot, bytes),
+            _ => {
+                tracing::warn!(
+                    "Publishing enforced membership without oversized application leases"
+                );
+                membership = ServiceSnapshot {
+                    observed_at: snapshot.observed_at,
+                    registry: snapshot.registry.clone(),
+                    leases: Vec::new(),
+                };
+                (&membership, serde_json::to_vec(&membership)?)
+            }
+        };
         if bytes.len() > MAX_SNAPSHOT_BYTES {
             self.directory.write().clear();
             self.files.write(SNAPSHOT_FILE, b"null\n")?;
@@ -69,10 +88,7 @@ impl Shared {
             view.install_broker_dns(&local, now);
         }
         if let Err(error) = view.allocate_services(&self.files) {
-            view.clear();
-            self.files.write(SNAPSHOT_FILE, b"null\n")?;
             tracing::warn!(%error, "Private service allocation failed");
-            return Err(AgentError::Invalid("private service allocation failed"));
         }
         if let Err(error) = self.files.write(SNAPSHOT_FILE, &bytes) {
             view.clear();

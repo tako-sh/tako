@@ -13,6 +13,16 @@ pub struct LocalServices {
 }
 
 impl LocalServices {
+    pub(crate) fn limit_apps(&mut self) {
+        if let Some(first_omitted) = self.apps.iter().nth(MAX_SERVICES).cloned() {
+            let omitted = self.apps.split_off(&first_omitted).len();
+            tracing::warn!(
+                omitted,
+                "Local application service export reached its limit"
+            );
+        }
+    }
+
     pub fn validate(&self, now: u64) -> Result<(), &'static str> {
         if self.observed_at > now || now - self.observed_at >= 15 || self.apps.len() > MAX_SERVICES
         {

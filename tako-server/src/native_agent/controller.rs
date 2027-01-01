@@ -435,9 +435,16 @@ impl Controller {
                     "service membership changed before read",
                 ));
             }
-            self.local_lease = self
+            let local = self
                 .publisher
-                .refresh(&self.config, &self.keys, &snapshot, time)?;
+                .refresh(&self.config, &self.keys, &snapshot, time);
+            self.local_lease = match local {
+                Ok(lease) => lease,
+                Err(error) => {
+                    tracing::warn!(%error, "Local application service lease unavailable");
+                    None
+                }
+            };
             let mut leases = self.replication.leases(&snapshot, time)?;
             leases.extend(self.local_lease.clone());
             // Do not re-stamp cached data after failure or a slow helper. Capture
