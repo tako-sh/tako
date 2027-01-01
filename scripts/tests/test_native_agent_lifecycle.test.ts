@@ -60,6 +60,8 @@ describe("NativeAgentLifecycleTests", () => {
 
   function maintenance(options: {
     action: string;
+    device?: string;
+    failIdentity?: boolean;
     failAgent?: boolean;
     resetState?: string;
     failCleanup?: boolean;
@@ -125,15 +127,24 @@ echo 'withdraw network'
     for (const prefix of ["/usr/local/", "/etc/", "/opt/", "/run/", "/var/lib/"]) {
       script = script.replaceAll(prefix, `${root}${prefix}`);
     }
-    const result = run("sh", ["-s", "--", options.action], {
+    const args = ["-s", "--", options.action];
+    if (options.device !== undefined) args.push(options.device);
+    const result = run("sh", args, {
       input: `systemctl() { printf 'systemctl %s\\n' "$*"; [ "$FAIL_AGENT:$*" != '1:try-restart tako-network-agent' ]; }
 id() { echo 990; }
-runuser() { printf 'runuser %s\\n' "$*"; cat >/dev/null; case "$*" in *runtime-ctl*reset) [ "$FAIL_CLEANUP" != 1 ];; esac; }
+runuser() {
+  printf 'runuser %s\\n' "$*"
+  case "$*" in
+    *check-identity*) [ "$FAIL_IDENTITY" != 1 ] ;;
+    *runtime-ctl*reset) cat >/dev/null; [ "$FAIL_CLEANUP" != 1 ] ;;
+  esac
+}
 setcap() { printf 'setcap %s\\n' "$*"; }
 rm() { printf 'rm %s\\n' "$*"; command rm "$@"; }
 ${script}`,
       env: {
         FAIL_AGENT: options.failAgent ? "1" : "0",
+        FAIL_IDENTITY: options.failIdentity ? "1" : "0",
         FAIL_CLEANUP: options.failCleanup ? "1" : "0",
       },
       timeout: 5000,
@@ -201,6 +212,32 @@ ${script}`,
       expect(calls.filter((line) => steps.includes(line))).toEqual(steps);
     } finally {
       removeTemp(root);
+    }
+  });
+
+  test("remote uninstall checks the exact enrollment before touching services or data", () => {
+    const device = "a".repeat(64);
+    for (const options of [
+      { action: "check-identity", device },
+      { action: "implode", device, failIdentity: true },
+      { action: "implode", device: "wrong" },
+      { action: "implode", device },
+    ]) {
+      const { root, result } = maintenance(options);
+      try {
+        const approved = options.device === device && !options.failIdentity;
+        expect(result.status === 0).toBe(approved);
+        const removed = approved && options.action === "implode";
+        expect(existsSync(join(root, "opt/tako"))).toBe(!removed);
+        expect(result.stdout.includes("systemctl stop")).toBe(removed);
+        if (options.device === device) {
+          expect(result.stdout.startsWith(
+            `runuser -u tako -- ${root}/usr/local/bin/tako-agent --data-dir ${root}/opt/tako check-identity ${device}\n`,
+          )).toBe(true);
+        }
+      } finally {
+        removeTemp(root);
+      }
     }
   });
 

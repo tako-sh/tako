@@ -15,6 +15,9 @@ pub enum ServerCommand {
         #[command(subcommand)]
         command: ClientCommand,
     },
+    /// Check the installed identity before maintenance over SSH.
+    #[command(hide = true)]
+    CheckIdentity { device: tako_network::DeviceId },
 }
 
 #[derive(Subcommand)]
@@ -37,6 +40,13 @@ pub fn run(command: &ServerCommand, data_dir: &Path) -> Result<(), Box<dyn std::
     use tako_network::api::RpcResponse;
     use tako_network::invitation::{CreateInvitation, Invitation, InvitationToken};
     use tako_network::{MemberKind, Permissions, RequestId};
+    if let ServerCommand::CheckIdentity { device } = command {
+        let config = tako_network::NodeConfig::load(data_dir)?;
+        if &config.server_id != device {
+            return Err("Installed server identity does not match the requested device".into());
+        }
+        return Ok(());
+    }
     let ServerCommand::Client {
         command:
             ClientCommand::Invite {

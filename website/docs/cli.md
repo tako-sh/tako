@@ -360,7 +360,7 @@ tako network server ls
 tako status
 tako network server reload <name> [--network <alias-or-id>] [--force]
 tako network server upgrade [name] [--network <alias-or-id>] [--allow-breaking]
-tako network server remove [name] [--network <alias-or-id>] [--ssh-user <user>] [-y|--yes]
+tako network server remove [name-or-device-id] [--network <alias-or-id>] [--ssh-user <user>] [--force] [-y|--yes]
 tako network server rm [name] [--network <alias-or-id>] [--ssh-user <user>] [-y|--yes]
 ```
 
@@ -372,7 +372,7 @@ Inside a project (the current directory's `tako.toml`, or `-f`), `status` also s
 
 Maintenance commands accept the exact selector shown by `network server list --json`, `<alias>/<server>`, which names its own network by this machine's alias. Two servers with the same name in one network get `<alias>/<server>/<device-id>`. A bare server name resolves in `--network`, or in the only network; with several networks, pass `--network`. `upgrade` without a name upgrades every server in that network. Without a name, `remove` prompts with that network's servers, or with every `<alias>/<server>` when the machine has several networks and no `--network`; see [Server maintenance](/servers/#server-maintenance). `network server reload` performs a zero-downtime service reload by default. Its `--force` flag restarts the agent. `network server upgrade` restores and restarts the previous binary if the upgrade fails.
 
-**`network server remove` (alias `rm`) uninstalls Tako Server and permanently wipes the server's local apps, releases, volumes, databases, backups and network identity.** It requires administrator SSH access as `root` or the account specified by `--ssh-user`. The CLI records the network revocation before wiping the host. See [Remove a server](/servers/#remove-a-server) for migration and recovery. The network keeps the old [remote image references](/storage/#network-storage) for at least 30 days from the signed revocation.
+**`network server remove` (alias `rm`) by default uninstalls Tako Server and permanently wipes the server's local apps, releases, volumes, databases, backups and network identity.** It requires administrator SSH access as `root` or the account specified by `--ssh-user`. The CLI verifies the installed device ID before revocation and again before wiping the host. For a permanently lost server, isolate the machine first. `--force` revokes membership only. It skips SSH and leaves the installation and data intact. Quorum is still required. See [Remove a server](/servers/#remove-a-server) for migration and recovery. The network keeps the old [remote image references](/storage/#network-storage) for at least 30 days from the signed revocation.
 
 Non-interactive removal requires `--yes`. Use `--dry-run` to preview without revoking membership or deleting data. The JSON result includes `network`, `server`, `apps`, and `uninstalled`. If the CLI cannot list the apps, `apps` is `null`. A preview includes `dry_run: true` and describes the planned result.
 

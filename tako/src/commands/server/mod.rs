@@ -39,12 +39,16 @@ pub enum ServerCommands {
     /// Remove a server from the network, delete all its local data and uninstall Tako
     #[command(visible_alias = "rm")]
     Remove {
-        /// Server name or network/server selector (omit to choose interactively)
+        /// Server name, full device ID, or network/server selector
         name: Option<String>,
 
         /// Administrator account for uninstalling Tako over SSH
         #[arg(long, default_value = "root", value_name = "USER", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         ssh_user: String,
+
+        /// Revoke a permanently lost or isolated server without connecting over SSH
+        #[arg(long)]
+        force: bool,
 
         /// Skip confirmation prompts
         #[arg(short = 'y', long = "yes")]
@@ -126,6 +130,7 @@ async fn run_async(ctx: &Ctx, cmd: ServerCommands) -> Result<(), Box<dyn std::er
         ServerCommands::Remove {
             name,
             ssh_user,
+            force,
             yes,
             ssh,
         } => {
@@ -134,6 +139,7 @@ async fn run_async(ctx: &Ctx, cmd: ServerCommands) -> Result<(), Box<dyn std::er
                 name.as_deref(),
                 crate::network::network_flag(),
                 &ssh_user,
+                force,
                 yes,
                 &ssh,
             )

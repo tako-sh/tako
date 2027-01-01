@@ -307,6 +307,7 @@ fn dev_start_is_finite_and_dry_run_is_exposed_only_where_supported() {
         Some(true)
     );
     assert!(remove.input_schema["properties"].get("uninstall").is_none());
+    assert!(remove.input_schema["properties"].get("force").is_some());
     assert_eq!(
         catalog["tako_dev"].arguments(&Default::default()).unwrap(),
         ["dev", "--background"]

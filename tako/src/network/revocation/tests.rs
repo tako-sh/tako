@@ -109,7 +109,6 @@ fn lost_response_retries_with_the_same_id_issuer_and_new_envelope() {
     let alias = saved(&fixture);
     let first = fail_publication(&alias, &fixture, &peer);
     let denied = response(&fixture, &first);
-    network::record_revocation(&alias, denied.clone()).unwrap();
     assert!(network::load_profile(&alias).is_ok());
     let before = std::fs::read(
         alias
@@ -164,6 +163,76 @@ fn lost_response_retries_with_the_same_id_issuer_and_new_envelope() {
 }
 
 #[test]
+fn signed_membership_finishes_a_lost_response_from_an_unavailable_issuer() {
+    let _home = TestHome::new();
+    let mut fixture = fixture();
+    let peer = add_peer(&mut fixture).to_string();
+    let alias = saved(&fixture);
+    let first = fail_publication(&alias, &fixture, &peer);
+    let revoked = response(&fixture, &first);
+    let mut snapshot = fixture.profile.snapshot().clone();
+    snapshot.revocations.push(revoked.clone());
+    let observed =
+        crate::network::client::active_from_snapshot(&fixture.profile, snapshot).unwrap();
+    let result = run_with(
+        &alias,
+        &peer,
+        |_| Ok(observed.clone()),
+        |_, attempt| {
+            assert_eq!(attempt.server_id, first.server_id);
+            assert_eq!(attempt.request, first.request);
+            Err("issuer offline".into())
+        },
+        network::now,
+    )
+    .unwrap();
+    assert_eq!(result, revoked);
+    assert_eq!(journal(&alias).recorded, Some(revoked.clone()));
+    assert_eq!(
+        run_with(
+            &alias,
+            &peer,
+            |_| panic!("already confirmed"),
+            |_, _| panic!("already confirmed"),
+            network::now
+        )
+        .unwrap(),
+        revoked
+    );
+}
+
+#[test]
+fn a_confirmed_denial_clears_a_pending_attempt_before_the_next_target() {
+    let _home = TestHome::new();
+    let mut fixture = fixture_with_spare();
+    let peer = add_peer(&mut fixture).to_string();
+    let alias = saved(&fixture);
+    let first = fail_publication(&alias, &fixture, &peer);
+    let denied = response(&fixture, &first);
+    network::record_revocation(&alias, denied.clone()).unwrap();
+    let next = run_with(
+        &alias,
+        &fixture.server.to_string(),
+        network::load_profile,
+        |_, signed| match signed.request {
+            RpcRequest::Snapshot => Ok(RpcResponse::Snapshot(
+                network::load_profile(&alias)?.snapshot().clone(),
+            )),
+            RpcRequest::Revoke { .. } => Ok(RpcResponse::Revoked(response(&fixture, signed))),
+            _ => panic!("unexpected RPC"),
+        },
+        network::now,
+    )
+    .unwrap();
+    assert_ne!(next.id, denied.id);
+    assert_eq!(next.target, fixture.server);
+    assert_eq!(journal(&alias).recorded, Some(next.clone()));
+    let profile = network::load_profile(&alias).unwrap();
+    assert!(profile.snapshot().revocations.contains(&denied));
+    assert!(profile.snapshot().revocations.contains(&next));
+}
+
+#[test]
 fn uncertain_attempt_rejects_a_new_target_and_never_retargets_a_stopped_issuer() {
     let _home = TestHome::new();
     let fixture = fixture_with_spare();
@@ -173,7 +242,7 @@ fn uncertain_attempt_rejects_a_new_target_and_never_retargets_a_stopped_issuer()
         run_with(
             &alias,
             &alias.device,
-            |_| panic!("must not refresh"),
+            |_| Ok(fixture.profile.clone()),
             |_, _| panic!("must not send"),
             network::now,
         )
@@ -184,7 +253,7 @@ fn uncertain_attempt_rejects_a_new_target_and_never_retargets_a_stopped_issuer()
     let error = run_with(
         &alias,
         &fixture.server.to_string(),
-        |_| panic!("must not refresh"),
+        |_| Ok(fixture.profile.clone()),
         |_, signed| {
             assert_eq!(signed.server_id, first.server_id);
             assert_eq!(signed.request, first.request);
@@ -436,7 +505,7 @@ fn mismatched_response_keeps_the_original_attempt_uncertain() {
         run_with(
             &alias,
             &fixture.server.to_string(),
-            |_| panic!(),
+            |_| Ok(fixture.profile.clone()),
             |_, _| Ok(RpcResponse::Revoked(wrong.clone())),
             network::now,
         )
@@ -547,7 +616,7 @@ fn concurrent_attempts_serialize_one_identity_and_reuse_the_durable_id() {
     for thread in threads {
         thread.join().unwrap();
     }
-    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(refreshes.load(Ordering::SeqCst), 2);
     let mutations = mutations.lock().unwrap();
     assert_eq!(mutations.len(), 2);
     assert_eq!(mutations[0].request, mutations[1].request);

@@ -355,36 +355,40 @@ pub(crate) fn native_server_entries(
     members
         .into_iter()
         .map(|(server_id, member)| {
-            let tako_network::MemberKind::Server(info) = member.kind else {
-                unreachable!()
-            };
             let name = if names[&member.request.name.to_string()] == 1 {
                 format!("{namespace}/{}", member.request.name)
             } else {
                 format!("{namespace}/{}/{}", member.request.name, server_id)
             };
-            let access = crate::network::server_access::load(alias, &server_id)
-                .map_err(|error| error.to_string())?;
-            Ok((
-                name,
-                crate::config::ServerEntry {
-                    native: Some(crate::management_http::NativeTarget {
-                        network: alias.clone(),
-                        server_id,
-                        server_name: member.request.name.clone(),
-                    }),
-                    enrolled_ssh_host_key: Some(info.ssh_host_key),
-                    host: access
-                        .host
-                        .unwrap_or_else(|| info.wireguard_endpoint.ip().to_string()),
-                    port: info.ssh_port,
-                    https_port: info.https_port,
-                    key_path: access.key_path,
-                    ..Default::default()
-                },
-            ))
+            Ok((name, native_server_entry(alias, &member)?))
         })
         .collect()
+}
+
+pub(crate) fn native_server_entry(
+    alias: &crate::config::LocalNetwork,
+    member: &tako_network::Member,
+) -> Result<crate::config::ServerEntry, String> {
+    let tako_network::MemberKind::Server(info) = &member.kind else {
+        return Err("Expected enrolled server membership".into());
+    };
+    let access = crate::network::server_access::load(alias, &member.device_id)
+        .map_err(|error| error.to_string())?;
+    Ok(crate::config::ServerEntry {
+        native: Some(crate::management_http::NativeTarget {
+            network: alias.clone(),
+            server_id: member.device_id.clone(),
+            server_name: member.request.name.clone(),
+        }),
+        enrolled_ssh_host_key: Some(info.ssh_host_key.clone()),
+        host: access
+            .host
+            .unwrap_or_else(|| info.wireguard_endpoint.ip().to_string()),
+        port: info.ssh_port,
+        https_port: info.https_port,
+        key_path: access.key_path,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]

@@ -158,16 +158,24 @@ roka-runtime runtime-ctl list | jq '.[] | select(.running) | {name, id, runtime,
 
 ### Remove a server
 
-**Removing a server permanently deletes its local apps, releases, volumes, databases, backups and network identity. It also uninstalls Tako Server and its runtime.** To pause traffic temporarily, use `tako network server drain`.
+**By default, removing a server permanently deletes its local apps, releases, volumes, databases, backups and network identity. It also uninstalls Tako Server and its runtime.** To pause traffic temporarily, use `tako network server drain`.
 
-Move workloads and verify their data on the replacement first. The remaining servers must confirm quorum. The network accepts one removal at a time. If the connection drops, retry the same server. After removing a voter, wait for a replacement to catch up and join the voting group before the next removal. You cannot remove the last server because the network needs a server to [recover client access](/networks/#recover-access).
+Move workloads and verify their data on the replacement first. The remaining servers must confirm quorum. The network accepts one removal at a time. If the connection drops, retry the same server. After removing a voter, wait for its replacement to join the voting group and for the surviving JetStream replicas to catch up before the next removal. Finish any rolling update first. You cannot remove the last server because the network needs a server to [recover client access](/networks/#recover-access).
 
 ```bash
 tako network server remove production/edge --dry-run
 tako network server remove production/edge
 ```
 
-Removal connects over SSH as `root` by default. Use `--ssh-user <user>` for an administrator who can run the removal helper with non-interactive sudo. The CLI checks SSH access and quorum, records the membership revocation, then wipes the machine's Tako installation over the same connection. If SSH fails before revocation, membership stays intact. If the wipe fails after revocation, the CLI reports incomplete removal and prints the command to finish it on the host. Offline peers apply the revocation when they reconnect.
+Removal connects over SSH as `root` by default. Use `--ssh-user <user>` for an administrator who can run the removal helper with non-interactive sudo. The CLI checks the installed device ID and quorum, records the membership revocation, then checks the ID again before wiping the installation over the same SSH connection. This requires the current Tako Server removal helper. If SSH fails before revocation, membership stays intact. Offline peers apply the revocation when they reconnect.
+
+If the connection drops after revocation, retry the same command. The CLI can find the revoked identity even when it no longer appears in the active server list. If a replacement has the same name, use the exact `network/server/device-id` selector printed by the CLI.
+
+### Permanently lost server
+
+First power off or isolate the old machine so it cannot serve traffic or write data. If you can no longer reach it over SSH, remove its membership with `tako network server remove production/edge --force`. Quorum and last-server checks still apply.
+
+**The forced operation leaves Tako and all local data on the host.** Its apps may keep running. Keep it isolated and wipe it before reuse.
 
 The network keeps the old server's [remote image references](/storage/#network-storage) for at least 30 days from the signed revocation. Deploying to a replacement gives it its own references. This grace period does not preserve local data.
 

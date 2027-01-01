@@ -26,9 +26,20 @@ EOF
 set -eu
 
 action="${1:-}"
+device="${2:-}"
 case "$action" in
-  implode|restart|reload)
+  restart|reload)
     [ "$#" -eq 1 ] || { echo "error: expected one maintenance action" >&2; exit 1; }
+    ;;
+  implode|check-identity)
+    if [ "$action" = check-identity ] || [ "$#" -ne 1 ]; then
+      [ "$#" -eq 2 ] && [ "${#device}" -eq 64 ] || {
+        echo "error: expected a full device ID" >&2; exit 1;
+      }
+      case "$device" in
+        *[!0-9a-f]*) echo "error: invalid device ID" >&2; exit 1 ;;
+      esac
+    fi
     ;;
   configure)
     [ "$#" -eq 3 ] || { echo "error: configure requires HTTP and HTTPS ports" >&2; exit 1; }
@@ -64,7 +75,7 @@ case "$action" in
     systemctl enable --now tako-agent.service tako-proxy.socket tako-proxy.service tako-updater.timer
     exit 0
     ;;
-  implode)
+  implode|check-identity)
     # Network membership is revoked by the CLI before local teardown.
     {
       IFS= read -r tako_user
@@ -83,6 +94,12 @@ case "$action" in
     case "$tako_home:$tako_socket" in
       *..*) echo "error: invalid install paths" >&2; exit 1 ;;
     esac
+    if [ -n "$device" ]; then
+      runuser -u "$tako_user" -- /usr/local/bin/tako-agent --data-dir "$tako_home" check-identity "$device" || {
+        echo "error: could not confirm the installed Tako device ID" >&2; exit 1;
+      }
+    fi
+    [ "$action" != check-identity ] || exit 0
     # Stopping the agent withdraws every peer and network SSH key first.
     if command -v systemctl >/dev/null 2>&1; then
       if [ -f /etc/systemd/system/tako-pairing.service ]; then

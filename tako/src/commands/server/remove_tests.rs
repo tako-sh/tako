@@ -2,7 +2,10 @@ use super::*;
 use crate::{
     config::{ServerEntry, ServerInventory},
     management_http::NativeTarget,
-    network::tests::fixture,
+    network::{
+        Profile,
+        tests::{add_legacy_server, fixture},
+    },
 };
 use std::cell::{Cell, RefCell};
 
@@ -230,4 +233,83 @@ fn the_last_server_of_a_network_is_detected() {
     }
     servers.servers.insert("fleet/edge".into(), other);
     assert!(!is_last_server(&servers, enrolled_target(&server).unwrap()));
+}
+
+#[tokio::test]
+async fn forced_removal_never_connects_and_keeps_preflight_for_new_revocations() {
+    let called = Cell::new(false);
+    let result = prepare_removal::<()>(
+        true,
+        false,
+        async || panic!("forced removal must not open SSH"),
+        async || {
+            called.set(true);
+            Err("the remaining servers cannot confirm quorum".into())
+        },
+    )
+    .await;
+    assert!(called.get());
+    assert!(result.unwrap_err().to_string().contains("confirm quorum"));
+
+    let result = prepare_removal::<()>(
+        true,
+        true,
+        async || panic!("forced removal must not open SSH"),
+        async || panic!("a signed revocation needs no new control decision"),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_none());
+}
+
+#[test]
+fn revoked_identity_is_selectable_and_reusing_its_name_requires_a_full_selector() {
+    let mut fixture = fixture();
+    let old = fixture.server.clone();
+    let replacement = add_legacy_server(&mut fixture, "server");
+    let Profile::Active { profile } = &mut fixture.profile else {
+        panic!()
+    };
+    let now = crate::network::now().unwrap() + 1;
+    let owner = &profile.snapshot.network.initial_admin;
+    let revoked = profile
+        .snapshot
+        .plan_revocation(
+            tako_network::RevocationId::random().unwrap(),
+            owner,
+            &old,
+            now,
+            &fixture.keys,
+            owner.clone(),
+        )
+        .unwrap();
+    profile.snapshot.revocations.push(revoked);
+    assert!(
+        !profile
+            .snapshot
+            .effective_members(now)
+            .unwrap()
+            .contains_key(&old)
+    );
+    let error = select_removal_member(&profile.snapshot, "fleet", "server", now)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&format!("fleet/server/{old}")));
+    assert!(error.contains(&format!("fleet/server/{replacement}")));
+    let (member, revoked) =
+        select_removal_member(&profile.snapshot, "fleet", &old.to_string(), now).unwrap();
+    assert_eq!(member.device_id, old);
+    assert!(revoked);
+    let (member, revoked) = select_removal_member(
+        &profile.snapshot,
+        "fleet",
+        &format!("server/{replacement}"),
+        now,
+    )
+    .unwrap();
+    assert_eq!(member.device_id, replacement);
+    assert!(!revoked);
+    assert!(
+        select_removal_member(&profile.snapshot, "fleet", &format!("edge/{old}"), now).is_err()
+    );
 }
