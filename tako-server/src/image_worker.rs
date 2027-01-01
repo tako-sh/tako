@@ -40,7 +40,7 @@ mod tests {
         // the underlying OCI diagnostic in the test runner's captured log.
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let tasks = || async {
-            tako_oci::client::list(&[
+            roka_oci::client::list(&[
                 "sh.tako.kind=system".into(),
                 "sh.tako.service=images".into(),
             ])
@@ -64,11 +64,11 @@ mod tests {
         let first = tasks().await;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0]["running"], true);
-        // Recovery must also adopt tasks that have no network attachment.
+        // The supervisor must adopt the existing worker and its private bridge.
         // Keep the original socket open and use it again after takeover.
         assert!(
             std::process::Command::new("systemctl")
-                .args(["--user", "restart", "tako-runtime.service"])
+                .args(["--user", "restart", "roka-runtime.service"])
                 .status()
                 .unwrap()
                 .success()

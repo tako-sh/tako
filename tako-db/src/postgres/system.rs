@@ -5,12 +5,12 @@ use super::{
     cluster::{Cluster, IMAGE, Managed, write_private},
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
-use std::{fs, path::Path};
-use tako_oci::{
+use roka_oci::{
     client,
     service::{Mount, Network, PublishedPort, Secret, Service},
 };
+use serde_json::Value;
+use std::{fs, path::Path};
 
 const GRACE: u64 = 90;
 const DATA: &str = "/var/lib/postgresql";
@@ -22,6 +22,7 @@ fn service(instance: &str, role: &str) -> Service {
     let name = format!("{instance}-{role}-{}", &crate::generate_token()[..12]);
     let mut task = Service::new(IMAGE, Some(&name));
     task.labels.extend([
+        ("sh.tako.managed".into(), "true".into()),
         ("sh.tako.kind".into(), "system".into()),
         ("sh.tako.system.instance".into(), instance.into()),
         ("sh.tako.service".into(), role.into()),
@@ -31,6 +32,7 @@ fn service(instance: &str, role: &str) -> Service {
         internal: true,
         ..Network::named(instance.into())
     });
+    task.volume_project = Some(instance.into());
     task.cap_drop.push("ALL".into());
     task.umask = Some(0o077);
     task
@@ -139,7 +141,7 @@ fn connection(saved: &Managed, task: &Value) -> Result<Cluster> {
         address: ([127, 0, 0, 1], host).into(),
         user: "postgres".into(),
         password: saved.password.clone(),
-        container: Some(("tako-oci".into(), saved.container.clone())),
+        container: Some(("roka-oci".into(), saved.container.clone())),
     })
 }
 
@@ -291,7 +293,7 @@ pub(super) async fn transfer(
     flags: &[&str],
 ) -> Result<()> {
     fetch().await?;
-    let dir = transfer_volume(&tako_oci::volume_root(), instance)?;
+    let dir = transfer_volume(&roka_oci::volume_root(), instance)?;
     let dump = dir.path().join("_data/dump");
     if restore {
         std::io::copy(&mut file, &mut fs::File::create(&dump)?)?;
@@ -382,11 +384,11 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn runtime_accepts_private_bootstrap_and_fast_shutdown_on_a_shared_volume() {
-        use tako_oci::spec::Spec;
+        use roka_oci::spec::Spec;
         let saved = Managed {
             container: INSTANCE.into(),
             password: "only-in-the-mounted-file".into(),
-            runtime: "tako-oci".into(),
+            runtime: "roka-oci".into(),
         };
         let init = bootstrap(&saved);
         assert!(!init.program.command.join(" ").contains(&saved.password));

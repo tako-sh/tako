@@ -379,7 +379,7 @@ impl Database {
             )
         };
         if let Some((runtime, instance)) = &self.cluster.container
-            && runtime == "tako-oci"
+            && runtime == "roka-oci"
         {
             return block_on(system::transfer(
                 instance,

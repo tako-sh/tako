@@ -2,6 +2,7 @@
 //! Only explicit removal, always by immutable ID, ends a detached generation.
 
 use crate::{Service, service_env};
+use roka_oci::client;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -9,7 +10,6 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tako_core::bootstrap::TAKO_BOOTSTRAP_DATA_ENV;
-use tako_oci::client;
 
 const GENERATION: &str = "sh.tako.detached";
 // Deliberately no Debug. Neither the SDK token nor the application's

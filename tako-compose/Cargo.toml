@@ -5,8 +5,8 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-tako-oci = { path = "../tako-oci" }
-tako-builder = { path = "../tako-builder" }
+roka-oci.workspace = true
+roka-builder.workspace = true
 flate2.workspace = true
 tar.workspace = true
 zstd.workspace = true
@@ -24,4 +24,5 @@ libc = "0.2"
 socket2 = "0.6"
 rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
+nanoid = "0.5"
 ignore = "0.4"

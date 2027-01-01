@@ -481,9 +481,9 @@ impl crate::ServerState {
                 pins.installs.extend(install::read_record(&repair)?);
             }
         }
-        tako_oci::client::gc_installs(&pins.installs).await?;
+        roka_oci::client::gc_installs(&pins.installs).await?;
         drop(collection);
-        tako_oci::client::gc(&pins.images).await
+        roka_oci::client::gc(&pins.images).await
     }
 
     pub(crate) async fn compact_app_releases(

@@ -36,7 +36,7 @@ fn apply_coverage_env(cmd: &mut Command) {
 }
 
 pub fn bun_ok() -> bool {
-    if !tako_oci::run_dir().join("control.sock").exists() {
+    if !roka_oci::run_dir().join("control.sock").exists() {
         return false;
     }
     Command::new("docker")
@@ -445,7 +445,7 @@ pub fn package_bun_fixture(app_dir: &Path, main: &str, idle_timeout: u32) {
                         )
                         .await
                         .unwrap();
-                        tako_oci::client::import_archive(&raw, &id).await.unwrap();
+                        roka_oci::client::import_archive(&raw, &id).await.unwrap();
                     });
             })
             .join()

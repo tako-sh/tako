@@ -6,7 +6,7 @@ use tako_core::bootstrap::{
     TAKO_BOOTSTRAP_DATA_ENV,
 };
 
-use tako_oci::service::{Secret, Service};
+use roka_oci::service::{Secret, Service};
 
 pub(crate) fn insert(
     service: &mut Service,

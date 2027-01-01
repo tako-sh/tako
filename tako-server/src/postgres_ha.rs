@@ -1,13 +1,16 @@
 //! The opt-in Patroni profile uses the same private OCI API as the single writer.
 //! This code runs in a one-shot service-account command, never a host daemon.
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use std::{error::Error, fs, net::Ipv6Addr, path::Path, time::Duration};
-use tako_oci::{
+use roka_oci::{
     client,
     service::{Mount, Network, PublishedPort, Secret, Service},
 };
-use tokio::time::{Instant, sleep};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{error::Error, fs, net::Ipv6Addr, path::Path, time::Duration};
+use tokio::{
+    process::Command,
+    time::{Instant, sleep, timeout},
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const PG: &str = include_str!("../../tako-db/postgres.image");
@@ -45,16 +48,18 @@ impl Node {
         self.validate()?;
         let instance = format!("tako-pg-{}-{}", self.scope, self.node);
         let name = format!("{instance}-{role}");
-        let (image, memory, ports): (&str, &str, &[(u16, u16)]) = match role {
-            "etcd" => (ETCD, "512m", &[(9854, 2379), (9855, 2380)]),
-            "postgres" => (PG, "2g", &[(9856, 5432), (9857, 8008)]),
-            "postgres_router" => (ROUTER, "128m", &[(15432, 15432)]),
+        let (image, memory, ports): (&str, &str, &[u16]) = match role {
+            "etcd" => (ETCD, "512m", &[9854, 9855]),
+            "postgres" => (PG, "2g", &[9856, 9857]),
+            "postgres_router" => (ROUTER, "128m", &[15432]),
             "postgres_recovery" => (PG, "2g", &[]),
             _ => return Err("Unknown system role".into()),
         };
         let image = image.trim();
         let mut task = Service::new(image, Some(&name));
+        task.volume_project = Some(instance.clone());
         task.labels.extend([
+            ("sh.tako.managed".into(), "true".into()),
             ("sh.tako.kind".into(), "system".into()),
             ("sh.tako.system.instance".into(), instance.clone()),
             ("sh.tako.service".into(), role.into()),
@@ -76,9 +81,9 @@ impl Node {
         }
         task.ports = ports
             .iter()
-            .map(|&(host, target)| PublishedPort {
-                host: Some(host),
-                target,
+            .map(|&port| PublishedPort {
+                host: Some(port),
+                target: port,
             })
             .collect();
         let ip = self.hosts[self.node - 1];
@@ -132,9 +137,9 @@ impl Node {
                         "INITIAL_CLUSTER_STATE",
                         if bootstrap { "new" } else { "existing" }.into(),
                     ),
-                    ("LISTEN_CLIENT_URLS", "https://0.0.0.0:2379".into()),
+                    ("LISTEN_CLIENT_URLS", "https://0.0.0.0:9854".into()),
                     ("ADVERTISE_CLIENT_URLS", format!("https://[{ip}]:9854")),
-                    ("LISTEN_PEER_URLS", "https://0.0.0.0:2380".into()),
+                    ("LISTEN_PEER_URLS", "https://0.0.0.0:9855".into()),
                     (
                         "INITIAL_ADVERTISE_PEER_URLS",
                         format!("https://[{ip}]:9855"),
@@ -156,7 +161,7 @@ impl Node {
                 }
                 &[
                     "/usr/local/bin/etcdctl",
-                    "--endpoints=https://127.0.0.1:2379",
+                    "--endpoints=https://127.0.0.1:9854",
                     "--cacert=/tls/ca.crt",
                     "--cert=/tls/node.crt",
                     "--key=/tls/node.key",
@@ -200,6 +205,7 @@ impl Node {
                         "/run/restore.sh",
                     ]));
                     task.stop_signal = Some("SIGINT".into());
+                    task.env.push(("PGPORT".into(), "9856".into()));
                 } else {
                     if bootstrap && self.node != 1 {
                         return Err("Only node 1 can bootstrap PostgreSQL".into());
@@ -221,7 +227,7 @@ impl Node {
                     &[
                         "/bin/sh",
                         "-ec",
-                        r#"psql -XAtqw -c "SELECT pg_is_in_recovery() OR current_setting('synchronous_standby_names') <> '' FROM pg_roles WHERE rolname = 'replicator' AND rolcanlogin AND rolreplication" | grep -qx t"#,
+                        r#"psql -p 9856 -XAtqw -c "SELECT pg_is_in_recovery() OR current_setting('synchronous_standby_names') <> '' FROM pg_roles WHERE rolname = 'replicator' AND rolcanlogin AND rolreplication" | grep -qx t"#,
                     ]
                 }
             }
@@ -300,17 +306,31 @@ async fn ready(id: &str) -> Result<()> {
 }
 
 async fn exec(id: &str, args: &[&str]) -> Result<String> {
-    // Leave room for runtime cleanup inside the six-hour systemd deadline.
-    let seconds = match args {
-        ["pgbackrest", .., "backup"] => 6 * 3600 - 120,
-        ["pgbackrest", ..] => 300,
-        _ => 15,
-    };
-    let result = client::exec_with_timeout(id, &strings(args), vec![], seconds).await?;
+    let result = timeout(
+        Duration::from_secs(15),
+        client::exec(id, &strings(args), vec![]),
+    )
+    .await??;
     if result["exit_code"] != 0 {
         return Err(format!("{} failed. Check system task {id}", args[0]).into());
     }
     Ok(result["stdout"].as_str().unwrap_or_default().trim().into())
+}
+
+async fn pgbackrest(id: &str, args: &[&str], deadline: Duration) -> Result<()> {
+    let status = timeout(
+        deadline,
+        Command::new("/usr/local/bin/roka")
+            .args(["exec", "--stream", id, "pgbackrest", "--stanza=tako"])
+            .args(args)
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await??;
+    if !status.success() {
+        return Err(format!("pgbackrest failed in system task {id}: {status}").into());
+    }
+    Ok(())
 }
 
 pub(super) async fn run(args: &[String]) -> Result<()> {
@@ -355,7 +375,7 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
         if command == "seed" {
             let id = start(load("postgres", true)?, true).await?;
             ready(&id).await?;
-            exec(&id, &["pgbackrest", "--stanza=tako", "stanza-create"]).await?;
+            pgbackrest(&id, &["stanza-create"], Duration::from_secs(300)).await?;
             client::stop(&id, GRACE).await?;
             client::remove(&id).await?;
         }
@@ -370,7 +390,16 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
         .ok_or("Missing PostgreSQL member")?;
     let writer = exec(
         &pg,
-        &["psql", "-XAtqw", "-v", "ON_ERROR_STOP=1", "-c", WRITER],
+        &[
+            "psql",
+            "-p",
+            "9856",
+            "-XAtqw",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            WRITER,
+        ],
     )
     .await?;
     match command {
@@ -388,23 +417,19 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
                 .ok_or("Missing writer router")?;
             ready(&router).await?;
             if writer == "t" {
-                exec(&pg, &["pgbackrest", "--stanza=tako", "check"]).await?;
+                pgbackrest(&pg, &["check"], Duration::from_secs(300)).await?;
             }
         }
         "full" | "incr" => match writer.as_str() {
-            "t" => println!(
-                "{}",
-                exec(
+            "t" => {
+                // Leave room for runtime cleanup inside the six-hour systemd deadline.
+                pgbackrest(
                     &pg,
-                    &[
-                        "pgbackrest",
-                        "--stanza=tako",
-                        &format!("--type={command}"),
-                        "backup"
-                    ]
+                    &[&format!("--type={command}"), "backup"],
+                    Duration::from_secs(6 * 3600 - 120),
                 )
-                .await?
-            ),
+                .await?;
+            }
             "f" => (),
             _ => return Err("Cannot establish PostgreSQL role".into()),
         },
@@ -420,7 +445,7 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tako_oci::spec::Spec;
+    use roka_oci::spec::Spec;
     fn node() -> Node {
         Node {
             scope: "a".repeat(24),
@@ -486,7 +511,14 @@ mod tests {
             if role == "postgres_router" {
                 assert_eq!(task.ports[0].host, Some(15432));
             }
-            Spec::try_from(task).unwrap();
+            if task.peer_address.is_some() {
+                assert!(task.ports.iter().all(|port| port.host == Some(port.target)));
+            }
+            Spec::try_from(Service {
+                peer_address: None,
+                ..task
+            })
+            .unwrap();
         }
         assert_eq!(volumes.len(), 3);
         let seed = n.task(dir, "postgres", true).unwrap();

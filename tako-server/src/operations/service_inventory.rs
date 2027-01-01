@@ -260,7 +260,7 @@ impl crate::ServerState {
                 inventory.service(id.clone(), name.into(), ServiceKind::Standalone);
             }
         }
-        let Ok(tasks) = tako_oci::client::list(&["sh.tako.managed=true".into()]).await else {
+        let Ok(tasks) = roka_oci::client::list(&["sh.tako.managed=true".into()]).await else {
             return Response::error("Service inventory unavailable");
         };
         match tokio::task::spawn_blocking(move || {

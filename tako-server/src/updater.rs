@@ -19,12 +19,14 @@ use tako_broker::rollout::{Attempt, Release};
 use tako_server::rollout::{self, Query, ROOT, Reply};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const FILES: [&str; 6] = [
+const FILES: [&str; 8] = [
     "tako-image-worker",
     "tako-agent",
     "tako-proxy",
     "tako-runtime",
-    "tako-run",
+    "roka",
+    "roka-runtime",
+    "roka-run",
     "version.json",
 ];
 
@@ -276,7 +278,7 @@ fn apply_checked(
         Ok(digest(&before)? != digest(&after)?)
     };
     let mut changed = Vec::new();
-    if different("tako-runtime")? || different("tako-run")? {
+    if different("roka-runtime")? || different("roka-run")? {
         changed.push(Component::Runtime)
     }
     if different("tako-agent")? {
@@ -585,7 +587,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let base = release(root, 'a', "");
-        let target = release(root, 'b', "tako-runtime");
+        let target = release(root, 'b', "roka-runtime");
         link(root, "current", &base).unwrap();
         assert!(
             std::panic::catch_unwind(|| apply(root, &target, |_| panic!("power cut"))).is_err()

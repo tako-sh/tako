@@ -150,13 +150,13 @@ fn installed_proxy_retains_the_imported_image_for_cold_starts() {
 #[ignore = "dedicated disposable host with installed rootless services"]
 fn installed_proxy() {
     use crate::instances::InstanceEvent;
+    use roka_oci::client;
     use std::{env, fs, path::PathBuf, sync::OnceLock, time::Instant};
-    use tako_oci::client;
 
     let dir = PathBuf::from(env::var_os("TAKO_MEASURE_DIR").unwrap());
     let data = PathBuf::from(env::var_os("TAKO_TEST_RUNTIME_DATA").unwrap());
-    let engine = env::var("TAKO_MEASURE_ENGINE").unwrap_or_else(|_| "tako-run".into());
-    assert_eq!(engine, "tako-run");
+    let engine = env::var("TAKO_MEASURE_ENGINE").unwrap_or_else(|_| "roka-run".into());
+    assert_eq!(engine, "roka-run");
     let offset: usize = env::var("TAKO_MEASURE_OFFSET").unwrap().parse().unwrap();
     let count: usize = env::var("TAKO_MEASURE_COUNT").unwrap().parse().unwrap();
     assert!((1..=1000).contains(&count));
@@ -285,7 +285,7 @@ fn installed_proxy() {
             assert_eq!(app.get_instances().len(), 1);
             let tasks = client::list(&labels).await.unwrap();
             assert_eq!(tasks.len(), 1);
-            let bundle = tako_oci::run_dir()
+            let bundle = roka_oci::run_dir()
                 .join("tasks")
                 .join(tasks[0]["id"].as_str().unwrap());
             assert!(bundle.join("run.json").exists());

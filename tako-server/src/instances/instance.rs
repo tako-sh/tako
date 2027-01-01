@@ -420,7 +420,7 @@ impl Instance {
                 return Some(false);
             };
             return Some(matches!(
-                tokio::time::timeout(timeout, tako_oci::client::probe_tcp(&id, port)).await,
+                tokio::time::timeout(timeout, roka_oci::client::probe_tcp(&id, port)).await,
                 Ok(Ok(true))
             ));
         };

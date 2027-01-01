@@ -396,7 +396,7 @@ fn install_server_script_installs_and_verifies_runtime_dependencies() {
     assert!(!script.contains("vips"));
     assert!(!script.contains("libheif"));
     assert!(!script.contains("rpms.remirepo.net"));
-    assert!(script.contains("Requires=tako-runtime-network.service"));
+    assert!(script.contains("Requires=roka-runtime-network.service"));
     assert!(script.contains("Requires=tako-runtime-ready.service"));
     assert!(!script.contains("if ! need_cmd podman"));
     assert!(!script.contains("for helper in crun"));

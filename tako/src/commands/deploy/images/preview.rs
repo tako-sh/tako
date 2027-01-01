@@ -11,7 +11,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use tako_builder::Platform;
+use roka_builder::Platform;
 use tako_compose::{BuilderChoice, docker_command};
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
@@ -48,9 +48,9 @@ impl PreviewOptions {
 
     // A native RUN may block in a namespace helper. Let the same process
     // group cancellation as Buildx cover the complete build and export.
-    pub(crate) fn build_archive() -> tako_builder::Result<()> {
+    pub(crate) fn build_archive() -> roka_builder::Result<()> {
         let mut args = std::env::args_os().skip(2);
-        let mut options = tako_builder::BuildOptions::new(args.next().ok_or("Missing context")?);
+        let mut options = roka_builder::BuildOptions::new(args.next().ok_or("Missing context")?);
         options.dockerfile = Some(args.next().ok_or("Missing Dockerfile")?.into());
         options.platform = Platform::parse(
             &args
@@ -64,8 +64,8 @@ impl PreviewOptions {
             .next()
             .and_then(|arg| arg.into_string().ok())
             .ok_or("Missing preview tag")?;
-        let image = tokio::runtime::Runtime::new()?.block_on(tako_builder::build(options))?;
-        tako_builder::export_docker_archive(&image, Path::new(&archive), &[tag])
+        let image = tokio::runtime::Runtime::new()?.block_on(roka_builder::build(options))?;
+        roka_builder::export_docker_archive(&image, Path::new(&archive), &[tag])
             .map_err(|e| e.context("Package preview image"))
     }
 
@@ -275,7 +275,7 @@ async fn build_preview(
             .kill_on_drop(true);
         // Keep typed build errors separate from process errors and command output.
         let response = tako_compose::engine_output(build, Duration::from_secs(1800)).await?;
-        match serde_json::from_slice::<tako_builder::Result<()>>(&response)
+        match serde_json::from_slice::<roka_builder::Result<()>>(&response)
             .map_err(|e| format!("Read preview build result: {e}"))?
         {
             Ok(()) => {

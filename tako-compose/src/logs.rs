@@ -69,7 +69,7 @@ impl LogFollower {
         ];
         for (id, name) in containers {
             for (stderr, sink) in &outputs {
-                let input = tako_oci::client::log_stream(id, *stderr, true).await?;
+                let input = roka_oci::client::log_stream(id, *stderr, true).await?;
                 observer
                     .tasks
                     .push(tokio::spawn(forward(input, sink.clone(), name.to_owned())));

@@ -78,7 +78,7 @@ pub fn reconcile(data: &Path) -> Result<()> {
     lock.lock()?;
     let saved: Managed = serde_json::from_slice(&fs::read(path)?)?;
     saved.validate()?;
-    if saved.runtime == "tako-oci" {
+    if saved.runtime == "roka-oci" {
         crate::engine::block_on(super::system::start(&saved, None, true))?;
     }
     Ok(())
@@ -89,7 +89,7 @@ impl Managed {
         let runtime = &self.runtime;
         let name = &self.container;
         ensure!(
-            matches!(runtime.as_str(), "docker" | "podman" | "tako-oci")
+            matches!(runtime.as_str(), "docker" | "podman" | "roka-oci")
                 && name
                     .strip_prefix("tako-pg-")
                     .is_some_and(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_hexdigit())),
@@ -102,7 +102,7 @@ impl Managed {
         self.validate()?;
         let runtime = &self.runtime;
         let name = &self.container;
-        if runtime == "tako-oci" {
+        if runtime == "roka-oci" {
             return crate::engine::block_on(super::system::start(self, initialize, false));
         }
         let volume = format!("{name}:/var/lib/postgresql");
@@ -325,7 +325,7 @@ impl Cluster {
             "missing PostgreSQL cluster metadata. Restore the original cluster before reconnecting"
         );
         let runtime = if std::env::var("TAKO_SYSTEM_SERVICES").as_deref() == Ok("1") {
-            "tako-oci"
+            "roka-oci"
         } else if Command::new("docker")
             .arg("info")
             .output()

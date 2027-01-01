@@ -1,11 +1,11 @@
 //! Rootless OCI replicas outlive the server that created them. The controller's
 //! owner lease serializes replacement and migration across server takeovers.
 use super::*;
-use sha2::{Digest, Sha256};
-use tako_oci::{
+use roka_oci::{
     client,
     service::{Mount, Network, PublishedPort, Secret, Service},
 };
+use sha2::{Digest, Sha256};
 
 use crate::config::IMAGE;
 const GRACE: u64 = 90;
@@ -30,7 +30,7 @@ fn run<T: Send + 'static>(future: impl Future<Output = Result<T>> + Send + 'stat
 fn volume(name: &str, root: &Path) -> String {
     format!(
         "{name}_{}",
-        &tako_oci::install_scope(&root.to_string_lossy())[..32]
+        &roka_oci::install_scope(&root.to_string_lossy())[..32]
     )
 }
 
@@ -103,6 +103,7 @@ fn replica(name: &str, root: &Path, addr: SocketAddr, conf: &str, source: bool) 
         return Err("migration source must be isolated".into());
     }
     task.labels.extend([
+        ("sh.tako.managed".into(), "true".into()),
         ("sh.tako.kind".into(), "system".into()),
         ("sh.tako.service".into(), role.into()),
         ("sh.tako.system.instance".into(), name.into()),
@@ -116,6 +117,7 @@ fn replica(name: &str, root: &Path, addr: SocketAddr, conf: &str, source: bool) 
     task.read_only = true;
     task.umask = Some(0o077);
     task.workdir = Some("/data".into());
+    task.volume_project = Some(name.into());
     task.mounts.push(Mount::Volume {
         source: volume(name, root),
         target: "/data".into(),
@@ -232,7 +234,7 @@ impl Unit {
         if !self.container() {
             return root.join("store").is_dir();
         }
-        tako_oci::volume_root()
+        roka_oci::volume_root()
             .join(volume(&self.name, root))
             .join("_data/store")
             .is_dir()
@@ -395,8 +397,14 @@ mod tests {
             volume("tako-broker-0", Path::new("/generation-1")),
             volume("tako-broker-0", Path::new("/generation-2"))
         );
+        assert!(task.peer_address.is_some());
+        assert!(task.ports.iter().all(|port| port.host == Some(port.target)));
         #[cfg(target_os = "linux")]
-        tako_oci::spec::Spec::try_from(task).unwrap();
+        roka_oci::spec::Spec::try_from(Service {
+            peer_address: None,
+            ..task
+        })
+        .unwrap();
     }
 
     #[test]

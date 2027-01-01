@@ -6,7 +6,6 @@ members = [
   "tako-network",
   "tako-network-helper",
   "tako-compose",
-  "tako-oci",
   "tako-socket",
   "tako-storage",
   "tako-runtime",
@@ -21,7 +20,6 @@ members = [
   "tako-workflows",
   "tako-images",
   "tako-db",
-  "tako-builder",
   "sdk/rust",
   "sdk/rust/macros",
 ]
@@ -30,6 +28,8 @@ members = [
 edition = "2024"
 
 [workspace.dependencies]
+roka-builder = "=0.1.1"
+roka-oci = "=0.1.1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 openssl = { version = "0.10.81", features = ["vendored"] }
 tracing = "0.1"

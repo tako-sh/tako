@@ -9,7 +9,7 @@ use tako_core::container::ContainerOptions;
 #[tokio::test]
 #[ignore = "requires a rootless Tako runtime and registry access"]
 async fn detached_lifecycle() {
-    let root = tako_oci::run_dir().parent().unwrap().to_owned();
+    let root = roka_oci::run_dir().parent().unwrap().to_owned();
     // The runtime accepts SDK mounts only under its own data directory.
     // Use the same empty, disposable root as the serial server tests.
     let data = std::env::var_os("TAKO_TEST_RUNTIME_DATA").expect("set up a disposable runtime");
@@ -22,7 +22,7 @@ async fn detached_lifecycle() {
         .prefix("worker-test-")
         .tempdir_in(&sockets)
         .unwrap();
-    let image = tako_oci::client::pull("docker.io/library/busybox:1.37", None)
+    let image = roka_oci::client::pull("docker.io/library/busybox:1.37", None)
         .await
         .unwrap();
     let command = vec![
@@ -90,7 +90,7 @@ async fn detached_lifecycle() {
         );
         fs::write(&owner, &id).unwrap();
         assert!(
-            !tako_oci::client::inspect(&id)
+            !roka_oci::client::inspect(&id)
                 .await
                 .unwrap()
                 .to_string()
@@ -110,7 +110,7 @@ async fn detached_lifecycle() {
 #[tokio::test]
 #[ignore = "requires a rootless Tako runtime and registry access"]
 async fn release_hook_reports_the_command_exit_after_entering_the_mount_namespace() {
-    use tako_oci::client;
+    use roka_oci::client;
 
     let image = client::pull("docker.io/library/busybox:1.37", None)
         .await

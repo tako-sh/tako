@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 
-use tako_builder::{BuildError, Platform};
+use roka_builder::{BuildError, Platform};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuilderChoice {

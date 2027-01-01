@@ -303,7 +303,7 @@ pub(crate) mod runtime_fixture {
     /// The subprocess receives a private XDG_RUNTIME_DIR. Exercise the same
     /// framed IPC, peer checks, and deadlines used for actual task discovery.
     pub async fn delayed_inventory(delay: Duration) {
-        let dir = tako_oci::run_dir();
+        let dir = roka_oci::run_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let listener = tokio::net::UnixListener::bind(dir.join("control.sock")).unwrap();
         tokio::spawn(async move {
@@ -326,7 +326,7 @@ pub(crate) mod runtime_fixture {
 
     pub async fn exec(id: &str, args: &[&str]) -> (bool, String) {
         let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let output = tako_oci::client::exec(id, &args, Vec::new()).await.unwrap();
+        let output = roka_oci::client::exec(id, &args, Vec::new()).await.unwrap();
         (
             output["exit_code"] == 0,
             output["stdout"].as_str().unwrap().to_owned(),
@@ -346,7 +346,7 @@ pub(crate) mod runtime_fixture {
                     .map_err(|e| e.to_string())?;
                 runtime.block_on(tako_compose::cleanup_pending_project(&project))?;
                 for volume in ["state", "data", "worker-data"] {
-                    let path = tako_oci::volume_root().join(format!("{project}_{volume}"));
+                    let path = roka_oci::volume_root().join(format!("{project}_{volume}"));
                     if let Err(e) = std::fs::remove_dir_all(&path)
                         && e.kind() != std::io::ErrorKind::NotFound
                     {

@@ -111,7 +111,7 @@ pub(super) async fn remove_server(
     output::muted(&format!("  Network:   revoke membership in {network}"));
     if removal == Removal::Uninstall {
         output::muted(
-            "  Services:  tako-agent, tako-proxy, tako-runtime, network services and updater",
+            "  Services:  tako-agent, tako-proxy, Roka runtime, network services and updater",
         );
         output::muted("  Binaries:  Tako Server releases and host helpers");
     }

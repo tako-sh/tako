@@ -1092,12 +1092,12 @@ async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
     let root = Path::new(&release.path);
     let manifest = crate::app_command::load_release_manifest(root).unwrap();
     let image = crate::container_runtime::release_image(&manifest).unwrap();
-    let cache = tako_oci::install_scope(
+    let cache = roka_oci::install_scope(
         &crate::release::app_runtime_data_paths(temp.path(), app)
             .app
             .to_string_lossy(),
     );
-    let dir = tako_oci::run_dir();
+    let dir = roka_oci::run_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let listener = tokio::net::UnixListener::bind(dir.join("control.sock")).unwrap();
     let count = Arc::new(AtomicUsize::new(0));
@@ -1108,13 +1108,16 @@ async fn installs_once_per_activation_and_keeps_current_on_failed_rollback() {
             let mut bytes = vec![0; io.read_u32().await.unwrap() as usize];
             io.read_exact(&mut bytes).await.unwrap();
             let req: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            let value = if req == "CheckRuntimeWithTcp" {
-                json!("tako-run")
+            let value = if req == "RuntimeInfo" {
+                json!({"backend":"roka-run","version":"0.1.1","protocol":2})
             } else if req.get("Image").is_some() {
                 json!({"Config":{"Labels":{"sh.tako.install":r#"["npm","ci","--omit=dev"]"#}}})
             } else if let Some(create) = req.get("Create") {
                 assert_eq!(create["job"], true);
-                assert_eq!(create["installation"], json!({"Install": {"cache": cache}}));
+                assert_eq!(
+                    create["installation"],
+                    json!({"Install": {"cache": cache, "target": tako_core::container::INSTALL_CACHE_MOUNT}})
+                );
                 assert_eq!(create["health"]["disabled"], true);
                 for field in ["mounts", "networks", "ports", "secrets"] {
                     assert_eq!(create[field], json!([]), "installer has {field}");

@@ -1,3 +1,7 @@
+use roka_oci::{
+    client,
+    service::{Mount, Network, Service},
+};
 use std::{
     fs, io,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
@@ -6,10 +10,6 @@ use std::{
 };
 use tako_images::ImageError;
 use tako_images::worker::{IMAGE, Worker, read_worker_frame_async, write_worker_frame_async};
-use tako_oci::{
-    client,
-    service::{Mount, Service},
-};
 use tokio::{
     io::AsyncReadExt,
     net::{UnixListener, UnixStream},
@@ -23,9 +23,14 @@ fn service(dir: &Path) -> Result<Service, String> {
     let name = dir
         .file_name()
         .and_then(|s| s.to_str())
+        .filter(|name| {
+            name.strip_prefix("worker-")
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        })
         .ok_or("Invalid worker name")?;
     let mut task = Service::new(IMAGE, Some(&format!("tako-images-{name}")));
     task.labels.extend([
+        ("sh.tako.managed".into(), "true".into()),
         ("sh.tako.kind".into(), "system".into()),
         ("sh.tako.service".into(), "images".into()),
         ("sh.tako.version".into(), IMAGE.into()),
@@ -39,7 +44,12 @@ fn service(dir: &Path) -> Result<Service, String> {
     task.program.command = vec![format!("{MOUNT}/worker.sock")];
     task.user = Some("65534:65534".into());
     task.cap_drop.push("ALL".into());
-    task.network_disabled = true;
+    // Give each worker an internal bridge without DNS, peers or published ports.
+    task.networks.push(Network {
+        internal: true,
+        dns: false,
+        ..Network::named(format!("tako-images-{name}"))
+    });
     task.read_only = true;
     task.disable_logs = true;
     task.limits.memory = Some("1g".into());
@@ -222,7 +232,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_receives_only_one_read_only_mount_and_no_network() {
+    fn worker_receives_only_one_read_only_mount_and_a_private_network() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("images");
         let exe = dir.path().join("binary");
@@ -231,7 +241,11 @@ mod tests {
         assert_eq!(initial, generation(exe.metadata().unwrap()));
         assert_eq!(fs::read(bundle.path().join("worker")).unwrap(), b"release");
         let task = service(bundle.path()).unwrap();
-        assert!(task.network_disabled && task.read_only && task.ports.is_empty());
+        assert!(task.read_only && task.ports.is_empty());
+        let [network] = task.networks.as_slice() else {
+            panic!("expected a dedicated worker network");
+        };
+        assert!(network.internal && !network.dns && network.native_id.is_none());
         assert!(task.image.contains("@sha256:") && task.restart.is_none());
         assert!(
             matches!(&task.mounts[..], [Mount::Bind { read_only: true, target, .. }] if target == MOUNT)
@@ -239,7 +253,7 @@ mod tests {
         assert_eq!(task.cap_drop, ["ALL"]);
         assert_eq!(task.user.as_deref(), Some("65534:65534"));
         #[cfg(target_os = "linux")]
-        tako_oci::spec::Spec::try_from(task).unwrap();
+        roka_oci::spec::Spec::try_from(task).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(prepare(&root, &exe).is_err());
     }

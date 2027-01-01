@@ -26,7 +26,7 @@ tako-ui = { path = "../tako-ui" }
 tako-cache = { path = "../tako-cache" }
 tako-network = { path = "../tako-network" }
 tako-compose = { path = "../tako-compose" }
-tako-builder = { path = "../tako-builder" }
+roka-builder.workspace = true
 tako-images = { path = "../tako-images" }
 tako-runtime = { path = "../tako-runtime" }
 tako-socket = { path = "../tako-socket" }

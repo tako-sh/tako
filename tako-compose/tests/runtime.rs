@@ -78,10 +78,10 @@ secrets: {password: {environment: TOKEN}}
         .clone();
     assert!(first.healthy());
     assert!(runtime.container_running(&first.id).await.unwrap());
-    let inspected = tako_oci::client::inspect(&first.id).await.unwrap();
+    let inspected = roka_oci::client::inspect(&first.id).await.unwrap();
     assert_eq!(inspected["stop_timeout"], 180);
     assert!(!inspected.to_string().contains("sensitive"));
-    let result = tako_oci::client::exec(
+    let result = roka_oci::client::exec(
         &first.id,
         &["cat".into(), "/run/secrets/password".into()],
         Vec::new(),

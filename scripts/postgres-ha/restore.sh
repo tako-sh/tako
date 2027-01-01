@@ -6,4 +6,4 @@ pgbackrest --stanza=tako --set="$BACKUP" --type=time --target="$TARGET" \
     --target-timeline=latest --target-action=promote restore
 # Standalone, local sockets only. Never archive back into the source cluster.
 exec postgres -D "$PGDATA" -c archive_mode=off -c synchronous_standby_names= \
-    -c listen_addresses= -c 'restore_command=pgbackrest --stanza=tako archive-get %f %p'
+    -c "port=${PGPORT:-5432}" -c listen_addresses= -c 'restore_command=pgbackrest --stanza=tako archive-get %f %p'

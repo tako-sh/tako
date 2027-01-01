@@ -13,7 +13,7 @@ testing = ["client"]
 [dependencies]
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 rusqlite = { version = "0.44", features = ["bundled", "backup", "hooks", "limits", "column_decltype"] }
-tako-oci = { path = "../tako-oci" }
+roka-oci.workspace = true
 base64 = "0.23"
 bytes = "1"
 futures-util = "0.3"

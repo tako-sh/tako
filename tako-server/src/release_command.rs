@@ -48,7 +48,7 @@ pub(crate) async fn run_job(
     service: tako_compose::Service,
     install_marker: Option<&Path>,
 ) -> Result<(ReleaseCommandOutcome, String), String> {
-    use tako_oci::client;
+    use roka_oci::client;
     use tokio::io::AsyncReadExt;
     crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
     let id = client::create(service).await?;

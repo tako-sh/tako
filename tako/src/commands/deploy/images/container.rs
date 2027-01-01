@@ -38,17 +38,17 @@ async fn build_native_image(
     file: &str,
     platform: &str,
     staging: &Path,
-) -> tako_builder::Result<String> {
-    let mut options = tako_builder::BuildOptions::new(context);
+) -> roka_builder::Result<String> {
+    let mut options = roka_builder::BuildOptions::new(context);
     options.dockerfile = Some(PathBuf::from(file));
     options.capture_output = true;
-    options.platform = tako_builder::Platform::parse(platform)
+    options.platform = roka_builder::Platform::parse(platform)
         .map_err(|e| e.context(format!("Build image for {platform}")))?;
-    let image = tako_builder::build(options)
+    let image = roka_builder::build(options)
         .await
         .map_err(|e| e.context(format!("Build image for {platform}")))?;
     let id = image.config_id.clone();
-    tako_builder::export_tako_bundle(&image, staging)
+    roka_builder::export_bundle(&image, staging)
         .map_err(|e| format!("Stage image for {platform}: {e}"))?;
     Ok(id)
 }

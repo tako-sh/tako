@@ -3,8 +3,8 @@ pub(crate) mod install;
 use std::collections::HashMap;
 use std::path::Path;
 
+use roka_oci::client;
 use sha2::{Digest, Sha256};
-use tako_oci::client;
 
 use crate::release::{TAKO_APP_DATA_DIR_ENV, TAKO_SHARED_DATA_DIR_ENV};
 pub(crate) use tako_compose::detached::{logs, wait};
@@ -55,7 +55,7 @@ pub(crate) async fn ensure_release_image(
     };
     let marker = match committed {
         Some(key) => {
-            if client::has_install(key, image, &tako_oci::install_scope(&path)).await? {
+            if client::has_install(key, image, &roka_oci::install_scope(&path)).await? {
                 return Ok(Some(key.to_owned()));
             }
             install::repair_marker(&root, key)?
@@ -268,9 +268,15 @@ fn single_service(
         .as_ref(),
         tako_spawn::APP_DATA_UMASK,
     )?;
-    service.installation = install.map(|key| tako_oci::service::Installation::Prepared {
-        key: key.to_owned(),
-    });
+    if let Some(key) = install {
+        let data = env
+            .get(TAKO_APP_DATA_DIR_ENV)
+            .ok_or("Missing application data root for the prepared installation")?;
+        service.installation = Some(roka_oci::service::Installation::Prepared {
+            key: key.to_owned(),
+            scope: roka_oci::install_scope(data),
+        });
+    }
     Ok(service)
 }
 
@@ -522,9 +528,10 @@ mod tests {
             assert_eq!(service.program.command, ["$HOME; with spaces", ""]);
         }
         for service in [http, worker, hook] {
-            use tako_oci::service::Mount;
+            use roka_oci::service::Mount;
             assert!(
-                matches!(&service.installation, Some(tako_oci::service::Installation::Prepared { key }) if key == "ready")
+                matches!(&service.installation, Some(roka_oci::service::Installation::Prepared { key, scope })
+                    if key == "ready" && scope == &roka_oci::install_scope("/srv/app"))
             );
             assert_eq!(service.umask, Some(0o007));
             assert_eq!(service.limits.pids.as_deref(), Some("512"));
@@ -609,7 +616,7 @@ mod tests {
         })
         .unwrap();
         assert!(!service.mounts.iter().any(
-            |m| matches!(m,tako_oci::service::Mount::Bind {target,..} if target == "/run/tako")
+            |m| matches!(m,roka_oci::service::Mount::Bind {target,..} if target == "/run/tako")
         ));
         assert!(service.env.is_empty() && service.secrets.is_empty());
     }

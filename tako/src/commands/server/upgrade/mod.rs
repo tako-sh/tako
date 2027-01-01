@@ -189,7 +189,7 @@ for unit in tako-updater tako-updater-automatic tako-updater-approved; do
     case "$(systemctl show -p ActiveState --value "$unit.service")" in inactive|failed) ;; *) exit 1 ;; esac
 done
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-/usr/local/bin/tako-runtime runtime-ctl check >/dev/null
+/usr/local/bin/roka-runtime runtime-ctl check >/dev/null
 systemctl show -p StatusText --value tako-agent.service
 date +%s"#;
 

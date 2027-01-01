@@ -8,7 +8,7 @@ publish = false
 rusqlite = { version = "0.44", features = ["bundled", "serde_json", "serialize"] }
 zstd.workspace = true
 tako-broker = { path = "../tako-broker", default-features = false }
-tako-oci = { path = "../tako-oci" }
+roka-oci.workspace = true
 serde.workspace = true
 tako-core = { path = "../tako-core" }
 tako-compose = { path = "../tako-compose" }

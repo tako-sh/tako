@@ -234,8 +234,8 @@ async fn healthy(state: &ServerState, manual: bool) -> bool {
             return None;
         }
         state.proxy_progress.wait_for_proxy().await.ok()?;
-        tako_oci::client::check_runtime().await.ok()?;
-        let tasks = tako_oci::client::list(&["sh.tako.managed=true".into()])
+        roka_oci::client::check_runtime().await.ok()?;
+        let tasks = roka_oci::client::list(&["sh.tako.managed=true".into()])
             .await
             .ok()?;
         if tasks.iter().any(|t| {

@@ -1,8 +1,8 @@
 //! Translate a normalized Compose generation into the shared OCI service request.
 use crate::production::{array, identifier, keys, scalar, target, text};
 use crate::{ComposeRuntime, NativeNetwork, Service};
+use roka_oci::service::{Limits, Mount, Network, Program, PublishedPort, Secret};
 use serde_json::Value;
-use tako_oci::service::{Limits, Mount, Network, Program, PublishedPort, Secret};
 pub(crate) const PROJECT: &str = "sh.tako.compose.project";
 pub(crate) const GENERATION: &str = "sh.tako.compose.generation";
 fn scoped(project: &str, name: &str) -> String {
@@ -32,6 +32,7 @@ pub(crate) fn validate_resources(model: &Value) -> Result<(), String> {
 
 fn check_label(key: &str) -> Result<(), String> {
     if key.starts_with("sh.tako.")
+        || key.starts_with("sh.roka.")
         || key.starts_with("io.containers.")
         || key.starts_with("io.podman.")
         || key.starts_with("com.docker.compose.")
@@ -56,6 +57,7 @@ pub(crate) fn create_request(
     }
     let mut service = Service::new(image, Some(&name));
     service.labels.extend([
+        ("sh.tako.managed".into(), "true".into()),
         ("sh.tako.kind".into(), "compose".into()),
         (PROJECT.into(), project.clone()),
         (GENERATION.into(), generation.into()),
@@ -79,10 +81,7 @@ pub(crate) fn create_request(
             if spec["name"] != network.name() || spec["external"] != true {
                 return Err("Invalid managed network".into());
             }
-            service.networks.push(Network::named(network.name().into()));
-            service
-                .labels
-                .push(("sh.tako.network".into(), network.network_id().to_owned()));
+            service.networks.push(network.attachment());
             continue;
         }
         let mut network = Network::named(scoped(project, key));
@@ -126,6 +125,7 @@ pub(crate) fn create_request(
                 }
                 let key = text(&volume["source"])?;
                 identifier(key)?;
+                service.volume_project = Some(project.clone());
                 Mount::Volume {
                     source: scoped(project, key),
                     target: path.into(),
@@ -663,7 +663,7 @@ services:
         let request = create_request(&runtime, &instance, &generation).unwrap();
         #[cfg(target_os = "linux")]
         {
-            let spec = tako_oci::spec::Spec::try_from(request.clone()).unwrap();
+            let spec = roka_oci::spec::Spec::try_from(request.clone()).unwrap();
             assert_eq!(spec.network.ports[0].target, 8080);
             assert_eq!(spec.network.ports[0].host, 0);
             assert_eq!(spec.secrets.len(), 2);
@@ -702,8 +702,9 @@ services:
             assert_eq!(app.limits.pids.as_deref(), Some("512"));
             assert_eq!(app.program.entrypoint.as_ref().unwrap(), &["/app/server"]);
             assert!(
-                app.labels
-                    .contains(&("sh.tako.network".into(), network.network_id().into()))
+                app.networks.iter().any(|attachment|
+                    attachment.native_id.as_deref() == Some(network.network_id())
+                )
             );
             assert!(
                 app.mounts.contains(

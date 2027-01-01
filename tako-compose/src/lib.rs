@@ -30,7 +30,7 @@ pub mod native_relay;
 pub use native_network::NativeNetwork;
 mod plan;
 mod service_plan;
-pub use tako_oci::client::check_runtime;
+pub use roka_oci::client::check_runtime;
 mod prepared;
 mod production;
 pub use prepared::{remove_release_preparations, retained_image_aliases};
@@ -39,8 +39,8 @@ pub use process_output::{check_cancellation, with_cancellation as with_command_c
 mod rollout;
 mod service;
 pub mod service_env;
+pub use roka_oci::service::Service;
 pub use service::{ServiceRole, single_service};
-pub use tako_oci::service::Service;
 mod validation;
 pub use engine::ServiceContainer;
 mod logs;
@@ -58,7 +58,7 @@ pub async fn cleanup_pending_project(project: &str) -> Result<(), String> {
     }
     for container in engine::project_containers(project, false).await? {
         engine::stop_container(&container.id, false).await?;
-        tako_oci::client::remove(&container.id).await?;
+        roka_oci::client::remove(&container.id).await?;
     }
     Ok(())
 }
@@ -904,7 +904,7 @@ impl ComposeRuntime {
         reference: &str,
         platform: Option<&str>,
     ) -> Result<String, String> {
-        let result = tako_oci::client::pull(reference, platform).await;
+        let result = roka_oci::client::pull(reference, platform).await;
         let output = result.map_err(|mut detail| {
             for value in self.env.values().filter(|value| !value.is_empty()) {
                 detail = detail.replace(value, "[redacted]");
@@ -1197,11 +1197,11 @@ fn bundled_image_id(reference: &str) -> Result<Option<String>, String> {
 }
 
 async fn tag_prepared_image(source: &str, alias: &str) -> Result<(), String> {
-    tako_oci::client::image_tag(source, alias).await
+    roka_oci::client::image_tag(source, alias).await
 }
 
 async fn inspect_prepared_image(reference: &str, platform: Option<&str>) -> Result<Value, String> {
-    let mut image = tako_oci::client::inspect_image(reference).await?;
+    let mut image = roka_oci::client::inspect_image(reference).await?;
     let id = image["Id"]
         .as_str()
         .or_else(|| image["ID"].as_str())

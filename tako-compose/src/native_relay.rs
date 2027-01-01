@@ -225,7 +225,8 @@ pub async fn run(args: &[String]) -> io::Result<()> {
         return Err(io::Error::other("missing relay arguments"));
     };
     let network = NativeNetwork::new(id).map_err(io::Error::other)?;
-    let address = SocketAddr::from_abstract_name(format!("tako-private-{id}"))?;
+    let socket_name = roka_oci::network::native_relay_name(id).map_err(io::Error::other)?;
+    let address = SocketAddr::from_abstract_name(socket_name)?;
     if mode == "--check" && rest.is_empty() {
         let health = UnixDatagram::unbound()?;
         for attempt in 0..=80 {

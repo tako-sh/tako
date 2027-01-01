@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 #[tokio::test]
-#[ignore = "requires registry access, a writable TAKO_BUILDER_STORE"]
+#[ignore = "requires registry access, a writable ROKA_BUILDER_STORE"]
 async fn packages_bun_redis_example_with_native_compose() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")

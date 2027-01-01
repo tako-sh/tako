@@ -80,7 +80,7 @@ impl InstallInputs {
             return None;
         }
         let ignore =
-            tako_builder::load_ignore(&context.join("Tako.generated.Dockerfile"), context).ok()?;
+            roka_builder::load_ignore(&context.join("Tako.generated.Dockerfile"), context).ok()?;
         let relative = root.strip_prefix(context).ok()?;
         if files
             .iter()

@@ -1,12 +1,12 @@
 //! Per-activation installs are derived data. Keep the pointer beside the
 //! expanded release so compaction drops it without changing the archive.
 use crate::app_command::ReleaseManifest;
+use roka_oci::client;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::path::Path;
 use tako_compose::ServiceRole;
 use tako_core::container::{INSTALL_CACHE_ENV, image_install};
-use tako_oci::client;
 use tokio::sync::Mutex;
 
 pub(crate) const MARKER: &str = ".tako-install";
@@ -77,7 +77,7 @@ pub(super) async fn ensure(
     let mut hash = DefaultHasher::new();
     data_path.hash(&mut hash);
     let _lock = LOCKS[hash.finish() as usize % LOCKS.len()].lock().await;
-    let scope = tako_oci::install_scope(data_path);
+    let scope = roka_oci::install_scope(data_path);
     if !fresh
         && let Some(key) = read_record(marker)?
         && client::has_install(&key, image, &scope).await?

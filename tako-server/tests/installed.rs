@@ -3,6 +3,10 @@
 //! supplies only the repository's static Go SDK fixture.
 #![cfg(target_os = "linux")]
 
+use roka_oci::{
+    client, run_dir,
+    service::{Limits, Network, PublishedPort, Secret, Service},
+};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -12,10 +16,6 @@ use std::{
     path::Path,
     process::Command,
     time::{Duration, Instant},
-};
-use tako_oci::{
-    client, run_dir,
-    service::{Limits, Network, PublishedPort, Secret, Service},
 };
 
 fn request(port: u16, token: Option<&str>) -> io::Result<String> {
@@ -172,7 +172,7 @@ async fn sample(image: &str, adopt: bool) -> Value {
     let bundle = run_dir().join("tasks").join(&id);
     assert!(bundle.join("run.json").exists());
     assert!(!bundle.join("config.json").exists());
-    assert_eq!(info["runtime"], "tako-run");
+    assert_eq!(info["runtime"], "roka-run");
     assert!(
         request(port, Some("wrong"))
             .unwrap()
@@ -188,7 +188,7 @@ async fn sample(image: &str, adopt: bool) -> Value {
         let ticks = start_ticks(pid);
         assert!(
             Command::new("systemctl")
-                .args(["--user", "restart", "tako-runtime.service"])
+                .args(["--user", "restart", "roka-runtime.service"])
                 .status()
                 .unwrap()
                 .success()
@@ -205,7 +205,7 @@ async fn sample(image: &str, adopt: bool) -> Value {
     client::remove(&id).await.unwrap();
     let end = Instant::now();
     assert!(!bundle.exists() && !network.exists());
-    let mut sample = json!({"engine":"tako-run", "create_ms":millis(created-wake), "prepare_ms":millis(start-wake),
+    let mut sample = json!({"engine":"roka-run", "create_ms":millis(created-wake), "prepare_ms":millis(start-wake),
         "launch_ms":millis(launched-start), "app_ready_ms":millis(ready-start),
         "first_http_ms":millis(first-start), "wake_ready_ms":millis(ready-wake),
         "wake_http_ms":millis(first-wake),"stop_ms":millis(end-stop)});
@@ -361,14 +361,14 @@ async fn installed_recovery() {
         .unwrap();
     proc_policy(dir).await;
     let native = Canary::launch(&image, "bench-native").await;
-    let supervisor = || systemctl(&["show", "tako-runtime.service", "-p", "MainPID", "--value"]);
+    let supervisor = || systemctl(&["show", "roka-runtime.service", "-p", "MainPID", "--value"]);
     let previous = supervisor();
     assert_ne!(previous, "0");
     systemctl(&[
         "kill",
         "--kill-whom=main",
         "--signal=KILL",
-        "tako-runtime.service",
+        "roka-runtime.service",
     ]);
     tokio::time::timeout(Duration::from_secs(45), async {
         loop {
@@ -393,12 +393,12 @@ async fn installed_recovery() {
     }
     let anchor = systemctl(&[
         "show",
-        "tako-runtime-anchor.service",
+        "roka-runtime-anchor.service",
         "-p",
         "ControlGroup",
         "--value",
     ]);
-    assert!(anchor.ends_with("/tako-runtime-anchor.service"));
+    assert!(anchor.ends_with("/roka-runtime-anchor.service"));
     let parent = format!("/sys/fs/cgroup{anchor}");
     for count in [10, 100] {
         let mut launches = tokio::task::JoinSet::new();

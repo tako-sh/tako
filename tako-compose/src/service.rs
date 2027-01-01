@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use tako_core::container::ContainerOptions;
+use tako_core::container::{ContainerOptions, INSTALL_CACHE_MOUNT};
 
 use crate::{
     NativeNetwork, SDK_SOCKET_MOUNT, SHARED_DATA_MOUNT, TAKO_APP_DATA_DIR_ENV,
@@ -34,7 +34,7 @@ pub enum ServiceRole<'a> {
     },
 }
 
-use tako_oci::service::{Limits, Mount, Network, Program, PublishedPort, Service};
+use roka_oci::service::{Limits, Mount, Network, Program, PublishedPort, Service};
 
 fn override_command(command: &[String]) -> Result<Program, String> {
     let (entrypoint, args) = command
@@ -108,11 +108,15 @@ pub fn single_service(
         nofile: Some(4096),
         ..Default::default()
     };
-    service.labels.push(("sh.tako.kind".into(), kind.into()));
+    service.labels.extend([
+        ("sh.tako.managed".into(), "true".into()),
+        ("sh.tako.kind".into(), kind.into()),
+    ]);
     if let Some(cache) = installer {
         service.health.disabled = true;
-        service.installation = Some(tako_oci::service::Installation::Install {
+        service.installation = Some(roka_oci::service::Installation::Install {
             cache: cache.to_owned(),
+            target: INSTALL_CACHE_MOUNT.into(),
         });
         return Ok(service);
     }
@@ -152,11 +156,8 @@ pub fn single_service(
         service
             .networks
             .push(Network::named(network.app_network(path)));
-        service.networks.push(Network::named(network.name().into()));
+        service.networks.push(network.attachment());
         service.dns.push(network.gateway().to_string());
-        service
-            .labels
-            .push(("sh.tako.network".into(), network.network_id().to_owned()));
     }
     Ok(service)
 }

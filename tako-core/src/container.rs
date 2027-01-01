@@ -6,6 +6,8 @@ pub const TAKO_RELEASE_ROLE: &str = "TAKO_RELEASE_ROLE";
 
 /// These stores are mounted for the installer alone. The application and
 /// the SDK never need the cache to read the installed files.
+pub const INSTALL_CACHE_MOUNT: &str = "/tako/cache";
+
 pub const INSTALL_CACHE_ENV: [(&str, &str); 4] = [
     ("XDG_CACHE_HOME", "/tako/cache/xdg"),
     ("BUN_INSTALL_CACHE_DIR", "/tako/cache/bun"),

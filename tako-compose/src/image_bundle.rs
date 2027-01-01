@@ -272,7 +272,7 @@ pub async fn import_image(
     .await
     .map_err(|error| error.to_string())??;
 
-    tako_oci::client::import_archive(staged.path(), id).await?;
+    roka_oci::client::import_archive(staged.path(), id).await?;
     let actual = inspect_image(id, platform).await?;
     if actual != id {
         return Err("Loaded container image does not match its config ID".into());
@@ -295,7 +295,7 @@ fn open_archive(path: &Path) -> Result<File, String> {
 }
 
 async fn inspect_image(reference: &str, platform: &str) -> Result<String, String> {
-    let meta = tako_oci::client::inspect_image(reference).await?;
+    let meta = roka_oci::client::inspect_image(reference).await?;
     let id = meta["Id"].as_str().ok_or("Missing image digest")?;
     let id = if id.starts_with("sha256:") {
         id.to_owned()
@@ -791,7 +791,7 @@ mod tests {
                     .unwrap(),
                 id
             );
-            tako_oci::client::remove_image(&id).await.unwrap();
+            roka_oci::client::remove_image(&id).await.unwrap();
         }
         drop(release);
     }

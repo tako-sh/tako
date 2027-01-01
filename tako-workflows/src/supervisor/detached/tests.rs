@@ -82,7 +82,7 @@ async fn adopted_worker_survives_handoff_and_only_explicit_stop_removes_its_boot
         return;
     }
     let root = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
-    let listener_dir = tako_oci::run_dir();
+    let listener_dir = roka_oci::run_dir();
     fs::create_dir_all(&listener_dir).unwrap();
     let socket = tokio::net::UnixListener::bind(listener_dir.join("control.sock")).unwrap();
     let fixture = root.clone();

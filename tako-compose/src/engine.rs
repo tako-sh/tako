@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+use roka_oci::client;
 use serde_json::Value;
-use tako_oci::client;
 
 use crate::plan::{
     DEPENDENCIES_LABEL, FINGERPRINT_LABEL, RELEASE_LABEL, SERVICE_LABEL, SLOT_LABEL,
@@ -111,7 +111,7 @@ impl ComposeRuntime {
     ) -> Result<ServiceContainer, String> {
         let request = crate::service_plan::create_request(self, &model, generation)?;
         crate::process_output::check_cancellation().map_err(|e| e.to_string())?;
-        let id = tako_oci::client::create(request).await?;
+        let id = roka_oci::client::create(request).await?;
         inspect_container(&id, false)
             .await?
             .filter(|c| c.id == id && c.generation == generation)

@@ -103,10 +103,10 @@ def prepare(root, hosts, s3, ports=(15432, 15432, 15432), *, lab=False):
         # Bind inside the network namespace. Only the runtime may publish
         # these listeners on the WireGuard address.
         if not lab:
-            config = config.replace("listen: @ADDRESS@:", "listen: 0.0.0.0:")
-            for internal, external in ((5432, 9856), (8008, 9857)):
-                config = config.replace(f"connect_address: @ADDRESS@:{internal}",
-                                        f'connect_address: "{endpoints[i-1]}:{external}"')
+            for default, peer in ((5432, 9856), (8008, 9857)):
+                config = config.replace(f"listen: @ADDRESS@:{default}", f"listen: 0.0.0.0:{peer}")
+                config = config.replace(f"connect_address: @ADDRESS@:{default}",
+                                        f'connect_address: "{endpoints[i-1]}:{peer}"')
         for key, value in {**parameters, "@ADDRESS@": str(ip), "@NODE@": f"pg{i}"}.items():
             config = config.replace(key, value)
         (pg / "patroni.yml").write_text(config)
@@ -126,7 +126,7 @@ log-level-file=off
 
 [tako]
 pg1-path=/var/lib/postgresql/19/docker
-pg1-port=5432
+pg1-port={5432 if lab else 9856}
 pg1-socket-path=/var/run/postgresql
 pg1-user=postgres
 """)

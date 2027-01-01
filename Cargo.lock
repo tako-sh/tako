@@ -3751,6 +3751,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "netlink-packet-core"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d6e2daf9a8c2e21302714706860a0e6be02e03d17294ecc66b354ea7d4059dd"
+
+[[package]]
+name = "netlink-packet-route"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3c407d8e95c0128ee5729728482a369f3ba9a0d9ba8335c20949a8d8989cf6b"
+dependencies = [
+ "bitflags 2.13.1",
+ "libc",
+ "log",
+ "netlink-packet-core",
+ "zerocopy",
+]
+
+[[package]]
+name = "netlink-proto"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "deb648c817503ada468a15b8fb7a37d2061079dc0905f2c6552392850279dd85"
+dependencies = [
+ "bytes",
+ "futures-channel",
+ "futures-util",
+ "log",
+ "netlink-packet-core",
+ "netlink-sys",
+]
+
+[[package]]
+name = "netlink-sys"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c99d38e00b420df49e940fe0826e667c3dad82ac68eb4c2bbf754c1c14a83a10"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "libc",
+ "log",
+ "tokio",
+]
+
+[[package]]
 name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5753,12 +5799,90 @@ dependencies = [
 ]
 
 [[package]]
+name = "roka-builder"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06792c9a7ab826f031d0ecf1a5b3112ab3333ba5a95a05d47ce04d4ca072170b"
+dependencies = [
+ "base64 0.23.1",
+ "flate2",
+ "futures-util",
+ "hex",
+ "libc",
+ "reqwest",
+ "roka-dns",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zstd 0.14.0",
+]
+
+[[package]]
+name = "roka-dns"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02616d4c7a98d73651b80214d0f166a7eef88c9a2c5ef9576dd4a32e9bcf70ae"
+dependencies = [
+ "libc",
+ "tokio",
+]
+
+[[package]]
+name = "roka-oci"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a372d7b436795ead2cdcfd72cf0ea802bfde63736df13d79ed0a6387b174809"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "futures-util",
+ "hex",
+ "libc",
+ "oci-spec",
+ "roka-dns",
+ "rtnetlink",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zstd 0.14.0",
+]
+
+[[package]]
 name = "rsqlite-vfs"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "rtnetlink"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ebb223efd6a02c17e119412e8a06640abead288a44256e642377e1c09d2134c"
+dependencies = [
+ "futures-channel",
+ "futures-util",
+ "log",
+ "netlink-packet-core",
+ "netlink-packet-route",
+ "netlink-proto",
+ "netlink-sys",
+ "nix 0.31.3",
+ "tokio",
 ]
 
 [[package]]
@@ -7044,37 +7168,16 @@ dependencies = [
  "protobuf 2.28.0",
  "raft",
  "redb",
+ "roka-oci",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "slog",
  "tako-core",
- "tako-oci",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "tako-builder"
-version = "0.0.0"
-dependencies = [
- "base64 0.23.1",
- "clap",
- "flate2",
- "futures-util",
- "hex",
- "libc",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tar",
- "tempfile",
- "tokio",
- "tracing",
- "zstd 0.14.0",
 ]
 
 [[package]]
@@ -7167,6 +7270,7 @@ dependencies = [
  "reqwest",
  "rmcp",
  "rmp-serde",
+ "roka-builder",
  "russh",
  "s3s",
  "s3s-fs",
@@ -7182,7 +7286,6 @@ dependencies = [
  "ssh-key",
  "sysinfo",
  "tako-broker",
- "tako-builder",
  "tako-cache",
  "tako-channels",
  "tako-compose",
@@ -7224,7 +7327,10 @@ dependencies = [
  "hex",
  "ignore",
  "libc",
+ "nanoid",
  "object_store",
+ "roka-builder",
+ "roka-oci",
  "rustix",
  "serde",
  "serde_json",
@@ -7232,9 +7338,7 @@ dependencies = [
  "sha2 0.11.0",
  "shlex",
  "socket2 0.6.5",
- "tako-builder",
  "tako-core",
- "tako-oci",
  "tar",
  "tempfile",
  "tokio",
@@ -7272,13 +7376,13 @@ dependencies = [
  "parking_lot 0.13.0",
  "postgres-protocol",
  "reqwest",
+ "roka-oci",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "tako-db",
- "tako-oci",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -7396,26 +7500,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tako-oci"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "flate2",
- "hex",
- "libc",
- "oci-spec",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tar",
- "tempfile",
- "tokio",
- "tracing",
- "zstd 0.14.0",
-]
-
-[[package]]
 name = "tako-runtime"
 version = "0.0.0"
 dependencies = [
@@ -7468,6 +7552,7 @@ dependencies = [
  "rcgen",
  "redb",
  "reqwest",
+ "roka-oci",
  "rustix",
  "rustls",
  "serde",
@@ -7484,7 +7569,6 @@ dependencies = [
  "tako-images",
  "tako-kv",
  "tako-network",
- "tako-oci",
  "tako-socket",
  "tako-spawn",
  "tako-storage",
@@ -7556,6 +7640,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "prometheus",
  "reqwest",
+ "roka-oci",
  "rusqlite",
  "serde",
  "serde_json",
@@ -7564,7 +7649,6 @@ dependencies = [
  "tako-compose",
  "tako-core",
  "tako-db",
- "tako-oci",
  "tako-socket",
  "tako-spawn",
  "tempfile",

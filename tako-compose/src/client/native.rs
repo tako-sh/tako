@@ -1,12 +1,12 @@
-//! Build Compose service images with the native `tako-builder` instead of
+//! Build Compose service images with the native `roka-builder` instead of
 //! Docker Compose + Buildx Bake. Only production build inputs are resolved;
 //! runtime environment interpolation stays untouched for the server.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
+use roka_builder::BuildError;
 use serde::Serialize;
 use serde_json::Value;
-use tako_builder::BuildError;
 
 use super::inputs;
 
@@ -39,7 +39,7 @@ fn prepare_native_plan(
     build: &Value,
     platform: &str,
     vars: &BTreeMap<String, String>,
-) -> tako_builder::Result<NativePlan> {
+) -> roka_builder::Result<NativePlan> {
     let mut interpolation_vars = vars.clone();
     for key in [
         "PATH",
@@ -163,10 +163,10 @@ fn prepare_native_plan(
 
 fn build_group_options(
     spec: &NativeBuildSpec,
-    platform: &tako_builder::Platform,
+    platform: &roka_builder::Platform,
     named_contexts: BTreeMap<String, PathBuf>,
-) -> tako_builder::BuildOptions {
-    let mut options = tako_builder::BuildOptions::new(&spec.context);
+) -> roka_builder::BuildOptions {
+    let mut options = roka_builder::BuildOptions::new(&spec.context);
     options.platform = platform.clone();
     options.capture_output = true;
     options.target = spec.target.clone();
@@ -209,10 +209,10 @@ pub(super) async fn package_native_compose(
     platform: &str,
     vars: &BTreeMap<String, String>,
     staging: &Path,
-) -> tako_builder::Result<()> {
+) -> roka_builder::Result<()> {
     let plan = prepare_native_plan(project_dir, source_root, attempt, build, platform, vars)?;
     let target_platform =
-        tako_builder::Platform::parse(platform).map_err(|e| format!("Build platform: {e}"))?;
+        roka_builder::Platform::parse(platform).map_err(|e| format!("Build platform: {e}"))?;
     let parallel = plan.order.len() > 1
         && plan
             .groups
@@ -228,7 +228,7 @@ pub(super) async fn package_native_compose(
             options.dockerfile = write_inline_dockerfile(attempt.path(), &index.to_string(), spec)
                 .map_err(|e| format!("Compose service '{representative}': {e}"))?;
             tasks.spawn(async move {
-                let image = tako_builder::build(options)
+                let image = roka_builder::build(options)
                     .await
                     .map_err(|e| e.context(format!("Build Compose service '{representative}'")))?;
                 Ok::<_, BuildError>((index, image))
@@ -253,7 +253,7 @@ pub(super) async fn package_native_compose(
         if let Some(error) = failure {
             return Err(error);
         }
-        let mut by_index: BTreeMap<usize, tako_builder::BuiltImage> = built.into_iter().collect();
+        let mut by_index: BTreeMap<usize, roka_builder::BuiltImage> = built.into_iter().collect();
         for index in plan.order.clone() {
             let image = by_index
                 .remove(&index)
@@ -264,7 +264,7 @@ pub(super) async fn package_native_compose(
                 .config_hex()
                 .map_err(|e| e.context(format!("Build Compose service '{representative}'")))?
                 .to_string();
-            tako_builder::export_tako_bundle(&image, staging)
+            roka_builder::export_bundle(&image, staging)
                 .map_err(|e| format!("Package Compose service '{representative}': {e}"))?;
             let reference = format!("tako-bundle/{hex}:release");
             for service in names {
@@ -277,7 +277,7 @@ pub(super) async fn package_native_compose(
         return Ok(());
     }
     let mut service_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut service_bases: BTreeMap<String, tako_builder::NamedBaseImage> = BTreeMap::new();
+    let mut service_bases: BTreeMap<String, roka_builder::NamedBaseImage> = BTreeMap::new();
     // Named bases contain only descriptors. Keep their backing store leased
     // until all dependent services have finished reading those layers.
     let mut base_stores = Vec::new();
@@ -301,14 +301,14 @@ pub(super) async fn package_native_compose(
         options.named_context_bases = named_bases;
         options.dockerfile = write_inline_dockerfile(attempt.path(), &index.to_string(), spec)
             .map_err(|e| format!("Compose service '{representative}': {e}"))?;
-        let image = tako_builder::build(options)
+        let image = roka_builder::build(options)
             .await
             .map_err(|e| e.context(format!("Build Compose service '{representative}'")))?;
         let hex = image
             .config_hex()
             .map_err(|e| e.context(format!("Build Compose service '{representative}'")))?
             .to_string();
-        tako_builder::export_tako_bundle(&image, staging)
+        roka_builder::export_bundle(&image, staging)
             .map_err(|e| format!("Package Compose service '{representative}': {e}"))?;
         if names
             .iter()
@@ -319,7 +319,7 @@ pub(super) async fn package_native_compose(
                 format!("Materialize Compose service '{representative}' build context: {e}")
             })?;
             base_stores.push(image.store.clone());
-            let base = tako_builder::NamedBaseImage {
+            let base = roka_builder::NamedBaseImage {
                 config: image.config.clone(),
                 layers: image.layers.clone(),
             };

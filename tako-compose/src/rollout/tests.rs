@@ -2,7 +2,7 @@ use super::*;
 use crate::{docker_command, engine_output};
 use std::collections::HashMap;
 use std::path::Path;
-use tako_oci::client;
+use roka_oci::client;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]

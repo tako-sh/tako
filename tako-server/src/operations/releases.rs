@@ -599,9 +599,9 @@ impl crate::ServerState {
                 Err(error) => return Response::error(error),
             };
             let data = crate::release::app_runtime_data_paths(&self.runtime.data_dir, app_name);
-            let scope = tako_oci::install_scope(&data.app.to_string_lossy());
+            let scope = roka_oci::install_scope(&data.app.to_string_lossy());
             if !matches!(
-                tako_oci::client::has_install(&key, &image, &scope).await,
+                roka_oci::client::has_install(&key, &image, &scope).await,
                 Ok(true)
             ) {
                 return Response::error("Rollback installation is no longer available");

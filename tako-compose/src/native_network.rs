@@ -17,7 +17,7 @@ impl NativeNetwork {
     /// Only the local runtime consumes this bridge key. Mesh signatures
     /// always use the original network identity and the environment name.
     pub fn for_slot(network_id: &str, slot: u8) -> Result<Self, String> {
-        tako_oci::network::native_gateway(network_id)?;
+        roka_oci::network::native_gateway(network_id)?;
         if !(1..=254).contains(&slot) {
             return Err("invalid subnet slot".into());
         }
@@ -28,11 +28,11 @@ impl NativeNetwork {
     }
 
     pub fn new(network_id: &str) -> Result<Self, String> {
-        let gateway = tako_oci::network::native_gateway(network_id)?;
+        let gateway = roka_oci::network::native_gateway(network_id)?;
         Ok(Self {
             network_id: network_id.into(),
             name: format!("tako-svc-{}", &network_id[..12]),
-            bridge: format!("tks{}", &network_id[..12]),
+            bridge: roka_oci::network::native_bridge_name(network_id)?,
             gateway,
         })
     }
@@ -40,6 +40,10 @@ impl NativeNetwork {
     pub fn network_id(&self) -> &str {
         &self.network_id
     }
+    pub(crate) fn attachment(&self) -> roka_oci::service::Network {
+        roka_oci::service::Network::native(self.name.clone(), self.network_id.clone())
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -55,20 +59,20 @@ impl NativeNetwork {
     }
 
     fn relay_command(&self) -> std::io::Result<tokio::process::Command> {
-        let pid = std::fs::read_to_string(tako_oci::run_dir().join("owner.pid"))?
+        let pid = std::fs::read_to_string(roka_oci::run_dir().join("owner.pid"))?
             .trim()
             .parse::<u32>()
             .map_err(std::io::Error::other)?;
         if pid <= 1 {
             return Err(std::io::Error::other("Invalid network owner PID"));
         }
-        let namespaces = tako_oci::namespaces::NamespaceSet::relay(pid)?;
+        let namespaces = roka_oci::namespaces::NamespaceSet::relay(pid)?;
         let mut command = tokio::process::Command::new("/usr/local/bin/tako-runtime");
         command.env_clear().kill_on_drop(true).process_group(0).env(
             "PATH",
             std::env::var_os("PATH").unwrap_or_else(|| "/usr/sbin:/usr/bin:/sbin:/bin".into()),
         );
-        tako_oci::namespaces::attach(command.as_std_mut(), namespaces);
+        roka_oci::namespaces::attach(command.as_std_mut(), namespaces);
         command.args(["runtime-relay", self.network_id()]);
         Ok(command)
     }

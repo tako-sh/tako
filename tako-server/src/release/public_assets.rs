@@ -46,7 +46,7 @@ pub(super) async fn prepare(dir: &Path, manifest: &ReleaseManifest) -> Result<()
         .trim_end_matches('/');
     let archive = tokio::time::timeout(
         crate::process_output::PREPARATION_TIMEOUT,
-        tako_oci::client::copy_assets(&image, source),
+        roka_oci::client::copy_assets(&image, source),
     )
     .await
     .map_err(|_| "Timed out reading public assets")??;

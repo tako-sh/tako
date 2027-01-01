@@ -33,10 +33,7 @@ use tracing_subscriber::prelude::*;
 use cli::Cli;
 
 fn main() {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__tako-builder-helper"))
-    {
-        tako_builder::helper_main();
-    }
+    roka_builder::enable_namespace_helper();
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(
             commands::deploy::PreviewOptions::BUILD_HELPER,
