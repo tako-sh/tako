@@ -208,6 +208,7 @@ async fn sdk_services_receive_the_group_runtime_through_restart_and_secret_rotat
         upload.path(),
         &archive,
         &crate::network_storage::images(dir.path()).await.unwrap(),
+        "local",
     )
     .await
     .unwrap();

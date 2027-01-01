@@ -442,6 +442,7 @@ pub fn package_bun_fixture(app_dir: &Path, main: &str, idle_timeout: u32) {
                             context.path(),
                             &archive,
                             &bucket,
+                            "local",
                         )
                         .await
                         .unwrap();

@@ -779,7 +779,7 @@ mod tests {
             id
         );
         let store = retained::test_store(release.path()).await.unwrap();
-        retained::publish(stage.path(), release.path(), &store)
+        retained::publish(stage.path(), release.path(), &store, "local")
             .await
             .unwrap();
         drop(stage);

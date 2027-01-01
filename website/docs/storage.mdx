@@ -24,6 +24,8 @@ Grant read, write, list, multipart upload and delete permissions for the dedicat
 
 Tako stores release data under `tako/<network-id>/images/` and encrypted database and KV [backups](/backups/) under `_tako/databases/`. Protect the bucket against accidental deletion. Avoid expiration policies on these prefixes. Old and new releases can share layers. You can expire incomplete multipart uploads.
 
+Use a provider with strongly consistent reads and listings. Each server checks its retained releases daily and removes its own unused image manifests. A separate sweep removes layers and reconstruction metadata once no server references them. Pending deployments and offline servers keep their references. A permanently retired server can therefore leave objects in the bucket. If bucket versioning is on, set a lifecycle policy for noncurrent versions to reclaim their storage.
+
 To rotate credentials, run `set` again for the same destination and allow the servers to sync before revoking the old keys. Tako refuses destination changes to keep existing releases and backups reachable. `show` reports the destination without printing credentials.
 
 ## Choose where data lives

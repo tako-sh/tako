@@ -16,7 +16,8 @@ mod queries;
 mod release_catalog;
 mod release_images;
 pub(crate) use release_images::{
-    RecoveryMode, available_bytes, release_disk_pressure, sweep_release_staging_dirs,
+    RecoveryMode, archive_inventory, available_bytes, release_disk_pressure,
+    sweep_release_staging_dirs,
 };
 mod releases;
 mod retired_archives;

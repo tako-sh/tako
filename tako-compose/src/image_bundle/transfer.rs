@@ -210,6 +210,30 @@ fn read_metadata<T: serde::de::DeserializeOwned>(root: &Path, path: &Path) -> Re
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid release metadata: {e}"))
 }
 
+fn read_control(root: &Path, app: &str, version: &str) -> Result<Control, String> {
+    let manifest: Manifest = read_metadata(root, &root.join("app.json"))?;
+    manifest.check(app, version)?;
+    let compose = manifest
+        .compose
+        .as_ref()
+        .map(|cfg| read_metadata(root, &root.join("app").join(&cfg.file)))
+        .transpose()?;
+    Ok(Control {
+        manifest,
+        compose,
+        sizes: Vec::new(),
+        omitted: Vec::new(),
+    })
+}
+
+pub(super) fn archive_image_ids(
+    root: &Path,
+    app: &str,
+    version: &str,
+) -> Result<BTreeSet<String>, String> {
+    read_control(root, app, version)?.image_ids(root)
+}
+
 pub fn prepare(root: &Path, app: &str, version: &str) -> Result<Upload, String> {
     prepare_with_cache(root, app, version, &BTreeMap::new())
 }
@@ -221,19 +245,7 @@ pub fn prepare_with_cache(
     cached: &BTreeMap<String, u64>,
 ) -> Result<Upload, String> {
     let mut available = cached.clone();
-    let manifest: Manifest = read_metadata(root, &root.join("app.json"))?;
-    manifest.check(app, version)?;
-    let compose = manifest
-        .compose
-        .as_ref()
-        .map(|cfg| read_metadata(root, &root.join("app").join(&cfg.file)))
-        .transpose()?;
-    let mut control = Control {
-        manifest,
-        compose,
-        sizes: Vec::new(),
-        omitted: Vec::new(),
-    };
+    let mut control = read_control(root, app, version)?;
     let mut images = Vec::new();
     let ids = control.image_ids(root)?;
     if !ids.is_empty()

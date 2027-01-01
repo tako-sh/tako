@@ -1,4 +1,5 @@
 mod runtime_gc;
+pub(crate) use runtime_gc::archive_inventory;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

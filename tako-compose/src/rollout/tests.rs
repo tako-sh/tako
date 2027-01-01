@@ -1,8 +1,8 @@
 use super::*;
 use crate::{docker_command, engine_output};
+use roka_oci::client;
 use std::collections::HashMap;
 use std::path::Path;
-use roka_oci::client;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
@@ -178,6 +178,7 @@ async fn package_and_prepare_fixture(
             staging.path(),
             archive,
             &crate::image_bundle::retained::test_store(archive).await?,
+            "local",
         )
         .await?;
     }

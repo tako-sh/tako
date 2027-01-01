@@ -38,7 +38,7 @@ async fn multipart_image_recovers_from_object_storage_after_the_source_and_first
 
     {
         let (_server, store) = open_bucket(root.path()).await;
-        retained::publish(source.path(), archive.path(), &store)
+        retained::publish(source.path(), archive.path(), &store, "local")
             .await
             .unwrap();
     }
@@ -48,6 +48,13 @@ async fn multipart_image_recovers_from_object_storage_after_the_source_and_first
         .await
         .unwrap();
     assert_eq!(Sha256::digest(fs::read(output.path()).unwrap()), digest);
+    drop(archive);
+    assert_eq!(
+        retained::collect(&store, "local", async || Ok(Default::default()))
+            .await
+            .unwrap(),
+        2
+    );
 }
 
 async fn open_bucket(root: &Path) -> (LocalObjectStorage, retained::Store) {

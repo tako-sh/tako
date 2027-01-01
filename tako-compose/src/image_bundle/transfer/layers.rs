@@ -91,6 +91,7 @@ enum Source {
     },
     Blob {
         store: Option<retained::Store>,
+        generation: u64,
         digest: String,
     },
 }
@@ -105,11 +106,15 @@ impl Source {
                     return Err(io::Error::other("truncated layer"));
                 }
             }
-            Self::Blob { store, digest } => {
+            Self::Blob {
+                store,
+                generation,
+                digest,
+            } => {
                 let store = store
                     .as_ref()
                     .ok_or_else(|| io::Error::other("Missing image storage"))?;
-                retained::download(store, digest, length, image)
+                retained::download(store, *generation, digest, length, image)
                     .await
                     .map_err(io::Error::other)?;
             }
@@ -179,7 +184,7 @@ impl Cache {
                 if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
                     return Err("Invalid retained image directory".into());
                 }
-                for (diff_id, digest, length) in retained::layers(root, &id)? {
+                for (diff_id, generation, digest, length) in retained::layers(root, &id)? {
                     reserve(&mut total, length)?;
                     // Earlier releases have priority, including the active one.
                     cache.0.entry(diff_id).or_insert_with(|| {
@@ -187,6 +192,7 @@ impl Cache {
                             length,
                             Source::Blob {
                                 store: store.clone(),
+                                generation,
                                 digest,
                             },
                         )
@@ -298,6 +304,7 @@ mod tests {
         let mut cache = Cache::default();
         for i in 0..=MAX_ADVERTISED {
             let source = Source::Blob {
+                generation: 0,
                 store: None,
                 digest: String::new(),
             };

@@ -81,6 +81,32 @@ fn check_destination(
     Ok(current)
 }
 
+pub(crate) fn image_owner(data: &Path) -> Result<String, String> {
+    #[cfg(test)]
+    if data.join("test-bucket").is_dir() {
+        return Ok("local".into());
+    }
+    Ok(tako_network::NodeConfig::load(data)
+        .map_err(|e| e.to_string())?
+        .server_id
+        .to_string())
+}
+
+pub(crate) async fn collect_images(data: &Path) -> Result<usize, String> {
+    let store = match images(data).await {
+        Err(reason) if reason == MISSING => return Ok(0),
+        result => result?,
+    };
+    let owner = image_owner(data)?;
+    let data = data.to_path_buf();
+    tako_compose::image_bundle::retained::collect(&store, &owner, async move || {
+        tokio::task::spawn_blocking(move || crate::operations::archive_inventory(&data))
+            .await
+            .map_err(|e| e.to_string())?
+    })
+    .await
+}
+
 pub(crate) async fn images(data: &Path) -> Result<Store, String> {
     #[cfg(test)]
     if data.join("test-bucket").is_dir() {

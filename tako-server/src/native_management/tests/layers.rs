@@ -216,7 +216,7 @@ async fn signed_upload_reuses_older_releases_only_within_the_same_app_and_enviro
 #[tokio::test]
 async fn disk_pressure_prunes_local_indexes_without_deleting_shared_bucket_objects() {
     let (dir, state) = state();
-    let store = dir.path().join("test-bucket/blobs/sha256");
+    let store = dir.path().join("test-bucket/blobs/sha256/0");
     let shared = Image::new(17, "shared");
     let unique = Image::new(18, "unique");
     let other = "other/staging";
@@ -249,6 +249,24 @@ async fn disk_pressure_prunes_local_indexes_without_deleting_shared_bucket_objec
     state.compact_inactive_releases(true).await;
     assert!(!archives[0].exists());
     state.compact_inactive_releases(true).await;
+    // Server pruning never does synchronous bucket deletion. The independent
+    // collector can retire v1's unique layer and metadata, but all six shared
+    // archives must remain cold-readable.
+    let guard = fs::File::open(dir.path()).unwrap();
+    guard.lock_shared().unwrap();
+    assert!(
+        crate::network_storage::collect_images(dir.path())
+            .await
+            .is_err()
+    );
+    drop(guard);
+    assert_eq!(
+        crate::network_storage::collect_images(dir.path())
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(store.read_dir().unwrap().count(), count - 2);
     for archive in archives {
         for version in ["v2", "v3", "v4"] {
             shared
@@ -256,4 +274,40 @@ async fn disk_pressure_prunes_local_indexes_without_deleting_shared_bucket_objec
                 .await;
         }
     }
+}
+
+#[tokio::test]
+async fn remote_collection_keeps_pending_and_fails_closed_on_corrupt_indexes() {
+    let (dir, state) = state();
+    let shared = Image::new(13, "pending");
+    let archive = shared.publish(&state, APP, "v1", &Inventory::new()).await;
+    fs::write(archive.join("pending"), []).unwrap();
+    assert_eq!(
+        crate::network_storage::collect_images(dir.path())
+            .await
+            .unwrap(),
+        0
+    );
+    shared.assert_reconstructs(&archive).await;
+    let index = fs::read_dir(archive.join("images"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("index.json");
+    fs::remove_file(index).unwrap();
+    assert!(
+        crate::network_storage::collect_images(dir.path())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        dir.path()
+            .join("test-bucket/blobs/sha256/0")
+            .read_dir()
+            .unwrap()
+            .count(),
+        2
+    );
 }

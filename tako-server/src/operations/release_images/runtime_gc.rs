@@ -41,6 +41,37 @@ fn name(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| "Invalid release inventory name".into())
 }
 
+/// Only pins committed to this server's archive tree may outlive an
+/// upload. Hold the directory lock across the local walk, never across I/O
+/// to object storage. This also covers overlapping agents during handoff.
+pub(crate) fn archive_inventory(data: &Path) -> Result<BTreeSet<String>, String> {
+    let guard = fs::File::open(data).map_err(|e| e.to_string())?;
+    guard
+        .try_lock()
+        .map_err(|e| format!("Image inventory unavailable: {e}"))?;
+    let mut pins = BTreeSet::new();
+    for app in directories(&data.join("apps"))? {
+        for environment in directories(&app)? {
+            let deployment = format!("{}/{}", name(&app)?, name(&environment)?);
+            validate_app_name(&deployment)?;
+            for archive in directories(&environment.join("archives"))? {
+                let version = name(&archive)?;
+                if version.starts_with(".remove-") || version.starts_with(".upload-") {
+                    continue;
+                }
+                validate_release_version(version)?;
+                tako_compose::image_bundle::retained::archive_pins(
+                    &archive,
+                    &deployment,
+                    version,
+                    &mut pins,
+                )?;
+            }
+        }
+    }
+    Ok(pins)
+}
+
 pub(super) struct Pins {
     pub images: Vec<String>,
     pub installs: Vec<String>,

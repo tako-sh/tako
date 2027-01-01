@@ -20,6 +20,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::Path;
 use tako_core::MAX_RELEASE_IMAGES_BYTES;
 
+mod gc;
+pub use gc::{archive_pins, collect};
+
 const MAX_INDEX: u64 = 1024 * 1024;
 // Config, manifest, up to one header and one padding block per member, EOF.
 const MAX_SIDECAR: u64 = 2 * MAX_METADATA_BYTES + (MAX_IMAGE_LAYERS as u64 + 3) * 1024;
@@ -27,6 +30,9 @@ const MAX_SIDECAR: u64 = 2 * MAX_METADATA_BYTES + (MAX_IMAGE_LAYERS as u64 + 3) 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Image {
+    // Never reuse a pin name, even for two uploads of the identical image.
+    publication: String,
+    generation: u64,
     id: String,
     size: u64,
     metadata_digest: String,
@@ -126,9 +132,9 @@ fn copy(
     Ok(())
 }
 
-fn blob_key(digest: &str) -> Result<Key, String> {
+fn blob_key(generation: u64, digest: &str) -> Result<Key, String> {
     Ok(Key::from(format!(
-        "blobs/sha256/{}",
+        "blobs/sha256/{generation}/{}",
         validate_image_id(digest)?
     )))
 }
@@ -178,6 +184,8 @@ fn index(mut file: File, id: String, size: u64) -> Result<(File, Image, Vec<u8>)
     Ok((
         file,
         Image {
+            publication: nanoid::nanoid!(),
+            generation: 0,
             id,
             size,
             metadata_digest: digest(hash),
@@ -209,13 +217,15 @@ async fn publish_image(
     id: String,
     size: u64,
     target: &Path,
+    owner: &str,
 ) -> Result<(), String> {
-    let (file, image, metadata) = tokio::task::spawn_blocking(move || index(file, id, size))
+    let (file, mut image, metadata) = tokio::task::spawn_blocking(move || index(file, id, size))
         .await
         .map_err(error)??;
+    let bytes = gc::pin(store, owner, &mut image).await?;
     let mut file = tokio::fs::File::from_std(file);
     for pin in &image.layers {
-        let key = blob_key(&pin.digest)?;
+        let key = blob_key(image.generation, &pin.digest)?;
         if exists(store, &key, pin.layer.length).await? {
             continue;
         }
@@ -241,16 +251,10 @@ async fn publish_image(
             return Err(e);
         }
     }
-    put_small(store, blob_key(&image.metadata_digest)?, metadata).await?;
-    let bytes = serde_json::to_vec(&image).map_err(error)?;
-    if bytes.len() as u64 > MAX_INDEX {
-        return Err(error("oversized index"));
-    }
-    let manifest = hex::encode(Sha256::digest(&bytes));
     put_small(
         store,
-        Key::from(format!("manifests/sha256/{manifest}")),
-        bytes.clone(),
+        blob_key(image.generation, &image.metadata_digest)?,
+        metadata,
     )
     .await?;
     let dir = private_dir(target)?;
@@ -261,8 +265,8 @@ async fn publish_image(
 }
 
 /// Complete the object writes before allowing the caller to publish local
-/// indexes. Failed attempts leave at most unreferenced immutable objects.
-pub async fn publish(source: &Path, dest: &Path, store: &Store) -> Result<(), String> {
+/// indexes. The caller protects the pins until the archive rename commits.
+pub async fn publish(source: &Path, dest: &Path, store: &Store, owner: &str) -> Result<(), String> {
     let source_root = directory(source).map_err(error)?;
     let images = match child(&source_root, "images", OFlags::DIRECTORY) {
         Ok(dir) => dir,
@@ -291,7 +295,7 @@ pub async fn publish(source: &Path, dest: &Path, store: &Store) -> Result<(), St
         remaining = remaining
             .checked_sub(size)
             .ok_or("Retained images exceed the release size limit")?;
-        publish_image(store, file, id, size, &staged.path().join(hex)).await?;
+        publish_image(store, file, id, size, &staged.path().join(hex), owner).await?;
     }
 
     directory(staged.path())
@@ -325,10 +329,16 @@ fn read_index(release: &Path, id: &str) -> Result<(File, Image, u64), String> {
     let mut bytes = vec![0; size as usize];
     (&file).read_exact(&mut bytes).map_err(error)?;
     let image: Image = serde_json::from_slice(&bytes).map_err(error)?;
-    if image.id != id
-        || image.layers.len() > MAX_IMAGE_LAYERS
-        || image.size > MAX_RELEASE_IMAGES_BYTES
-    {
+    if image.id != id {
+        return Err(error("image identity mismatch"));
+    }
+    let metadata = validate_index(&image)?;
+    Ok((dir, image, metadata))
+}
+
+fn validate_index(image: &Image) -> Result<u64, String> {
+    validate_image_id(&image.id)?;
+    if image.layers.len() > MAX_IMAGE_LAYERS || image.size > MAX_RELEASE_IMAGES_BYTES {
         return Err(error("invalid image index"));
     }
     validate_image_id(&image.metadata_digest)?;
@@ -353,16 +363,20 @@ fn read_index(release: &Path, id: &str) -> Result<(File, Image, u64), String> {
     if metadata > MAX_SIDECAR || image.size < pos + 1024 {
         return Err(error("invalid metadata size"));
     }
-    Ok((dir, image, metadata))
+    Ok(metadata)
 }
 
 pub(crate) async fn download(
     store: &Store,
+    generation: u64,
     digest: &str,
     length: u64,
     out: &mut (impl tokio::io::AsyncWrite + Unpin),
 ) -> Result<(), String> {
-    let object = store.get(&blob_key(digest)?).await.map_err(error)?;
+    let object = store
+        .get(&blob_key(generation, digest)?)
+        .await
+        .map_err(error)?;
     if object.meta.size != length {
         return Err(error("stored object length mismatch"));
     }
@@ -389,7 +403,14 @@ pub async fn reconstruct(
 ) -> Result<tempfile::NamedTempFile, String> {
     let (_, image, expected) = read_index(release, id)?;
     let mut metadata = Vec::new();
-    download(store, &image.metadata_digest, expected, &mut metadata).await?;
+    download(
+        store,
+        image.generation,
+        &image.metadata_digest,
+        expected,
+        &mut metadata,
+    )
+    .await?;
     let staged = tempfile::NamedTempFile::new().map_err(error)?;
     let mut output = tokio::fs::File::from_std(staged.reopen().map_err(error)?);
     let mut pos = 0;
@@ -400,7 +421,14 @@ pub async fn reconstruct(
             .write_all(&metadata[offset..next])
             .await
             .map_err(error)?;
-        download(store, &pin.digest, pin.layer.length, &mut output).await?;
+        download(
+            store,
+            image.generation,
+            &pin.digest,
+            pin.layer.length,
+            &mut output,
+        )
+        .await?;
         offset = next;
         pos = pin.layer.offset + pin.layer.length;
     }
@@ -419,13 +447,13 @@ pub async fn reconstruct(
     .map_err(error)?
 }
 
-pub(crate) fn layers(release: &Path, id: &str) -> Result<Vec<(String, String, u64)>, String> {
+pub(crate) fn layers(release: &Path, id: &str) -> Result<Vec<(String, u64, String, u64)>, String> {
     let (_, image, _) = read_index(release, id)?;
     Ok(image
         .layers
         .into_iter()
         .filter(|p| p.zstd)
-        .map(|p| (p.layer.id, p.digest, p.layer.length))
+        .map(|p| (p.layer.id, image.generation, p.digest, p.layer.length))
         .collect())
 }
 

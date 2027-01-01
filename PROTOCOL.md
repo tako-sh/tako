@@ -108,7 +108,7 @@ The service pins each task to the runtime that prepared it. The private
 uses it to restart a controller that lacks task-level TCP readiness checks.
 `ProbeTcp` accepts a task ID and its published host port. The runtime maps the
 port to its target and connects directly to the task IP inside the runtime
-network namespace. Bundles use tako-run only. All builds run on the
+network namespace. Roka launches the runtime bundles. All builds run on the
 client or in CI. No container engine or build toolchain is needed on the server.
 
 The local control protocol uses one length-prefixed JSON request per Unix
@@ -165,7 +165,9 @@ reconstructs `app.json` and the optional Compose model from the control record.
 
 A full client publishes a sealed `NetworkStorage` record at scope `tako/storage`, name `default`. Servers resolve it independently. Deployment preflight writes and reads a marker under `tako/<network-id>/storage`. Only full members can read or rotate the binding.
 
-The server uploads compressed layers and tar reconstruction metadata under `tako/<network-id>/images/blobs/sha256/<digest>`. These SHA-256 digests identify stored bytes. The wire diff ID identifies uncompressed bytes. After publishing the objects, the server stores the index under `images/manifests/sha256/<digest>` within the same network prefix and keeps `images/<config-digest-hex>/index.json` in the release archive. A cold import checks the object digests, config, platform and decompressed layers before runtime import. Pruning an archive never deletes bucket objects.
+Within `tako/<network-id>/images/`, each server pins an immutable image index at `manifests/<server-id-sha256>/<index-sha256>` before uploading or reusing compressed layers and reconstruction metadata at `blobs/sha256/<generation>/<digest>`. These SHA-256 digests identify stored bytes. The wire diff ID identifies uncompressed bytes. Each index includes a unique publication ID and the chosen generation. The server seals that same index in `images/<config-digest-hex>/index.json` in the release archive. Cold imports check object digests, config, platform and decompressed layers before runtime import.
+
+Only the publishing server prunes its manifest pins, using a complete local inventory that includes pending uploads and rollback archives. Offline pins never expire. A collector finding unreferenced data in the writable generation advances the generation by writing an empty `generations/<next>` marker and rechecks all pins before deleting. Publishers recheck the highest marker after pinning and retry if it advanced. Strongly consistent object reads and listings are required. Delayed deletes cannot affect a later generation. Identical layers share storage within a generation.
 
 `prepare_release` prepares the images before activation. A standalone
 manifest can supply `install` as a literal argument array. An empty array
