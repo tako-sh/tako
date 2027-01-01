@@ -92,7 +92,8 @@ pub(crate) fn image_owner(data: &Path) -> Result<String, String> {
         .to_string())
 }
 
-pub(crate) async fn collect_images(data: &Path) -> Result<usize, String> {
+pub(crate) async fn collect_images(state: &ServerState) -> Result<usize, String> {
+    let data = &state.runtime_config().data_dir;
     let store = match images(data).await {
         Err(reason) if reason == MISSING => return Ok(0),
         result => result?,
@@ -100,9 +101,17 @@ pub(crate) async fn collect_images(data: &Path) -> Result<usize, String> {
     let owner = image_owner(data)?;
     let data = data.to_path_buf();
     tako_compose::image_bundle::retained::collect(&store, &owner, async move || {
-        tokio::task::spawn_blocking(move || crate::operations::archive_inventory(&data))
-            .await
-            .map_err(|e| e.to_string())?
+        let guard = state
+            .image_publication
+            .clone()
+            .try_write_owned()
+            .map_err(|_| "Release publication in progress")?;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            crate::operations::archive_inventory(&data)
+        })
+        .await
+        .map_err(|e| e.to_string())?
     })
     .await
 }

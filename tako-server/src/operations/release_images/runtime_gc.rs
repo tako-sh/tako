@@ -41,20 +41,26 @@ fn name(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| "Invalid release inventory name".into())
 }
 
-/// Only pins committed to this server's archive tree may outlive an
-/// upload. Hold the directory lock across the local walk, never across I/O
-/// to object storage. This also covers overlapping agents during handoff.
+// Persist observed absences bottom-up before removing remote pins. Otherwise
+// an interrupted archive prune or app deletion could roll back on power loss
+// after the remote objects have already been swept.
+fn sync_directory(path: &Path) -> Result<(), String> {
+    match fs::File::open(path) {
+        Ok(dir) => dir.sync_all().map_err(|e| e.to_string()),
+        // The caller syncs its parent next, including concurrent removals.
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub(crate) fn archive_inventory(data: &Path) -> Result<BTreeSet<String>, String> {
-    let guard = fs::File::open(data).map_err(|e| e.to_string())?;
-    guard
-        .try_lock()
-        .map_err(|e| format!("Image inventory unavailable: {e}"))?;
     let mut pins = BTreeSet::new();
     for app in directories(&data.join("apps"))? {
         for environment in directories(&app)? {
             let deployment = format!("{}/{}", name(&app)?, name(&environment)?);
             validate_app_name(&deployment)?;
-            for archive in directories(&environment.join("archives"))? {
+            let archives = environment.join("archives");
+            for archive in directories(&archives)? {
                 let version = name(&archive)?;
                 if version.starts_with(".remove-") || version.starts_with(".upload-") {
                     continue;
@@ -67,8 +73,15 @@ pub(crate) fn archive_inventory(data: &Path) -> Result<BTreeSet<String>, String>
                     &mut pins,
                 )?;
             }
+            sync_directory(&archives)?;
+            sync_directory(&environment)?;
         }
+        sync_directory(&app)?;
     }
+    sync_directory(&data.join("apps"))?;
+    fs::File::open(data)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| e.to_string())?;
     Ok(pins)
 }
 

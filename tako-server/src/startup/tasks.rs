@@ -74,18 +74,27 @@ pub(super) fn spawn_health_monitoring(rt: &Runtime, state: Arc<ServerState>) {
 /// Health events are edge-triggered and handled by one serial consumer. This
 /// periodic pass repairs whatever they left behind, one task per app.
 pub(super) fn spawn_instance_reconcile(rt: &Runtime, state: Arc<ServerState>) {
-    let data = state.runtime_config().data_dir.clone();
-    if data.join("native-network.json").is_file() {
+    if state
+        .runtime_config()
+        .data_dir
+        .join("native-network.json")
+        .is_file()
+    {
+        let images = state.clone();
         rt.spawn(async move {
             // Stagger agents after a network restart. A failed run can always
             // retry from durable manifests, including after process death.
             let jitter = getrandom::u32().unwrap_or_default() % 3600;
             tokio::time::sleep(Duration::from_secs(60 + u64::from(jitter))).await;
             loop {
-                match crate::network_storage::collect_images(&data).await {
+                match crate::network_storage::collect_images(&images).await {
                     Ok(0) => {}
                     Ok(deleted) => tracing::info!(deleted, "Collected unused image objects"),
-                    Err(reason) => tracing::warn!(%reason, "Remote image collection deferred"),
+                    Err(reason) => {
+                        tracing::warn!(%reason, "Remote image collection deferred");
+                        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+                        continue;
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
             }

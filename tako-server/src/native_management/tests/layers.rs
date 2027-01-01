@@ -252,16 +252,15 @@ async fn disk_pressure_prunes_local_indexes_without_deleting_shared_bucket_objec
     // Server pruning never does synchronous bucket deletion. The independent
     // collector can retire v1's unique layer and metadata, but all six shared
     // archives must remain cold-readable.
-    let guard = fs::File::open(dir.path()).unwrap();
-    guard.lock_shared().unwrap();
+    let guard = state.image_publication.read().await;
     assert!(
-        crate::network_storage::collect_images(dir.path())
+        crate::network_storage::collect_images(&state)
             .await
             .is_err()
     );
     drop(guard);
     assert_eq!(
-        crate::network_storage::collect_images(dir.path())
+        crate::network_storage::collect_images(&state)
             .await
             .unwrap(),
         2
@@ -279,11 +278,14 @@ async fn disk_pressure_prunes_local_indexes_without_deleting_shared_bucket_objec
 #[tokio::test]
 async fn remote_collection_keeps_pending_and_fails_closed_on_corrupt_indexes() {
     let (dir, state) = state();
+    // Mirror startup::claim_node. Neither upload nor GC may contend for it.
+    let ownership = fs::File::open(dir.path()).unwrap();
+    ownership.try_lock().unwrap();
     let shared = Image::new(13, "pending");
     let archive = shared.publish(&state, APP, "v1", &Inventory::new()).await;
     fs::write(archive.join("pending"), []).unwrap();
     assert_eq!(
-        crate::network_storage::collect_images(dir.path())
+        crate::network_storage::collect_images(&state)
             .await
             .unwrap(),
         0
@@ -298,7 +300,7 @@ async fn remote_collection_keeps_pending_and_fails_closed_on_corrupt_indexes() {
         .join("index.json");
     fs::remove_file(index).unwrap();
     assert!(
-        crate::network_storage::collect_images(dir.path())
+        crate::network_storage::collect_images(&state)
             .await
             .is_err()
     );

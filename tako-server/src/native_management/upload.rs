@@ -252,22 +252,7 @@ where
     // these objects until the authorization recheck below succeeds.
     // Hold through the archive rename, even if the request is cancelled.
     // GC takes the exclusive side for its local inventory only.
-    let root = data_dir.to_owned();
-    let publication = match tokio::task::spawn_blocking(move || {
-        let guard = std::fs::File::open(root)?;
-        guard.lock_shared()?;
-        Ok::<_, io::Error>(guard)
-    })
-    .await
-    {
-        Ok(Ok(file)) => file,
-        _ => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Image inventory unavailable",
-            );
-        }
-    };
+    let publication = state.image_publication.clone().read_owned().await;
     let indexes = staging.path().join("indexes");
     let publish = async {
         tako_compose::image_bundle::retained::private_dir(&indexes)?;

@@ -109,6 +109,9 @@ pub struct ServerState {
     /// started concurrently with a drain is still stopped by it. Deployments do
     /// not take it: the management lock must not stall other apps' spawns.
     pub(crate) spawn_gate: Arc<tokio::sync::RwLock<()>>,
+    /// claim_node owns the data directory for the lifetime of this agent.
+    /// Publishers share this gate through commit, inventory takes it exclusively.
+    pub(crate) image_publication: Arc<tokio::sync::RwLock<()>>,
     /// Bumped whenever an app's runtime credentials change, so the proxy
     /// re-resolves channel backends only then instead of on every request.
     pub(crate) channel_credentials_generation: Arc<std::sync::atomic::AtomicU64>,
