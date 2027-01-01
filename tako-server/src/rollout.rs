@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tako_broker::rollout::{Action, Attempt, Outcome, Rollouts, Turn, View};
+use tako_broker::rollout::{Action, Attempt, HEALTH_CHECK_TIMEOUT, Outcome, Rollouts, Turn, View};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -20,6 +20,8 @@ use tokio::{
 
 const SOCKET: &str = "/var/lib/tako-rollout/agent.sock";
 pub const ROOT: &str = "/var/lib/tako-updater";
+const REQUEST_TIMEOUT: Duration = HEALTH_CHECK_TIMEOUT.saturating_add(Duration::from_secs(3));
+const CLIENT_TIMEOUT: Duration = REQUEST_TIMEOUT.saturating_add(Duration::from_secs(5));
 
 #[derive(Serialize, Deserialize)]
 pub enum Query {
@@ -55,7 +57,7 @@ fn consult_at(path: &Path, _agent: u32, query: Query) -> io::Result<Reply> {
     if rustix::net::sockopt::socket_peercred(&socket)?.uid.as_raw() != _agent {
         return Err(io::Error::other("unexpected rollout agent"));
     }
-    let deadline = Some(Duration::from_secs(8));
+    let deadline = Some(CLIENT_TIMEOUT);
     socket.set_read_timeout(deadline)?;
     socket.set_write_timeout(deadline)?;
     socket.write_all(&serde_json::to_vec(&query)?)?;
@@ -173,17 +175,14 @@ async fn workloads(state: &ServerState, tasks: &[serde_json::Value]) -> Option<(
     .try_collect::<Vec<_>>()
     .await
     .ok()?;
-    if !state.databases.ready() {
-        return None;
-    }
-    database_probes(state).await
+    Some(())
 }
 
 async fn database_probes(state: &ServerState) -> Option<()> {
     use futures_util::{StreamExt, TryStreamExt};
     use tako_core::DatabaseEngine;
 
-    let mut writers = vec![];
+    let mut databases = vec![];
     for db in state.state_store.list_databases().ok()? {
         // A moved source stays on disk for explicit removal. Its writer
         // is deliberately disabled. Unreadable state still blocks a vote.
@@ -193,85 +192,127 @@ async fn database_probes(state: &ServerState) -> Option<()> {
         if !state.databases.is_registered(&db.name, db.engine) {
             return None;
         }
+        databases.push(db);
+    }
+    futures_util::stream::iter(databases.into_iter().map(|db| async move {
         match db.engine {
-            DatabaseEngine::Sql => writers.push(state.databases.database_path(&db.name)),
+            DatabaseEngine::Sql => {
+                tako_db::postgres::probe_writer(state.databases.database_path(&db.name))
+                    .await
+                    .map_err(|_| ())
+            }
             DatabaseEngine::Kv => {
                 let kv = state.databases.kv.clone();
-                let id = tako_kv::StoreId::parse(&db.name).ok()?;
+                let id = tako_kv::StoreId::parse(&db.name).map_err(|_| ())?;
                 tokio::task::spawn_blocking(move || kv.size_bytes(&id))
                     .await
-                    .ok()??;
+                    .ok()
+                    .flatten()
+                    .map(|_| ())
+                    .ok_or(())
             }
         }
-    }
-    futures_util::stream::iter(writers.into_iter().map(tako_db::postgres::probe_writer))
-        .buffer_unordered(4)
-        .try_collect::<Vec<_>>()
-        .await
-        .ok()?;
+    }))
+    .buffer_unordered(8)
+    .try_collect::<Vec<_>>()
+    .await
+    .ok()?;
     Some(())
 }
 
-async fn healthy(state: &ServerState, manual: bool) -> bool {
+async fn check_health(state: &ServerState, manual: bool) -> Result<(), &'static str> {
     if state.is_draining()
         || (!manual && *state.server_mode.read().await != tako_core::UpgradeMode::Normal)
     {
-        return false;
+        return Err("server is draining or in maintenance mode");
     }
-    let probe = async {
-        let status = tokio::process::Command::new("/usr/bin/systemctl")
-            .args([
-                "is-active",
-                "tako-agent.service",
-                "tako-proxy.service",
-                "tako-network-agent.service",
-            ])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .ok()?;
-        if !status.status.success() || status.stdout != b"active\nactive\nactive\n" {
-            return None;
-        }
-        state.proxy_progress.wait_for_proxy().await.ok()?;
-        roka_oci::client::check_runtime().await.ok()?;
-        let tasks = roka_oci::client::list(&["sh.tako.managed=true".into()])
-            .await
-            .ok()?;
-        if tasks.iter().any(|t| {
-            t["labels"]["sh.tako.kind"] == "system"
-                && t["labels"]["sh.tako.service"] != "images"
-                && !available(t)
-        }) {
-            return None;
-        }
-        if Path::new("/etc/tako/postgres-ha/node.json").is_file() {
-            for service in ["postgres", "postgres_router", "etcd"] {
-                if !tasks.iter().any(|t| {
-                    t["labels"]["sh.tako.kind"] == "system"
-                        && t["labels"]["sh.tako.service"] == service
-                        && available(t)
-                }) {
-                    return None;
-                }
+    let status = tokio::process::Command::new("/usr/bin/systemctl")
+        .args([
+            "is-active",
+            "tako-agent.service",
+            "tako-proxy.service",
+            "tako-network-agent.service",
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|_| "cannot check the agent, proxy and network agent services")?;
+    if !status.status.success() || status.stdout != b"active\nactive\nactive\n" {
+        return Err("the agent, proxy or network agent service is inactive");
+    }
+    state
+        .proxy_progress
+        .wait_for_proxy()
+        .await
+        .map_err(|_| "the proxy has not acknowledged a fresh routing snapshot")?;
+    roka_oci::client::check_runtime()
+        .await
+        .map_err(|_| "the OCI runtime is unavailable")?;
+    let tasks = roka_oci::client::list(&["sh.tako.managed=true".into()])
+        .await
+        .map_err(|_| "cannot list managed OCI workloads")?;
+    if tasks.iter().any(|t| {
+        t["labels"]["sh.tako.kind"] == "system"
+            && t["labels"]["sh.tako.service"] != "images"
+            && !available(t)
+    }) {
+        return Err("a system workload is unavailable");
+    }
+    if Path::new("/etc/tako/postgres-ha/node.json").is_file() {
+        for service in ["postgres", "postgres_router", "etcd"] {
+            if !tasks.iter().any(|t| {
+                t["labels"]["sh.tako.kind"] == "system"
+                    && t["labels"]["sh.tako.service"] == service
+                    && available(t)
+            }) {
+                return Err("a PostgreSQL HA service is unavailable");
             }
         }
-        workloads(state, &tasks).await?;
-        state
-            .databases
-            .brokers
-            .primary()
-            .ready_for_rollout()
-            .await
-            .then_some(())
-    };
-    matches!(timeout(Duration::from_secs(3), probe).await, Ok(Some(())))
+    }
+    if !state.databases.ready() {
+        return Err("database recovery is still in progress");
+    }
+    tokio::try_join!(
+        async {
+            workloads(state, &tasks)
+                .await
+                .ok_or("an application is unhealthy")
+        },
+        async {
+            database_probes(state)
+                .await
+                .ok_or("a database writer is unavailable")
+        },
+        async {
+            state
+                .databases
+                .brokers
+                .primary()
+                .ready_for_rollout()
+                .await
+                .then_some(())
+                .ok_or("broker streams are not ready for a planned interruption")
+        },
+    )?;
+    Ok(())
+}
+
+async fn healthy(state: &ServerState, manual: bool) -> bool {
+    let result = timeout(HEALTH_CHECK_TIMEOUT, check_health(state, manual))
+        .await
+        .unwrap_or(Err("the health checks did not finish within the deadline"));
+    if let Err(reason) = result {
+        tracing::debug!(reason, "Server update readiness check did not pass");
+    }
+    result.is_ok()
 }
 
 // The durable turn never expires. The right to *start* an activation
 // does. Measure from the first local vote, so polling a stale reservation
 // throughout a partition cannot make a delayed grant usable.
-const START_WINDOW: Duration = Duration::from_secs(10);
+const START_WINDOW: Duration = HEALTH_CHECK_TIMEOUT
+    .saturating_mul(2)
+    .saturating_add(Duration::from_secs(6));
 
 #[derive(Clone, Copy)]
 struct Preflight {
@@ -429,7 +470,7 @@ impl Coordinator {
                     if !socket.peer_cred().is_ok_and(|cred| cred.uid() == self.updater) {
                         continue;
                     }
-                    let _ = timeout(Duration::from_secs(6), self.answer(socket, guard.is_some(), &mut preflight, &healthy)).await;
+                    let _ = timeout(REQUEST_TIMEOUT, self.answer(socket, guard.is_some(), &mut preflight, &healthy)).await;
                 }
             }
         }

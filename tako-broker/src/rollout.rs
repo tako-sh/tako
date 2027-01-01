@@ -12,6 +12,10 @@ use std::{
 };
 use tokio::sync::watch;
 
+pub const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(12);
+// Allow the next full, bounded probe plus its polling and transport delay.
+const HEALTH_VOTE_AGE: Duration = HEALTH_CHECK_TIMEOUT.saturating_add(Duration::from_secs(4));
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
     pub version: [u32; 3],
@@ -258,7 +262,7 @@ impl Votes {
                 if !peers.keys().all(|id| {
                     self.ready
                         .get(id)
-                        .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(4))
+                        .is_some_and(|t| now.duration_since(*t) < HEALTH_VOTE_AGE)
                 }) {
                     return None;
                 }

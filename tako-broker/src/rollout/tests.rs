@@ -44,7 +44,7 @@ fn no_stale_votes_or_cross_owner_release() {
     let v = state.view(1, 10, &members, true);
     let health = v.report(Action::Healthy);
     assert!(votes.transition(v, &members, 1, health, now).is_none());
-    let later = now + Duration::from_secs(5);
+    let later = now + HEALTH_VOTE_AGE;
     assert!(votes.transition(v, &members, 2, health, later).is_none());
     let new = state.view(2, 11, &members, true);
     assert!(votes.transition(new, &members, 1, health, later).is_none());
@@ -94,6 +94,31 @@ fn no_stale_votes_or_cross_owner_release() {
         version: [1, 2, 4],
         ..a.release
     }));
+}
+
+#[test]
+fn healthy_votes_can_overlap_when_a_peer_needs_its_full_probe_budget() {
+    let peers = peers(2);
+    let mut votes = Votes::default();
+    let mut state = State::default();
+    let view = state.view(1, 1, &peers, true);
+    let now = Instant::now();
+    let reserved = votes
+        .transition(
+            view,
+            &peers,
+            1,
+            view.report(Action::Request(attempt(1))),
+            now,
+        )
+        .unwrap();
+    state.commit(reserved, 1);
+    let view = state.view(1, 1, &peers, true);
+    let health = view.report(Action::Healthy);
+    assert!(votes.transition(view, &peers, 1, health, now).is_none());
+    let later = now + HEALTH_CHECK_TIMEOUT + Duration::from_secs(1);
+    let granted = votes.transition(view, &peers, 2, health, later).unwrap();
+    assert!(granted.active.unwrap().granted);
 }
 
 #[cfg(target_os = "linux")]
