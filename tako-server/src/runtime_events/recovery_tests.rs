@@ -99,6 +99,60 @@ fn restart_count(app: &Project) -> u32 {
 }
 
 #[tokio::test]
+async fn failed_initial_restore_retries_without_an_instance_or_health_event() {
+    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
+    let state = test_state(dir.path());
+    let app = running_app(
+        &state,
+        dir.path(),
+        "restore-retry",
+        1,
+        vec!["./missing-app".into()],
+    );
+    state.start_prepared_apps(vec![(app.clone(), true)]).await;
+    assert_eq!(app.state(), ProjectState::Error);
+    assert!(app.get_instances().is_empty());
+
+    app.config.write().command = sh(READY);
+    tick_after_backoff(&state).await;
+    assert_eq!(app.state(), ProjectState::Running);
+    assert_eq!(app.healthy_instance_count(), 1);
+    assert!(app.startup_retry.lock().is_none());
+    state
+        .project_manager
+        .stop_project(&app.name())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn startup_publishes_a_ready_project_while_another_restore_waits() {
+    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
+    let state = test_state(dir.path());
+    let slow = running_app(&state, dir.path(), "slow", 0, vec![]);
+    let fast = running_app(&state, dir.path(), "fast", 0, vec![]);
+    let spawner = state.project_manager.spawner();
+    spawner.begin_recovery([slow.name(), fast.name()]);
+    let lock = state.get_deploy_lock(&slow.name()).await;
+    let guard = lock.lock().await;
+    let restoring = state.clone();
+    let apps = vec![(slow.clone(), true), (fast.clone(), true)];
+    let run = tokio::spawn(async move { restoring.start_prepared_apps(apps).await });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while spawner.restoring(&fast.name()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(spawner.restoring(&slow.name()));
+    drop(guard);
+    run.await.unwrap();
+    assert!(!spawner.restoring(&slow.name()));
+}
+
+#[tokio::test]
 async fn failed_replacement_is_retried_until_the_app_is_back_at_its_minimum() {
     let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
     let state = test_state(dir.path());

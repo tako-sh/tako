@@ -96,6 +96,7 @@ impl crate::ServerState {
             return Response::error(format!("Could not persist stopped state: {error}"));
         }
         app.update_config(config);
+        app.reset_recovery();
         self.cold_start.mark_failed(app_name, "app_stopped");
 
         // Drain workflow worker first so in-flight tasks get a chance to

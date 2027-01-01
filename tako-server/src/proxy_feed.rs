@@ -119,6 +119,25 @@ impl Progress {
             .await
     }
 
+    pub(crate) async fn detached_project_idle(
+        &self,
+        name: &str,
+        project: &crate::instances::Project,
+    ) -> io::Result<()> {
+        if self.0.borrow().is_none() {
+            return Ok(());
+        }
+        // A Compose observer from before the restart has a different logical
+        // ID. After cutover only requests already admitted can still use it.
+        self.wait_until(Instant::now(), |reader| {
+            !reader
+                .busy
+                .iter()
+                .any(|(app, id)| app == name && project.get_instance(id).is_none())
+        })
+        .await
+    }
+
     pub(crate) fn active_requests(&self) -> usize {
         self.0.borrow().as_ref().map_or(0, |readers| {
             readers
@@ -205,6 +224,7 @@ struct Deployment {
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Snapshot {
     recovering: bool,
+    restoring_projects: BTreeSet<String>,
     sql: crate::databases::gateway::Routes,
     apps: BTreeMap<String, Deployment>,
     challenges: BTreeMap<String, String>,
@@ -215,12 +235,18 @@ struct Snapshot {
 impl Snapshot {
     fn capture(state: &ServerState) -> Self {
         let recovering = state.recovering_routes.load(Ordering::Acquire);
+        let mut restoring_projects = BTreeSet::new();
         let manager = state.project_manager();
+        let spawner = manager.spawner();
         let mut apps = BTreeMap::new();
         for id in manager.list_projects() {
             let Some(app) = manager.get_project(&id) else {
                 continue;
             };
+            if spawner.restoring(&id) || app.startup_retry.lock().is_some() {
+                restoring_projects.insert(id);
+                continue;
+            }
             app.routing_view(|config, instances| {
                 let endpoints = instances
                     .into_iter()
@@ -257,6 +283,7 @@ impl Snapshot {
         }
         Self {
             recovering,
+            restoring_projects,
             sql: state.databases.sql_routes(),
             apps,
             draining: state.is_draining(),
@@ -318,6 +345,14 @@ impl View {
         let manager = self.lb.project_manager();
         let mut routes = RouteTable::default();
         let mut prepared = Vec::new();
+        {
+            let active = self.routes.read();
+            for id in &snapshot.restoring_projects {
+                if let Some(project) = manager.get_project(id) {
+                    routes.set_config_routes(&project.config.read(), active.routes_for_app(id));
+                }
+            }
+        }
         for (id, app) in snapshot.apps {
             let mut config = ProjectConfig {
                 name: app.name,
@@ -367,6 +402,9 @@ impl View {
             self.lb.register_project(project);
         }
         for id in previous {
+            if snapshot.restoring_projects.contains(&id) {
+                continue;
+            }
             self.lb.unregister_app(&id);
             manager.remove_project(&id);
         }
@@ -811,6 +849,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pending_restore_keeps_its_old_proxy_routes_and_publishes_ready_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path());
+        let view = View::new(dir.path());
+        let cold = View::new(dir.path());
+        let mut observers = Observers::default();
+        let pending = "web/production";
+        view.publish(Snapshot::capture(&state), &mut observers)
+            .unwrap();
+        let project = state.project_manager().get_project(pending).unwrap();
+        let spawner = state.project_manager.spawner();
+        spawner.begin_recovery([pending.into()]);
+        let peer = state.project_manager().register_project(ProjectConfig {
+            name: "peer".into(),
+            environment: "production".into(),
+            ..Default::default()
+        });
+        peer.set_state(ProjectState::Running);
+        let instance = peer.allocate_instance();
+        instance.set_port(5050);
+        peer.set_instance_state(&instance, InstanceState::Healthy);
+        state
+            .routes
+            .write()
+            .set_app_routes(peer.name(), vec!["peer.localhost".into()]);
+
+        view.publish(Snapshot::capture(&state), &mut observers)
+            .unwrap();
+        cold.publish(Snapshot::capture(&state), &mut Observers::default())
+            .unwrap();
+        assert_eq!(
+            view.routes.read().select("web.localhost", "/").as_deref(),
+            Some(pending)
+        );
+        assert!(view.lb.get_backend(pending).is_some());
+        assert!(cold.lb.get_backend(pending).is_none());
+        assert!(cold.lb.get_backend(&peer.name()).is_some());
+        timeout(TICK, cold.wait_for_routes()).await.unwrap();
+
+        *project.startup_retry.lock() = Some(true);
+        let lock = state.get_deploy_lock(pending).await;
+        spawner.finish_project_recovery(&project, &lock, &state.proxy_progress);
+        view.publish(Snapshot::capture(&state), &mut observers)
+            .unwrap();
+        assert!(view.lb.get_backend(pending).is_some());
+        state.project_manager().remove_project(pending);
+        view.publish(Snapshot::capture(&state), &mut observers)
+            .unwrap();
+        assert!(view.routes.read().select("web.localhost", "/").is_none());
+        assert!(view.lb.get_backend(pending).is_none());
+    }
+
+    #[tokio::test]
+    async fn compose_cutover_switches_service_routes_and_replicas_in_one_snapshot() {
+        use tako_core::compose::ComposeConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path());
+        let view = View::new(dir.path());
+        let mut observers = Observers::default();
+        let name = "web/production";
+        let project = state.project_manager().get_project(name).unwrap();
+        let compose = |service: &str| ComposeConfig {
+            file: "compose.yaml".into(),
+            services: serde_json::from_value(serde_json::json!({
+                (service): {"envs": {"production": {"route": "web.localhost"}}}
+            }))
+            .unwrap(),
+        };
+        project.config.write().compose = Some(compose("old"));
+        let old = project.get_instances().pop().unwrap();
+        old.set_projected_service("old".into());
+        project.set_instance_state(&old, InstanceState::Healthy);
+        let candidate =
+            project.observe_replica("candidate".into(), "v2".into(), "token".into(), None);
+        candidate.set_port(5050);
+        candidate.set_projected_service("new".into());
+        project.suppress_instance_routing(&candidate.id);
+        project.set_instance_state(&candidate, InstanceState::Healthy);
+        let routes = vec!["web.localhost".into()];
+        state
+            .routes
+            .write()
+            .set_config_routes(&project.config.read(), routes.clone());
+
+        let check = |service: &str, port| {
+            let routes = view.routes.read();
+            let selected = routes.select_with_route("web.localhost", "/").unwrap();
+            assert_eq!(selected.service.as_deref(), Some(service));
+            assert_eq!(
+                view.lb
+                    .get_service_backend(name, service)
+                    .unwrap()
+                    .endpoint()
+                    .unwrap()
+                    .port(),
+                port
+            );
+        };
+        view.publish(Snapshot::capture(&state), &mut observers)
+            .unwrap();
+        check("old", 4040);
+        let mut config = project.config.read().clone();
+        config.compose = Some(compose("new"));
+        config.version = "v2".into();
+        project
+            .enable_rollout_routing(&[candidate], &[old], || {
+                project.update_config(config.clone());
+                state.routes.write().set_config_routes(&config, routes);
+                Ok(())
+            })
+            .unwrap();
+        view.publish(Snapshot::capture(&state), &mut observers)
+            .unwrap();
+        check("new", 5050);
+        assert!(view.lb.get_service_backend(name, "old").is_none());
+    }
+
+    #[tokio::test]
     async fn a_dead_proxy_releases_only_its_own_request_counts() {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path());
@@ -926,6 +1082,35 @@ mod tests {
             Some(Instant::now()),
             1,
             [(old.0.clone(), "current".into())].into(),
+        );
+        timeout(TICK, wait).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn compose_retirement_waits_for_old_proxy_observers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path());
+        let name = "web/production";
+        let app = state.project_manager().get_project(name).unwrap();
+        let instance = app.get_instances().pop().unwrap();
+        let progress = &state.proxy_progress;
+        let pid = std::process::id() as i32;
+        progress.refresh(pid, Some(Instant::now()), 0);
+        let wait = progress.detached_project_idle(name, &app);
+        tokio::pin!(wait);
+        assert!(timeout(TICK / 10, &mut wait).await.is_err());
+        progress.report(
+            pid,
+            Some(Instant::now()),
+            1,
+            [(name.into(), "old-observer".into())].into(),
+        );
+        assert!(timeout(TICK / 10, &mut wait).await.is_err());
+        progress.report(
+            pid,
+            Some(Instant::now()),
+            1,
+            [(name.into(), instance.id.clone())].into(),
         );
         timeout(TICK, wait).await.unwrap().unwrap();
     }
@@ -1051,6 +1236,7 @@ mod tests {
             send(
                 &mut socket,
                 &serde_json::to_vec(&Snapshot {
+                    restoring_projects: BTreeSet::new(),
                     recovering: false,
                     sql: tako_db::DatabaseHost::new(Default::default())
                         .sql_routes(None)

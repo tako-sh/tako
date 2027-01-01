@@ -3,6 +3,7 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -15,6 +16,7 @@ use super::recovery::Recovery;
 pub struct Project {
     /// Configuration for this project deployment
     pub config: RwLock<ProjectConfig>,
+    config_revision: AtomicU64,
     /// Running instances
     instances: DashMap<String, Arc<Instance>>,
     /// Instances currently eligible for request routing, with immutable
@@ -37,6 +39,8 @@ pub struct Project {
     pub(crate) deploy_lock_access: parking_lot::Mutex<crate::runtime_events::DeployLockAccess>,
     /// Crash backoff and the last lost instance, for recovery and status.
     recovery: parking_lot::Mutex<Recovery>,
+    /// A failed restore still needs to reconcile committed runtime state.
+    pub(crate) startup_retry: parking_lot::Mutex<Option<bool>>,
 
     /// Most recent error message (if any)
     last_error: RwLock<Option<String>>,
@@ -72,6 +76,7 @@ impl Project {
         config.apply_internal_defaults();
         Self {
             config: RwLock::new(config),
+            config_revision: AtomicU64::new(0),
             instances: DashMap::new(),
             healthy_instances: RwLock::new(Vec::new()),
             instance_transitions: parking_lot::Mutex::new(()),
@@ -81,6 +86,7 @@ impl Project {
             recovery_gate: tokio::sync::Mutex::new(()),
             deploy_lock_access: parking_lot::Mutex::default(),
             recovery: parking_lot::Mutex::new(Recovery::default()),
+            startup_retry: parking_lot::Mutex::new(None),
             last_error: RwLock::new(None),
             instance_tx,
             log_handle,
@@ -165,6 +171,7 @@ impl Project {
 
     /// Forget crash history, e.g. after a successful deploy or scale.
     pub(crate) fn reset_recovery(&self) {
+        self.startup_retry.lock().take();
         self.recovery.lock().reset();
     }
 
@@ -255,12 +262,9 @@ impl Project {
         self.remove_healthy_instance(instance_id);
     }
 
+    #[cfg(test)]
     pub(crate) fn enable_instance_routing(&self, instance: &Arc<Instance>) -> bool {
         let _transition = self.instance_transitions.lock();
-        self.enable_instance_routing_locked(instance)
-    }
-
-    fn enable_instance_routing_locked(&self, instance: &Arc<Instance>) -> bool {
         self.routing_suppressed_instances
             .write()
             .remove(&instance.id);
@@ -271,7 +275,7 @@ impl Project {
         false
     }
 
-    pub(super) fn enable_rollout_routing(
+    pub(crate) fn enable_rollout_routing(
         &self,
         candidates: &[Arc<Instance>],
         predecessors: &[Arc<Instance>],
@@ -452,6 +456,7 @@ impl Project {
         &self,
         runtime: &tako_compose::ComposeRuntime,
         service: &str,
+        version: &str,
     ) -> Arc<Instance> {
         let token = runtime
             .sdk()
@@ -460,7 +465,7 @@ impl Project {
         let id = generate_instance_id();
         let instance = Arc::new(Instance::new_inner_with_token(
             id.clone(),
-            self.config.read().version.clone(),
+            version.to_owned(),
             self.log_handle.clone(),
             token,
         ));
@@ -584,6 +589,11 @@ impl Project {
             self.stop_compose_logs();
         }
         *self.config.write() = config;
+        self.config_revision.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn config_revision(&self) -> u64 {
+        self.config_revision.load(Ordering::Acquire)
     }
 }
 

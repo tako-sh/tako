@@ -79,6 +79,40 @@ pub struct Rollout {
     readiness: ReadinessGate,
 }
 
+/// A retirement plan limited to exact container IDs already observed.
+pub struct RetiredContainers {
+    runtime: std::sync::Arc<ComposeRuntime>,
+    ids: Vec<String>,
+}
+
+impl RetiredContainers {
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub async fn remove(self) -> Result<(), String> {
+        let mut cleanup = tokio::task::JoinSet::new();
+        for id in self.ids {
+            let runtime = self.runtime.clone();
+            cleanup.spawn(async move { runtime.remove_container(&id).await });
+        }
+        // Stop grace periods are independent across retired containers.
+        let mut errors = Vec::new();
+        while let Some(result) = cleanup.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => errors.push(error),
+                Err(error) => errors.push(format!("Compose cleanup task failed: {error}")),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
 /// The OCI launcher falls back to the image CMD when no arguments or explicit
 /// entrypoint are passed. Compose allows an empty command to clear CMD.
 fn resolve_empty_command(service: &mut Value, image: &Value) -> Result<(), String> {
@@ -231,6 +265,24 @@ impl Rollout {
 
     pub fn containers(&self) -> &[ServiceContainer] {
         &self.selected
+    }
+
+    /// Exact predecessors observed while building the plan. A later rollout
+    /// can add new containers, which this plan never owns.
+    pub fn predecessors(&self) -> RetiredContainers {
+        self.retired(&self.before)
+    }
+
+    fn retired(&self, inventory: &[ServiceContainer]) -> RetiredContainers {
+        let selected: BTreeSet<_> = self.selected.iter().map(|c| c.id.as_str()).collect();
+        RetiredContainers {
+            runtime: std::sync::Arc::new(self.runtime.clone()),
+            ids: inventory
+                .iter()
+                .filter(|container| !selected.contains(container.id.as_str()))
+                .map(|container| container.id.clone())
+                .collect(),
+        }
     }
 
     pub fn replicas(&self) -> std::collections::BTreeMap<String, u32> {
@@ -532,30 +584,9 @@ impl Rollout {
     /// Call only after the new release is durable and old HTTP requests drained.
     /// This also reconciles containers left by a terminated server process.
     pub async fn finish(&self) -> Result<(), String> {
-        let selected: BTreeSet<_> = self.selected.iter().map(|c| c.id.as_str()).collect();
-        let mut errors = Vec::new();
-        let runtime = std::sync::Arc::new(self.runtime.clone());
-        let mut cleanup = tokio::task::JoinSet::new();
-        for container in self.runtime.containers().await? {
-            if !selected.contains(container.id.as_str()) {
-                let runtime = runtime.clone();
-                cleanup.spawn(async move { runtime.remove_container(&container.id).await });
-            }
-        }
-        // All these containers have retired. Their independent stop grace
-        // periods must not multiply the duration of a scale-down operation.
-        while let Some(result) = cleanup.join_next().await {
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => errors.push(error),
-                Err(error) => errors.push(format!("Compose cleanup task failed: {error}")),
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
-        }
+        self.retired(&self.runtime.containers().await?)
+            .remove()
+            .await
     }
 
     pub fn changes(&self) -> Vec<(String, UpdateOrder)> {

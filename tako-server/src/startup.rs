@@ -223,13 +223,13 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .zip(native_services.as_ref())
         .map(|(config, proxy)| (config.server_id.to_string(), proxy.clone()));
     rt.block_on(state.start_databases(database_network))?;
-    rt.block_on(async {
+    let prepared = rt.block_on(async {
         let _guard = state.management_lock.lock().await;
         crate::drain_observer::spawn(&rt, state.clone());
         state.ensure_internal_socket_started()?;
         let prepared = state.prepare_startup(recovery_mode).await?;
         // SDK sockets and SQL bindings must be usable by startup probes.
-        // A surviving proxy keeps its HTTP routes until all projects have
+        // A surviving proxy keeps each HTTP route until its project has
         // been adopted, including replicas that scaled up from zero.
         state
             .recovering_routes
@@ -245,16 +245,18 @@ pub(crate) fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             tracing::warn!(%error, "Proxy has not confirmed restored SQL bindings");
         }
         let spawner = state.project_manager().spawner();
-        spawner.begin_recovery();
-        state.start_prepared_apps(prepared, false).await?;
+        spawner.begin_recovery(prepared.iter().map(|(app, _)| app.name()));
         state
             .recovering_routes
             .store(false, std::sync::atomic::Ordering::Release);
-        spawner.finish_recovery(&state.proxy_progress);
-        Ok::<(), Box<dyn std::error::Error>>(())
+        Ok::<_, Box<dyn std::error::Error>>(prepared)
     })?;
 
     spawn_instance_event_bridge(&rt, state.clone());
+    let restoring = state.clone();
+    rt.spawn(async move {
+        restoring.start_prepared_apps(prepared).await;
+    });
     spawn_health_monitoring(&rt, state.clone());
     spawn_instance_reconcile(&rt, state.clone());
     spawn_workflow_retries(&rt, state.clone());

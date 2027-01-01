@@ -24,41 +24,115 @@ fn adoptable(replica: &DetachedContainer, config: &ProjectConfig) -> bool {
                 .is_some_and(|token| valid_id(token, 32)))
 }
 
-pub(super) struct Predecessor {
-    key: (String, String),
-    container: String,
+pub(super) enum Predecessor {
+    Http {
+        instance: String,
+        container: String,
+    },
+    Compose {
+        revision: u64,
+        containers: tako_compose::RetiredContainers,
+    },
 }
 
 impl Spawner {
-    pub(crate) fn begin_recovery(&self) {
-        *self.predecessors.lock() = Some(Vec::new());
+    pub(crate) fn begin_recovery(&self, apps: impl IntoIterator<Item = String>) {
+        self.predecessors
+            .lock()
+            .extend(apps.into_iter().map(|app| (app, Vec::new())));
+    }
+
+    pub(crate) fn restoring(&self, name: &str) -> bool {
+        self.predecessors.lock().contains_key(name)
     }
 
     fn defer_removal(&self, app: &Project, replica: &DetachedContainer) -> bool {
         let mut guard = self.predecessors.lock();
-        let Some(pending) = guard.as_mut() else {
+        let Some(pending) = guard.get_mut(&app.name()) else {
             return false;
         };
         if !replica.running {
             return false;
         }
-        pending.push(Predecessor {
-            key: (app.name(), replica.instance_id.clone()),
+        pending.push(Predecessor::Http {
+            instance: replica.instance_id.clone(),
             container: replica.id.clone(),
         });
         true
     }
 
+    pub(super) fn defer_compose_removal(
+        &self,
+        app: &Project,
+        rollout: &tako_compose::Rollout,
+    ) -> bool {
+        let mut guard = self.predecessors.lock();
+        let Some(pending) = guard.get_mut(&app.name()) else {
+            return false;
+        };
+        let containers = rollout.predecessors();
+        if !containers.is_empty() {
+            pending.push(Predecessor::Compose {
+                revision: app.config_revision(),
+                containers,
+            });
+        }
+        true
+    }
+
     /// Only reap exact IDs found while holding the exclusive startup lease.
     /// Never rescan by project after another deployment could have started.
-    pub(crate) fn finish_recovery(&self, progress: &crate::proxy_feed::Progress) {
-        for old in self.predecessors.lock().take().unwrap_or_default() {
+    pub(crate) fn finish_project_recovery(
+        &self,
+        app: &Arc<Project>,
+        lock: &Arc<tokio::sync::Mutex<()>>,
+        progress: &crate::proxy_feed::Progress,
+    ) {
+        let name = app.name();
+        let retired = self.predecessors.lock().remove(&name).unwrap_or_default();
+        // Failed inventory or readiness leaves the previous generation
+        // serving. The next attempt will take a fresh inventory.
+        if app.startup_retry.lock().is_some() {
+            return;
+        }
+        for old in retired {
+            let name = name.clone();
+            let app = app.clone();
+            let lock = lock.clone();
             let progress = progress.clone();
             tokio::spawn(async move {
-                if progress.detached_idle(&old.key).await.is_ok()
-                    && let Err(error) = container_runtime::remove_container(&old.container).await
-                {
-                    tracing::warn!(%error, project = %old.key.0, "Could not remove retired HTTP replica");
+                match old {
+                    Predecessor::Http {
+                        instance,
+                        container,
+                    } => {
+                        if progress
+                            .detached_idle(&(name.clone(), instance))
+                            .await
+                            .is_ok()
+                            && let Err(error) =
+                                container_runtime::remove_container(&container).await
+                        {
+                            tracing::warn!(%error, project = %name, "Could not remove retired HTTP replica");
+                        }
+                    }
+                    Predecessor::Compose {
+                        revision,
+                        containers,
+                    } => {
+                        if progress.detached_project_idle(&name, &app).await.is_err() {
+                            return;
+                        }
+                        let _guard = lock.lock().await;
+                        // A subsequent rollout could adopt one of these IDs. Its
+                        // plan is now responsible for selecting and retiring them.
+                        if app.config_revision() != revision {
+                            return;
+                        }
+                        if let Err(error) = containers.remove().await {
+                            tracing::warn!(%error, project = %name, "Could not finish Compose retirement");
+                        }
+                    }
                 }
             });
         }
@@ -106,14 +180,18 @@ impl Spawner {
         cold_start: bool,
         replicas: Vec<DetachedContainer>,
     ) -> Result<(), InstanceError> {
-        let mut accepted = 0usize;
+        let mut accepted = app.get_instances().len();
         let limit = super::super::effective_instance_limit(config.max_instances) as usize;
         for replica in replicas {
-            // Only an exclusive recovery may discard abandoned candidates.
-            if !adoptable(&replica, config)
-                || accepted >= limit
-                || app.get_instance(&replica.instance_id).is_some()
+            let attached = app.get_instance(&replica.instance_id);
+            if attached
+                .as_ref()
+                .is_some_and(|instance| instance.observes_http_container(&replica.id))
             {
+                continue;
+            }
+            // Only an exclusive recovery may discard abandoned candidates.
+            if !adoptable(&replica, config) || accepted >= limit || attached.is_some() {
                 if cold_start && !config.observe_http && !self.defer_removal(app, &replica) {
                     container_runtime::remove_container(&replica.id)
                         .await
@@ -188,14 +266,16 @@ mod tests {
         replica.fingerprint = "previous".into();
         replica.id = "original".into();
         let spawner = Spawner::new();
-        spawner.begin_recovery();
+        spawner.begin_recovery([app.name()]);
         spawner
             .adopt_replicas(&app, &config, true, vec![replica])
             .await
             .unwrap();
-        let pending = spawner.predecessors.lock().take().unwrap();
+        let pending = spawner.predecessors.lock().remove(&app.name()).unwrap();
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].container, "original");
+        assert!(
+            matches!(&pending[0], Predecessor::Http { container, .. } if container == "original")
+        );
     }
 
     #[test]

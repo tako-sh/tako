@@ -231,7 +231,7 @@ async fn replace_instance_if_needed(
     let Ok(_lifecycle) = app.lifecycle_gate.try_read() else {
         return;
     };
-    if app.state() == ProjectState::Stopped {
+    if app.state() == ProjectState::Stopped || app.startup_retry.lock().is_some() {
         return;
     }
 
@@ -480,6 +480,9 @@ fn reconciles(app: &Project) -> bool {
 /// Cheap, lock-free look at one app: does it need the reconcile at all?
 /// Also feeds the stable-window observation that forgets an old backoff.
 fn needs_recovery(app: &Project, now: Instant) -> bool {
+    if app.startup_retry.lock().is_some() && app.state() == ProjectState::Error {
+        return app.restart_backoff_remaining(now).is_none();
+    }
     let reconciles = reconciles(app);
     // An idle on-demand app is never reconciled, but it is still observed so
     // an old restart report settles instead of lingering until a deploy.
@@ -509,10 +512,12 @@ pub(crate) fn reconcile_instances(
     if state.is_draining() {
         return Vec::new();
     }
+    let spawner = state.project_manager.spawner();
     state
         .project_manager
         .list_projects()
         .iter()
+        .filter(|name| !spawner.restoring(name))
         .filter_map(|name| state.project_manager.get_project(name))
         .filter(|app| needs_recovery(app, now))
         .map(|app| {
@@ -686,6 +691,30 @@ async fn recover_app(state: &ServerState, app: &Arc<Project>, now: Instant) {
         return;
     };
     if state.is_draining() {
+        return;
+    }
+    if app.startup_retry.lock().is_some() && app.state() == ProjectState::Error {
+        let lock = state.get_deploy_lock(&app_name).await;
+        let Some(_mutation) =
+            try_lock_deploy_for_background(app, &lock, BackgroundWork::AutomaticRecovery, now)
+        else {
+            return;
+        };
+        let cold_start = *app.startup_retry.lock();
+        if let Some(cold_start) = cold_start
+            && app.state() == ProjectState::Error
+            && !app.config.read().stopped
+            && state
+                .project_manager
+                .get_project(&app_name)
+                .is_some_and(|current| Arc::ptr_eq(&current, app))
+            && app.restart_backoff_remaining(now).is_none()
+        {
+            app.record_restart();
+            state
+                .retry_restored_project_locked(app, &lock, cold_start)
+                .await;
+        }
         return;
     }
     let Ok(_lifecycle) = app.lifecycle_gate.try_read() else {

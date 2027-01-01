@@ -64,7 +64,10 @@ pub(crate) async fn guarded<T>(
 ) -> T {
     if let Command::Deploy { app, .. }
     | Command::Rollback { app, .. }
-    | Command::StageRollback { app, .. } = &command
+    | Command::StageRollback { app, .. }
+    | Command::Scale { app, .. }
+    | Command::Start { app, .. }
+    | Command::Stop { app, .. } = &command
         && let Some(guard) = guard
     {
         let key = crate::release::requested_deployment_identity(app);
@@ -112,6 +115,19 @@ pub(crate) async fn management_guard(
                 )
             })?,
     };
+    if let tako_core::CommandClass::Project {
+        app,
+        allow_internal: false,
+    } = command.class()
+    {
+        let (name, environment) = crate::release::requested_deployment_identity(app);
+        let deployment = tako_core::project_deployment_id(&name, &environment);
+        if state.project_manager.spawner().restoring(&deployment) {
+            return Err(tako_core::Response::error(
+                "Project startup recovery is in progress.",
+            ));
+        }
+    }
     if !guard.idle() {
         if matches!(
             command,
@@ -317,6 +333,55 @@ mod tests {
                 .unwrap()
                 .idle()
         );
+    }
+
+    #[tokio::test]
+    async fn compose_lifecycle_cutovers_release_the_host_gate_while_the_proxy_is_stale() {
+        use futures_util::FutureExt;
+        let state = test_state();
+        let commands = [
+            Command::Scale {
+                app: "shop".into(),
+                instances: Some(2),
+                service: Some("web".into()),
+                reset: false,
+            },
+            Command::Start {
+                app: "shop".into(),
+                service: Some("web".into()),
+            },
+            Command::Stop {
+                app: "shop".into(),
+                service: None,
+            },
+        ];
+        for command in commands {
+            let guard = management_guard(&state, &command).await.unwrap();
+            let mut cutover = Box::pin(guarded(guard, command, async |_| {
+                wait_for_cutover(std::future::pending()).await;
+            }));
+            assert!(cutover.as_mut().now_or_never().is_none());
+            let other = Command::Stop {
+                app: "shop/staging".into(),
+                service: None,
+            };
+            assert!(
+                management_guard(&state, &other)
+                    .now_or_never()
+                    .unwrap()
+                    .is_ok()
+            );
+            let same = Command::Stop {
+                app: "shop/production".into(),
+                service: None,
+            };
+            assert!(
+                management_guard(&state, &same)
+                    .now_or_never()
+                    .unwrap()
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]

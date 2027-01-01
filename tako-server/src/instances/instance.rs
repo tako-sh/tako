@@ -357,6 +357,13 @@ impl Instance {
         }
     }
 
+    pub(super) fn observes_http_container(&self, id: &str) -> bool {
+        self.container
+            .read()
+            .as_ref()
+            .is_some_and(|container| container.id == id)
+    }
+
     /// A server shutdown only closes this process's wait/log clients. Project
     /// stop, delete and drain retain the default destructive ownership.
     pub(crate) fn detach_containers(&self) {

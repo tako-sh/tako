@@ -16,12 +16,13 @@ impl Spawner {
     /// Reattach independent HTTP services while the worker store is unavailable.
     /// The normal reconcile reuses these observers once the broker is ready.
     pub(crate) async fn adopt_compose_ingresses(&self, app: &Project) -> Result<(), String> {
-        let runtime = crate::compose_runtime::for_config(&app.config.read())?;
+        let config = app.config.read().clone();
+        let runtime = crate::compose_runtime::for_config(&config)?;
         let rollout = runtime.begin_rollout().await?;
         for web in rollout.running_ingresses() {
-            let instance = app.allocate_compose_instance(&runtime, &web.service);
+            let instance = app.allocate_compose_instance(&runtime, &web.service, &config.version);
             if let Err(error) = self
-                .attach_compose(app, instance.clone(), &runtime, web)
+                .attach_compose(app, instance.clone(), &runtime, web, &config)
                 .await
             {
                 app.remove_instance(&instance.id);
@@ -81,9 +82,9 @@ impl Spawner {
                 if cold_start {
                     tracing::info!(app = %app.name(), service = %web.service, port = ?web.port, "Checking restored Compose ingress");
                 }
-                let instance = app.allocate_compose_instance(&runtime, &web.service);
+                let instance = app.allocate_compose_instance(&runtime, &web.service, &config.version);
                 attached.push(instance.clone());
-                self.attach_compose(app, instance, &runtime, web).await?;
+                self.attach_compose(app, instance, &runtime, web, &config).await?;
             }
             // Any stale logical observers must relinquish container ownership
             // before cleanup. A restored container may now have a new port.
@@ -115,6 +116,9 @@ impl Spawner {
         app.sync_compose_logs(&runtime, rollout.containers())
             .await
             .map_err(InstanceError::HealthCheckFailed)?;
+        if self.defer_compose_removal(app, &rollout) {
+            return Ok(());
+        }
         // The desired configuration is already durable. Cleanup failure must
         // not reintroduce containers from an abandoned generation.
         rollout
@@ -129,8 +133,8 @@ impl Spawner {
         instance: Arc<Instance>,
         runtime: &crate::compose_runtime::ComposeRuntime,
         web: &tako_compose::ServiceContainer,
+        config: &ProjectConfig,
     ) -> Result<(), InstanceError> {
-        let config = app.config.read().clone();
         let port = web.port.ok_or_else(|| {
             InstanceError::HealthCheckFailed("Compose HTTP ingress has no loopback port".into())
         })?;
@@ -148,7 +152,7 @@ impl Spawner {
         instance.finish_startup_output();
         match timeout(
             config.startup_timeout,
-            self.wait_for_new_container(app, instance.clone(), &config),
+            self.wait_for_new_container(app, instance.clone(), config),
         )
         .await
         {

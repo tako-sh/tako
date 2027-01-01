@@ -46,7 +46,7 @@ pub use engine::ServiceContainer;
 mod logs;
 pub use logs::LogFollower;
 pub use plan::{DependencyCondition, UpdateOrder};
-pub use rollout::{ReadinessBackoff, ReadinessGate, Rollout, listener_gone};
+pub use rollout::{ReadinessBackoff, ReadinessGate, RetiredContainers, Rollout, listener_gone};
 
 /// Remove containers from an interrupted first deployment, retaining its data.
 pub async fn cleanup_pending_project(project: &str) -> Result<(), String> {

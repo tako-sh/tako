@@ -138,7 +138,11 @@ impl ProjectManager {
         }
         for _ in project.get_instances().len() as u32..min_instances {
             let instance = project.allocate_instance();
-            self.spawner.spawn(project, instance).await?;
+            if let Err(error) = self.spawner.spawn(project, instance.clone()).await {
+                let _ = instance.kill().await;
+                project.remove_instance(&instance.id);
+                return Err(error);
+            }
         }
 
         Ok(())

@@ -1,5 +1,8 @@
 use super::*;
 use crate::operations::RecoveryMode;
+use futures_util::{StreamExt, stream};
+
+const STARTUP_PARALLELISM: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Restore {
@@ -13,7 +16,8 @@ impl ServerState {
     #[cfg(test)]
     pub async fn restore_from_state_store(&self) -> Result<(), StateStoreError> {
         let apps = self.prepare_startup(RecoveryMode::Primary).await?;
-        self.start_prepared_apps(apps, false).await
+        self.start_prepared_apps(apps).await;
+        Ok(())
     }
 
     pub(crate) async fn prepare_startup(
@@ -25,27 +29,40 @@ impl ServerState {
 
     pub(crate) async fn resume_apps_from_state_store(&self) -> Result<(), StateStoreError> {
         let apps = self.restore_apps(Restore::Resume).await?;
-        Box::pin(self.start_prepared_apps(apps, true)).await
-    }
-
-    pub(crate) async fn start_prepared_apps(
-        &self,
-        apps: RestoredProjects,
-        strict: bool,
-    ) -> Result<(), StateStoreError> {
         for (app, cold_start) in apps {
             let app_name = app.name();
             let lock = self.get_deploy_lock(&app_name).await;
-            let guard = lock.lock().await;
-            if let Err(error) = self
-                .start_restored_project_locked(&app, cold_start, &guard)
-                .await
-                && strict
+            let _guard = lock.lock().await;
+            if let Err(error) = Box::pin(self.start_restored_project_locked(&app, cold_start)).await
             {
                 return Err(StateStoreError::InvalidData(format!("{app_name}: {error}")));
             }
         }
         Ok(())
+    }
+
+    pub(crate) async fn start_prepared_apps(&self, apps: RestoredProjects) {
+        stream::iter(apps)
+            .for_each_concurrent(STARTUP_PARALLELISM, |(app, cold_start)| async move {
+                let app_name = app.name();
+                let lock = self.get_deploy_lock(&app_name).await;
+                let _spawning = self.spawn_gate.read().await;
+                let _guard = lock.lock().await;
+                if !self.is_draining()
+                    && self
+                        .project_manager
+                        .get_project(&app_name)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &app))
+                {
+                    let _ = self.start_restored_project_locked(&app, cold_start).await;
+                }
+                self.project_manager.spawner().finish_project_recovery(
+                    &app,
+                    &lock,
+                    &self.proxy_progress,
+                );
+            })
+            .await;
     }
 
     /// Call only with an exclusive startup or deployment lease. A second
@@ -475,13 +492,26 @@ impl ServerState {
         Ok(prepared)
     }
 
+    /// Both workflow and inventory retries can encounter containers still
+    /// serving the proxy's last acknowledged routes.
+    pub(crate) async fn retry_restored_project_locked(
+        &self,
+        app: &Arc<crate::instances::Project>,
+        lock: &Arc<tokio::sync::Mutex<()>>,
+        cold_start: bool,
+    ) {
+        let spawner = self.project_manager.spawner();
+        spawner.begin_recovery([app.name()]);
+        let _ = self.start_restored_project_locked(app, cold_start).await;
+        spawner.finish_project_recovery(app, lock, &self.proxy_progress);
+    }
+
     /// Hold one deploy lock through startup and finalization. The deferred
     /// workflow retry already took it before checking the release identity.
-    pub(super) async fn start_restored_project_locked(
+    async fn start_restored_project_locked(
         &self,
         app: &crate::instances::Project,
         cold_start: bool,
-        _guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), String> {
         let app_name = app.name();
         if let Err(error) = self
@@ -491,10 +521,21 @@ impl ServerState {
         {
             app.set_state(ProjectState::Error);
             app.set_last_error(format!("Restore startup failed: {error}"));
+            if !app.config.read().stopped {
+                *app.startup_retry.lock() = Some(cold_start);
+                app.record_instance_exit(tako_core::InstanceExit {
+                    reason: tako_core::InstanceExitReason::FailedToStart,
+                    exit_code: None,
+                    signal: None,
+                    at_unix_secs: (crate::drain_observer::unix_millis() / 1000) as i64,
+                });
+            }
             tracing::error!(app = %app_name, %error, "Failed to start restored app");
             return Err(error.to_string());
         }
         let config = app.config.read().clone();
+        app.startup_retry.lock().take();
+        app.clear_last_error();
         app.set_state(if config.stopped {
             ProjectState::Stopped
         } else if matches!(

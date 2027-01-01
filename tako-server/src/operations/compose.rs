@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::instances::{ProjectConfig, RollingUpdateConfig, RollingUpdater};
-use crate::socket::{InstanceState, ProjectState, Response};
+use crate::socket::{ProjectState, Response};
 
 pub(super) struct ComposeDeployment {
     pub config: ProjectConfig,
@@ -137,6 +137,15 @@ impl crate::ServerState {
             "service": service,
             "order": match order { tako_compose::UpdateOrder::StartFirst => "start-first", tako_compose::UpdateOrder::StopFirst => "stop-first" },
         })).collect();
+        let default_ssl = tako_core::SslBinding::default();
+        for route in &routes {
+            self.ensure_route_certificate_with_ssl(
+                &app_name,
+                route.split('/').next().unwrap_or(route),
+                ssl.as_ref().unwrap_or(&default_ssl),
+            )
+            .await;
+        }
         if let Err(error) = self
             .state_store
             .begin_compose_deployment(&app_name, &runtime.project)
@@ -153,18 +162,14 @@ impl crate::ServerState {
         let previous = existing
             .as_ref()
             .map(|app| (app.config.read().clone(), app.state()));
+        config.apply_internal_defaults();
         let app = existing.unwrap_or_else(|| {
             let app = self.project_manager.register_project(config.clone());
             self.load_balancer.register_project(app.clone());
             app
         });
-        let old_instances = app.get_instances();
+        let replacing_unadopted = app.startup_retry.lock().is_some();
         app.set_state(ProjectState::Deploying);
-        app.update_config(config.clone());
-        app.set_compose_desired_replicas(replicas.clone());
-        // Project::update_config supplies the default health Host header. Use that
-        // normalized config for readiness as the ordinary spawner does.
-        let config = app.config.read().clone();
         let mut instances = Vec::new();
         let updater = Arc::new(RollingUpdater::new(
             self.project_manager.spawner(),
@@ -174,15 +179,16 @@ impl crate::ServerState {
             // From here on, a failure reinstalls the previous runtime.
             self.install_app_workflows(&app_name, prepared);
         }
-        let result: Result<(), String> = async {
+        let result: Result<_, String> = async {
             rollout.apply().await?;
             for web in rollout.ingresses() {
-                let instance = app.allocate_compose_instance(&runtime, &web.service);
+                let instance =
+                    app.allocate_compose_instance(&runtime, &web.service, &config.version);
                 app.suppress_instance_routing(&instance.id);
                 instances.push(instance.clone());
                 self.project_manager
                     .spawner()
-                    .attach_compose(&app, instance, &runtime, web)
+                    .attach_compose(&app, instance, &runtime, web, &config)
                     .await
                     .map_err(|e| e.to_string())?;
             }
@@ -190,100 +196,108 @@ impl crate::ServerState {
                 .wait_for_stable_health(&instances)
                 .await
                 .map_err(|e| e.to_string())?;
-            self.state_store
-                .commit_deployment(&config, &routes, ssl.as_ref(), schedule_revision)
-                .map_err(|e| format!("Could not commit Compose deployment: {e}"))?;
-            self.channel_credentials_generation
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            Ok(())
+            let _lifecycle = app.lifecycle_gate.write().await;
+            let old_instances: Vec<_> = app
+                .get_instances()
+                .into_iter()
+                .filter(|old| !instances.iter().any(|new| new.id == old.id))
+                .collect();
+            app.enable_rollout_routing(&instances, &old_instances, || {
+                self.state_store
+                    .commit_deployment(&config, &routes, ssl.as_ref(), schedule_revision)
+                    .map_err(|e| format!("Could not commit Compose deployment: {e}"))?;
+                app.update_config(config.clone());
+                app.reset_recovery();
+                app.set_compose_desired_replicas(replicas.clone());
+                self.routes
+                    .write()
+                    .set_config_routes(&config, routes.clone());
+                self.channel_credentials_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                for instance in &instances {
+                    instance.own_compose_container(true);
+                }
+                Ok(())
+            })?;
+            Ok(old_instances)
         }
         .await;
 
-        if let Err(error) = result {
-            // Nothing committed, so the previous bindings stay served.
-            if sdk_workflows {
-                self.databases
-                    .apply_bindings(&app_name, &[&previous_databases]);
-            }
-            // The transaction owns containers; killing this logical instance
-            // only detaches its log client until ownership has been committed.
-            for instance in &instances {
-                let _ = instance.kill().await;
-                app.remove_instance(&instance.id);
-            }
-            let mut recovery = rollout.rollback().await;
-            if sdk_workflows {
-                // Restore the previous release's runtime, which its workers
-                // and schedules belong to.
-                match &previous {
-                    Some((previous_config, _)) if !previous_config.stopped => {
-                        let previous_release = crate::release::app_release_root(
-                            &self.runtime.data_dir,
-                            &app_name,
-                            &previous_config.version,
-                        );
-                        self.restore_app_workflows(
-                            &app_name,
-                            &previous_config.version,
-                            &previous_release,
-                        )
-                        .await;
+        let old_instances = match result {
+            Ok(old_instances) => old_instances,
+            Err(error) => {
+                // Nothing committed, so the previous bindings stay served.
+                if sdk_workflows {
+                    self.databases
+                        .apply_bindings(&app_name, &[&previous_databases]);
+                }
+                // The transaction owns containers; killing this logical instance
+                // only detaches its log client until ownership has been committed.
+                for instance in &instances {
+                    let _ = instance.kill().await;
+                    app.remove_instance(&instance.id);
+                }
+                let mut recovery = rollout.rollback().await;
+                if sdk_workflows {
+                    // Restore the previous release's runtime, which its workers
+                    // and schedules belong to.
+                    match &previous {
+                        Some((previous_config, _)) if !previous_config.stopped => {
+                            let previous_release = crate::release::app_release_root(
+                                &self.runtime.data_dir,
+                                &app_name,
+                                &previous_config.version,
+                            );
+                            self.restore_app_workflows(
+                                &app_name,
+                                &previous_config.version,
+                                &previous_release,
+                            )
+                            .await;
+                        }
+                        _ => self.workflows.retire(&app_name),
                     }
-                    _ => self.workflows.retire(&app_name),
                 }
-            }
-            if let Some((previous_config, previous_state)) = previous {
-                app.update_config(previous_config.clone());
-                if recovery.is_ok() && previous_config.compose.is_some() {
-                    recovery = self
-                        .project_manager
-                        .spawner()
-                        .restore_previous_compose(&app)
-                        .await
-                        .map_err(|e| e.to_string());
-                }
-                app.set_state(if recovery.is_ok() {
-                    previous_state
+                if let Some((previous_config, previous_state)) = previous {
+                    if recovery.is_ok() && previous_config.compose.is_some() {
+                        recovery = self
+                            .project_manager
+                            .spawner()
+                            .restore_previous_compose(&app)
+                            .await
+                            .map_err(|e| e.to_string());
+                    }
+                    app.set_state(if recovery.is_ok() {
+                        previous_state
+                    } else {
+                        ProjectState::Error
+                    });
+                } else if recovery.is_ok() {
+                    self.project_manager.remove_project(&app_name);
+                    self.load_balancer.unregister_app(&app_name);
                 } else {
-                    ProjectState::Error
-                });
-            } else if recovery.is_ok() {
-                self.project_manager.remove_project(&app_name);
-                self.load_balancer.unregister_app(&app_name);
-            } else {
-                app.set_state(ProjectState::Error);
-            }
-            let message = match recovery {
-                Ok(()) => {
-                    if let Err(pending_error) = self.state_store.clear_compose_deployment(&app_name)
-                    {
-                        tracing::warn!(app = %app_name, %pending_error, "Could not clear recovered Compose deployment marker");
+                    app.set_state(ProjectState::Error);
+                }
+                let message = match recovery {
+                    Ok(()) => {
+                        if let Err(pending_error) =
+                            self.state_store.clear_compose_deployment(&app_name)
+                        {
+                            tracing::warn!(app = %app_name, %pending_error, "Could not clear recovered Compose deployment marker");
+                        }
+                        format!("Deploy failed; previous containers restored: {error}")
                     }
-                    format!("Deploy failed; previous containers restored: {error}")
-                }
-                Err(recovery_error) => {
-                    format!("Deploy failed: {error}; Compose recovery failed: {recovery_error}")
-                }
-            };
-            app.set_last_error(message.clone());
-            return Response::error(message);
-        }
+                    Err(recovery_error) => {
+                        format!("Deploy failed: {error}; Compose recovery failed: {recovery_error}")
+                    }
+                };
+                app.set_last_error(message.clone());
+                return Response::error(message);
+            }
+        };
 
         // From here onward the new release is authoritative, including after
         // process termination. Cleanup failures must not roll its metadata back.
-        {
-            self.routes
-                .write()
-                .set_config_routes(&config, routes.clone());
-        }
-        for route in &routes {
-            self.ensure_route_certificate(&app_name, route.split('/').next().unwrap_or(route))
-                .await;
-        }
-        for instance in &instances {
-            instance.own_compose_container(true);
-            app.enable_instance_routing(instance);
-        }
         let mut drains = tokio::task::JoinSet::new();
         for old in &old_instances {
             if instances
@@ -294,11 +308,14 @@ impl crate::ServerState {
                 // logical release. Retiring the old log client cannot stop it.
                 old.own_compose_container(false);
             }
-            // Stop admitting traffic to every predecessor before waiting for
-            // any one request or Docker stop grace period to finish.
-            app.set_instance_state(old, InstanceState::Draining);
         }
-        if !old_instances.is_empty() {
+        if replacing_unadopted {
+            // Some previous replicas have no logical instance on this agent.
+            crate::management_rpc::wait_for_cutover(
+                self.proxy_progress.detached_project_idle(&app_name, &app),
+            )
+            .await;
+        } else if !old_instances.is_empty() {
             self.proxy_progress.before_retirement().await;
         }
         for old in &old_instances {
@@ -336,7 +353,6 @@ impl crate::ServerState {
         } else {
             ProjectState::Running
         });
-        app.reset_recovery();
         if let Some(error) = &cleanup_error {
             app.set_last_error(format!(
                 "Deployment activated; old container cleanup pending: {error}"

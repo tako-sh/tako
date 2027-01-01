@@ -404,6 +404,7 @@ impl crate::ServerState {
             if config.sdk_socket_dir.is_none() {
                 self.retire_sdk_socket(app_name).await;
             }
+            app.reset_recovery();
             app.set_state(ProjectState::Stopped);
             for route in &routes {
                 self.ensure_route_certificate(app_name, route.split('/').next().unwrap_or(route))
