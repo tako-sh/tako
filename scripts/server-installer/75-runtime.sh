@@ -12,19 +12,9 @@ install_systemd_runtime_units() {
     chmod 0644 /usr/local/libexec/tako/runtime-linger-owner
   fi
 
-  cat > /usr/local/libexec/tako/check-runtime <<'SH_CHECK'
-#!/bin/sh
-set -eu
-for retry in $(seq 1 300); do
-  if /usr/local/bin/tako-runtime runtime-ctl check >/dev/null 2>&1; then exit 0; fi
-  sleep 0.1
-done
-exec /usr/local/bin/tako-runtime runtime-ctl check
-SH_CHECK
-  chmod 0755 /usr/local/libexec/tako/check-runtime
-  cat > /etc/systemd/user/tako-runtime-anchor.service <<EOF
+  cat > /etc/systemd/user/roka-runtime-anchor.service <<EOF
 [Unit]
-Description=Tako rootless user, mount and network namespaces
+Description=Roka rootless user, mount and network namespaces
 ConditionUser=$TAKO_USER
 
 [Service]
@@ -35,50 +25,53 @@ Delegate=cpu memory pids cpuset
 DelegateSubgroup=driver
 # newuidmap and newgidmap require their packaged set-ID privileges.
 NoNewPrivileges=no
-Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/bin/env unshare --map-auto --map-root-user --mount --propagation private --net /usr/bin/sleep infinity
+Environment=PATH=/usr/local/libexec/roka/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/env unshare --map-auto --map-root-user --mount --propagation private --net /usr/local/bin/roka-runtime runtime-anchor
 EOF
-  cat > /etc/systemd/user/tako-runtime-network.service <<EOF
+  # The broker and supervisor enforce the same host-side private service ports.
+  peer_ports=9852,9853,9854,9855,9856,9857
+  cat > /etc/systemd/user/roka-runtime-network.service <<EOF
 [Unit]
-Description=Tako rootless network broker
-Requires=tako-runtime-anchor.service
-After=tako-runtime-anchor.service
+Description=Roka rootless network broker
+Requires=roka-runtime-anchor.service
+After=roka-runtime-anchor.service
 ConditionUser=$TAKO_USER
 
 [Service]
 Type=notify
 NotifyAccess=main
-Environment=TAKO_NETWORK_ANCHOR=tako-runtime-anchor.service
-Environment=TAKO_DATA_DIR=$TAKO_HOME
+Environment=ROKA_NETWORK_ANCHOR=roka-runtime-anchor.service
+Environment=ROKA_PEER_PORTS=$peer_ports
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
-Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/local/bin/tako-runtime runtime-network
+Environment=PATH=/usr/local/libexec/roka/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/roka-runtime runtime-network
 WatchdogSec=30s
 Restart=on-failure
 RestartSec=1
 TimeoutStartSec=60s
 LimitNOFILE=1048576
 EOF
-  cat > /etc/systemd/user/tako-runtime.service <<EOF
+  cat > /etc/systemd/user/roka-runtime.service <<EOF
 [Unit]
-Description=Tako OCI runtime
+Description=Roka OCI runtime for Tako
 ConditionUser=$TAKO_USER
-Requires=tako-runtime-network.service
-After=tako-runtime-network.service
+Requires=roka-runtime-network.service
+After=roka-runtime-network.service
 
 [Service]
-Type=exec
+Type=notify
+NotifyAccess=main
 # Keep future task launches and completion recorders on the stable installed
 # path, even when an upgrade replaces the running daemon's executable.
-Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-runtime
-Environment=TAKO_DATA_DIR=$TAKO_HOME
+Environment=ROKA_RUNTIME_BINARY=/usr/local/bin/roka-runtime
+Environment=ROKA_PEER_PORTS=$peer_ports
+Environment='ROKA_BIND_RULES=[{"source":"$TAKO_HOME/apps/*/*/data/app","target":"*","writable":true},{"source":"$TAKO_HOME/shared/data/app","target":"/tako/shared-data","writable":true},{"source":"$TAKO_HOME/runtime/compose/*","target":"/run/tako"},{"source":"$TAKO_HOME/runtime/images/*","target":"/run/tako-images"}]'
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
-Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/local/bin/tako-runtime runtime-enter
+Environment=PATH=/usr/local/libexec/roka/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/roka-runtime runtime-enter
 WatchdogSec=30s
-ExecStartPost=/usr/local/libexec/tako/check-runtime
 Restart=always
 RestartSec=1
 TimeoutStartSec=60s
@@ -100,9 +93,9 @@ Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
 ExecStart=systemctl --user daemon-reload
 ExecStart=systemd-run --user --quiet --wait --collect --service-type=exec -- /usr/bin/true
-ExecStart=systemctl --user start tako-runtime.service
-ExecStart=/usr/local/bin/tako-runtime runtime-ctl check
+ExecStart=systemctl --user start roka-runtime.service
+ExecStart=/usr/local/bin/roka-runtime runtime-ctl check
 TimeoutStartSec=150s
 EOF
-  chmod 0644 /etc/systemd/user/tako-runtime-anchor.service /etc/systemd/user/tako-runtime.service /etc/systemd/user/tako-runtime-network.service /etc/systemd/system/tako-runtime-ready.service
+  chmod 0644 /etc/systemd/user/roka-runtime-anchor.service /etc/systemd/user/roka-runtime.service /etc/systemd/user/roka-runtime-network.service /etc/systemd/system/tako-runtime-ready.service
 }

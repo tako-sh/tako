@@ -1,7 +1,7 @@
 # Tako Server
 
 The Linux installer configures systemd. `tako-agent` orchestrates the node,
-`tako-proxy` accepts HTTP and TLS on activated sockets, and `tako-runtime`
+`tako-proxy` accepts HTTP and TLS on activated sockets, and `roka-runtime`
 manages rootless OCI tasks. The agent can restart independently. Pingora
 keeps the last admitted routing table in memory and reconnects to the
 agent over a private Unix socket. A cold service needs the agent to wake.

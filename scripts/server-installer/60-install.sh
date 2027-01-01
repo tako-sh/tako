@@ -124,7 +124,7 @@ case "$download_url" in
     tar -xzf "$tmp_payload" -C "$tmp_extract"
     ;;
 esac
-for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-run tako-provision tako-updater; do
+for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-provision tako-updater roka roka-runtime roka-run; do
   [ -f "$tmp_extract/$binary" ] && [ ! -L "$tmp_extract/$binary" ] && [ -s "$tmp_extract/$binary" ] || {
     echo "error: archive must contain a regular, nonempty $binary binary" >&2
     exit 1
@@ -153,7 +153,7 @@ if ! id -u tako-updater >/dev/null 2>&1; then
 fi
 [ "$(id -u tako-updater)" != 0 ] && [ "$(id -u tako-updater)" != "$(id -u "$TAKO_USER")" ] || exit 1
 install_host_helpers
-install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
+install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/roka/umoci
 install_broker_tools "$arch" "$tmp_extract" /usr/local/libexec/tako
 
 # Only this explicit administrator installation can change the trust roots,
@@ -166,11 +166,11 @@ done
 # Drop privileges before touching anything in the updater's state directory.
 install -d -o tako-updater -g tako-updater -m 0755 /var/lib/tako-updater
 chmod 0711 "$tmp_extract"
-for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-run version.json; do
+for binary in tako-agent tako-proxy tako-image-worker tako-runtime roka roka-runtime roka-run version.json; do
   chmod 0644 "$tmp_extract/$binary"
 done
 runuser -u tako-updater -- /usr/local/libexec/tako/tako-updater seed "$tmp_extract" "$release_id"
-for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-run; do
+for binary in tako-agent tako-proxy tako-image-worker tako-runtime roka roka-runtime roka-run; do
   ln -sfnT "/var/lib/tako-updater/current/$binary" "/usr/local/bin/$binary"
 done
 echo "OK installed Tako Server"

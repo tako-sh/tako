@@ -36,8 +36,8 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
-ExecStart=systemctl --user restart tako-runtime.service
-ExecStart=/usr/local/bin/tako-runtime runtime-ctl check
+ExecStart=systemctl --user restart roka-runtime.service
+ExecStart=/usr/local/bin/roka-runtime runtime-ctl check
 TimeoutStartSec=90
 EOF
   cat > /etc/systemd/system/tako-updater-recover.service <<'EOF'

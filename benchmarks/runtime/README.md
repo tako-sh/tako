@@ -15,9 +15,8 @@ and the two loopback test ports must be exclusive to this experiment.
 
 For the separate [Tako Rust launcher experiment](launcher/README.md), use
 its delegated scope, workload checks and interleaved crun comparator. Its
-results include task preparation and a Go SDK application with authenticated
-readiness. The service defaults to [tako-run](../../tako-run/README.md).
-The installed comparison explicitly selects each backend.
+historical results include task preparation and a Go SDK application with
+authenticated readiness. The [installed service](../../RUNTIME.md) now uses Roka.
 
 ## Launch and memory
 

@@ -42,12 +42,9 @@ import {
 } from "../linux.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-export const RUNTIME = resolve(HERE, "../../../tako-run");
-export const BINARY = join(RUNTIME, "target/release/tako-run");
+const ROKA_SOURCE = resolve(process.env.ROKA_SOURCE_DIR ?? resolve(HERE, "../../../target/roka-source"));
+export const BINARY = join(ROKA_SOURCE, "target/release/roka-run");
 const CGROUP = "/sys/fs/cgroup";
-const MASKS = readFileSync(join(RUNTIME, "masked.txt"), "utf8")
-  .split(/\r?\n/)
-  .filter((line, index, all) => !(index === all.length - 1 && line === ""));
 const now = monotonicNs;
 
 export function require(ok: unknown, message: string): asserts ok {
@@ -65,7 +62,8 @@ export function config(task: string, group: string, profile: unknown, useSdk: bo
   ];
   linux.cgroupsPath = `/${relative(CGROUP, group)}`;
   linux.seccomp = profile;
-  linux.maskedPaths = MASKS;
+  linux.maskedPaths = readFileSync(join(ROKA_SOURCE, "crates/roka-run/masked.txt"), "utf8")
+    .trimEnd().split(/\r?\n/);
   linux.rootfsPropagation = "private";
   if (useSdk) {
     spec.process.env = sdk.ENV;
@@ -542,7 +540,7 @@ export async function sample(
       if (engine === "crun") {
         await invoke(command, work, writerFds!.stdout, writerFds!.stderr);
         pid = Number(readFileSync(join(task, "pid"), "utf8").trim());
-      } else if (engine === "tako-launch") {
+      } else if (engine === "roka-launch") {
         pid = (await invoke(command, work, "pipe"))!;
       } else {
         pid = await server.launch(basename(task));
@@ -694,7 +692,7 @@ async function main(): Promise<void> {
       const program = `${args.workload}-http`;
       const [manifest] = launch.prepare(args.layout, root, program);
       renameSync(join(root, program), join(root, "app"));
-      const engines = ["crun", "tako-launch", "tako-resident", "tako-original"];
+      const engines = ["crun", "roka-launch", "roka-resident", "roka-original"];
       console.log(
         JSON.stringify({
           manifest,
@@ -711,7 +709,7 @@ async function main(): Promise<void> {
           const rotated = [...engines.slice(offset), ...engines.slice(0, offset)];
           const order = i % 2 !== 0 ? rotated.reverse() : rotated;
           for (const engine of order) {
-            const launcher = engine === "tako-original" ? original : server;
+            const launcher = engine === "roka-original" ? original : server;
             const row = await sample(engine, work, parent, profile, launcher, useSdk);
             if (i >= 0) {
               console.log(JSON.stringify({ ...row, sample: i }));

@@ -67,7 +67,7 @@ RUN --mount=type=bind,source=scripts,target=/source/scripts \
   fi; \
   set -eu; . /source/scripts/server-installer/50-dependencies.sh; \
   . /source/scripts/server-installer/51-broker.sh; \
-  install_umoci "$(uname -m)" /tmp/umoci /usr/local/libexec/tako/umoci; \
+  install_umoci "$(uname -m)" /tmp/umoci /usr/local/libexec/roka/umoci; \
   install_broker_tools "$(uname -m)" /tmp /usr/local/libexec/tako; \
   chmod +x /usr/local/bin/tako-e2e-entrypoint.sh
 
@@ -92,7 +92,7 @@ RUN --mount=type=bind,from=tako_bin,target=/binaries \
   chmod +x /tmp/tako-server; \
   cp /tmp/tako-server /tmp/tako-agent; cp /tmp/tako-server /tmp/tako-image-worker; cp /tmp/tako-server /tmp/tako-proxy; cp /tmp/tako-server /tmp/tako-runtime; cp /tmp/tako-server /tmp/tako-provision; \
   printf '%s\n' '{"version":"0.0.0-local","breaking":false,"safe_patch":false}' > /tmp/version.json; \
-  tar -cf /tmp/release.tar -C /tmp tako-agent tako-proxy tako-image-worker tako-runtime tako-provision version.json -C /binaries tako-network tako-run tako-updater; \
+  tar -cf /tmp/release.tar -C /tmp tako-agent tako-proxy tako-image-worker tako-runtime tako-provision version.json -C /binaries tako-network tako-updater roka roka-runtime roka-run; \
   zstd -q /tmp/release.tar -o /tmp/tako-server.tar.zst; \
   sha256sum /tmp/tako-server.tar.zst | cut -d' ' -f1 > /tmp/tako-server.tar.zst.sha256; \
   TAKO_SERVER_URL=file:///tmp/tako-server.tar.zst TAKO_RESTART_SERVICE=0 TAKO_SERVER_NAME=e2e \

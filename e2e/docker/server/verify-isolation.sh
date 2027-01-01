@@ -8,7 +8,7 @@ printf '%s\n' '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
 
 server="${TAKO_TEST_SERVER_BIN:-/workspace/.e2e-bin/glibc/tako-agent}"
 printf '%s\n' '{"version":"0.0.0-local","breaking":false,"safe_patch":false}' > /tmp/version.json
-tar -cf - -C "$(dirname "$server")" tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-run tako-provision tako-updater -C /tmp version.json | zstd -f -o /tmp/tako-isolation.tar.zst
+tar -cf - -C "$(dirname "$server")" tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-provision tako-updater roka roka-runtime roka-run -C /tmp version.json | zstd -f -o /tmp/tako-isolation.tar.zst
 sha256sum /tmp/tako-isolation.tar.zst | awk '{print $1}' > /tmp/tako-isolation.tar.zst.sha256
 TAKO_SERVER_URL=file:///tmp/tako-isolation.tar.zst TAKO_RESTART_SERVICE=0 TAKO_SERVER_NAME=isolation-test sh /workspace/scripts/install-tako-server.sh
 

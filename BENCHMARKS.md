@@ -198,8 +198,8 @@ unverified end to end.
 
 ## Tako runtime measurements and migration decision
 
-**The [Tako OCI service](RUNTIME.md) defaults to [tako-run](tako-run/README.md).** The first
-comparison below uses the installed service. The controlled launcher and
+The results below predate the move to [Roka](RUNTIME.md). The first
+comparison uses the previous installed Tako service. The controlled launcher and
 density experiments isolate individual costs and exclude parts of the
 deployed path. Measure deployed applications separately before making
 latency or capacity commitments.
@@ -209,7 +209,7 @@ The [reproduction guide](benchmarks/runtime/README.md) describes the harness. [R
 ### Installed tako-run and scale to zero
 
 The [release run](https://github.com/tako-sh/tako/actions/runs/49539397692/job/152524227472)
-at `11371249` used the [tako-run runtime](tako-run/README.md), a release
+at `11371249` used the [tako-run runtime](https://github.com/tako-sh/tako/blob/11371249/tako-run/README.md), a release
 supervisor, the distribution's crun 1.21 and the same unmodified Go SDK
 application. The GitHub runner was Ubuntu 26.04 x86-64, Linux 7.0.0-1018-aws.
 The [raw data](benchmarks/runtime/results/installed-sdk-release.jsonl.gz)
@@ -300,7 +300,7 @@ PID handoff. From task preparation through a successful response the median
 speedups were 2.22× for Rust, 1.83× for Go and 1.53× for the **Go SDK app**
 including authenticated HTTP readiness. These are warm-image cgroupfs
 measurements without the production bridge, systemd scopes or proxy. The
-[installed runtime](tako-run/README.md) uses a separate service plan. Its
+installed runtime used a separate service plan. Its
 end-to-end measurements include the published TCP port and task network.
 
 Each latency cell is **p50 / p95 / p99 in milliseconds**, nearest rank,

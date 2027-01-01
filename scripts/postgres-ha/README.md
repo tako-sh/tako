@@ -44,9 +44,9 @@ For a time-based restore, use a separate host with a fresh copy of the matching 
 
 ```sh
 id=$(sh manage.sh recover 20261201-020500F '2026-12-01 04:00:00+00')
-tako-runtime runtime-ctl exec "$id" psql -XAtqc 'select pg_is_in_recovery()'
+roka-runtime runtime-ctl exec "$id" psql -XAtqc 'select pg_is_in_recovery()'
 ```
 
-Wait for recovery to finish and check application data before exporting it. Never seed a replacement into an existing DCS. For a patch upgrade, replace one standby at a time. Use `tako-runtime runtime-ctl list` to identify the task, `stop ID` and `remove ID` to retire that task while keeping its volume, then `sh manage.sh start` to apply the pinned version. Verify streaming catch-up before continuing. Switch the leader with `patronictl switchover` before replacing the former primary. Plan major upgrades separately. Never delete a volume to fix a startup failure.
+Wait for recovery to finish and check application data before exporting it. Never seed a replacement into an existing DCS. For a patch upgrade, replace one standby at a time. Use `roka-runtime runtime-ctl list` to identify the task, `stop ID` and `remove ID` to retire that task while keeping its volume, then `sh manage.sh start` to apply the pinned version. Verify streaming catch-up before continuing. Switch the leader with `patronictl switchover` before replacing the former primary. Plan major upgrades separately. Never delete a volume to fix a startup failure.
 
 Run `TAKO_TEST_SQL_GATEWAY=1 python3 scripts/postgres-ha/drill.py` on a disposable Linux Docker host with Bun and Cargo to test full and incremental backups, replica replacement, writer-host loss and routed writes. The gateway test commits through the app protocol, waits for the failed connection to close, then reconnects through an alternate gateway, checks the write and verifies revocation. The drill restores the increment through the promotion to a timestamp between two commits, verifies both sides of the cutoff and checks that the live database is unaffected. It uses loopback addresses on one machine. The [image integration suite](https://github.com/tako-sh/postgres/blob/master/integration.py) also exercises recovery across a promotion.

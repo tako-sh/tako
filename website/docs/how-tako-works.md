@@ -23,7 +23,7 @@ Scaling replicas on existing servers, scale-to-zero, backups, high availability 
 | `tako.toml`   | Tako project file with the project name, runtime, routes, environments, builds, resource bindings, workflows, and deployment targets.   |
 | Presets       | Framework defaults for entrypoints, asset roots, and dev commands. JavaScript presets include Vite, TanStack Start and Next.js.         |
 
-On each host systemd keeps `tako-agent`, `tako-proxy` and `tako-runtime` running. The agent manages deployments and scaling. The proxy owns HTTP, TLS, WebSockets and PostgreSQL sessions and retains its last routing table across agent restarts. Already running containers continue serving. A request that needs to wake a sleeping service waits briefly for the agent to return. The runtime supervises rootless OCI tasks. The privileged networking helper runs on demand, and `tako-updater` handles [signed releases](/servers/#signed-updates).
+On each host systemd keeps `tako-agent`, `tako-proxy` and `roka-runtime` running. The agent manages deployments and scaling. The proxy owns HTTP, TLS, WebSockets and PostgreSQL sessions and retains its last routing table across agent restarts. Already running containers continue serving. A request that needs to wake a sleeping service waits briefly for the agent to return. The runtime supervises rootless OCI tasks. The privileged networking helper runs on demand, and `tako-updater` handles [signed releases](/servers/#signed-updates).
 
 ## Local Development
 
@@ -48,7 +48,7 @@ Deploys build locally and roll out on every mapped server:
 7. Roll new instances into traffic and drain old instances.
 8. Finalize `current` and prune old or excess releases.
 
-Tako's rootless OCI service starts standalone containers and Compose services through tako-run. The proxy routes requests through private loopback ports. The runtime and network services run separately from the proxy, so a proxy reload can reconnect to healthy containers.
+Roka starts rootless standalone containers and Compose services. The proxy routes requests through private loopback ports. The runtime and network services run separately from the proxy, so a proxy reload can reconnect to healthy containers.
 
 ## Runtime Model
 

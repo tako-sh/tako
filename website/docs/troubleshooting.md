@@ -107,9 +107,9 @@ A compiled Bun image omits the dependency tree. The final image runs the compile
 On the server, run these checks in the service account's login session. The runtime must be reachable through its private socket.
 
 ```bash
-systemctl --user is-active tako-runtime-anchor.service tako-runtime-network.service tako-runtime.service
-tako-runtime runtime-ctl check
-journalctl --user -u tako-runtime-anchor.service -u tako-runtime-network.service -u tako-runtime.service -n 50 --no-pager
+systemctl --user is-active roka-runtime-anchor.service roka-runtime-network.service roka-runtime.service
+roka-runtime runtime-ctl check
+journalctl --user -u roka-runtime-anchor.service -u roka-runtime-network.service -u roka-runtime.service -n 50 --no-pager
 ```
 
 For missing subordinate IDs, check `getsubids tako` and `getsubids -g tako` on the host. Substitute the configured service account name. A new account needs at least 65,536 unused IDs in each file. Preserve existing mappings because persistent file ownership depends on them.

@@ -67,11 +67,11 @@ function proxy(path: string, bursts: number): void {
     }
     entry.samples.set(row.sample, values);
   }
-  const allowed = new Set(["crun", "tako-run"]);
+  const allowed = new Set(["crun", "tako-run", "roka-run"]);
   const engines = new Set([...groups.values()].map((entry) => entry.engine));
   const sizes = [1, 10, 100, 1000];
   if (
-    !engines.has("tako-run") ||
+    (!engines.has("tako-run") && !engines.has("roka-run")) ||
     [...engines].some((engine) => !allowed.has(engine)) ||
     [...engines].some((engine) => sizes.some((size) => !groups.has(`${engine}\0${size}`))) ||
     groups.size !== engines.size * sizes.length

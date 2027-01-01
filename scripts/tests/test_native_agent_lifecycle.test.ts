@@ -94,7 +94,7 @@ describe("NativeAgentLifecycleTests", () => {
     );
     writeFile(join(root, "usr/local/bin/tako-agent"), "agent\n");
     writeFile(join(root, "etc/systemd/system/tako-network-agent.service"), "agent\n");
-    writeFile(join(root, "etc/systemd/user/tako-runtime.service"), "runtime\n");
+    writeFile(join(root, "etc/systemd/user/roka-runtime.service"), "runtime\n");
     let script = MAINTENANCE.replaceAll("exec systemctl", "systemctl");
     if (options.resetState !== undefined) {
       const state = join(root, "var/lib/tako-network");
@@ -171,7 +171,7 @@ ${script}`,
         expect(cleanup!.startsWith("runuser -u tako -- env ")).toBe(true);
         const stop = calls.find((line) =>
           line.endsWith(
-            "systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service",
+            "systemctl --user stop roka-runtime.service roka-runtime-network.service roka-runtime-anchor.service",
           ),
         );
         expect(stop).toBeDefined();
@@ -195,9 +195,9 @@ ${script}`,
     const { root, result } = maintenance({ action: "implode", failCleanup: true });
     try {
       expect(result.status).not.toBe(0);
-      expect(result.stdout).not.toContain("systemctl --user stop tako-runtime.service");
+      expect(result.stdout).not.toContain("systemctl --user stop roka-runtime.service");
       expect(existsSync(join(root, "opt/tako"))).toBe(true);
-      expect(existsSync(join(root, "etc/systemd/user/tako-runtime.service"))).toBe(true);
+      expect(existsSync(join(root, "etc/systemd/user/roka-runtime.service"))).toBe(true);
     } finally {
       removeTemp(root);
     }

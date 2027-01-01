@@ -55,7 +55,7 @@ Server containers run systemd with privileged access and private cgroup namespac
 
 Each fixture uses an isolated Docker builder with `overlay2` storage in a project volume. BuildKit targets 3 GB of cache after garbage collection. The harness removes the project volumes between fixtures and reports any that remain in use. If the host filesystem cannot support nested OverlayFS, `E2E_BUILDER_DRIVER=vfs` enables a slower fallback that can require substantially more disk space.
 
-Both server fixtures run release images with the installed rootless tako-run runtime, including Compose services. The Node.js and Next.js fixtures build explicit Dockerfiles using the checked-out SDK and their own npm lockfiles. `E2E_PROXY_CA` optionally supplies a CA bundle for build and runtime downloads; in managed cloud sessions it defaults to `CODEX_PROXY_CERT`. Build trust is mounted through BuildKit secrets, with certificate verification enabled.
+Both server fixtures run release images with the installed rootless Roka runtime, including Compose services. The Node.js and Next.js fixtures build explicit Dockerfiles using the checked-out SDK and their own npm lockfiles. `E2E_PROXY_CA` optionally supplies a CA bundle for build and runtime downloads; in managed cloud sessions it defaults to `CODEX_PROXY_CERT`. Build trust is mounted through BuildKit secrets, with certificate verification enabled.
 
 The runner uses its proxy and CA settings to install JavaScript build dependencies. The Bun fixture publishes a secret while one network agent is stopped. It restarts the agent, deploys to both hosts, and checks that each app sees the secret at startup. The fixture blocks external egress on both target hosts before deploying and also checks that the deployed PID 1 is the `oven/bun` image’s Bun binary running `tako-app.aot` with no app source or installed app dependencies. It exercises restart, scale-from-zero, failed hook and readiness rollouts, a missing helper, rollback, and a single hook invocation across both hosts.
 
@@ -65,7 +65,7 @@ The Bun + Redis example checks first deployment, service status, logs, code upda
 
 ### Proxy and workload lifecycle
 
-The `javascript/channels-workflows` and `compose/sdk` fixtures exercise the installed rootless `tako-run` backend on Ubuntu and AlmaLinux. Each records live container IDs, PIDs, start timestamps and loopback ports for the HTTP and workflow processes. The Compose check also covers nginx and Redis. Each transition must preserve those values, complete a new SDK workflow, and deliver events to a new channel subscription.
+The `javascript/channels-workflows` and `compose/sdk` fixtures exercise the installed rootless `roka-run` backend on Ubuntu and AlmaLinux. Each records live container IDs, PIDs, start timestamps and loopback ports for the HTTP and workflow processes. The Compose check also covers nginx and Redis. Each transition must preserve those values, complete a new SDK workflow, and deliver events to a new channel subscription.
 
 - **Graceful upgrade** checks that the proxy changes its primary PID inside the same systemd invocation, drains the predecessor and continues to serve fresh HTTP connections.
 - **Interrupted upgrade** checks recovery of an unfinished release switch on a disposable systemd host.

@@ -11,15 +11,17 @@ Install the server on a Linux host with glibc and systemd, using x86_64 or ARM64
 
 Tako can be installed and run without Python on the server. For hosted downloads, the installer uses OpenSSL 3.5 or newer to verify both the RSA and ML-DSA-65 signatures. Check support with `openssl list -signature-algorithms | grep -i ML-DSA-65`.
 
-Tako's rootless OCI service uses tako-run to launch containers. The deploy machine handles builds. The server uses Skopeo to fetch registry images and Netavark, Aardvark DNS and slirp4netns for rootless networking. The runtime launches [PostgreSQL](/databases/#choose-a-postgresql-server), NATS broker replicas and [image workers](/images/#on-demand-workers-and-cache) on demand. PostgreSQL and NATS keep data in private volumes. Image workers start on cache misses, run without network access and stop after five idle minutes. Only server peers on the WireGuard network can reach the broker ports.
+Tako uses Roka to launch rootless containers. The deploy machine handles builds. The server uses Skopeo to fetch registry images and Netavark, Aardvark DNS and slirp4netns for rootless networking. The runtime launches [PostgreSQL](/databases/#choose-a-postgresql-server), NATS broker replicas and [image workers](/images/#on-demand-workers-and-cache) on demand. PostgreSQL and NATS keep data in private volumes. Image workers start on cache misses, run without network access and stop after five idle minutes. Only server peers on the WireGuard network can reach the broker ports.
 
 On a fresh server that will only run uploaded images, set `TAKO_REGISTRY_PULLS=0` in the installer's environment to skip installing Skopeo. Refreshes preserve this choice. Keep `/usr/bin/skopeo` available for registry pulls, including PostgreSQL, NATS, image workers and Compose services. To enable automatic installation again, rerun the installer with `TAKO_REGISTRY_PULLS=1`. The installer leaves existing packages in place.
 
 The installer checks cgroup v2 and requires at least 65,536 subordinate UIDs and 65,536 subordinate GIDs for the service account. It enables lingering and delegates CPU, memory and process limits to the account's systemd user manager. Keep the user manager running when nobody is logged in.
 
-The signed server archive includes the `tako-run` launcher. It needs delegated cgroup v2 controllers, `cgroup.kill`, rootless OverlayFS and Linux support for `clone3` into a cgroup, pidfds and `mount_setattr`. The service checks delegation and its compiled policy before startup.
+The signed server archive includes Roka v0.1.1. It needs delegated cgroup v2 controllers, `cgroup.kill`, rootless OverlayFS and Linux support for `clone3` into a cgroup, pidfds and `mount_setattr`. The service checks delegation and its compiled policy before startup.
 
-Run `tako-runtime runtime-ctl check` as the service account to verify the `tako-run` runtime is ready for new tasks.
+Run `roka-runtime runtime-ctl check` as the service account to check that Roka is ready for new tasks.
+
+Use a fresh host when moving from Tako's previous OCI runtime to Roka. Preserve your workload data before replacing a server.
 
 Run the installer on the server.
 
@@ -145,17 +147,17 @@ Automatic updates work with one server or many, including networks without a NAT
 
 ### What happens to running apps
 
-The `tako-runtime-anchor.service` user unit holds the rootless user, mount and network namespaces open. The `tako-runtime-network.service` unit manages networking, and `tako-runtime.service` manages workload lifecycle. The proxy and management agent run as independent system services. During a graceful upgrade the new proxy takes over traffic and reconnects to healthy HTTP containers, workflow workers, and Compose services. They keep their container IDs, processes, and start times. While the agent is down the proxy keeps its last routing table. Management requests and cold starts need the agent back online.
+The `roka-runtime-anchor.service` user unit holds the rootless user, mount and network namespaces open. The `roka-runtime-network.service` unit manages networking, and `roka-runtime.service` manages workload lifecycle. The proxy and management agent run as independent system services. During a graceful upgrade the new proxy takes over traffic and reconnects to healthy HTTP containers, workflow workers, and Compose services. They keep their container IDs, processes, and start times. While the agent is down the proxy keeps its last routing table. Management requests and cold starts need the agent back online.
 
 Stopping `tako-agent` leaves the workloads running. Use **drain** for planned maintenance that requires applications to stop. After a host reboot the server restores the desired workloads from retained releases. Expect new processes and start times. Keep persistent data on volumes or in storage bindings.
 
 To check a handover, run the following as the service account before and after a reload. Compare the IDs, PIDs and start times for the same active replicas and make a request to each public route.
 
 ```bash
-systemctl --user is-active tako-runtime-anchor.service tako-runtime-network.service tako-runtime.service
-tako-runtime runtime-ctl check
-tako-runtime runtime-ctl backend
-tako-runtime runtime-ctl list | jq '.[] | select(.running) | {name, id, runtime, pid, started_at}'
+systemctl --user is-active roka-runtime-anchor.service roka-runtime-network.service roka-runtime.service
+roka-runtime runtime-ctl check
+roka-runtime runtime-ctl backend
+roka-runtime runtime-ctl list | jq '.[] | select(.running) | {name, id, runtime, pid, started_at}'
 ```
 
 ### Remove a server

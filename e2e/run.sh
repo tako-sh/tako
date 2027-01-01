@@ -67,7 +67,7 @@ fi
 current_e2e_build_stamp() {
   local arch inputs_hash
   local -a binary_inputs=(
-    Cargo.lock Cargo.toml .cargo/config.toml e2e/run.sh e2e/docker/builder scripts/build-tako-run.sh release
+    Cargo.lock Cargo.toml .cargo/config.toml e2e/run.sh e2e/docker/builder scripts/build-roka.sh scripts/fetch-roka.sh release
     tako ':(glob)tako-*/**' vendor
     scripts/install-tako-server.sh presets website/docs sdk/javascript/skills
   )
@@ -107,7 +107,7 @@ cleanup() {
         uid=$(id -u tako)
         systemctl --no-pager --failed || true
         journalctl --no-pager --lines=80 -u "user@$uid.service" -u "user-runtime-dir@$uid.service" -u tako-runtime-ready.service || true
-        journalctl --no-pager --lines=80 --user-unit=tako-runtime.service --user-unit=tako-runtime-network.service --user-unit=tako-runtime-anchor.service || true
+        journalctl --no-pager --lines=80 --user-unit=roka-runtime.service --user-unit=roka-runtime-network.service --user-unit=roka-runtime-anchor.service || true
         systemctl --no-pager --full status e2e-install.service tako-pairing.service tako-pairing-complete.service tako-network-agent.service tako-network.service tako-agent.service tako-proxy.service || true
         journalctl --no-pager --lines=100 -u e2e-install.service -u tako-pairing.service -u tako-pairing-complete.service -u tako-network-agent.service -u tako-network.service || true
         journalctl --no-pager --lines=50 -u tako-agent.service --grep="restor|Workflow store|Failed to start workflows|Started workflows" || true
@@ -136,7 +136,7 @@ cd "$REPO_ROOT"
 EXPECTED_E2E_BIN_STAMP=$(current_e2e_build_stamp)
 
 # Build Linux binaries when missing or stale for the current checkout.
-if [[ "$E2E_USE_PREBUILT" != 1 ]] && { [[ ! -f "$E2E_BIN_DIR/glibc/tako" ]] || [[ ! -x "$E2E_BIN_DIR/glibc/tako-network" ]] || [[ ! -x "$E2E_BIN_DIR/glibc/tako-run" ]] || [[ ! -f "$E2E_BIN_STAMP_FILE" ]] || [[ "$(cat "$E2E_BIN_STAMP_FILE" 2>/dev/null)" != "$EXPECTED_E2E_BIN_STAMP" ]]; }; then
+if [[ "$E2E_USE_PREBUILT" != 1 ]] && { [[ ! -f "$E2E_BIN_DIR/glibc/tako" ]] || [[ ! -x "$E2E_BIN_DIR/glibc/tako-network" ]] || [[ ! -x "$E2E_BIN_DIR/glibc/roka" ]] || [[ ! -x "$E2E_BIN_DIR/glibc/roka-runtime" ]] || [[ ! -x "$E2E_BIN_DIR/glibc/roka-run" ]] || [[ ! -f "$E2E_BIN_STAMP_FILE" ]] || [[ "$(cat "$E2E_BIN_STAMP_FILE" 2>/dev/null)" != "$EXPECTED_E2E_BIN_STAMP" ]]; }; then
   echo "Building fresh E2E binaries at $E2E_BIN_DIR..."
   mkdir -p "$E2E_BIN_DIR/glibc" "$E2E_CARGO_TARGET_DIR"
 
@@ -158,7 +158,7 @@ if [[ "$E2E_USE_PREBUILT" != 1 ]] && { [[ ! -f "$E2E_BIN_DIR/glibc/tako" ]] || [
     --volume tako-e2e-cargo-registry:/usr/local/cargo/registry \
     --workdir /workspace \
     "$GLIBC_BUILDER_IMAGE" \
-    sh -ec 'sh scripts/build-tako-run.sh && exec cargo build "$@"' sh \
+    sh -ec 'sh scripts/build-roka.sh && exec cargo build "$@"' sh \
       -p tako-server -p tako-network-helper -p tako-cli \
       --bin tako --bin tako-dev-server --bin tako-agent --bin tako-proxy --bin tako-image-worker --bin tako-runtime --bin tako-network --bin tako-provision --bin tako-updater \
       --locked --release
@@ -171,7 +171,9 @@ if [[ "$E2E_USE_PREBUILT" != 1 ]] && { [[ ! -f "$E2E_BIN_DIR/glibc/tako" ]] || [
      "$E2E_CARGO_TARGET_DIR/release/tako-provision" \
      "$E2E_CARGO_TARGET_DIR/release/tako-runtime" \
      "$E2E_CARGO_TARGET_DIR/release/tako-network" \
-     "$E2E_CARGO_TARGET_DIR/release/tako-run" \
+     "$E2E_CARGO_TARGET_DIR/release/roka" \
+     "$E2E_CARGO_TARGET_DIR/release/roka-runtime" \
+     "$E2E_CARGO_TARGET_DIR/release/roka-run" \
      "$E2E_BIN_DIR/glibc/"
 
   chmod +x "$E2E_BIN_DIR/glibc/"* 2>/dev/null || true
@@ -180,7 +182,7 @@ fi
 
 remove_fixture
 if [[ "$E2E_USE_PREBUILT" == 1 ]]; then
-  for binary in tako tako-dev-server tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-run tako-provision tako-updater; do
+  for binary in tako tako-dev-server tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-provision tako-updater roka roka-runtime roka-run; do
     test -x "$E2E_BIN_DIR/glibc/$binary"
   done
   for service in server-ubuntu server-alma runner; do

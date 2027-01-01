@@ -166,6 +166,14 @@ if [ "$TAKO_USER" != tako ] || [ "$TAKO_HOME" != /opt/tako ]; then
   exit 1
 fi
 
+for legacy_unit in tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service; do
+  unit_path="/etc/systemd/user/$legacy_unit"
+  if [ -e "$unit_path" ] || [ -L "$unit_path" ]; then
+    echo 'error: the previous Tako OCI runtime cannot be upgraded in place. Preserve your data and use a fresh host for Roka.' >&2
+    exit 1
+  fi
+done
+
 # Never repurpose a host with a provider-managed network. Do not open a
 # stale marker, which may be a symlink, FIFO or other special file.
 provider=/usr/local/libexec/tako/vpn-provider

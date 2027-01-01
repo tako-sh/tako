@@ -5,13 +5,13 @@ on:
   pull_request:
     paths:
       - benchmarks/runtime/**
-      - tako-run/**
       - scripts/ci-runtime.sh
       - scripts/ci-apt.sh
-      - scripts/build-tako-run.sh
+      - scripts/build-roka.sh
+      - scripts/fetch-roka.sh
       - scripts/server-installer/75-runtime.sh
-      - tako-oci/src/**
-      - tako-oci/tests/**
+      - Cargo.lock
+      - tako-server/tests/installed.rs
       - .github/workflows/runtime-benchmark.yml
       - tako-server/src/proxy/server/runtime_benchmark.rs
 
@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   service:
-    name: tako-run / ${{ matrix.arch }} / ${{ matrix.suite }}
+    name: Roka / ${{ matrix.arch }} / ${{ matrix.suite }}
     strategy:
       fail-fast: false
       matrix:
@@ -57,50 +57,47 @@ jobs:
       - name: Build the service and runtime
         run: |
           set -euo pipefail
-          sudo sh scripts/ci-apt.sh nasm libseccomp-dev z3 gperf
-          cargo test --manifest-path tako-run/Cargo.toml --release --locked --all-features
-          sh scripts/build-tako-run.sh --message-format=json | bun tako-run/filter_equivalence.ts
+          sudo sh scripts/ci-apt.sh nasm gperf
+          sh scripts/build-roka.sh
           if [[ '${{ matrix.profile }}' == release ]]; then
             cargo build --locked --release -p tako-server --bin tako-runtime
           else
             cargo build --locked -p tako-server --bin tako-runtime
-            # Compose tests re-exec this helper through the installed unshare wrapper.
-            cargo build --locked -p tako-builder --bin tako-builder
           fi
-      - name: Verify the default runtime on fresh and upgraded hosts
+      - name: Verify the installed Roka runtime
         run: |
           set -euo pipefail
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
           export TAKO_DATA_DIR="$TAKO_TEST_RUNTIME_DATA"
           mkdir -m 700 "$TAKO_DATA_DIR"
-          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/${{ matrix.profile }}/tako-runtime" "$TAKO_DATA_DIR" "$PWD/tako-run/target/release/tako-run"
-          export PATH="/usr/local/libexec/tako/userns:$PATH"
+          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/${{ matrix.profile }}/tako-runtime" "$TAKO_DATA_DIR" "$PWD/target/release"
+          export PATH="/usr/local/libexec/roka/userns:$PATH"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          echo "/usr/local/libexec/tako/userns" >> "$GITHUB_PATH"
+          echo "/usr/local/libexec/roka/userns" >> "$GITHUB_PATH"
           for name in TAKO_TEST_RUNTIME_DATA TAKO_DATA_DIR XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
             echo "$name=${!name}" >> "$GITHUB_ENV"
           done
-          tako-runtime runtime-ctl check
-          test "$(tako-runtime runtime-ctl backend)" = tako-run
+          roka-runtime runtime-ctl check
+          test "$(roka-runtime runtime-ctl backend)" = roka-run
       - name: Compare installed launch and authenticated SDK readiness
         if: matrix.profile == 'release'
         run: |
           set -euo pipefail
           uname -a
           go version
-          sha256sum /usr/local/bin/tako-runtime /usr/local/bin/tako-run
+          sha256sum /usr/local/bin/roka /usr/local/bin/roka-runtime /usr/local/bin/roka-run
           ulimit -Sn 16384
           benchmarks/runtime/launcher/installed.sh
       - name: Exercise startup failure, process limits, cancellation and fast exits
         if: matrix.profile == 'debug'
-        run: benchmarks/runtime/launcher/soak.sh 1000
+        run: benchmarks/runtime/launcher/soak.sh "$PWD/target/release" 1000
       - name: Exercise workers, jobs, services and exec
         if: matrix.profile == 'debug'
         run: |
           set -euo pipefail
           cargo test -p tako-compose --locked --test detached --test runtime -- --ignored --test-threads=1
-          pgrep -u "$USER" -x tako-run
+          pgrep -u "$USER" -x roka-run
           cargo test -p tako-compose --locked --lib -- --ignored --test-threads=1
           cargo test -p tako-server --locked --lib compose_runtime::tests -- --ignored --test-threads=1
           cargo test -p tako-server --locked --lib tests::compose_scaling -- --ignored --test-threads=1
@@ -110,8 +107,8 @@ jobs:
         if: always()
         run: |
           if [[ -n "${TAKO_TEST_RUNTIME_DATA:-}" ]]; then
-            tako-runtime runtime-ctl reset
-            systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
+            roka-runtime runtime-ctl reset
+            systemctl --user stop roka-runtime.service roka-runtime-network.service roka-runtime-anchor.service
           fi
       - name: Keep installed service measurements
         if: always() && matrix.profile == 'release'
@@ -122,7 +119,7 @@ jobs:
           if-no-files-found: warn
       - name: Show runtime errors
         if: failure()
-        run: journalctl --user -u tako-runtime -u tako-runtime-anchor -u tako-runtime-network --no-pager -n 100
+        run: journalctl --user -u roka-runtime -u roka-runtime-anchor -u roka-runtime-network --no-pager -n 100
 
   launch:
     runs-on: ubuntu-latest
@@ -162,16 +159,20 @@ jobs:
           cargo fmt --check
           cargo test --release --locked
           cargo build --release --locked
-      - name: Check tako-run and recorded samples
-        working-directory: tako-run
+      - name: Verify Roka seccomp filter equivalence
         run: |
           set -euo pipefail
-          sudo sh ../scripts/ci-apt.sh libseccomp-dev z3
-          cargo fmt --check
-          rustfmt --edition 2024 --check ../benchmarks/runtime/launcher/probe.rs
-          cargo test --release --locked --all-features
-          cargo build --release --locked --message-format=json | bun filter_equivalence.ts
-          cd ../benchmarks/runtime/launcher
+          sudo sh scripts/ci-apt.sh libseccomp-dev z3
+          source_dir="$RUNNER_TEMP/roka-source"
+          mkdir "$source_dir"
+          sh scripts/fetch-roka.sh "$source_dir"
+          cargo test --manifest-path "$source_dir/Cargo.toml" --locked --release \
+            -p roka-run --all-features --test filter_equivalence -- --ignored
+      - name: Check launcher harness and recorded samples
+        working-directory: benchmarks/runtime/launcher
+        run: |
+          set -euo pipefail
+          rustfmt --edition 2024 --check probe.rs
           bun test test_compare.test.ts
           bun ../report.ts ../results/launcher-*.jsonl.gz ../results/installed-sdk-*.jsonl.gz
           bun ../report.ts --proxy --bursts 1 ../results/installed-proxy-7f499740-*.jsonl.gz

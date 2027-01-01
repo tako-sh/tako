@@ -13,7 +13,7 @@ Tako is an open-source application platform for deploying and running applicatio
 
 Develop locally over HTTPS with `tako dev`. Run `tako deploy` to roll out a release across your servers. Each server checks the new instances before switching traffic. Use `tako release list` to compare versions across servers and `tako release rollback` to roll back a build.
 
-Build Linux images locally or in CI. On your servers, Tako’s rootless OCI service launches containers with [tako-run](tako-run/README.md). Tako generates images for [Bun and Node.js](https://tako.sh/docs/fetch-handler/), Go, and Rust. Use `compile = true` to ship compiled Bun programs or the [Next.js preset](https://tako.sh/docs/nextjs/) for a standalone Node.js server. You can also deploy Dockerfiles, registry images, or Compose projects.
+Build Linux images locally or in CI. On your servers, [Roka](https://github.com/tako-sh/roka) launches rootless containers for Tako. Tako generates images for [Bun and Node.js](https://tako.sh/docs/fetch-handler/), Go, and Rust. Use `compile = true` to ship compiled Bun programs or the [Next.js preset](https://tako.sh/docs/nextjs/) for a standalone Node.js server. You can also deploy Dockerfiles, registry images, or Compose projects.
 
 Tako handles routing, TLS, logs, and encrypted secrets. Its SDKs give your application access to durable workflows, realtime channels, and storage.
 

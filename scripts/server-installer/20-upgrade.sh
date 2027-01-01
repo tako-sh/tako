@@ -106,7 +106,7 @@ case "$action" in
       systemctl stop tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service
       systemctl stop tako-provision.socket
       systemctl disable tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service 2>/dev/null || true
-      if [ -f /etc/systemd/user/tako-runtime.service ]; then
+      if [ -f /etc/systemd/user/roka-runtime.service ]; then
         systemctl stop tako-runtime-ready.service
         tako_uid="$(id -u "$tako_user")"
         runtime_dir="/run/user/$tako_uid"
@@ -117,13 +117,13 @@ case "$action" in
         }
         # The proxy does not own workload lifetimes. Fail closed on partial
         # cleanup before stopping the namespace owner or deleting any data.
-        runtime_as_user systemctl --user start tako-runtime.service
-        runtime_as_user /usr/local/bin/tako-runtime runtime-ctl reset
-        runtime_as_user systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
+        runtime_as_user systemctl --user start roka-runtime.service
+        runtime_as_user /usr/local/bin/roka-runtime runtime-ctl reset
+        runtime_as_user systemctl --user stop roka-runtime.service roka-runtime-network.service roka-runtime-anchor.service
         if [ "$action" = implode ]; then
           rm -f "/etc/systemd/system/user@$tako_uid.service.d/60-tako-runtime.conf" \
-            /etc/systemd/user/tako-runtime.service /etc/systemd/user/tako-runtime-network.service \
-            /etc/systemd/user/tako-runtime-anchor.service
+            /etc/systemd/user/roka-runtime.service /etc/systemd/user/roka-runtime-network.service \
+            /etc/systemd/user/roka-runtime-anchor.service
           runtime_as_user systemctl --user daemon-reload
           if [ -f /usr/local/libexec/tako/runtime-apparmor-owner ]; then
             apparmor_parser -R /etc/apparmor.d/tako-runtime
@@ -168,7 +168,11 @@ case "$action" in
     rm -f -- "$tako_socket"
     rmdir -- "$(dirname "$tako_socket")" 2>/dev/null || true
     [ "$action" = implode ] || exit 0
-    rm -f /usr/local/bin/tako-agent /usr/local/bin/tako-proxy /usr/local/bin/tako-image-worker /usr/local/bin/tako-runtime /usr/local/bin/tako-run /usr/local/bin/tako-server-service
+    rm -f /usr/local/bin/tako-agent /usr/local/bin/tako-proxy /usr/local/bin/tako-image-worker \
+      /usr/local/bin/tako-runtime /usr/local/bin/tako-server-service \
+      /usr/local/bin/roka /usr/local/bin/roka-runtime /usr/local/bin/roka-run
+    rm -f /usr/local/libexec/roka/umoci /usr/local/libexec/roka/userns/unshare /usr/local/libexec/roka/userns/bwrap
+    rmdir /usr/local/libexec/roka/userns /usr/local/libexec/roka 2>/dev/null || true
     rm -f /etc/tako/isolation.conf
     rm -rf /usr/local/libexec/tako /var/lib/tako-updater /var/lib/tako-rollout
     exit 0

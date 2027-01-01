@@ -166,6 +166,14 @@ if [ "$TAKO_USER" != tako ] || [ "$TAKO_HOME" != /opt/tako ]; then
   exit 1
 fi
 
+for legacy_unit in tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service; do
+  unit_path="/etc/systemd/user/$legacy_unit"
+  if [ -e "$unit_path" ] || [ -L "$unit_path" ]; then
+    echo 'error: the previous Tako OCI runtime cannot be upgraded in place. Preserve your data and use a fresh host for Roka.' >&2
+    exit 1
+  fi
+done
+
 # Never repurpose a host with a provider-managed network. Do not open a
 # stale marker, which may be a symlink, FIFO or other special file.
 provider=/usr/local/libexec/tako/vpn-provider
@@ -654,7 +662,7 @@ case "$action" in
       systemctl stop tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service
       systemctl stop tako-provision.socket
       systemctl disable tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service 2>/dev/null || true
-      if [ -f /etc/systemd/user/tako-runtime.service ]; then
+      if [ -f /etc/systemd/user/roka-runtime.service ]; then
         systemctl stop tako-runtime-ready.service
         tako_uid="$(id -u "$tako_user")"
         runtime_dir="/run/user/$tako_uid"
@@ -665,13 +673,13 @@ case "$action" in
         }
         # The proxy does not own workload lifetimes. Fail closed on partial
         # cleanup before stopping the namespace owner or deleting any data.
-        runtime_as_user systemctl --user start tako-runtime.service
-        runtime_as_user /usr/local/bin/tako-runtime runtime-ctl reset
-        runtime_as_user systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service
+        runtime_as_user systemctl --user start roka-runtime.service
+        runtime_as_user /usr/local/bin/roka-runtime runtime-ctl reset
+        runtime_as_user systemctl --user stop roka-runtime.service roka-runtime-network.service roka-runtime-anchor.service
         if [ "$action" = implode ]; then
           rm -f "/etc/systemd/system/user@$tako_uid.service.d/60-tako-runtime.conf" \
-            /etc/systemd/user/tako-runtime.service /etc/systemd/user/tako-runtime-network.service \
-            /etc/systemd/user/tako-runtime-anchor.service
+            /etc/systemd/user/roka-runtime.service /etc/systemd/user/roka-runtime-network.service \
+            /etc/systemd/user/roka-runtime-anchor.service
           runtime_as_user systemctl --user daemon-reload
           if [ -f /usr/local/libexec/tako/runtime-apparmor-owner ]; then
             apparmor_parser -R /etc/apparmor.d/tako-runtime
@@ -716,7 +724,11 @@ case "$action" in
     rm -f -- "$tako_socket"
     rmdir -- "$(dirname "$tako_socket")" 2>/dev/null || true
     [ "$action" = implode ] || exit 0
-    rm -f /usr/local/bin/tako-agent /usr/local/bin/tako-proxy /usr/local/bin/tako-image-worker /usr/local/bin/tako-runtime /usr/local/bin/tako-run /usr/local/bin/tako-server-service
+    rm -f /usr/local/bin/tako-agent /usr/local/bin/tako-proxy /usr/local/bin/tako-image-worker \
+      /usr/local/bin/tako-runtime /usr/local/bin/tako-server-service \
+      /usr/local/bin/roka /usr/local/bin/roka-runtime /usr/local/bin/roka-run
+    rm -f /usr/local/libexec/roka/umoci /usr/local/libexec/roka/userns/unshare /usr/local/libexec/roka/userns/bwrap
+    rmdir /usr/local/libexec/roka/userns /usr/local/libexec/roka 2>/dev/null || true
     rm -f /etc/tako/isolation.conf
     rm -rf /usr/local/libexec/tako /var/lib/tako-updater /var/lib/tako-rollout
     exit 0
@@ -1112,21 +1124,17 @@ install_umoci() (
 # children. Limit the exception to root-owned, service-group-only copies.
 # Do not relax host-wide policy or replace the distribution's helper profiles.
 runtime_apparmor_profile() {
-  # The nsenter line stays so the generated profile remains byte-identical
-  # during upgrades. New installs no longer copy that helper; existing hosts
-  # keep it for a binary restored by rollback.
   cat <<'APPARMOR'
 abi <abi/4.0>,
-profile tako-runtime-unshare /usr/local/libexec/tako/userns/unshare flags=(unconfined) { userns, }
-profile tako-runtime-nsenter /usr/local/libexec/tako/userns/nsenter flags=(unconfined) { userns, }
-profile tako-runtime-bwrap /usr/local/libexec/tako/userns/bwrap flags=(unconfined) { userns, }
+profile tako-runtime-unshare /usr/local/libexec/roka/userns/unshare flags=(unconfined) { userns, }
+profile tako-runtime-bwrap /usr/local/libexec/roka/userns/bwrap flags=(unconfined) { userns, }
 APPARMOR
 }
 
 install_runtime_userns_helpers() (
   restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
   [ -r "$restriction" ] && [ "$(cat "$restriction")" = 1 ] || exit 0
-  root=/usr/local/libexec/tako/userns
+  root=/usr/local/libexec/roka/userns
   install -d -o root -g "$TAKO_USER" -m 0750 "$root"
   for program in unshare bwrap; do
     install -o root -g "$TAKO_USER" -m 0750 "/usr/bin/$program" "$root/$program.new"
@@ -1560,7 +1568,7 @@ case "$download_url" in
     tar -xzf "$tmp_payload" -C "$tmp_extract"
     ;;
 esac
-for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-run tako-provision tako-updater; do
+for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-provision tako-updater roka roka-runtime roka-run; do
   [ -f "$tmp_extract/$binary" ] && [ ! -L "$tmp_extract/$binary" ] && [ -s "$tmp_extract/$binary" ] || {
     echo "error: archive must contain a regular, nonempty $binary binary" >&2
     exit 1
@@ -1589,7 +1597,7 @@ if ! id -u tako-updater >/dev/null 2>&1; then
 fi
 [ "$(id -u tako-updater)" != 0 ] && [ "$(id -u tako-updater)" != "$(id -u "$TAKO_USER")" ] || exit 1
 install_host_helpers
-install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/tako/umoci
+install_umoci "$arch" "$tmp_extract/umoci" /usr/local/libexec/roka/umoci
 install_broker_tools "$arch" "$tmp_extract" /usr/local/libexec/tako
 
 # Only this explicit administrator installation can change the trust roots,
@@ -1602,11 +1610,11 @@ done
 # Drop privileges before touching anything in the updater's state directory.
 install -d -o tako-updater -g tako-updater -m 0755 /var/lib/tako-updater
 chmod 0711 "$tmp_extract"
-for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-run version.json; do
+for binary in tako-agent tako-proxy tako-image-worker tako-runtime roka roka-runtime roka-run version.json; do
   chmod 0644 "$tmp_extract/$binary"
 done
 runuser -u tako-updater -- /usr/local/libexec/tako/tako-updater seed "$tmp_extract" "$release_id"
-for binary in tako-agent tako-proxy tako-image-worker tako-runtime tako-run; do
+for binary in tako-agent tako-proxy tako-image-worker tako-runtime roka roka-runtime roka-run; do
   ln -sfnT "/var/lib/tako-updater/current/$binary" "/usr/local/bin/$binary"
 done
 echo "OK installed Tako Server"
@@ -1670,19 +1678,9 @@ install_systemd_runtime_units() {
     chmod 0644 /usr/local/libexec/tako/runtime-linger-owner
   fi
 
-  cat > /usr/local/libexec/tako/check-runtime <<'SH_CHECK'
-#!/bin/sh
-set -eu
-for retry in $(seq 1 300); do
-  if /usr/local/bin/tako-runtime runtime-ctl check >/dev/null 2>&1; then exit 0; fi
-  sleep 0.1
-done
-exec /usr/local/bin/tako-runtime runtime-ctl check
-SH_CHECK
-  chmod 0755 /usr/local/libexec/tako/check-runtime
-  cat > /etc/systemd/user/tako-runtime-anchor.service <<EOF
+  cat > /etc/systemd/user/roka-runtime-anchor.service <<EOF
 [Unit]
-Description=Tako rootless user, mount and network namespaces
+Description=Roka rootless user, mount and network namespaces
 ConditionUser=$TAKO_USER
 
 [Service]
@@ -1693,50 +1691,53 @@ Delegate=cpu memory pids cpuset
 DelegateSubgroup=driver
 # newuidmap and newgidmap require their packaged set-ID privileges.
 NoNewPrivileges=no
-Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/bin/env unshare --map-auto --map-root-user --mount --propagation private --net /usr/bin/sleep infinity
+Environment=PATH=/usr/local/libexec/roka/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/env unshare --map-auto --map-root-user --mount --propagation private --net /usr/local/bin/roka-runtime runtime-anchor
 EOF
-  cat > /etc/systemd/user/tako-runtime-network.service <<EOF
+  # The broker and supervisor enforce the same host-side private service ports.
+  peer_ports=9852,9853,9854,9855,9856,9857
+  cat > /etc/systemd/user/roka-runtime-network.service <<EOF
 [Unit]
-Description=Tako rootless network broker
-Requires=tako-runtime-anchor.service
-After=tako-runtime-anchor.service
+Description=Roka rootless network broker
+Requires=roka-runtime-anchor.service
+After=roka-runtime-anchor.service
 ConditionUser=$TAKO_USER
 
 [Service]
 Type=notify
 NotifyAccess=main
-Environment=TAKO_NETWORK_ANCHOR=tako-runtime-anchor.service
-Environment=TAKO_DATA_DIR=$TAKO_HOME
+Environment=ROKA_NETWORK_ANCHOR=roka-runtime-anchor.service
+Environment=ROKA_PEER_PORTS=$peer_ports
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
-Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/local/bin/tako-runtime runtime-network
+Environment=PATH=/usr/local/libexec/roka/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/roka-runtime runtime-network
 WatchdogSec=30s
 Restart=on-failure
 RestartSec=1
 TimeoutStartSec=60s
 LimitNOFILE=1048576
 EOF
-  cat > /etc/systemd/user/tako-runtime.service <<EOF
+  cat > /etc/systemd/user/roka-runtime.service <<EOF
 [Unit]
-Description=Tako OCI runtime
+Description=Roka OCI runtime for Tako
 ConditionUser=$TAKO_USER
-Requires=tako-runtime-network.service
-After=tako-runtime-network.service
+Requires=roka-runtime-network.service
+After=roka-runtime-network.service
 
 [Service]
-Type=exec
+Type=notify
+NotifyAccess=main
 # Keep future task launches and completion recorders on the stable installed
 # path, even when an upgrade replaces the running daemon's executable.
-Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-runtime
-Environment=TAKO_DATA_DIR=$TAKO_HOME
+Environment=ROKA_RUNTIME_BINARY=/usr/local/bin/roka-runtime
+Environment=ROKA_PEER_PORTS=$peer_ports
+Environment='ROKA_BIND_RULES=[{"source":"$TAKO_HOME/apps/*/*/data/app","target":"*","writable":true},{"source":"$TAKO_HOME/shared/data/app","target":"/tako/shared-data","writable":true},{"source":"$TAKO_HOME/runtime/compose/*","target":"/run/tako"},{"source":"$TAKO_HOME/runtime/images/*","target":"/run/tako-images"}]'
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
-Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/local/bin/tako-runtime runtime-enter
+Environment=PATH=/usr/local/libexec/roka/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/roka-runtime runtime-enter
 WatchdogSec=30s
-ExecStartPost=/usr/local/libexec/tako/check-runtime
 Restart=always
 RestartSec=1
 TimeoutStartSec=60s
@@ -1758,11 +1759,11 @@ Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
 ExecStart=systemctl --user daemon-reload
 ExecStart=systemd-run --user --quiet --wait --collect --service-type=exec -- /usr/bin/true
-ExecStart=systemctl --user start tako-runtime.service
-ExecStart=/usr/local/bin/tako-runtime runtime-ctl check
+ExecStart=systemctl --user start roka-runtime.service
+ExecStart=/usr/local/bin/roka-runtime runtime-ctl check
 TimeoutStartSec=150s
 EOF
-  chmod 0644 /etc/systemd/user/tako-runtime-anchor.service /etc/systemd/user/tako-runtime.service /etc/systemd/user/tako-runtime-network.service /etc/systemd/system/tako-runtime-ready.service
+  chmod 0644 /etc/systemd/user/roka-runtime-anchor.service /etc/systemd/user/roka-runtime.service /etc/systemd/user/roka-runtime-network.service /etc/systemd/system/tako-runtime-ready.service
 }
 # A service identity can only request a fixed installed update. The updater and
 # service user have separate allowlists for component activation.
@@ -1802,8 +1803,8 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
-ExecStart=systemctl --user restart tako-runtime.service
-ExecStart=/usr/local/bin/tako-runtime runtime-ctl check
+ExecStart=systemctl --user restart roka-runtime.service
+ExecStart=/usr/local/bin/roka-runtime runtime-ctl check
 TimeoutStartSec=90
 EOF
   cat > /etc/systemd/system/tako-updater-recover.service <<'EOF'
@@ -1957,7 +1958,7 @@ RestrictSUIDSGID=yes
 Environment=TAKO_SYSTEM_SERVICES=1
 Environment=XDG_RUNTIME_DIR=/run/user/$tako_uid
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$tako_uid/bus
-Environment=PATH=/usr/local/libexec/tako/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=/usr/local/libexec/roka/userns:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/local/bin/tako-agent --socket $TAKO_SOCKET --data-dir $TAKO_HOME $TAKO_PUBLIC_PORT_ARGS
 Restart=always
 RestartSec=1

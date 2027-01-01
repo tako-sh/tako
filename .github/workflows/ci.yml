@@ -40,11 +40,11 @@ jobs:
 
       - name: Build the server helpers
         run: |
-          sudo sh scripts/ci-apt.sh libseccomp-dev
-          cargo build --locked --manifest-path tako-run/Cargo.toml
+          sudo sh scripts/ci-apt.sh gperf
+          sh scripts/build-roka.sh
           cargo build --locked -p tako-network-helper -p tako-server --bin tako-network --bin tako-updater
           mkdir -p .fixture-bin
-          cp target/debug/tako-updater target/debug/tako-network tako-run/target/debug/tako-run .fixture-bin/
+          cp target/debug/tako-updater target/debug/tako-network target/release/roka target/release/roka-runtime target/release/roka-run .fixture-bin/
 
       - name: Verify installed service privileges
         run: |
@@ -80,13 +80,13 @@ jobs:
             uid=$(id -u tako)
             systemctl unmask systemd-logind.service
             systemctl start "user@$uid.service"
-            runuser -u tako -- env PATH="/usr/local/libexec/tako/userns:$PATH" XDG_RUNTIME_DIR="/run/user/$uid" \
+            runuser -u tako -- env PATH="/usr/local/libexec/roka/userns:$PATH" XDG_RUNTIME_DIR="/run/user/$uid" \
               DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
               systemd-run --user --scope --collect --quiet -- \
               unshare --map-auto --map-root-user --mount --net -- nft list tables
             for tool in slirp4netns bwrap skopeo; do "$tool" --version; done
-            test -x /usr/local/bin/tako-run
-            /usr/local/libexec/tako/umoci --version
+            test -x /usr/local/bin/roka-run
+            /usr/local/libexec/roka/umoci --version
             ! command -v podman
           '
 
@@ -134,7 +134,7 @@ jobs:
           if grep -Eq '^(tako-network/|tako/src/network/|tako/src/release_trust\.rs$|release/)' changed-files.txt; then
             echo "native_crypto=true" >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(tako-run/|scripts/build-tako-run.sh|scripts/server-installer/)' changed-files.txt; then
+          if grep -Eq '^(Cargo\.lock$|scripts/(build|fetch)-roka.sh$|scripts/server-installer/)' changed-files.txt; then
             echo "runtime=true" >> "$GITHUB_OUTPUT"
           fi
           if [ -s changed-files.txt ] && ! grep -Ev '^(website/|README\.md$)' changed-files.txt >/dev/null; then
@@ -215,21 +215,20 @@ jobs:
       - name: Run container and Compose integration tests
         run: |
           set -euo pipefail
-          sudo sh scripts/ci-apt.sh libseccomp-dev
-          cargo build --manifest-path tako-run/Cargo.toml --locked --release
+          sudo sh scripts/ci-apt.sh gperf
+          sh scripts/build-roka.sh
           cargo build --locked -p tako-server --bin tako-runtime --bin tako-image-worker
           TAKO_LINUX_IMAGE_WORKER="$PWD/target/debug/tako-image-worker" cargo test --locked -p tako-cli --bin tako-dev-server isolated_local_worker -- --ignored
           sudo install -m 0755 target/debug/tako-image-worker /usr/local/bin/tako-image-worker
-          cargo build --locked -p tako-builder --bin tako-builder
           export TAKO_TEST_RUNTIME_DATA="$RUNNER_TEMP/tako-runtime-data"
           export TAKO_DATA_DIR="$TAKO_TEST_RUNTIME_DATA"
           mkdir -m 700 "$TAKO_DATA_DIR"
-          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/debug/tako-runtime" "$TAKO_DATA_DIR" "$PWD/tako-run/target/release/tako-run"
-          export PATH="/usr/local/libexec/tako/userns:$PATH"
+          sudo sh scripts/ci-runtime.sh "$USER" "$PWD/target/debug/tako-runtime" "$TAKO_DATA_DIR" "$PWD/target/release"
+          export PATH="/usr/local/libexec/roka/userns:$PATH"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          trap 'tako-runtime runtime-ctl reset; systemctl --user stop tako-runtime.service tako-runtime-network.service tako-runtime-anchor.service' EXIT
-          tako-runtime runtime-ctl check
+          trap 'roka-runtime runtime-ctl reset; systemctl --user stop roka-runtime.service roka-runtime-network.service roka-runtime-anchor.service' EXIT
+          roka-runtime runtime-ctl check
           cargo test -p tako-server --locked --lib installed_image_worker_reuses_then_reaps_the_task -- --ignored
           cargo test -p tako-cli --locked --bin tako dockerfile_archives_use_each_target_image -- --ignored
           cargo test -p tako-compose --locked --lib --test runtime --test detached -- --ignored --test-threads=1
@@ -567,7 +566,7 @@ jobs:
           TAKO_POSTHOG_PROJECT_TOKEN: ${{ secrets.TAKO_POSTHOG_PROJECT_TOKEN }}
         run: |
           set -euo pipefail
-          sh scripts/build-tako-run.sh --target-dir target
+          sh scripts/build-roka.sh target
           cargo build -p tako-server -p tako-network-helper --locked --release
           export TAKO_LINUX_IMAGE_WORKER="$PWD/target/release/tako-image-worker"
           cargo build -p tako-cli --bin tako --bin tako-dev-server --bin tako-dev-proxy --release
@@ -584,7 +583,9 @@ jobs:
             target/release/tako-updater
             target/release/tako-provision
             target/release/tako-network
-            target/release/tako-run
+            target/release/roka
+            target/release/roka-runtime
+            target/release/roka-run
           if-no-files-found: error
 
       - name: Upload CLI binaries
@@ -625,7 +626,7 @@ jobs:
           TAKO_POSTHOG_PROJECT_TOKEN: ${{ secrets.TAKO_POSTHOG_PROJECT_TOKEN }}
         run: |
           set -euo pipefail
-          sh scripts/build-tako-run.sh --target-dir target
+          sh scripts/build-roka.sh target
           cargo build -p tako-server -p tako-network-helper --locked --release
           export TAKO_LINUX_IMAGE_WORKER="$PWD/target/release/tako-image-worker"
           cargo build -p tako-cli --bin tako --bin tako-dev-server --bin tako-dev-proxy --release
@@ -642,7 +643,9 @@ jobs:
             target/release/tako-updater
             target/release/tako-provision
             target/release/tako-network
-            target/release/tako-run
+            target/release/roka
+            target/release/roka-runtime
+            target/release/roka-run
           if-no-files-found: error
 
       - name: Upload CLI binaries

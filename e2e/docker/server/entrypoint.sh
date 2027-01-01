@@ -58,8 +58,8 @@ writeFileSync("/etc/tako-e2e.env", output);
 TS
 chown root:tako /etc/tako-e2e.env
 chmod 0640 /etc/tako-e2e.env
-mkdir -p /etc/systemd/user/tako-runtime.service.d
-printf '[Service]\nEnvironmentFile=/etc/tako-e2e.env\n' >/etc/systemd/user/tako-runtime.service.d/e2e.conf
+mkdir -p /etc/systemd/user/roka-runtime.service.d
+printf '[Service]\nEnvironmentFile=/etc/tako-e2e.env\n' >/etc/systemd/user/roka-runtime.service.d/e2e.conf
 
 # A server fixture must exercise the local rootless image store only.
 for command in docker dockerd docker-compose podman podman-compose; do
@@ -70,7 +70,7 @@ for command in docker dockerd docker-compose podman podman-compose; do
 done
 test ! -S /var/run/docker.sock
 skopeo --version
-/usr/local/libexec/tako/umoci --version
+/usr/local/libexec/roka/umoci --version
 
 mkdir -p /home/tako/.ssh /var/run/tako /opt/tako /run/sshd
 chmod 700 /home/tako/.ssh
@@ -81,7 +81,7 @@ chown -R tako:tako /home/tako/.ssh /var/run/tako /opt/tako || true
 # Install the exact tested build on the host using the normal image handoff.
 archive=/opt/e2e-tako-server.tar.zst
 printf '%s\n' '{"version":"0.0.0-local","breaking":false,"safe_patch":false}' > /tmp/version.json
-tar -cf - -C /opt/e2e/bin/glibc tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-run tako-provision tako-updater -C /tmp version.json | zstd -f -o "$archive"
+tar -cf - -C /opt/e2e/bin/glibc tako-agent tako-proxy tako-image-worker tako-runtime tako-network tako-provision tako-updater roka roka-runtime roka-run -C /tmp version.json | zstd -f -o "$archive"
 sha256sum "$archive" | awk '{print $1}' > "$archive.sha256"
 
 # The host-recovery fixture needs an administrator. Keep the tako account restricted

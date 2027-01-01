@@ -27,7 +27,7 @@ Repository scripts used by installers, CI checks, and local development workflow
   - Enrolls `TAKO_SSH_PUBKEY` for `tako` SSH login.
   - Existing operator SSH keys are retained. A new key is installed only when explicitly supplied.
   - Systemd watches the agent, proxy and runtime. A proxy reload passes the activated listeners to a replacement and drains the old process.
-  - Installs Netavark, Aardvark DNS, slirp4netns, Bubblewrap, Skopeo and the UID mapping helpers. The signed release includes the tako-run launcher and the pinned umoci unpacker. The service account's three independent user units maintain the namespaces, network broker and runtime.
+  - Installs Netavark, Aardvark DNS, slirp4netns, Bubblewrap, Skopeo and the UID mapping helpers. The signed release includes Roka and the pinned umoci unpacker. The service account's three independent user units maintain the namespaces, network broker and runtime.
   - Installs the NATS CLI for snapshots. The broker server and built-in PostgreSQL writer run as [OCI system services](../tako-server/README.md#system-services) using images pinned by digest. Hosts that pull these images need Skopeo.
 - `check_critical_coverage.sh`: coverage gate for selected critical source files.
 

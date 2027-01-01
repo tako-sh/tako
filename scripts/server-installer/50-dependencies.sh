@@ -192,21 +192,17 @@ install_umoci() (
 # children. Limit the exception to root-owned, service-group-only copies.
 # Do not relax host-wide policy or replace the distribution's helper profiles.
 runtime_apparmor_profile() {
-  # The nsenter line stays so the generated profile remains byte-identical
-  # during upgrades. New installs no longer copy that helper; existing hosts
-  # keep it for a binary restored by rollback.
   cat <<'APPARMOR'
 abi <abi/4.0>,
-profile tako-runtime-unshare /usr/local/libexec/tako/userns/unshare flags=(unconfined) { userns, }
-profile tako-runtime-nsenter /usr/local/libexec/tako/userns/nsenter flags=(unconfined) { userns, }
-profile tako-runtime-bwrap /usr/local/libexec/tako/userns/bwrap flags=(unconfined) { userns, }
+profile tako-runtime-unshare /usr/local/libexec/roka/userns/unshare flags=(unconfined) { userns, }
+profile tako-runtime-bwrap /usr/local/libexec/roka/userns/bwrap flags=(unconfined) { userns, }
 APPARMOR
 }
 
 install_runtime_userns_helpers() (
   restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
   [ -r "$restriction" ] && [ "$(cat "$restriction")" = 1 ] || exit 0
-  root=/usr/local/libexec/tako/userns
+  root=/usr/local/libexec/roka/userns
   install -d -o root -g "$TAKO_USER" -m 0750 "$root"
   for program in unshare bwrap; do
     install -o root -g "$TAKO_USER" -m 0750 "/usr/bin/$program" "$root/$program.new"

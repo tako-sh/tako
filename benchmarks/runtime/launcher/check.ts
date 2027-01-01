@@ -65,7 +65,7 @@ async function withGeneration<T>(
     try {
       return await body(task, output);
     } finally {
-      await cleanup("tako-launch", join(parent, basename(task)), null, basename(task));
+      await cleanup("roka-launch", join(parent, basename(task)), null, basename(task));
     }
   });
 }
@@ -138,7 +138,7 @@ async function hook(work: string, parent: string): Promise<void> {
       await command(work, ["job", basename(task)], { expected: code });
       require(readFileSync(join(task, "job.result"), "utf8").trim() ===
         String(code), "wrong receipt");
-      await cleanup("tako-launch", join(parent, basename(task)), null, basename(task));
+      await cleanup("roka-launch", join(parent, basename(task)), null, basename(task));
       // Losing the receipt is ambiguous even after the leaf was removed.
       unlinkSync(join(task, "job.result"));
       await command(work, ["job", basename(task)], { expected: 1 });
@@ -167,7 +167,7 @@ async function interrupted_hook(work: string, parent: string): Promise<void> {
       touch(join(task, "endpoint/release"));
       await waitExit(recorder);
     }
-    await cleanup("tako-launch", join(parent, basename(task)), null, basename(task));
+    await cleanup("roka-launch", join(parent, basename(task)), null, basename(task));
     require(!existsSync(join(task, "job.result")), "fabricated hook success");
     await command(work, ["job", basename(task)], { expected: 1 });
     require(readFileSync(attempts, "utf8") === "0\n", "interrupted hook replayed");

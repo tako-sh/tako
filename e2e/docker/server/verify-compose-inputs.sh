@@ -7,14 +7,14 @@ test "$#" = 0
 # and a current service placement. The normal web healthcheck uses localhost.
 runtime="/run/user/$(id -u tako)"
 runuser -u tako -- env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" sh -eu <<'CHECK_RELAY'
-web=$(/usr/local/bin/tako-runtime runtime-ctl list | /usr/local/bun/bin/bun -e '
+web=$(/usr/local/bin/roka-runtime runtime-ctl list | /usr/local/bun/bin/bun -e '
 const items = await new Response(Bun.stdin).json();
 const web = items.find((item) => item.running && item.labels?.["sh.tako.compose.service"] === "web");
 if (!web) process.exit(1);
 console.log(web.id);
 ')
 test -n "$web"
-/usr/local/bin/tako-runtime runtime-ctl exec "$web" bun -e '
+/usr/local/bin/roka-runtime runtime-ctl exec "$web" bun -e '
   for (const host of ["web.internal", "bun-redis.internal"]) {
     let ready = false;
     for (let attempt = 0; attempt < 20; attempt++) {

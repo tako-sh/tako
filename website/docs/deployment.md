@@ -1,9 +1,9 @@
 ---
 title: Deployment
-description: "Build production images locally or in CI, deploy with tako-run, run release commands, and roll back."
+description: "Build production images locally or in CI, deploy with Tako, run release commands, and roll back."
 ---
 
-Tako deploys Linux container images to servers you control. The CLI builds on your machine or CI runner and uploads images over signed, pinned HTTPS. Each server uses Tako's rootless OCI service to start the release with tako-run. The same runtime manages HTTP apps, release hooks, workflow workers and Compose services.
+Tako deploys Linux container images to servers you control. The CLI builds on your machine or CI runner and uploads images over signed, pinned HTTPS. Each server uses Roka to start rootless containers for the release. The same runtime manages HTTP apps, release hooks, workflow workers and Compose services.
 
 ## Server Setup
 
@@ -77,7 +77,7 @@ With `TAKO_CLIENT_IDENTITY` set, the command acts as that client and keeps its k
 
 ## Build images
 
-Run `tako deploy --env production` on your build machine or CI runner. Leave `TAKO_BUILDER` unset for automatic selection. Tako uses its native daemonless builder on Linux when it can create user and mount namespaces with `unshare` and run the target architecture. Other hosts use Docker Buildx. If a build needs an unsupported feature such as `COPY --link` or Compose `build.shm_size`, Tako retries with Docker before publishing. A failed `RUN` command, missing input, or registry error stops the build.
+Run `tako deploy --env production` on your build machine or CI runner. Leave `TAKO_BUILDER` unset for automatic selection. Tako uses Roka's native builder on Linux when it can create user and mount namespaces with `unshare` and run the target architecture. Other hosts use Docker Buildx. If a build needs an unsupported feature such as `COPY --link` or Compose `build.shm_size`, Tako retries with Docker before publishing. A failed `RUN` command, missing input, or registry error stops the build.
 
 To require a specific builder, set `TAKO_BUILDER=native` or `TAKO_BUILDER=docker`. Forced native builds fail if the host or build needs Docker. Other values are rejected.
 
@@ -143,7 +143,7 @@ For example, editing `packages/ui/src/button.ts` can reuse the install for `apps
 
 Tako copies the full source first when the install needs it or the workspace layout is uncertain. Examples include install scripts, workspace executables (`bin`), local file dependencies, patches and injected pnpm packages. Custom build install commands also get the full source. For a project with special installation inputs, use a [Dockerfile](/dockerfile/).
 
-The native cache budget defaults to 5 GiB. Set `TAKO_BUILDER_CACHE_MAX_BYTES` in the build client's environment to change it. Tako measures allocated disk space. Collection starts at 80% of the budget and aims for 60%. Each finished build or export can release unused layers while other worktrees keep building. Active builds protect the layers and directories they use. Exports protect only the final image layers. Active work can temporarily exceed the budget. When space is tight, Tako evicts entries in the following order, oldest use first within each group.
+The native cache lives in `$XDG_CACHE_HOME/roka/builder` or `~/.cache/roka/builder`. Set `ROKA_BUILDER_STORE` to change its location. The cache budget defaults to 5 GiB. Set `ROKA_BUILDER_CACHE_MAX_BYTES` in the build client's environment to change it. Roka measures allocated disk space. Collection starts at 80% of the budget and aims for 60%. Each finished build or export can release unused layers while other worktrees keep building. Active builds protect the layers and directories they use. Exports protect only the final image layers. Active work can temporarily exceed the budget. When space is tight, Roka evicts entries in the following order, oldest use first within each group.
 
 | Native cache entry             | Idle lifetime |
 | ------------------------------ | ------------- |
@@ -158,7 +158,7 @@ The native cache budget defaults to 5 GiB. Set `TAKO_BUILDER_CACHE_MAX_BYTES` in
 
 Both forms of the base image share the same disk budget. When the extracted files expire, Tako can unpack the original layers again without a download. A base used for both building and running gets builder priority. Each concurrent build gets its own writable filesystem. Linux uses OverlayFS where available and otherwise creates a private disk copy or unpacks the layers directly.
 
-An unchanged build can reuse cached steps without preparing a writable base. To check this, run the same build twice with `TAKO_BUILDER_TRACE=1` and compare the extraction, copy and command timings.
+An unchanged build can reuse cached steps without preparing a writable base. To check this, run the same build twice with `ROKA_BUILDER_TRACE=1` and compare the extraction, copy and command timings.
 
 On Docker's default driver, generated recipes with standard base images use a dedicated Tako Buildx worker when available. BuildKit manages this worker's cache with a 4 GiB collection threshold, 3 GiB reservation and 1 GiB free-space target. Custom Dockerfiles, custom bases, Compose previews, explicit builders and daemons with a registry proxy use the selected Docker builder's own policy. Run `docker buildx ls` to see the workers and `docker buildx du --builder NAME` to check usage.
 

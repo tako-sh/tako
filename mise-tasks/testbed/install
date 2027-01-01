@@ -33,7 +33,7 @@ ssh "${ssh_args[@]}" root@127.0.0.1 \
     < ./scripts/install-tako-server.sh
 
 ssh "${ssh_args[@]}" root@127.0.0.1 'sh -eu' <<'REMOTE'
-for binary in tako-agent tako-proxy tako-runtime tako-image-worker tako-run; do
+for binary in tako-agent tako-proxy tako-runtime tako-image-worker roka roka-runtime roka-run; do
   test -x "/usr/local/bin/$binary"
   test "$(stat -Lc %U "/usr/local/bin/$binary")" = tako-updater
   su -s /bin/sh tako -c "test ! -w /usr/local/bin/$binary"

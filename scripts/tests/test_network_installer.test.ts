@@ -408,16 +408,22 @@ ldd() { if [ "\${1##*/}" = "$mock_missing" ]; then echo 'libexample.so => not fo
       removeTemp(helper);
       writeFile(helper, "helper");
       expect(valid()).toBe(false);
-      const runtime = join(tmp, "tako-run");
+      const runtime = join(tmp, "roka-run");
       symlinkSync(server, runtime);
       expect(valid()).toBe(false);
       removeTemp(runtime);
       writeFile(runtime, "launcher");
       expect(valid()).toBe(false);
       writeFile(join(tmp, "tako-runtime"), "controller");
+      expect(valid()).toBe(false);
+      writeFile(join(tmp, "roka-runtime"), "supervisor");
+      expect(valid()).toBe(false);
+      writeFile(join(tmp, "roka"), "cli");
       expect(valid("tako-runtime")).toBe(false);
       expect(valid()).toBe(true);
-      expect(valid("tako-run")).toBe(false);
+      expect(valid("roka")).toBe(false);
+      expect(valid("roka-runtime")).toBe(false);
+      expect(valid("roka-run")).toBe(false);
       expect(valid("tako-agent")).toBe(false);
       expect(valid("tako-network")).toBe(false);
     } finally {

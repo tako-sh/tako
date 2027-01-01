@@ -1,34 +1,34 @@
 # Production runtime
 
 Tako builds on the client or in CI. On Linux, the server sends verified
-image references and service settings to the [Tako OCI service](tako-oci/src/daemon.rs).
-The service constructs a private bundle and launches it with [tako-run](tako-run/README.md). An HTTP
+image references and service settings to [Roka v0.1.1](https://github.com/tako-sh/roka/tree/v0.1.1).
+Roka constructs a private bundle and launches it with `roka-run`. An HTTP
 application is a one-service deployment. A worker uses the same image with
 its own command and lifetime. Compose adds service dependencies, replicas,
 aliases, update order and persistent volume names. Local development and
 `tako preview` keep their existing tools.
 
-The installer ships tako-run beside the server. A single-threaded helper
+The signed server archive includes `roka`, `roka-runtime` and `roka-run`. A single-threaded helper
 starts tasks directly in a delegated subtree under the namespace anchor.
 The runtime consumes the resolved credentials, resource limits, mount
-restrictions and seccomp policy. See the [runtime guide](tako-run/README.md#installation-and-upgrades)
-for host requirements and live upgrades.
+restrictions and seccomp policy. See the [Roka runtime guide](https://github.com/tako-sh/roka/blob/v0.1.1/systemd/README.md)
+for host requirements and runtime operations.
 
 ## Who owns a running application
 
 | Process                       | Responsibility                                                                     |
 | ----------------------------- | ---------------------------------------------------------------------------------- |
 | `tako-server`                 | Authorization, rollout, routing, readiness, scale decisions and SDK listeners      |
-| `tako-runtime runtime`         | Task records, launch, pidfds, health checks, restart policy, logs and image leases |
-| `tako-runtime runtime-network` | Rootless uplink and host loopback port reservations                                |
-| `tako-runtime-anchor.service` | Holds the mapped user, mount and network namespaces open                           |
+| `roka-runtime.service`         | Task records, launch, pidfds, health checks, restart policy, logs and image leases |
+| `roka-runtime-network.service` | Rootless uplink and host loopback port reservations                                |
+| `roka-runtime-anchor.service` | Holds the mapped user, mount and network namespaces open                           |
 | Per-task user scope           | Application process and delegated CPU, memory and PID limits                       |
 | Transient job unit            | Foreground launch and exit recording for one-shot commands                         |
 
 The systemd user manager runs as the service account with lingering enabled.
 The proxy neither owns the workload scopes nor enters their namespaces.
 The [control socket](PROTOCOL.md#production-image-releases) lives under
-`$XDG_RUNTIME_DIR/tako-oci`. Both peers check the connecting UID. The runtime
+`$XDG_RUNTIME_DIR/roka-oci`. Both peers check the connecting UID. The runtime
 requires a subordinate ID mapping and refuses to run as host root.
 
 Task records, SDK tokens, mounts and named pipes are private to one boot.
@@ -51,7 +51,7 @@ The network bucket deduplicates compressed distribution bytes. The
 upload protocol only advertises reuse from the authorized deployment's
 history. Release indexes identify the bucket objects needed for cold imports.
 Prepared images and named volumes live under the service account’s
-`~/.local/share/tako-runtime`. Bundled images can be reconstituted from
+`~/.local/share/roka-runtime`. Bundled images can be reconstituted from
 retained layers. For registry releases, transient systemd user units run Skopeo as the
 service account so it uses the account’s trust policy and authentication
 files. The runtime validates the downloaded bytes before extraction and
@@ -90,28 +90,27 @@ and other applications’ secrets are never mounted.
 
 ## Operations
 
-Legacy Podman installations are not migrated. Reset or replace them with a fresh
-installation using the [generated installer](scripts/install-tako-server.sh). It
-requires Linux with cgroup v2, systemd user services, subordinate IDs, rootless
-overlay mounts, nftables and TUN. The installer checks dependencies
-and provisions the namespace helpers. Run the following as the service user
-with its systemd session environment.
+The switch from Tako's previous OCI runtime to Roka requires a fresh host.
+Preserve existing workload data before replacing a server. For a fresh
+installation, use the [generated installer](scripts/install-tako-server.sh).
+It requires Linux with cgroup v2, systemd user services, subordinate IDs,
+rootless overlay mounts, nftables and TUN. Run the following as the service
+user with its systemd session environment.
 
 ```sh
-tako-runtime runtime-ctl check
-tako-runtime runtime-ctl list
-tako-runtime runtime-ctl backend
-systemctl --user status tako-runtime-anchor tako-runtime-network tako-runtime
-journalctl --user -u tako-runtime -u tako-runtime-network
+roka-runtime runtime-ctl check
+roka-runtime runtime-ctl list
+roka-runtime runtime-ctl backend
+systemctl --user status roka-runtime-anchor roka-runtime-network roka-runtime
+journalctl --user -u roka-runtime -u roka-runtime-network
 ```
 
 The server sends a typed create request for HTTP containers, release hooks,
 workflow workers and Compose services. The daemon checks the request before
 allocating a task. Environment values and mounted files travel separately.
-The installer checks for a compatible controller before handing off the proxy.
-If the running controller cannot accept these requests, the installer restarts
-only that user unit and checks it again. Rollback restores the previous binary,
-saved companion files and unit definitions before checking the controller.
+The updater restarts the supervisor when the packaged runtime changes and
+checks it before handing off the proxy. Rollback restores the previous
+release before checking the controller.
 
 Use the normal server upgrade command for graceful proxy handover. A full
 proxy stop/start or crash temporarily removes its listener. The network owner retains

@@ -1,6 +1,6 @@
 # Measuring Tako runtime startup
 
-These controlled measurements informed the design of [tako-run](../../../tako-run/README.md).
+These controlled measurements informed the design of Tako's previous launcher. The installed runtime now uses [Roka](../../../RUNTIME.md).
 They use a synthetic fixture plan and an isolated controller. The installed
 runtime uses Tako's own service plans. Its default build excludes the
 fixture commands. Use only the trusted fixtures on a disposable host.
@@ -189,7 +189,7 @@ read-only nosuid/nodev root, a read-only restricted procfs, no sysfs, a
 read-only, nodev, nosuid and noexec. The writable endpoint is also nodev,
 nosuid and noexec.
 
-Both sides consume [Tako's policy](../../../tako-oci/src/spec/seccomp.rs).
+Both sides used [Tako's policy](https://github.com/tako-sh/tako/blob/f807b41beeff4c41863a182a03daa757b8462870/tako-oci/src/spec/seccomp.rs).
 The native build emits the JSON for crun and two BPF programs. The compact
 variant merges adjacent, unconditional native allows. Wrong architectures,
 holes and conditional rules go to libseccomp. The build rejects overlapping
@@ -197,7 +197,7 @@ sets and interprets the emitted prefix over every comparison partition,
 including the out-of-range and mismatched architecture cases. On the tested
 x86-64 build the programs were 116 and 315 instructions.
 
-[The equivalence check](../../../tako-run/filter_equivalence.ts) independently decodes both
+[The equivalence check](https://github.com/tako-sh/tako/blob/f807b41beeff4c41863a182a03daa757b8462870/tako-run/filter_equivalence.ts) independently decodes both
 complete programs. It asks Z3 whether any 64-byte seccomp input can produce
 different return values, including errno bits, across the two programs.
 The solver found no counterexample on the measured x86-64 build. Unsupported
@@ -273,22 +273,26 @@ Build only the repository fixtures. Run as a regular user. Keep host
 security policy enabled and record any denials. The shell wrapper expects
 an exclusive delegated scope and an executable home filesystem.
 
-From the checkout root run the following in Bash.
+From the checkout root, run the following in Bash to compare Roka and crun.
 
 ```bash
 set -euo pipefail
 out=$(mktemp -d)
-cd tako-run
+export ROKA_SOURCE_DIR="$out/roka"
+mkdir "$ROKA_SOURCE_DIR"
+sh scripts/fetch-roka.sh "$ROKA_SOURCE_DIR"
 export TAKO_BENCH_CRUN=$(command -v crun)
 "$TAKO_BENCH_CRUN" --version
 uname -a
 lscpu
 rustc --version
 go version
-cargo fmt --check
-cargo test --release --locked --all-features
-cargo build --release --locked --features fixtures --message-format=json | bun filter_equivalence.ts
-cd ../benchmarks/runtime/launcher
+(
+  cd "$ROKA_SOURCE_DIR"
+  cargo test --release --locked -p roka-run --all-features --test filter_equivalence -- --ignored
+  cargo build --release --locked -p roka-run --features fixtures
+)
+cd benchmarks/runtime/launcher
 rustc --edition 2024 -O -C target-feature=+crt-static -C panic=abort probe.rs -o "$out/probe"
 for app in go rust job; do
   "../workloads/build-$app.sh" "$out"
@@ -307,7 +311,7 @@ for app in sdk rust go; do
 done
 ```
 
-For a smoke test add `--samples 4 --warmups 1`. To inspect the committed
+For the previous Tako launcher, use checkout `f807b41beeff4c41863a182a03daa757b8462870` and follow its reproduction instructions. For a smoke test add `--samples 4 --warmups 1`. To inspect the committed
 samples without starting containers, run
 `bun ../report.ts ../results/launcher-*.jsonl.gz` here. Preserve
 partial output and investigate any failed run in the disposable VM.

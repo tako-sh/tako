@@ -26,30 +26,40 @@ function unit(manager: string, name: string): string {
 
 describe("OciRuntimeTests", () => {
   test("independent runtime units", () => {
-    const anchor = unit("user", "tako-runtime-anchor");
+    const anchor = unit("user", "roka-runtime-anchor");
     expect(anchor).toContain("[Service]\n");
     expect(anchor.split("\n[Service]\n")[0]).not.toContain("ExecStart=");
     expect(anchor).toContain("--map-auto --map-root-user --mount --propagation private --net");
+    expect(anchor).toContain("/usr/local/bin/roka-runtime runtime-anchor");
     expect(anchor).toContain("NoNewPrivileges=no");
     expect(anchor).toContain("Delegate=cpu memory pids cpuset");
     expect(anchor).toContain("DelegateSubgroup=driver");
-    const network = unit("user", "tako-runtime-network");
-    expect(network).toContain("Requires=tako-runtime-anchor.service");
-    expect(network).toContain("Environment=TAKO_NETWORK_ANCHOR=tako-runtime-anchor.service");
+    const network = unit("user", "roka-runtime-network");
+    expect(network).toContain("Requires=roka-runtime-anchor.service");
+    expect(network).toContain("Environment=ROKA_NETWORK_ANCHOR=roka-runtime-anchor.service");
     expect(network).toContain("Type=notify");
-    expect(network).toContain("ExecStart=/usr/local/bin/tako-runtime runtime-network");
-    const runtime = unit("user", "tako-runtime");
-    expect(runtime).toContain("Requires=tako-runtime-network.service");
-    expect(runtime).toContain("After=tako-runtime-network.service");
+    expect(network).toContain("ExecStart=/usr/local/bin/roka-runtime runtime-network");
+    const runtime = unit("user", "roka-runtime");
+    expect(runtime).toContain("Requires=roka-runtime-network.service");
+    expect(runtime).toContain("After=roka-runtime-network.service");
+    expect(runtime).toContain("Type=notify");
     expect(runtime).toContain("WatchdogSec=30s");
     expect(network).toContain("WatchdogSec=30s");
-    expect(runtime).toContain("ExecStart=/usr/local/bin/tako-runtime runtime-enter");
-    expect(runtime).toContain("Environment=TAKO_RUNTIME_BINARY=/usr/local/bin/tako-runtime");
-    expect(runtime).not.toContain("NSENTER");
-    expect(runtime).toContain("ExecStartPost=/usr/local/libexec/tako/check-runtime");
+    expect(runtime).toContain("ExecStart=/usr/local/bin/roka-runtime runtime-enter");
+    expect(runtime).toContain("Environment=ROKA_RUNTIME_BINARY=/usr/local/bin/roka-runtime");
+    expect(network).toContain("Environment=ROKA_PEER_PORTS=$peer_ports");
+    expect(runtime).toContain("Environment=ROKA_PEER_PORTS=$peer_ports");
+    const grants = runtime.match(/^Environment='ROKA_BIND_RULES=(.*)'$/m)?.[1];
+    expect(JSON.parse(grants ?? "null")).toEqual([
+      { source: "$TAKO_HOME/apps/*/*/data/app", target: "*", writable: true },
+      { source: "$TAKO_HOME/shared/data/app", target: "/tako/shared-data", writable: true },
+      { source: "$TAKO_HOME/runtime/compose/*", target: "/run/tako" },
+      { source: "$TAKO_HOME/runtime/images/*", target: "/run/tako-images" },
+    ]);
     const ready = unit("system", "tako-runtime-ready");
     expect(ready).toContain("Requires=user@$tako_uid.service");
-    expect(ready).toContain("ExecStart=systemctl --user start tako-runtime.service");
+    expect(ready).toContain("ExecStart=systemctl --user start roka-runtime.service");
+    expect(ready).toContain("ExecStart=/usr/local/bin/roka-runtime runtime-ctl check");
     for (const service of [network, runtime, ready]) {
       expect(service).not.toContain("PartOf=tako-server");
       expect(service).toContain(
@@ -70,6 +80,22 @@ describe("OciRuntimeTests", () => {
       expect(service).toContain("NoNewPrivileges=yes");
       expect(service).toContain("CapabilityBoundingSet=\n");
       expect(service).not.toContain("AmbientCapabilities=");
+    }
+  });
+
+  test("rejects previous OCI runtime installations before provisioning", () => {
+    const guard = SOURCE.slice(SOURCE.indexOf("for legacy_unit in "), SOURCE.indexOf("# Never repurpose"));
+    const tmp = tempDir();
+    try {
+      const check = () => sh(guard.replaceAll("/etc/systemd/user/", `${tmp}/`));
+      writeFile(join(tmp, "roka-runtime.service"), "");
+      expectOk(check());
+      writeFile(join(tmp, "tako-runtime-network.service"), "");
+      const result = check();
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("previous Tako OCI runtime cannot be upgraded in place");
+    } finally {
+      removeTemp(tmp);
     }
   });
 
