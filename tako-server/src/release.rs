@@ -188,19 +188,28 @@ pub(crate) fn apply_release_runtime_to_config(
     config: &mut ProjectConfig,
     release_path: PathBuf,
 ) -> Result<(), String> {
+    let manifest = load_release_manifest(&release_path)?;
+    apply_release_manifest_to_config(config, &release_path, manifest)
+}
+
+pub(crate) fn apply_release_manifest_to_config(
+    config: &mut ProjectConfig,
+    release_path: &Path,
+    manifest: crate::app_command::ReleaseManifest,
+) -> Result<(), String> {
     // Release metadata can fail validation part-way through. Apply it to a
     // checkpoint so callers keep the previous runtime configuration on error.
     let mut next = config.clone();
-    apply_release_runtime_to_config_inner(&mut next, release_path)?;
+    apply_release_runtime_to_config_inner(&mut next, release_path, manifest)?;
     *config = next;
     Ok(())
 }
 
 fn apply_release_runtime_to_config_inner(
     config: &mut ProjectConfig,
-    release_path: PathBuf,
+    release_path: &Path,
+    manifest: crate::app_command::ReleaseManifest,
 ) -> Result<(), String> {
-    let manifest = load_release_manifest(&release_path)?;
     if config.compose.is_some() && manifest.release_kind != ReleaseKind::Compose {
         config.max_instances = crate::instances::default_max_instances_for_host();
         config.startup_timeout = ProjectConfig::default().startup_timeout;
@@ -244,8 +253,8 @@ fn apply_release_runtime_to_config_inner(
             port: manifest.container_options.port,
         };
     }
-    config.path = manifest.working_dir(&release_path)?;
-    if let Some(path) = public_assets::cache_root(&release_path, &manifest)? {
+    config.path = manifest.working_dir(release_path)?;
+    if let Some(path) = public_assets::cache_root(release_path, &manifest)? {
         config.path = path;
     }
     #[cfg(test)]

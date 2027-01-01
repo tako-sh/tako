@@ -135,30 +135,47 @@ impl StateStore {
             .map(|entry| {
                 let (key, value) = entry?;
                 let (name, environment) = key.value();
-                let row: AppRecord = serde_json::from_slice(value.value())?;
-                let config = ProjectConfig {
-                    name: name.into(),
-                    environment: environment.into(),
-                    version: row.version,
-                    secrets_digest: row.secrets_digest,
-                    http_generation: row.http_generation,
-                    install_key: row.install_key,
-                    min_instances: row.min_instances,
-                    max_instances: row.max_instances,
-                    source_ip: row.source_ip,
-                    compose_replicas: row.compose_replicas,
-                    stopped: row.stopped,
-                    compose_stopped: row.compose_stopped,
-                    ..Default::default()
-                };
-                Ok(PersistedApp {
-                    compose: row.compose,
-                    config,
-                    routes: row.routes,
-                })
+                decode_app(name, environment, value.value())
             })
             .collect()
     }
+
+    pub(crate) fn load_app(
+        &self,
+        deployment: &str,
+    ) -> Result<Option<PersistedApp>, StateStoreError> {
+        let (name, environment) =
+            tako_core::split_project_deployment_id(deployment).unwrap_or((deployment, ""));
+        let tx = self.db.begin_read()?;
+        tx.open_table(APPS)?
+            .get((name, environment))?
+            .map(|entry| decode_app(name, environment, entry.value()))
+            .transpose()
+    }
+}
+
+fn decode_app(name: &str, environment: &str, data: &[u8]) -> Result<PersistedApp, StateStoreError> {
+    let row: AppRecord = serde_json::from_slice(data)?;
+    let config = ProjectConfig {
+        name: name.into(),
+        environment: environment.into(),
+        version: row.version,
+        secrets_digest: row.secrets_digest,
+        http_generation: row.http_generation,
+        install_key: row.install_key,
+        min_instances: row.min_instances,
+        max_instances: row.max_instances,
+        source_ip: row.source_ip,
+        compose_replicas: row.compose_replicas,
+        stopped: row.stopped,
+        compose_stopped: row.compose_stopped,
+        ..Default::default()
+    };
+    Ok(PersistedApp {
+        compose: row.compose,
+        config,
+        routes: row.routes,
+    })
 }
 
 pub(super) fn upsert_app_on(

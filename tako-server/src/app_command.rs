@@ -85,7 +85,14 @@ pub(crate) fn load_release_manifest(release_dir: &Path) -> Result<ReleaseManifes
             e
         )
     })?;
-    let manifest: ReleaseManifest = serde_json::from_str(&content).map_err(|e| {
+    parse_release_manifest(&manifest_path, &content)
+}
+
+pub(crate) fn parse_release_manifest(
+    manifest_path: &Path,
+    content: &str,
+) -> Result<ReleaseManifest, String> {
+    let manifest: ReleaseManifest = serde_json::from_str(content).map_err(|e| {
         format!(
             "failed to parse deploy manifest {}: {}",
             manifest_path.display(),

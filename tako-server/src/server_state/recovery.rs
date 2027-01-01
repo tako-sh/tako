@@ -1,16 +1,58 @@
 use super::*;
 use crate::operations::RecoveryMode;
 use futures_util::{StreamExt, stream};
+use std::collections::{BTreeMap, BTreeSet};
 
 const STARTUP_PARALLELISM: usize = 8;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Restore {
     Startup(RecoveryMode),
     Resume,
 }
 
-type RestoredProjects = Vec<(Arc<crate::instances::Project>, bool)>;
+type RestoredProject = (Arc<crate::instances::Project>, bool);
+type RestoredProjects = Vec<RestoredProject>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PreparationRetry {
+    mode: RecoveryMode,
+    failures: u32,
+    due: std::time::Instant,
+    hold_routes: bool,
+}
+
+struct PrepareFailure {
+    reason: String,
+    retryable: bool,
+}
+
+impl PrepareFailure {
+    fn retryable(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            retryable: true,
+        }
+    }
+
+    fn permanent(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            retryable: false,
+        }
+    }
+}
+
+impl From<StateStoreError> for PrepareFailure {
+    fn from(error: StateStoreError) -> Self {
+        match error {
+            StateStoreError::Storage(_) | StateStoreError::WorkflowStoreUnavailable(_) => {
+                Self::retryable(error.to_string())
+            }
+            _ => Self::permanent(error.to_string()),
+        }
+    }
+}
 
 impl ServerState {
     #[cfg(test)]
@@ -154,272 +196,204 @@ impl ServerState {
             }
             return Ok(prepared);
         }
-        let mut errors = Vec::new();
-        // Interrupted Compose deployments whose candidates could not be
-        // removed. Their app is not started over containers left running.
-        let mut pending_cleanup_errors = HashMap::new();
-        let apps = self.state_store.load_apps()?;
         let exclusive = !matches!(mode, Restore::Startup(RecoveryMode::Successor));
         self.reconcile_workflow_workers(exclusive).await?;
-        if exclusive {
-            for (app, generation) in self.state_store.pending_http_deployments()? {
-                if let Err(error) = self.discard_http_deployment(&app, &generation).await {
-                    tracing::error!(%app, %error, "Could not remove interrupted HTTP deployment");
-                    errors.push(format!("{app}: {error}"));
-                }
-            }
-        }
-        let pending = self.state_store.pending_compose_deployments()?;
-        for (app, project) in pending {
-            self.restore_failures.write().remove(&app);
-            let existing = apps
-                .iter()
-                .find(|persisted| persisted.config.deployment_id() == app);
-            let was_compose = if let Some(persisted) = existing {
-                let mut config = persisted.config.clone();
-                let release_path = release_app_path(&self.runtime.data_dir, &config);
-                if let Err(error) = apply_release_runtime_to_config(&mut config, release_path) {
-                    // Missing/corrupt release metadata cannot establish who
-                    // owns these containers. Leave them and the recovery marker
-                    // intact so a running committed release is not destroyed.
-                    tracing::error!(%app, %error, "Cannot determine interrupted Compose deployment ownership");
-                    errors.push(format!("{app}: {error}"));
-                    continue;
-                }
-                config.compose.is_some()
-            } else {
-                false
-            };
-            // Existing Compose apps reconcile the committed release below.
-            // Interrupted first deployments (or standalone image -> Compose transitions)
-            // have no committed Compose owner and must leave no live candidates.
-            if !was_compose {
-                match tako_compose::cleanup_pending_project(&project).await {
-                    Ok(()) => {
-                        if let Err(error) = self.state_store.clear_compose_deployment(&app) {
-                            tracing::error!(%app, %error, "Could not clear interrupted Compose deployment marker");
-                            let message = format!(
-                                "could not clear interrupted Compose deployment marker: {error}"
-                            );
-                            errors.push(format!("{app}: {message}"));
-                            if existing.is_none() {
-                                self.record_restore_failure(&app, "", true, &message);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::error!(%app, %error, "Could not clean interrupted Compose deployment");
-                        let error =
-                            format!("could not remove an interrupted Compose deployment: {error}");
-                        if existing.is_none() {
-                            // A first deployment: no app restores below to report it.
-                            errors.push(format!("{app}: {error}"));
-                            self.record_restore_failure(&app, "", true, &error);
-                        } else {
-                            pending_cleanup_errors.insert(app, error);
-                        }
-                    }
-                }
-            }
-        }
-        if apps.is_empty() {
-            if strict && !errors.is_empty() {
-                return Err(StateStoreError::InvalidData(errors.join("; ")));
-            }
-            return Ok(prepared);
-        }
-
-        tracing::info!(apps = apps.len(), "Restoring apps from durable state");
-
-        for persisted in apps {
-            let mut config = persisted.config.clone();
-            let app_name = config.deployment_id();
-            let routes = persisted.routes.clone();
-            let errors_before = errors.len();
-            self.restore_failures.write().remove(&app_name);
-            if let Some(error) = pending_cleanup_errors.remove(&app_name) {
-                errors.push(format!("{app_name}: {error}"));
-            }
-
-            let release_path = release_app_path(&self.runtime.data_dir, &config);
-            if let Err(error) = apply_release_runtime_to_config(&mut config, release_path.clone()) {
-                tracing::error!(app = %app_name, "Failed to restore app config: {}", error);
-                errors.push(format!("{app_name}: {error}"));
-                self.record_persisted_restore_failure(&persisted.config, &error);
-                continue;
-            }
-            if let Err(error) =
-                crate::release::restore_public_cache(&self.runtime.data_dir, &config).await
+        let apps: BTreeMap<_, _> = self
+            .state_store
+            .load_apps()?
+            .into_iter()
+            .map(|row| (row.config.deployment_id(), row))
+            .collect();
+        let http: BTreeMap<_, _> = self
+            .state_store
+            .pending_http_deployments()?
+            .into_iter()
+            .collect();
+        let compose: BTreeMap<_, _> = self
+            .state_store
+            .pending_compose_deployments()?
+            .into_iter()
+            .collect();
+        let names: BTreeSet<_> = apps
+            .keys()
+            .chain(http.keys())
+            .chain(compose.keys())
+            .collect();
+        for name in names {
+            let lock = self.get_deploy_lock(name).await;
+            let _guard = lock.lock().await;
+            match self
+                .prepare_restored_project_locked(
+                    mode,
+                    name,
+                    apps.get(name),
+                    http.get(name).map(String::as_str),
+                    compose.get(name).map(String::as_str),
+                )
+                .await
             {
-                errors.push(format!("{app_name}: {error}"));
-                self.record_persisted_restore_failure(&persisted.config, &error);
-                continue;
-            }
-            if config.compose.is_none() {
-                if let Some((requested_instances, max_instances)) =
-                    clamp_instances_to_limit(&mut config)
-                {
-                    tracing::warn!(
-                        app = %app_name,
-                        requested_instances,
-                        max_instances,
-                        "Clamped restored app instance count to server maximum"
-                    );
+                Ok(project) => {
+                    self.restore_failures.write().remove(name);
+                    prepared.extend(project);
                 }
-            }
-            let http = matches!(
-                config.launch,
-                crate::instances::ProjectLaunch::Container { .. }
-            );
-            // An on-demand replica may still be serving traffic despite its
-            // minimum of zero. Reconnect it before deciding the app is idle.
-            let should_start = http || config.compose.is_some() || config.min_instances > 0;
-            match ensure_app_runtime_data_dirs(&self.runtime.data_dir, &app_name) {
-                Ok(paths) => inject_app_data_dir_env(&mut config.env_vars, &paths),
                 Err(error) => {
-                    tracing::error!(app = %app_name, "Failed to prepare app data dirs: {}", error);
-                    errors.push(format!("{app_name}: {error}"));
-                    self.record_persisted_restore_failure(&persisted.config, &error);
-                    continue;
+                    self.record_preparation_failure(
+                        mode,
+                        name,
+                        apps.get(name),
+                        compose.contains_key(name),
+                        &error,
+                    );
+                    if strict {
+                        return Err(StateStoreError::InvalidData(format!(
+                            "{name}: {}",
+                            error.reason
+                        )));
+                    }
                 }
             }
-            config.secrets = self.state_store.get_secrets(&app_name).unwrap_or_else(|e| {
-                tracing::warn!(app = %app_name, "Failed to read secrets: {}", e);
-                errors.push(format!("{app_name}: {e}"));
-                HashMap::new()
-            });
-            if http
-                && config.stopped
-                && !config.http_generation.is_empty()
-                && exclusive
-                && let Some(path) = config.env_vars.get(crate::release::TAKO_APP_DATA_DIR_ENV)
-                && let Err(error) = crate::container_runtime::cleanup_app_containers(path).await
-            {
-                errors.push(format!("{app_name}: {error}"));
-                self.record_persisted_restore_failure(&persisted.config, &error);
-                continue;
-            }
-            config.storages = self
-                .state_store
-                .get_storages(&app_name)
-                .unwrap_or_else(|e| {
-                    tracing::warn!(app = %app_name, "Failed to read storages: {}", e);
-                    errors.push(format!("{app_name}: {e}"));
-                    HashMap::new()
-                });
-            config.databases = match self.state_store.get_app_databases(&app_name) {
-                Ok(bindings) => bindings,
-                Err(e) => {
-                    tracing::error!(app = %app_name, "Failed to read database bindings: {}", e);
-                    errors.push(format!("{app_name}: {e}"));
-                    continue;
-                }
-            };
-            // Before the app's processes start, so they can reach them.
-            self.databases
-                .apply_bindings(&config.deployment_id(), &[&config.databases]);
-            if config.compose.is_some() {
-                // Re-bind the group's socket before re-attaching its SDK
-                // containers. They keep the stored token.
-                config.compose_token = self
-                    .state_store
-                    .get_compose_token(&app_name)
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(app = %app_name, "Failed to read the Compose SDK token: {}", e);
-                        errors.push(format!("{app_name}: {e}"));
-                        None
-                    });
-            }
-            if let Err(error) = self.prepare_container_sdk(&mut config) {
-                tracing::error!(app = %app_name, %error, "Failed to prepare the SDK runtime");
-                errors.push(format!("{app_name}: {error}"));
-            }
+        }
+        Ok(prepared)
+    }
 
-            // An app whose own state could not be read is not registered, so
-            // neither a request nor an operator can start it without that state.
-            if errors.len() > errors_before {
-                self.databases.remove_bindings(&app_name);
-                self.retire_sdk_socket(&app_name).await;
-                let error = app_restore_error(&app_name, &errors[errors_before..]);
-                self.record_persisted_restore_failure(&config, &error);
-                if strict {
-                    break;
+    /// Both startup and the periodic reconciler prepare the same committed
+    /// row under the deployment lock. An interrupted first deploy has
+    /// cleanup work but has no release to register.
+    async fn prepare_restored_project_locked(
+        &self,
+        mode: Restore,
+        app_name: &str,
+        persisted: Option<&crate::state_store::PersistedApp>,
+        pending_http: Option<&str>,
+        pending_compose: Option<&str>,
+    ) -> Result<Option<RestoredProject>, PrepareFailure> {
+        crate::release::validate_app_name(app_name).map_err(PrepareFailure::permanent)?;
+        let exclusive = !matches!(mode, Restore::Startup(RecoveryMode::Successor));
+        let mut config = if let Some(persisted) = persisted {
+            let mut config = persisted.config.clone();
+            crate::release::validate_release_version(&config.version)
+                .map_err(PrepareFailure::permanent)?;
+            let release_path = release_app_path(&self.runtime.data_dir, &config);
+            let manifest_path = release_path.join("app.json");
+            let content = std::fs::read_to_string(&manifest_path).map_err(|error| {
+                let reason = format!(
+                    "failed to read deploy manifest {}: {error}",
+                    manifest_path.display()
+                );
+                match error.kind() {
+                    std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::IsADirectory
+                    | std::io::ErrorKind::NotADirectory => PrepareFailure::permanent(reason),
+                    _ => PrepareFailure::retryable(reason),
                 }
-                continue;
+            })?;
+            let manifest = crate::app_command::parse_release_manifest(&manifest_path, &content)
+                .map_err(PrepareFailure::permanent)?;
+            crate::release::apply_release_manifest_to_config(&mut config, &release_path, manifest)
+                .map_err(PrepareFailure::permanent)?;
+            Some(config)
+        } else {
+            None
+        };
+
+        if exclusive && let Some(generation) = pending_http {
+            self.discard_http_deployment(app_name, generation)
+                .await
+                .map_err(|error| {
+                    PrepareFailure::retryable(format!(
+                        "could not remove an interrupted HTTP deployment: {error}"
+                    ))
+                })?;
+        }
+        if let Some(project) = pending_compose
+            && config
+                .as_ref()
+                .is_none_or(|config| config.compose.is_none())
+        {
+            let data = crate::release::app_runtime_data_paths(&self.runtime.data_dir, app_name);
+            if project != tako_compose::production_project(&data.app) {
+                return Err(PrepareFailure::permanent(
+                    "could not remove an interrupted Compose deployment: invalid project identity",
+                ));
             }
+            tako_compose::cleanup_pending_project(project)
+                .await
+                .map_err(|error| {
+                    PrepareFailure::retryable(format!(
+                        "could not remove an interrupted Compose deployment: {error}"
+                    ))
+                })?;
+            self.state_store.clear_compose_deployment(app_name)?;
+        }
+
+        let (Some(config), Some(persisted)) = (config.as_mut(), persisted) else {
+            return Ok(None);
+        };
+        let release_path = release_app_path(&self.runtime.data_dir, config);
+        let routes = &persisted.routes;
+        crate::release::restore_public_cache(&self.runtime.data_dir, config)
+            .await
+            .map_err(PrepareFailure::retryable)?;
+        if config.compose.is_none()
+            && let Some((requested_instances, max_instances)) = clamp_instances_to_limit(config)
+        {
+            tracing::warn!(app = %app_name, requested_instances, max_instances,
+                "Clamped restored app instance count to server maximum");
+        }
+        let http = matches!(
+            config.launch,
+            crate::instances::ProjectLaunch::Container { .. }
+        );
+        let data = ensure_app_runtime_data_dirs(&self.runtime.data_dir, app_name)
+            .map_err(PrepareFailure::retryable)?;
+        inject_app_data_dir_env(&mut config.env_vars, &data);
+        config.secrets = self.state_store.get_secrets(app_name)?;
+        config.storages = self.state_store.get_storages(app_name)?;
+        config.databases = self.state_store.get_app_databases(app_name)?;
+        if config.compose.is_some() {
+            config.compose_token = self.state_store.get_compose_token(app_name)?;
+        }
+        if http && config.stopped && !config.http_generation.is_empty() && exclusive {
+            crate::container_runtime::cleanup_app_containers(&data.app.to_string_lossy())
+                .await
+                .map_err(PrepareFailure::retryable)?;
+        }
+
+        self.databases
+            .apply_bindings(app_name, &[&config.databases]);
+        let result = async {
+            self.prepare_container_sdk(config).map_err(PrepareFailure::retryable)?;
 
             // An interrupted transition to Compose can leave the retired
             // standalone generation serving after the new commit.
             if config.compose.is_some() && !config.http_generation.is_empty() && exclusive {
-                if let Err(error) = self
-                    .discard_http_deployment(&app_name, &config.http_generation)
-                    .await
-                {
+                if let Err(error) = self.discard_http_deployment(app_name, &config.http_generation).await {
                     tracing::warn!(%app_name, %error, "Could not remove retired HTTP generation");
                 } else {
                     config.http_generation.clear();
-                    if let Err(error) = self.state_store.upsert_app(&config, &routes) {
-                        tracing::error!(app = %app_name, %error, "Failed to persist restored release state");
-                        errors.push(format!("{app_name}: {error}"));
-                        self.databases.remove_bindings(&app_name);
-                        self.retire_sdk_socket(&app_name).await;
-                        let error = app_restore_error(&app_name, &errors[errors_before..]);
-                        self.record_persisted_restore_failure(&persisted.config, &error);
-                        if strict {
-                            break;
-                        }
-                        continue;
-                    }
+                    self.state_store.upsert_app(config, routes)?;
                 }
             }
             if http && config.http_generation.is_empty() {
                 config.http_generation = nanoid::nanoid!(24);
-                if let Err(error) = self.state_store.upsert_app(&config, &routes) {
-                    tracing::error!(app = %app_name, %error, "Failed to persist restored release state");
-                    errors.push(format!("{app_name}: {error}"));
-                    self.databases.remove_bindings(&app_name);
-                    self.retire_sdk_socket(&app_name).await;
-                    let error = app_restore_error(&app_name, &errors[errors_before..]);
-                    self.record_persisted_restore_failure(&persisted.config, &error);
-                    if strict {
-                        break;
-                    }
-                    continue;
-                }
+                self.state_store.upsert_app(config, routes)?;
             }
+
             let app = self.project_manager.register_project(config.clone());
             self.load_balancer.register_project(app.clone());
+            self.routes.write().set_config_routes(config, routes.clone());
 
-            {
-                let mut route_table = self.routes.write();
-                route_table.set_config_routes(&config, routes);
-            }
-
-            if config.stopped && config.compose.is_none() {
-                app.set_state(ProjectState::Stopped);
-                self.cold_start.mark_failed(&app_name, "app_stopped");
-                if let Err(error) = self
-                    .finalize_release_inner(&app_name, &config.version)
-                    .await
-                {
-                    tracing::warn!(app = %app_name, %error, "Could not finalize restored release");
-                }
-                continue;
-            }
-            if !config.stopped
-                && let Err(error) = self.try_sync_app_workflows(&app_name, &release_path).await
-            {
+            if !config.stopped && let Err(error) = self.try_sync_app_workflows(app_name, &release_path).await {
                 if let StateStoreError::WorkflowStoreUnavailable(_) = error {
-                    // A cold Compose worker needs its schedule endpoint at
-                    // boot. Defer just this group, without holding up other
-                    // apps or the management socket during broker election.
+                    // Cold Compose workers need their schedules endpoint at
+                    // boot. Reattach healthy HTTP services while it recovers.
                     let defer = mode == Restore::Startup(RecoveryMode::Primary)
-                        && config.compose.is_some()
-                        && self.databases.kv.uses_broker();
-                    tracing::warn!(app = %app_name, %error, defer, "Workflow store unavailable, retrying in the background");
+                        && config.compose.is_some() && self.databases.kv.uses_broker();
+                    tracing::warn!(%app_name, %error, defer, "Workflow store unavailable, retrying in the background");
                     self.workflows_waiting.lock().insert(
-                        app_name.clone(),
-                        crate::server_state::WaitingWorkflows {
+                        app_name.to_owned(),
+                        WaitingWorkflows {
                             version: config.version.clone(),
                             release_path: release_path.clone(),
                             fresh_revision: false,
@@ -428,68 +402,206 @@ impl ServerState {
                     );
                     if defer {
                         app.set_state(ProjectState::Deploying);
-                        if let Err(error) = self
-                            .project_manager
-                            .spawner()
-                            .adopt_compose_ingresses(&app)
-                            .await
-                        {
+                        if let Err(error) = self.project_manager.spawner().adopt_compose_ingresses(&app).await {
                             tracing::warn!(app = %app_name, %error, "Waiting for full Compose recovery");
                         }
-                        continue;
+                        return Ok(None);
                     }
                 } else {
-                    errors.push(format!("{app_name}: {error}"));
+                    self.project_manager.remove_project(app_name);
+                    self.load_balancer.unregister_app(app_name);
+                    self.routes.write().remove_app_routes(app_name);
+                    return Err(error.into());
                 }
             }
-            if strict && !errors.is_empty() {
-                break;
-            }
-            // Without strict mode the other apps still restore. This one is
-            // unregistered again, as if its state had failed to read: nothing
-            // has started it yet, and a cold start must not.
-            if errors.len() > errors_before {
-                self.project_manager.remove_project(&app_name);
-                self.load_balancer.unregister_app(&app_name);
-                self.routes.write().remove_app_routes(&app_name);
-                self.databases.remove_bindings(&app_name);
-                self.retire_sdk_socket(&app_name).await;
-                let error = app_restore_error(&app_name, &errors[errors_before..]);
-                self.record_persisted_restore_failure(&config, &error);
-                continue;
-            }
-
-            if should_start {
-                let cold_start = if http {
-                    exclusive
-                } else {
-                    mode == Restore::Startup(RecoveryMode::Primary)
-                };
-                prepared.push((app, cold_start));
+            if config.stopped && config.compose.is_none() {
+                app.set_state(ProjectState::Stopped);
+                self.cold_start.mark_failed(app_name, "app_stopped");
+            } else if http || config.compose.is_some() || config.min_instances > 0 {
+                let cold_start = if http { exclusive } else { mode == Restore::Startup(RecoveryMode::Primary) };
+                return Ok(Some((app, cold_start)));
             } else {
                 app.set_state(ProjectState::Idle);
-                self.cold_start.reset(&app_name);
-                if let Err(error) = self
-                    .finalize_release_inner(&app_name, &config.version)
-                    .await
-                {
-                    tracing::warn!(app = %app_name, %error, "Could not finalize restored release");
-                }
-                tracing::info!(app = %app_name, "Restored on-demand app in idle state");
+                self.cold_start.reset(app_name);
             }
+            if let Err(error) = self.finalize_release_locked(app_name, &config.version).await {
+                tracing::warn!(%app_name, %error, "Could not finalize restored release");
+            }
+            Ok(None)
+        }.await;
+        if result.is_err() {
+            self.databases.remove_bindings(app_name);
+            self.retire_sdk_socket(app_name).await;
+        }
+        result
+    }
+
+    pub(crate) fn routes_awaiting_preparation(&self) -> BTreeSet<String> {
+        self.restore_failures
+            .read()
+            .iter()
+            .filter(|(app, failure)| {
+                failure.retry.is_some_and(|retry| retry.hold_routes)
+                    && self.project_manager.get_project(app).is_none()
+            })
+            .map(|(app, _)| app.clone())
+            .collect()
+    }
+
+    pub(crate) fn retry_preparations(
+        self: &Arc<Self>,
+        now: std::time::Instant,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        self.restore_failures
+            .read()
+            .iter()
+            .filter(|(_, failure)| failure.retry.is_some_and(|retry| retry.due <= now))
+            .map(|(app, _)| {
+                let state = self.clone();
+                let app = app.clone();
+                tokio::spawn(async move { state.retry_preparation(&app, now).await })
+            })
+            .collect()
+    }
+
+    async fn retry_preparation(&self, name: &str, now: std::time::Instant) {
+        let Ok(_spawning) = self.spawn_gate.try_read() else {
+            return;
+        };
+        let lock = self.get_deploy_lock(name).await;
+        // Publish ownership before releasing management admission so an
+        // operator command cannot hold the host lock waiting on this retry.
+        let Ok(management) = self.management_lock.try_lock() else {
+            return;
+        };
+        let Ok(_guard) = lock.try_lock() else {
+            return;
+        };
+        if self.is_draining() {
+            return;
+        }
+        let Some(retry) = self
+            .restore_failures
+            .read()
+            .get(name)
+            .and_then(|failure| failure.retry)
+            .filter(|retry| retry.due <= now)
+        else {
+            return;
+        };
+        if self.project_manager.get_project(name).is_some() {
+            self.restore_failures.write().remove(name);
+            return;
         }
 
-        if strict && !errors.is_empty() {
-            return Err(StateStoreError::InvalidData(errors.join("; ")));
+        let spawner = self.project_manager.spawner();
+        spawner.begin_recovery([name.to_owned()]);
+        drop(management);
+        let mode = Restore::Startup(retry.mode);
+        let mut persisted = None;
+        let mut pending_compose = None;
+        let result = async {
+            persisted = self.state_store.load_app(name)?;
+            let pending_http = self
+                .state_store
+                .pending_http_deployments()?
+                .into_iter()
+                .find(|(app, _)| app == name)
+                .map(|(_, generation)| generation);
+            pending_compose = self
+                .state_store
+                .pending_compose_deployments()?
+                .into_iter()
+                .find(|(app, _)| app == name)
+                .map(|(_, project)| project);
+            self.prepare_restored_project_locked(
+                mode,
+                name,
+                persisted.as_ref(),
+                pending_http.as_deref(),
+                pending_compose.as_deref(),
+            )
+            .await
         }
-        if !errors.is_empty() {
-            tracing::error!(
-                failed = errors.len(),
-                detail = %errors.join("; "),
-                "Some persisted apps failed to restore; other apps remain available"
-            );
+        .await;
+        match result {
+            Ok(prepared) => {
+                self.restore_failures.write().remove(name);
+                if let Some((app, cold_start)) = prepared {
+                    if !app.config.read().databases.is_empty()
+                        && let Err(error) = self.proxy_progress.wait_for_bindings().await
+                    {
+                        tracing::warn!(app = %name, %error, "Proxy has not confirmed restored SQL bindings");
+                    }
+                    if !self.is_draining() {
+                        let _ = self.start_restored_project_locked(&app, cold_start).await;
+                    }
+                    spawner.finish_project_recovery(&app, &lock, &self.proxy_progress);
+                    return;
+                }
+            }
+            Err(error) => {
+                self.record_preparation_failure(
+                    mode,
+                    name,
+                    persisted.as_ref(),
+                    pending_compose.is_some(),
+                    &error,
+                );
+            }
         }
-        Ok(prepared)
+        spawner.cancel_recovery(name);
+    }
+
+    fn record_preparation_failure(
+        &self,
+        mode: Restore,
+        name: &str,
+        persisted: Option<&crate::state_store::PersistedApp>,
+        pending_compose: bool,
+        error: &PrepareFailure,
+    ) {
+        tracing::warn!(app = %name, error = %error.reason, retry = error.retryable && mode != Restore::Resume,
+            "Could not prepare project during recovery");
+        let mut failures = self.restore_failures.write();
+        let previous = failures.get(name);
+        let failures_count = previous
+            .and_then(|failure| failure.retry)
+            .map_or(1, |retry| retry.failures.saturating_add(1));
+        let retry = match mode {
+            Restore::Startup(mode) if error.retryable => Some(PreparationRetry {
+                mode,
+                failures: failures_count,
+                due: std::time::Instant::now() + crate::instances::restart_backoff(failures_count),
+                hold_routes: persisted.map_or_else(
+                    || {
+                        previous
+                            .and_then(|failure| failure.retry)
+                            .is_some_and(|retry| retry.hold_routes)
+                    },
+                    |persisted| !persisted.config.stopped,
+                ),
+            }),
+            _ => None,
+        };
+        let version = persisted
+            .map(|row| row.config.version.as_str())
+            .or_else(|| previous.map(|failure| failure.version.as_str()))
+            .unwrap_or_default()
+            .to_owned();
+        let compose = persisted.map_or(
+            pending_compose || previous.is_some_and(|failure| failure.compose),
+            |row| row.compose,
+        );
+        failures.insert(
+            name.to_owned(),
+            RestoreFailure {
+                version,
+                compose,
+                error: format!("Restore failed: {}", error.reason),
+                retry,
+            },
+        );
     }
 
     /// Both workflow and inventory retries can encounter containers still
@@ -565,38 +677,6 @@ impl ServerState {
         Ok(())
     }
 
-    /// An app a restore could not register keeps no routes or instances, so
-    /// status reports it from here rather than from the app manager.
-    fn record_restore_failure(
-        &self,
-        app_name: &str,
-        version: &str,
-        compose: bool,
-        error: &impl std::fmt::Display,
-    ) {
-        self.restore_failures.write().insert(
-            app_name.to_string(),
-            super::RestoreFailure {
-                version: version.to_string(),
-                compose,
-                error: format!("Restore failed: {error}"),
-            },
-        );
-    }
-
-    fn record_persisted_restore_failure(
-        &self,
-        config: &crate::instances::ProjectConfig,
-        error: &impl std::fmt::Display,
-    ) {
-        self.record_restore_failure(
-            &config.deployment_id(),
-            &config.version,
-            config.compose.is_some(),
-            error,
-        );
-    }
-
     pub async fn persist_app_state(&self, app_name: &str) -> Result<(), StateStoreError> {
         let Some(app) = self.project_manager.get_project(app_name) else {
             return Ok(());
@@ -608,14 +688,4 @@ impl ServerState {
         };
         self.state_store.upsert_app(&config, &routes)
     }
-}
-
-/// This app's entries of the run-wide error list, without their app prefix.
-fn app_restore_error(app_name: &str, errors: &[String]) -> String {
-    let prefix = format!("{app_name}: ");
-    errors
-        .iter()
-        .map(|error| error.strip_prefix(&prefix).unwrap_or(error))
-        .collect::<Vec<_>>()
-        .join("; ")
 }

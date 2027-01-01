@@ -5,6 +5,8 @@ description: "Deploy an existing Compose stack to one or more servers with persi
 
 A Compose project is an **application group**. Tako deploys and rolls back its services together. Add `x-tako` to an HTTP service to give it routes, replicas and its own readiness checks. Set `sdk: true` on services that need the [Tako SDK](#use-the-tako-sdk-in-compose-services), including workflow workers. Ordinary services such as databases and caches share project networks and volumes.
 
+If you switch a running standalone project to Compose under the same name, plan a maintenance window. An agent crash during that first cutover can interrupt traffic. Keep the previous release available for rollback.
+
 ## Configure a stack
 
 Point `[compose].file` at your service definition. Package application files and static configuration in the image. For example, to provide an nginx configuration, put `COPY config/nginx.conf /etc/nginx/nginx.conf` in the service's Dockerfile.

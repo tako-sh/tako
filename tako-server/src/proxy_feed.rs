@@ -235,7 +235,7 @@ struct Snapshot {
 impl Snapshot {
     fn capture(state: &ServerState) -> Self {
         let recovering = state.recovering_routes.load(Ordering::Acquire);
-        let mut restoring_projects = BTreeSet::new();
+        let mut restoring_projects = state.routes_awaiting_preparation();
         let manager = state.project_manager();
         let spawner = manager.spawner();
         let mut apps = BTreeMap::new();
@@ -243,7 +243,9 @@ impl Snapshot {
             let Some(app) = manager.get_project(&id) else {
                 continue;
             };
-            if spawner.restoring(&id) || app.startup_retry.lock().is_some() {
+            if !app.config.read().stopped
+                && (spawner.restoring(&id) || app.startup_retry.lock().is_some())
+            {
                 restoring_projects.insert(id);
                 continue;
             }

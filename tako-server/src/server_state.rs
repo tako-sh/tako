@@ -10,7 +10,7 @@ pub(crate) use workflows::WorkflowBindings;
 use crate::container_runtime::{build_container_run_env, release_image, role_service};
 use crate::instances::{ProjectManager, clamp_instances_to_limit};
 use crate::lb::LoadBalancer;
-use crate::release::{apply_release_runtime_to_config, release_app_path};
+use crate::release::release_app_path;
 use crate::release::{ensure_app_runtime_data_dirs, inject_app_data_dir_env};
 use crate::routing::RouteTable;
 use crate::socket::{ProjectState, Response};
@@ -135,8 +135,8 @@ pub struct ServerState {
     /// Hosted databases and the database bindings of apps on this server.
     pub(crate) databases: Arc<crate::databases::Databases>,
     /// Apps in durable state that the last restore could not register, by
-    /// deployment ID. Status and the app list report them until a deploy
-    /// registers the app or a delete removes it.
+    /// deployment ID. Status and the app list report them until a recovery,
+    /// deployment or deletion resolves the failure.
     pub(crate) restore_failures: SyncRwLock<HashMap<String, RestoreFailure>>,
     /// Releases waiting for workflow storage, keyed by deployment ID.
     /// Standalone apps can already serve while a retry is pending.
@@ -162,6 +162,7 @@ pub(crate) struct RestoreFailure {
     pub(crate) version: String,
     pub(crate) compose: bool,
     pub(crate) error: String,
+    retry: Option<recovery::PreparationRetry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

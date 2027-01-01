@@ -35,6 +35,7 @@ pub use logger::{
 pub use manager::ProjectManager;
 pub use network::*;
 pub use project::{InstanceEvent, Project};
+pub(crate) use recovery::restart_backoff;
 pub use rolling::*;
 pub use spawner::*;
 

@@ -46,6 +46,10 @@ impl Spawner {
         self.predecessors.lock().contains_key(name)
     }
 
+    pub(crate) fn cancel_recovery(&self, name: &str) {
+        self.predecessors.lock().remove(name);
+    }
+
     fn defer_removal(&self, app: &Project, replica: &DetachedContainer) -> bool {
         let mut guard = self.predecessors.lock();
         let Some(pending) = guard.get_mut(&app.name()) else {

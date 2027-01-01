@@ -98,6 +98,116 @@ fn restart_count(app: &Project) -> u32 {
         .map_or(0, |status| status.restart_count)
 }
 
+fn cache_restore_fixture(state: &ServerState, name: &str, stopped: bool) -> std::path::PathBuf {
+    let config = ProjectConfig {
+        name: name.into(),
+        environment: "production".into(),
+        version: "v1".into(),
+        min_instances: u32::from(stopped),
+        stopped,
+        ..Default::default()
+    };
+    let release = crate::release::app_release_root(
+        &state.runtime_config().data_dir,
+        &config.deployment_id(),
+        &config.version,
+    );
+    let image = crate::container_runtime::TEST_IMAGE;
+    std::fs::create_dir_all(&release).unwrap();
+    std::fs::write(
+        release.join("app.json"),
+        serde_json::json!({
+            "protocol_version": tako_core::PROTOCOL_VERSION,
+            "release_kind": "container",
+            "app_name": name,
+            "environment": "production",
+            "version": "v1",
+            "container_image_id": image,
+            "container_options": {"port": 3000, "sdk": false},
+            "public_dir": "/public",
+            "idle_timeout": 300,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(release.join("test-command.json"), br#"["/bin/true"]"#).unwrap();
+    state
+        .state_store
+        .upsert_app(&config, &[format!("{name}.localhost")])
+        .unwrap();
+    release.join(format!(
+        ".static-{}",
+        image.strip_prefix("sha256:").unwrap()
+    ))
+}
+
+#[tokio::test]
+async fn failed_preparation_retries_with_backoff_and_keeps_operator_stop_intent() {
+    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
+    let state = test_state(dir.path());
+    let idle_cache = cache_restore_fixture(&state, "idle", false);
+    let stopped_cache = cache_restore_fixture(&state, "stopped", true);
+    for cache in [&idle_cache, &stopped_cache] {
+        // Even with a runtime available, an incomplete cache cannot be published.
+        std::fs::write(cache, b"incomplete").unwrap();
+    }
+    state.restore_from_state_store().await.unwrap();
+    assert!(state.project_manager.list_projects().is_empty());
+    assert_eq!(
+        state.routes_awaiting_preparation(),
+        std::collections::BTreeSet::from(["idle/production".to_owned()])
+    );
+
+    let attempt = Instant::now();
+    tick(&state, attempt).await;
+    for cache in [&idle_cache, &stopped_cache] {
+        std::fs::remove_file(cache).unwrap();
+        std::fs::create_dir(cache).unwrap();
+    }
+    tick(&state, attempt).await;
+    assert!(
+        state.project_manager.list_projects().is_empty(),
+        "preparation retried before its deadline"
+    );
+    tick_after_backoff(&state).await;
+
+    let idle = state
+        .project_manager
+        .get_project("idle/production")
+        .unwrap();
+    assert_eq!(idle.state(), ProjectState::Idle);
+    assert_eq!(
+        state.routes.read().routes_for_app(&idle.name()),
+        ["idle.localhost"]
+    );
+    let stopped = state
+        .project_manager
+        .get_project("stopped/production")
+        .unwrap();
+    assert_eq!(stopped.state(), ProjectState::Stopped);
+    assert!(idle.get_instances().is_empty());
+    assert!(stopped.get_instances().is_empty());
+    assert!(state.restore_failures.read().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_release_metadata_remains_reported_without_automatic_restart() {
+    let dir = crate::isolation::fixture::TestDataDir::new().unwrap();
+    let state = test_state(dir.path());
+    let cache = cache_restore_fixture(&state, "invalid", false);
+    std::fs::write(cache.with_file_name("app.json"), b"invalid JSON").unwrap();
+    state.restore_from_state_store().await.unwrap();
+    let app = "invalid/production";
+    assert!(
+        state.restore_failures.read()[app]
+            .error
+            .contains("failed to parse deploy manifest")
+    );
+    assert!(state.routes_awaiting_preparation().is_empty());
+    assert!(reconcile_instances(&state, Instant::now() + Duration::from_secs(31)).is_empty());
+    assert!(state.project_manager.get_project(app).is_none());
+}
+
 #[tokio::test]
 async fn failed_initial_restore_retries_without_an_instance_or_health_event() {
     let dir = crate::isolation::fixture::TestDataDir::new().unwrap();

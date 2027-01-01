@@ -512,19 +512,22 @@ pub(crate) fn reconcile_instances(
     if state.is_draining() {
         return Vec::new();
     }
+    let mut tasks = state.retry_preparations(now);
     let spawner = state.project_manager.spawner();
-    state
-        .project_manager
-        .list_projects()
-        .iter()
-        .filter(|name| !spawner.restoring(name))
-        .filter_map(|name| state.project_manager.get_project(name))
-        .filter(|app| needs_recovery(app, now))
-        .map(|app| {
-            let state = state.clone();
-            tokio::spawn(async move { recover_app(&state, &app, now).await })
-        })
-        .collect()
+    tasks.extend(
+        state
+            .project_manager
+            .list_projects()
+            .iter()
+            .filter(|name| !spawner.restoring(name))
+            .filter_map(|name| state.project_manager.get_project(name))
+            .filter(|app| needs_recovery(app, now))
+            .map(|app| {
+                let state = state.clone();
+                tokio::spawn(async move { recover_app(&state, &app, now).await })
+            }),
+    );
+    tasks
 }
 
 /// How long an operator operation waits for background work to release the
