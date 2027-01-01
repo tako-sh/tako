@@ -67,6 +67,8 @@ Apps retain separate Unix users. Tako grants shared-directory access through the
 
 If the entire broker was lost, [recover broker history](#recover-broker-history) before deploying apps and follow the [KV recovery procedure for total broker loss](/kv/#recover-after-total-broker-loss).
 
+Before moving a database or KV store, check that every environment that binds it uses the same backup destination. An environment without an override uses network storage. If the original server cannot confirm the destination and the buckets differ, restore stops. Verify which bucket holds the latest backup and set the store’s `backup` override accordingly.
+
 1. Enroll the replacement server in the network. Restore access to the app's backup configuration and storage credentials.
 2. Recover each hosted database with `tako db restore <name> --server <new-server>`, and each KV store with `tako kv restore <name> --server <new-server>`. Each keeps its name and points its network record at the new server. Restore requires a confirmed backup. If the broker still has quorum, deployed apps with valid grants may still have access to the namespace. Avoid deleting the record while recovering the administrative server.
 3. Deploy the app to the replacement server.

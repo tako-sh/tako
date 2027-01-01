@@ -429,13 +429,15 @@ impl Context {
         Ok(key.to_string())
     }
 
-    /// The backup storages of the environments that use the database, by
-    /// environment. Deploys configure the corresponding backup destination.
-    fn backup_storages(
+    /// A deployment without an override selects network storage. Include
+    /// that destination when comparing environments during a move.
+    fn backup_storage(
         &self,
         record: &DatabaseRecord,
-    ) -> Result<Vec<(String, tako_core::StorageBinding)>, Box<dyn std::error::Error>> {
+        source: Option<tako_core::BackupDestination>,
+    ) -> Result<Option<tako_core::StorageBinding>, Box<dyn std::error::Error>> {
         let mut storages = Vec::new();
+        let mut uses_network = false;
         let name = record.name.as_str();
         let users = database_users(&self.config, &self.network, record.engine)
             .remove(name)
@@ -443,6 +445,7 @@ impl Context {
         for env in users.environments {
             if crate::commands::storage::database_backup_setting(&self.config, env, name).is_none()
             {
+                uses_network = true;
                 continue;
             }
             let secrets = project_context::ProjectContext {
@@ -460,26 +463,32 @@ impl Context {
                 storages.push((env.to_owned(), storage));
             }
         }
-        Ok(storages)
-    }
-
-    /// The storage that holds the database's backups. See
-    /// [`choose_backup_storage`].
-    fn backup_storage(
-        &self,
-        record: &DatabaseRecord,
-        source: Option<tako_core::BackupDestination>,
-    ) -> Result<Option<tako_core::StorageBinding>, Box<dyn std::error::Error>> {
-        let candidates = self.backup_storages(record)?;
-        if candidates.is_empty() {
+        if storages.is_empty() && source.is_none() {
             // The destination server resolves the network credentials.
             return Ok(None);
         }
-        Ok(Some(choose_backup_storage(
-            &record.name,
-            candidates,
-            source,
-        )?))
+        if source.as_ref().is_some_and(|dest| {
+            storages
+                .iter()
+                .any(|(_, storage)| tako_core::BackupDestination::of(storage) == *dest)
+        }) {
+            return Ok(choose_backup_storage(name, storages, source, None)?);
+        }
+        let network = if uses_network || storages.is_empty() {
+            use tako_network::shared::{NETWORK_STORE, RecordKind};
+            let alias = self.alias()?;
+            let records = tokio::task::block_in_place(|| {
+                crate::network::records::read(&alias, RecordKind::NetworkStorage, false)
+            })?;
+            let value = records
+                .get(NETWORK_STORE)
+                .ok_or("No network storage connected.")?;
+            let binding = serde_json::from_str::<tako_core::StorageBinding>(value)?;
+            Some(tako_core::BackupDestination::of(&binding))
+        } else {
+            None
+        };
+        Ok(choose_backup_storage(name, storages, source, network)?)
     }
 }
 
@@ -545,16 +554,17 @@ fn choose_backup_storage(
     name: &str,
     storages: Vec<(String, tako_core::StorageBinding)>,
     source: Option<tako_core::BackupDestination>,
-) -> Result<tako_core::StorageBinding, String> {
+    network: Option<tako_core::BackupDestination>,
+) -> Result<Option<tako_core::StorageBinding>, String> {
     let location = tako_core::BackupDestination::of;
-    if storages.is_empty() {
-        return Err("Recovering onto another server needs a backup storage: set [envs.<env>].backup.storage, or `backup` in [db.<name>] or [kv.<name>], in tako.toml.".into());
-    }
     if let Some(source) = source {
+        if network.as_ref() == Some(&source) {
+            return Ok(None);
+        }
         return storages
             .into_iter()
             .find(|(_, storage)| location(storage) == source)
-            .map(|(_, storage)| storage)
+            .map(|(_, storage)| Some(storage))
             .ok_or_else(|| {
                 format!(
                     "The backups of {name} are in bucket {} at {} (region {}, {} addressing), which no environment that binds it uses as its backup storage.",
@@ -565,25 +575,27 @@ fn choose_backup_storage(
                 )
             });
     }
-    let mut locations: Vec<tako_core::BackupDestination> = Vec::new();
-    for (_, storage) in &storages {
-        let here = location(storage);
-        if !locations.contains(&here) {
-            locations.push(here);
+    let expected = network
+        .clone()
+        .or_else(|| storages.first().map(|(_, s)| location(s)))
+        .ok_or("No backup destination configured.")?;
+    if storages
+        .iter()
+        .any(|(_, storage)| location(storage) != expected)
+    {
+        let mut envs: Vec<_> = storages.iter().map(|(env, _)| env.as_str()).collect();
+        if network.is_some() {
+            envs.push("network default");
         }
-    }
-    if locations.len() > 1 {
-        let envs: Vec<_> = storages.iter().map(|(env, _)| env.as_str()).collect();
         return Err(format!(
             "The environments that bind {name} ({}) back it up to different storages, and its server does not answer to say which holds its backups. Set `backup = \"<storage>\"` in its [db.{name}] or [kv.{name}] table to the one that does.",
             envs.join(", ")
         ));
     }
-    Ok(storages
-        .into_iter()
-        .next()
-        .map(|(_, s)| s)
-        .expect("checked non-empty"))
+    if network.is_some() {
+        return Ok(None);
+    }
+    Ok(storages.into_iter().next().map(|(_, storage)| storage))
 }
 
 pub(crate) async fn send<T: DeserializeOwned>(
@@ -2304,19 +2316,22 @@ mod tests {
             ]
         };
         let source = |bucket: &str| Some(tako_core::BackupDestination::of(&storage(bucket)));
-        let chosen = choose_backup_storage("shop", storages(), source("staging-backups")).unwrap();
+        let chosen = choose_backup_storage("shop", storages(), source("staging-backups"), None)
+            .unwrap()
+            .unwrap();
         assert_eq!(chosen.bucket.as_deref(), Some("staging-backups"));
-        let error = choose_backup_storage("shop", storages(), source("elsewhere")).unwrap_err();
+        let error =
+            choose_backup_storage("shop", storages(), source("elsewhere"), None).unwrap_err();
         assert!(error.contains("no environment that binds it"), "{error}");
         // Without the server, the environments must agree.
-        let error = choose_backup_storage("shop", storages(), None).unwrap_err();
+        let error = choose_backup_storage("shop", storages(), None, None).unwrap_err();
         assert!(error.contains("production, staging"), "{error}");
         let agreed = vec![
             ("production".to_owned(), storage("shared")),
             ("staging".to_owned(), storage("shared")),
         ];
-        assert!(choose_backup_storage("shop", agreed, None).is_ok());
-        assert!(choose_backup_storage("shop", Vec::new(), None).is_err());
+        assert!(choose_backup_storage("shop", agreed, None, None).is_ok());
+        assert!(choose_backup_storage("shop", Vec::new(), None, None).is_err());
         // The same bucket and endpoint in another region, or addressed
         // another way, is another location.
         let mut regional = storage("shared");
@@ -2332,10 +2347,35 @@ mod tests {
             "shop",
             differing.clone(),
             Some(tako_core::BackupDestination::of(&regional)),
+            None,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(chosen.region.as_deref(), Some("eu-west-1"));
-        assert!(choose_backup_storage("shop", differing, None).is_err());
+        assert!(choose_backup_storage("shop", differing, None, None).is_err());
+    }
+
+    #[test]
+    fn restore_counts_the_network_default_when_another_environment_overrides_it() {
+        let custom = || vec![("staging".into(), storage("custom"))];
+        let network = Some(tako_core::BackupDestination::of(&storage("network")));
+        let error = choose_backup_storage("shop", custom(), None, network.clone()).unwrap_err();
+        assert!(error.contains("network default"), "{error}");
+        assert!(
+            choose_backup_storage("shop", custom(), network.clone(), network.clone())
+                .unwrap()
+                .is_none()
+        );
+        let explicit = Some(tako_core::BackupDestination::of(&storage("custom")));
+        let chosen = choose_backup_storage("shop", custom(), explicit.clone(), network)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen.bucket.as_deref(), Some("custom"));
+        assert!(
+            choose_backup_storage("shop", custom(), None, explicit)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
