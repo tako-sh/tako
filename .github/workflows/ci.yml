@@ -40,7 +40,7 @@ jobs:
 
       - name: Build the server helpers
         run: |
-          sudo sh scripts/ci-apt.sh gperf
+          sudo sh scripts/ci-apt.sh gperf nasm
           sh scripts/build-roka.sh
           cargo build --locked -p tako-network-helper -p tako-server --bin tako-network --bin tako-updater
           mkdir -p .fixture-bin
