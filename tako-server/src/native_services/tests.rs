@@ -171,8 +171,13 @@ fn add_server(
     let request = keys
         .enrollment_request(None, DeviceKind::Server, name.parse().unwrap())
         .unwrap();
-    let (challenge, pending) =
-        WgChallenge::begin(&request, registry.network.id.clone(), created_at, 60).unwrap();
+    let (challenge, pending) = WgChallenge::begin(
+        &request,
+        registry.network.id.clone(),
+        created_at,
+        created_at + 60,
+    )
+    .unwrap();
     let verified = pending
         .verify(
             &keys
@@ -529,5 +534,75 @@ fn private_service_address_books_fail_loudly_when_full() {
             .unwrap()
             .hosts
             .contains_key(&"overflow/production".parse().unwrap())
+    );
+}
+
+#[test]
+fn image_retirement_uses_the_signed_revocation_time_and_exact_identity() {
+    let (mut registry, keys, mut directory) = fixture();
+    let admin = registry.network.initial_admin.clone();
+    let first = add_server(&mut registry, "edge", 2, &keys, admin.clone());
+    let first_id = first
+        .device_id(&registry.network.id, DeviceKind::Server)
+        .unwrap();
+    let grace = crate::operations::OLD_RELEASE_RETENTION;
+    // A long-offline server has no leases and still owns its images.
+    let revoked_at = grace.as_secs() + 10;
+    directory.replace(&registry, &[], revoked_at).unwrap();
+    assert!(
+        directory
+            .revoked_servers(revoked_at, grace)
+            .next()
+            .is_none()
+    );
+    let denial = registry
+        .plan_revocation(
+            tako_network::RevocationId::random().unwrap(),
+            &admin,
+            &first_id,
+            revoked_at,
+            &keys,
+            admin.clone(),
+        )
+        .unwrap();
+    registry.revocations.push(denial);
+    let replacement = add_server(&mut registry, "edge", revoked_at + 1, &keys, admin);
+    assert_ne!(
+        replacement
+            .device_id(&registry.network.id, DeviceKind::Server)
+            .unwrap(),
+        first_id
+    );
+    let deadline = revoked_at + grace.as_secs();
+    directory.replace(&registry, &[], deadline - 1).unwrap();
+    assert_eq!(
+        directory
+            .revoked_servers(deadline - 1, Duration::ZERO)
+            .next(),
+        Some(&first_id)
+    );
+    assert!(
+        directory
+            .revoked_servers(deadline - 1, grace)
+            .next()
+            .is_none()
+    );
+    // A restarted agent derives the deadline from membership, not first observation.
+    let mut restarted = ServiceDirectory::new(
+        registry.network.id.clone(),
+        registry.network.initial_admin.clone(),
+    );
+    restarted.replace(&registry, &[], deadline).unwrap();
+    assert_eq!(
+        restarted
+            .revoked_servers(deadline, grace)
+            .collect::<Vec<_>>(),
+        [&first_id]
+    );
+    assert!(
+        restarted
+            .revoked_servers(deadline + MAX_LEASE_SECONDS, grace)
+            .next()
+            .is_none()
     );
 }

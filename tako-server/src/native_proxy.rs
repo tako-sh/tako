@@ -323,7 +323,7 @@ impl NativeProxy {
         let mut membership = tako_broker::Membership::default();
         let directory = self.directory.read();
         let at = now();
-        for device in directory.revoked_servers(at) {
+        for device in directory.revoked_servers(at, Duration::ZERO) {
             if let Ok(id) = tako_broker::node_id(&device.to_string()) {
                 membership.revoked.insert(id);
             }
@@ -363,10 +363,10 @@ impl NativeProxy {
         self.directory.read().server_address_by_id(server, now())
     }
 
-    pub(crate) fn revoked_servers(&self) -> Vec<String> {
+    pub(crate) fn revoked_servers(&self, min_age: Duration) -> Vec<String> {
         self.directory
             .read()
-            .revoked_servers(now())
+            .revoked_servers(now(), min_age)
             .map(ToString::to_string)
             .collect()
     }
@@ -376,7 +376,7 @@ impl NativeProxy {
     pub(crate) fn server_revoked(&self, server: &str) -> bool {
         self.directory
             .read()
-            .revoked_servers(now())
+            .revoked_servers(now(), Duration::ZERO)
             .any(|id| id.to_string() == server)
     }
 

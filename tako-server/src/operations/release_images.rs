@@ -12,7 +12,7 @@ use crate::release::{
 };
 use crate::socket::Response;
 
-const OLD_RELEASE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+pub(crate) const OLD_RELEASE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub(super) const MAX_RELEASE_RETENTION_COUNT: usize = tako_core::RELEASE_HISTORY_LIMIT;
 const MIN_RELEASES_UNDER_PRESSURE: usize = 3;
 

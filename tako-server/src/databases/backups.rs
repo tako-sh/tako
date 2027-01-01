@@ -1048,7 +1048,7 @@ fn revoked_servers(state: &ServerState) -> Arc<Vec<String>> {
             .proxy
             .read()
             .as_ref()
-            .map(|proxy| proxy.revoked_servers())
+            .map(|proxy| proxy.revoked_servers(Duration::ZERO))
             .unwrap_or_default(),
     )
 }

@@ -99,8 +99,16 @@ pub(crate) async fn collect_images(state: &ServerState) -> Result<usize, String>
         result => result?,
     };
     let owner = image_owner(data)?;
+    // Re-evaluate durable revocations on every pass, including after restart
+    // or a late upload. An unavailable membership view releases no peer pins.
+    let retired = state
+        .native_services
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .map(|network| network.revoked_servers(crate::operations::OLD_RELEASE_RETENTION))
+        .unwrap_or_default();
     let data = data.to_path_buf();
-    tako_compose::image_bundle::retained::collect(&store, &owner, async move || {
+    tako_compose::image_bundle::retained::collect(&store, &owner, &retired, async move || {
         let guard = state
             .image_publication
             .clone()

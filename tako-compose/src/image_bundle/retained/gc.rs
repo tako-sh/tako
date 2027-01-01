@@ -1,5 +1,6 @@
-//! Every server owns immutable manifests in one network bucket. Only their
-//! owner can unpin them. Any server can then sweep unreachable objects.
+//! Servers prune their own immutable manifests in the network bucket. After
+//! retirement and a grace period, surviving servers can also unpin the old
+//! identity's manifests. Only objects unreachable from every pin are swept.
 //!
 //! Object-store deletes are unconditional. Close a generation before the
 //! final mark instead of relying on a timeout or an expiring distributed lock.
@@ -9,8 +10,12 @@
 use super::*;
 use std::collections::BTreeSet;
 
+fn owner_hash(owner: &str) -> String {
+    hex::encode(Sha256::digest(owner))
+}
+
 fn owner_prefix(owner: &str) -> Key {
-    Key::from(format!("manifests/{}", hex::encode(Sha256::digest(owner))))
+    Key::from(format!("manifests/{}", owner_hash(owner)))
 }
 
 fn manifest_id(bytes: &[u8]) -> String {
@@ -74,7 +79,8 @@ fn digest_name(value: &str) -> bool {
     validate_image_id(&format!("sha256:{value}")).is_ok()
 }
 
-async fn mark(store: &Store) -> Result<BTreeSet<Key>, String> {
+async fn mark(store: &Store, retired: &BTreeSet<String>) -> Result<BTreeSet<Key>, String> {
+    let mut obsolete = Vec::new();
     let mut live = BTreeSet::new();
     let mut manifests = store.list(Some(&Key::from("manifests")));
     while let Some(meta) = manifests.try_next().await.map_err(error)? {
@@ -85,6 +91,10 @@ async fn mark(store: &Store) -> Result<BTreeSet<Key>, String> {
             .ok_or_else(|| error("invalid manifest key"))?;
         if !digest_name(owner) || !digest_name(id) || meta.size > MAX_INDEX {
             return Err(error("invalid manifest"));
+        }
+        if retired.contains(owner) {
+            obsolete.push(meta.location);
+            continue;
         }
         let object = store.get(&meta.location).await.map_err(error)?;
         if object.meta.size != meta.size {
@@ -100,6 +110,11 @@ async fn mark(store: &Store) -> Result<BTreeSet<Key>, String> {
         for pin in image.layers {
             live.insert(blob_key(image.generation, &pin.digest)?);
         }
+    }
+    // Finish listing and validating all surviving pins before deleting any
+    // retired manifests. On failure the next pass rediscovers the remainder.
+    for pin in obsolete {
+        store.delete(&pin).await.map_err(error)?;
     }
     Ok(live)
 }
@@ -138,7 +153,7 @@ async fn sweep(store: &Store, generation: u64, mut live: BTreeSet<Key>) -> Resul
             .put(&Key::from(format!("generations/{next}")), Vec::new().into())
             .await
             .map_err(error)?;
-        live = mark(store).await?;
+        live = mark(store, &BTreeSet::new()).await?;
     }
     let mut deleted = 0;
     for key in garbage {
@@ -156,8 +171,13 @@ async fn sweep(store: &Store, generation: u64, mut live: BTreeSet<Key>) -> Resul
 pub async fn collect(
     store: &Store,
     owner: &str,
+    retired_owners: &[String],
     inventory: impl AsyncFnOnce() -> Result<BTreeSet<String>, String>,
 ) -> Result<usize, String> {
+    if retired_owners.iter().any(|id| id == owner) {
+        return Err(error("cannot retire the local image owner"));
+    }
+    let retired = retired_owners.iter().map(|id| owner_hash(id)).collect();
     let prefix = owner_prefix(owner);
     let remote: Vec<_> = store
         .list(Some(&prefix))
@@ -183,7 +203,7 @@ pub async fn collect(
         store.delete(&key).await.map_err(error)?;
     }
     let generation = current(store).await?;
-    sweep(store, generation, mark(store).await?).await
+    sweep(store, generation, mark(store, &retired).await?).await
 }
 
 #[cfg(test)]
@@ -196,7 +216,7 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let (id, bytes) = super::super::tests::upload(source.path(), &[super::super::tests::RAW]);
         let target = tempfile::tempdir().unwrap();
-        let first = mark(&store).await.unwrap();
+        let first = mark(&store, &BTreeSet::new()).await.unwrap();
         publish(source.path(), target.path(), &store, "b")
             .await
             .unwrap();

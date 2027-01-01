@@ -61,7 +61,7 @@ pub struct ServiceSnapshot {
 struct View {
     address: Ipv6Addr,
     peers: BTreeSet<IpAddr>,
-    revoked: BTreeSet<DeviceId>,
+    revoked: BTreeMap<DeviceId, u64>,
     servers: BTreeMap<DeviceId, (IpAddr, tako_network::EnrollmentRequest)>,
     #[cfg(any(target_os = "linux", test))]
     server_names: BTreeMap<String, Ipv6Addr>,
@@ -270,18 +270,24 @@ impl ServiceDirectory {
                 names.entry(key).or_insert(target);
             }
         }
+        // Only signed denials of a server identity count. A member missing
+        // from a snapshot or a server with no current leases is not retired.
+        let mut revoked = BTreeMap::new();
+        for denial in &registry.revocations {
+            if denial.captured_servers.contains(&denial.target)
+                && !effective.contains_key(&denial.target)
+            {
+                let since = revoked.entry(denial.target.clone()).or_insert(0);
+                *since = (*since).max(denial.created_at);
+            }
+        }
         self.view = Some(View {
             names,
             slots: Default::default(),
             hosts: Default::default(),
             address,
             peers,
-            revoked: registry
-                .revocations
-                .iter()
-                .map(|r| r.target.clone())
-                .filter(|id| !effective.contains_key(id))
-                .collect(),
+            revoked,
             servers,
             #[cfg(any(target_os = "linux", test))]
             server_names,
@@ -597,11 +603,20 @@ impl ServiceDirectory {
         Some(key.clone())
     }
 
-    /// Every effective server's private address, by device ID.
-    pub(crate) fn revoked_servers(&self, now: u64) -> impl Iterator<Item = &DeviceId> {
-        self.current(now).into_iter().flat_map(|v| &v.revoked)
+    pub(crate) fn revoked_servers(
+        &self,
+        now: u64,
+        min_age: Duration,
+    ) -> impl Iterator<Item = &DeviceId> {
+        self.current(now)
+            .into_iter()
+            .flat_map(|v| &v.revoked)
+            .filter_map(move |(id, since)| {
+                (now.saturating_sub(*since) >= min_age.as_secs()).then_some(id)
+            })
     }
 
+    /// Every effective server's private address, by device ID.
     pub(crate) fn server_addresses(&self, now: u64) -> Vec<(String, IpAddr)> {
         self.current(now).map_or_else(Vec::new, |view| {
             view.servers

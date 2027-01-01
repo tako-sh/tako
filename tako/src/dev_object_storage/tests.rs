@@ -50,9 +50,11 @@ async fn multipart_image_recovers_from_object_storage_after_the_source_and_first
     assert_eq!(Sha256::digest(fs::read(output.path()).unwrap()), digest);
     drop(archive);
     assert_eq!(
-        retained::collect(&store, "local", async || Ok(Default::default()))
-            .await
-            .unwrap(),
+        retained::collect(&store, "survivor", &["local".into()], async || Ok(
+            Default::default()
+        ))
+        .await
+        .unwrap(),
         2
     );
 }

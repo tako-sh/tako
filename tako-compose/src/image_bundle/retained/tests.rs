@@ -129,7 +129,7 @@ async fn pruning_preserves_shared_layers_and_offline_rollback_then_reclaims_side
     // Server B is offline and A drops its last archive.
     drop(a);
     assert_eq!(
-        collect(&store, "a", async || Ok(Default::default()))
+        collect(&store, "a", &[], async || Ok(Default::default()))
             .await
             .unwrap(),
         2
@@ -142,17 +142,20 @@ async fn pruning_preserves_shared_layers_and_offline_rollback_then_reclaims_side
         "app_name": "demo", "environment": "production", "version": "v1", "container_image_id": id
     }).to_string()).unwrap();
     archive_pins(b.path(), "demo/production", "v1", &mut pins).unwrap();
-    assert_eq!(collect(&store, "b", async || Ok(pins)).await.unwrap(), 0);
+    assert_eq!(
+        collect(&store, "b", &[], async || Ok(pins)).await.unwrap(),
+        0
+    );
     drop(b);
     assert_eq!(
-        collect(&store, "b", async || Ok(Default::default()))
+        collect(&store, "b", &[], async || Ok(Default::default()))
             .await
             .unwrap(),
         2
     );
     assert!(store.head(&unrelated).await.is_ok());
     assert_eq!(
-        collect(&store, "b", async || Ok(Default::default()))
+        collect(&store, "b", &[], async || Ok(Default::default()))
             .await
             .unwrap(),
         0
@@ -175,7 +178,7 @@ async fn failed_publication_and_delayed_delete_cannot_damage_a_new_incarnation()
         .unwrap();
     drop(staging); // cancelled before the local commit
     assert_eq!(
-        collect(&store, "a", async || Ok(Default::default()))
+        collect(&store, "a", &[], async || Ok(Default::default()))
             .await
             .unwrap(),
         2
@@ -183,7 +186,7 @@ async fn failed_publication_and_delayed_delete_cannot_damage_a_new_incarnation()
     let next = tempfile::tempdir().unwrap();
     // Simulate a concurrent upload after the owner's remote listing.
     assert_eq!(
-        collect(&store, "a", async || {
+        collect(&store, "a", &[], async || {
             publish(src.path(), next.path(), &store, "a").await?;
             Ok(Default::default())
         })
@@ -206,25 +209,91 @@ async fn incomplete_inventory_or_invalid_peer_manifest_stops_sweep() {
     let a = tempfile::tempdir().unwrap();
     publish(src.path(), a.path(), &store, "a").await.unwrap();
     assert!(
-        collect(&store, "a", async || Err("inventory failed".into()))
+        collect(&store, "a", &[], async || Err("inventory failed".into()))
             .await
             .is_err()
     );
     reconstruct(a.path(), &id, &store).await.unwrap();
-    let key = Key::from(format!("manifests/{}/{}", "b".repeat(64), "c".repeat(64)));
+    let key = Key::from(format!("manifests/{}/{}", "f".repeat(64), "c".repeat(64)));
     store.put(&key, b"{}".to_vec().into()).await.unwrap();
+    // A corrupt surviving manifest prevents retirement as well as blob deletion.
     assert!(
-        collect(&store, "a", async || Ok(Default::default()))
-            .await
-            .is_err()
+        collect(&store, "survivor", &["a".into()], async || Ok(
+            Default::default()
+        ))
+        .await
+        .is_err()
     );
+    let mut pins = store.list(Some(&Key::from(format!("manifests/{}", hash(b"a")))));
+    assert!(pins.try_next().await.unwrap().is_some());
     assert!(store.head(&key).await.is_ok());
     reconstruct(a.path(), &id, &store).await.unwrap();
     store.delete(&key).await.unwrap();
     assert_eq!(
-        collect(&store, "a", async || Ok(Default::default()))
+        collect(&store, "a", &[], async || Ok(Default::default()))
             .await
             .unwrap(),
         2
     );
+}
+
+#[tokio::test]
+async fn a_survivor_retires_only_the_named_owner_and_retries_late_pins() {
+    let store: Store = Arc::new(object_store::memory::InMemory::new());
+    let src = tempfile::tempdir().unwrap();
+    let (shared, original) = upload(src.path(), &[RAW]);
+    let old = tempfile::tempdir().unwrap();
+    let replacement = tempfile::tempdir().unwrap();
+    let empty = async || Ok(Default::default());
+    let retired = ["a".repeat(64)];
+    // Colliding short IDs must not let a collector retire a replacement.
+    let new_id = format!("{}b", "a".repeat(63));
+    publish(src.path(), old.path(), &store, &retired[0])
+        .await
+        .unwrap();
+    publish(src.path(), replacement.path(), &store, &new_id)
+        .await
+        .unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let (unique, _) = upload(other.path(), &[&packed()]);
+    let unused = tempfile::tempdir().unwrap();
+    publish(other.path(), unused.path(), &store, &retired[0])
+        .await
+        .unwrap();
+    // Before grace expires, no local inventory on this node can retire a peer.
+    assert_eq!(collect(&store, "survivor", &[], empty).await.unwrap(), 0);
+    reconstruct(unused.path(), &unique, &store).await.unwrap();
+    assert!(collect(&store, &retired[0], &retired, empty).await.is_err());
+    assert_eq!(
+        collect(&store, "survivor", &retired, empty).await.unwrap(),
+        2
+    );
+    assert!(reconstruct(unused.path(), &unique, &store).await.is_err());
+    let remaining: Vec<_> = store
+        .list(Some(&Key::from("manifests")))
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert!(
+        remaining[0]
+            .location
+            .as_ref()
+            .starts_with(&format!("manifests/{}/", hash(new_id.as_bytes())))
+    );
+    // No permanent "cleanup finished" flag: a late publication is picked up on the next pass.
+    let late = tempfile::tempdir().unwrap();
+    publish(other.path(), late.path(), &store, &retired[0])
+        .await
+        .unwrap();
+    for expected in [2, 0] {
+        assert_eq!(
+            collect(&store, "survivor", &retired, empty).await.unwrap(),
+            expected
+        );
+    }
+    let restored = reconstruct(replacement.path(), &shared, &store)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(restored.path()).unwrap(), original);
 }

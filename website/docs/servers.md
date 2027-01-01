@@ -121,6 +121,8 @@ Tako uses fixed TCP ports 9847 for SQL and 9848 for KV on the private WireGuard 
 
 `network server revoke <selector>` revokes the server's network membership after confirmation. Enforcement on offline peers remains pending until they reconnect. It does not uninstall the service or delete app data.
 
+When moving an app, deploy it on the replacement and verify it there before removing the old server. Both `revoke` and `remove` keep the old identity's [remote image references](/storage/) for at least 30 days after revocation. This grace period covers image layers only. `remove` wipes the server's local data immediately.
+
 ### Signed updates
 
 `tako network server upgrade` requires maintenance SSH access to every member. The CLI locks the network, checks each member and upgrades one server at a time. A missing or unhealthy member stops the rollout. The dedicated `tako-updater` account verifies the official release manifest and archive, switches releases atomically and activates only the changed components. A failed activation restores the previous release. A restart after an interrupted update uses the saved recovery journal.
