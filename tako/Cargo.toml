@@ -140,7 +140,7 @@ tako-db = { path = "../tako-db" }
 tako-kv = { path = "../tako-kv" }
 
 # Local DNS, mDNS and certificate QR codes
-minato = { git = "https://github.com/tako-sh/minato", rev = "e0b53d0dc33afecd8ee9224b449378d2d849ff65" }
+minato = "0.1.1"
 
 # macOS: inspect trust settings and evaluate trust via Security.framework
 # so local HTTPS checks match browser trust behavior without shelling out.
