@@ -228,6 +228,7 @@ impl NativeProxy {
                 };
                 // Expiry also protects requests if this task cannot run again.
                 background.clear();
+                let _ = crate::supervision::notify("STATUS=");
                 if !failed {
                     tracing::warn!(%error, "Native service projection unavailable");
                     failed = true;
@@ -240,7 +241,7 @@ impl NativeProxy {
     fn refresh(&self, state: &ServerState, draining: bool) -> Result<(), String> {
         let now = now();
         let directory = Directory::open(&self.path, true).map_err(|error| error.to_string())?;
-        if let Some(owner) = &self.export_owner {
+        let published = if let Some(owner) = &self.export_owner {
             let mut export = local_services(state.project_manager().as_ref(), draining, now);
             if !draining {
                 export.brokers = state.databases.brokers.dns_placements();
@@ -252,13 +253,26 @@ impl NativeProxy {
             if !published && !self.export_replaced.swap(true, Ordering::AcqRel) {
                 tracing::info!("Native service export now belongs to a replacement server");
             }
+            published
+        } else {
+            false
+        };
+        let observed = self.import(&directory, now)?;
+        let peers = self.directory.read().server_addresses(now);
+        if published {
+            // Manual upgrades require a fresh observation, even when the peer
+            // list is unchanged. Re-reading a snapshot must not renew its age.
+            let status = match observed {
+                Some(at) => format!("STATUS=servers={} observed={at}", peers.len()),
+                None => "STATUS=".into(),
+            };
+            let _ = crate::supervision::notify(&status);
         }
-        self.import(&directory, now)?;
-        self.refresh_database_routes(state, now);
+        self.refresh_database_routes(state, peers);
         Ok(())
     }
 
-    fn import(&self, directory: &Directory, now: u64) -> Result<(), String> {
+    fn import(&self, directory: &Directory, now: u64) -> Result<Option<u64>, String> {
         let projection = directory
             .read("services.json", 32 * 1024 * 1024 + 1024)
             .map_err(|error| error.to_string())?;
@@ -267,12 +281,11 @@ impl NativeProxy {
         {
             Some(snapshot) => {
                 self.directory.write().replace_snapshot(&snapshot, now)?;
-
-                Ok(())
+                Ok(Some(snapshot.observed_at))
             }
             None => {
                 self.clear();
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -282,8 +295,7 @@ impl NativeProxy {
     /// them whenever the servers' addresses change, so a restarted server
     /// reaches databases on other servers without waiting for a deploy. A
     /// projection outage keeps the last resolved routes.
-    fn refresh_database_routes(&self, state: &ServerState, now: u64) {
-        let peers = self.directory.read().server_addresses(now);
+    fn refresh_database_routes(&self, state: &ServerState, peers: Vec<(String, IpAddr)>) {
         let mut seen = self.database_peers.lock();
         if seen.as_ref() != Some(&peers) {
             *seen = Some(peers);
@@ -527,7 +539,7 @@ fn now() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(super) fn proxy(path: &std::path::Path, export_owner: Option<&str>) -> NativeProxy {
@@ -549,11 +561,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proxy_consumes_the_projection_without_taking_the_export() {
-        let temp = crate::isolation::fixture::private_tempdir();
-        let data = crate::isolation::fixture::TestDataDir::new().unwrap();
-        let state = crate::ServerState::new(
+    pub(crate) fn with_revoked_peer(path: &std::path::Path) -> (Arc<NativeProxy>, String) {
+        let (mut registry, keys, mut directory) = crate::native_services::tests::fixture();
+        let admin = registry.network.initial_admin.clone();
+        let old = crate::native_services::tests::add_server(
+            &mut registry,
+            "old",
+            2,
+            &keys,
+            admin.clone(),
+        );
+        let id = old
+            .device_id(&registry.network.id, tako_network::DeviceKind::Server)
+            .unwrap();
+        let revocation = registry
+            .plan_revocation(
+                tako_network::RevocationId::random().unwrap(),
+                &admin,
+                &id,
+                now(),
+                &keys,
+                admin.clone(),
+            )
+            .unwrap();
+        registry.revocations.push(revocation);
+        directory.replace(&registry, &[], now()).unwrap();
+        (
+            Arc::new(NativeProxy {
+                directory: RwLock::new(directory),
+                ..proxy(path, None)
+            }),
+            id.to_string(),
+        )
+    }
+
+    fn state(data: &crate::isolation::fixture::TestDataDir) -> ServerState {
+        ServerState::new(
             data.path().into(),
             Arc::new(crate::tls::CertManager::new(
                 crate::tls::CertManagerConfig {
@@ -564,7 +607,74 @@ mod tests {
             None,
             Arc::new(RwLock::new(std::collections::HashMap::new())),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn agent_reports_observed_membership_for_manual_upgrades() {
+        const CHILD: &str = "TAKO_TEST_MEMBERSHIP_NOTIFY";
+        let temp = crate::isolation::fixture::private_tempdir();
+        if std::env::var_os(CHILD).is_none() {
+            // Keep NOTIFY_SOCKET private to this test process.
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native_proxy::tests::agent_reports_observed_membership_for_manual_upgrades",
+                ])
+                .env(CHILD, "1")
+                .env("NOTIFY_SOCKET", temp.path().join("notify"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let socket =
+            std::os::unix::net::UnixDatagram::bind(std::env::var_os("NOTIFY_SOCKET").unwrap())
+                .unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let receive = || {
+            let mut buf = [0; 128];
+            let n = socket.recv(&mut buf).unwrap();
+            String::from_utf8(buf[..n].to_vec()).unwrap()
+        };
+        let data = crate::isolation::fixture::TestDataDir::new().unwrap();
+        let state = state(&data);
+        let directory = Directory::open(temp.path(), true).unwrap();
+        claim_export(&directory, "primary").unwrap();
+        let (registry, _, members) = crate::native_services::tests::fixture();
+        let agent = NativeProxy {
+            directory: RwLock::new(members),
+            ..proxy(temp.path(), Some("primary"))
+        };
+        // A projection can still be routable after the CLI's six-second
+        // upgrade window. The next observation may have identical peers.
+        let current = now();
+        for observed_at in [current - 7, current] {
+            let snapshot = ServiceSnapshot {
+                observed_at,
+                registry: registry.clone(),
+                leases: vec![],
+            };
+            directory
+                .write("services.json", &serde_json::to_vec(&snapshot).unwrap())
+                .unwrap();
+            agent.refresh(&state, false).unwrap();
+            assert_eq!(
+                receive(),
+                format!("STATUS=servers=1 observed={observed_at}")
+            );
+        }
+        directory.write("services.json", b"null").unwrap();
+        agent.refresh(&state, false).unwrap();
+        assert_eq!(receive(), "STATUS=");
+    }
+
+    #[test]
+    fn proxy_consumes_the_projection_without_taking_the_export() {
+        let temp = crate::isolation::fixture::private_tempdir();
+        let data = crate::isolation::fixture::TestDataDir::new().unwrap();
+        let state = state(&data);
         let directory = Directory::open(temp.path(), true).unwrap();
         claim_export(&directory, "primary").unwrap();
         assert!(publish_export(&directory, "primary", b"primary apps").unwrap());

@@ -83,6 +83,19 @@ describe("OciRuntimeTests", () => {
     }
   });
 
+  test("the agent can stage tasks and transfers without exposing other home directories", () => {
+    const agent = unit("system", "tako-agent");
+    const runtime = unit("user", "roka-runtime");
+    const xdg = runtime.match(/^Environment=XDG_RUNTIME_DIR=(.+)$/m)![1];
+    expect(agent).toContain(`Environment=XDG_RUNTIME_DIR=${xdg}\n`);
+    expect(agent).toContain("ProtectHome=tmpfs\n");
+    expect(agent.match(/^BindPaths=.+$/gm)).toEqual([
+      `BindPaths=${xdg}`,
+      "BindPaths=$runtime_home/.local/share/roka-runtime/volumes",
+    ]);
+    expect(unit("system", "tako-proxy")).toContain("ProtectHome=yes\n");
+  });
+
   test("rejects previous OCI runtime installations before provisioning", () => {
     const guard = SOURCE.slice(SOURCE.indexOf("for legacy_unit in "), SOURCE.indexOf("# Never repurpose"));
     const tmp = tempDir();

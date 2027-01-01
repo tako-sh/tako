@@ -160,7 +160,7 @@ pub(crate) fn fixture() -> (RegistrySnapshot, LocalDeviceKeys, ServiceDirectory)
     (registry, keys, directory)
 }
 
-fn add_server(
+pub(crate) fn add_server(
     registry: &mut RegistrySnapshot,
     name: &str,
     created_at: u64,

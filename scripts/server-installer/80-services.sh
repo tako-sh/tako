@@ -65,6 +65,16 @@ RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID CAP_AUDIT_WRITE
 RuntimeMaxSec=60
 EOF
+  # Roka creates its socket and volume root before runtime-ready completes.
+  # The agent stages tasks beside the socket and database transfers in volumes.
+  runtime_home="$(getent passwd "$TAKO_USER" | cut -d: -f6)"
+  case "$runtime_home" in
+    /*) ;;
+    *) echo "error: missing home directory for $TAKO_USER" >&2; exit 1 ;;
+  esac
+  case "$runtime_home" in
+    *[!a-zA-Z0-9_./-]*|*..*) echo "error: unsupported home directory for $TAKO_USER" >&2; exit 1 ;;
+  esac
   cat > /etc/systemd/system/tako-agent.service <<EOF
 [Unit]
 Description=Tako Server management agent
@@ -84,7 +94,9 @@ SupplementaryGroups=tako-app
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=full
-ProtectHome=yes
+ProtectHome=tmpfs
+BindPaths=/run/user/$tako_uid
+BindPaths=$runtime_home/.local/share/roka-runtime/volumes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 RestrictSUIDSGID=yes
