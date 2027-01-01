@@ -58,7 +58,6 @@ pub(crate) struct Executor {
     host: Option<Server>,
     unit: unit::Unit,
     generation: u64,
-    routes: Routes,
 }
 
 fn server_name(id: u64) -> String {
@@ -225,32 +224,6 @@ impl Work {
     }
 }
 
-// A staged host can serve a different generation from the one it is
-// preparing. An unchanged address alone does not prove that a link is current.
-#[derive(Default, Debug, PartialEq, Eq)]
-struct Routes {
-    generation: u64,
-    endpoints: Vec<String>,
-}
-
-impl Routes {
-    fn difference(&self, desired: Self, online: bool) -> Option<Self> {
-        (!online || *self != desired).then_some(desired)
-    }
-}
-
-#[test]
-fn reconnect_on_drift_or_generation_change_even_at_the_same_address() {
-    let route = |generation| Routes {
-        generation,
-        endpoints: vec!["local".into()],
-    };
-    let local = route(1);
-    assert_eq!(local.difference(route(1), true), None);
-    assert_eq!(local.difference(route(1), false), Some(route(1)));
-    assert_eq!(local.difference(route(2), true), Some(route(2)));
-}
-
 impl Executor {
     pub fn new(
         root: &Path,
@@ -272,7 +245,6 @@ impl Executor {
             host: None,
             unit: unit::Unit::new(broker, ip),
             generation: 0,
-            routes: Routes::default(),
         }
     }
     pub fn reconcile(&mut self, work: &Work, action: Action) -> Result<Option<u64>> {
@@ -285,19 +257,9 @@ impl Executor {
         } else {
             &work.plan
         };
-        // An empty, expired or unreadable projection is not a committed
-        // placement change. Fence clients, leaving the independent OCI task
-        // (and its Raft peers) alone until membership can be verified.
-        if action == Action::Fence
-            || active.phase != Phase::Serving
-            || self.routes.generation != active.generation
-        {
-            // Fence before any fallible work. Even after a skipped notification,
-            // a worker must not keep routing while migration is in progress.
-            self.bus.pause();
-            self.routes = Routes::default();
-        }
         if action == Action::Fence {
+            // The control loop has fenced clients. Keep the OCI task and
+            // its Raft peers running while membership is being verified.
             return Ok(None);
         }
         if action == Action::Withdraw || !p.hosts.contains(&self.id) {
@@ -460,21 +422,19 @@ impl Executor {
     }
 
     fn serve(&mut self, placement: &crate::control::Placement, work: &Work) -> Result<()> {
-        let desired = Routes {
-            generation: placement.generation,
-            endpoints: placement
-                .hosts
+        if !self.bus.online() {
+            let route = work.route.as_ref().ok_or("broker placement is fenced")?;
+            let endpoints = route
+                .addresses
                 .iter()
-                .filter_map(|id| work.peers.get(id).map(|&ip| url(ip, self.ports.client)))
-                .collect(),
-        };
-        if let Some(next) = self.routes.difference(desired, self.bus.online()) {
-            self.bus.connect(
-                next.endpoints.clone(),
+                .map(|&ip| url(ip, self.ports.client))
+                .collect();
+            self.bus.connect_for(
+                work.link_epoch,
+                endpoints,
                 placement.token.clone(),
-                placement.hosts.len(),
+                route.replicas,
             )?;
-            self.routes = next;
         }
         Ok(())
     }

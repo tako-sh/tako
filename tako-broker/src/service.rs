@@ -242,10 +242,33 @@ enum Event {
     Incoming(u64, Frame, tokio::sync::OwnedSemaphorePermit),
     Delivered(u64, bool, bool),
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct Work {
     pub plan: Placement,
     pub peers: PeerMap,
+    pub route: Option<RouteTarget>,
+    pub link_epoch: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RouteTarget {
+    generation: u64,
+    pub replicas: usize,
+    pub addresses: Vec<IpAddr>,
+}
+
+impl RouteTarget {
+    fn for_placement(plan: &Placement, peers: &PeerMap, admitted: bool) -> Option<Self> {
+        (admitted && plan.phase == Phase::Serving).then(|| Self {
+            generation: plan.generation,
+            replicas: plan.hosts.len(),
+            addresses: plan
+                .hosts
+                .iter()
+                .filter_map(|id| peers.get(id).copied())
+                .collect(),
+        })
+    }
 }
 #[derive(Default, PartialEq, Eq)]
 struct Observed {
@@ -294,7 +317,8 @@ struct Startup {
 
 impl Broker {
     pub fn status(&self) -> Status {
-        let mut s = self.status.read().clone();
+        let status = self.status.read();
+        let mut s = status.clone();
         s.online = s.phase == Phase::Serving && self.bus.online();
         s
     }
@@ -335,6 +359,7 @@ impl Broker {
     /// Each stream elects its own leader. Verify the entire inventory before
     /// allowing a planned interruption, including the last replica's catch-up.
     pub async fn ready_for_rollout(&self) -> bool {
+        let epoch = self.bus.epoch();
         let status = self.status();
         if status.error.is_some() {
             return false;
@@ -345,29 +370,43 @@ impl Broker {
         if !status.online || status.phase != Phase::Serving {
             return false;
         }
-        let bus = self.bus.clone();
         let replicas = status.hosts.len();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let names = bus.stream_names()?;
+        let check = async {
+            let bus = self.bus.clone();
+            let names = tokio::task::spawn_blocking(move || bus.stream_names()).await??;
             if replicas == 3
                 && !names
                     .iter()
-                    .any(|n| n == bus.workflows("@broker/health").name())
+                    .any(|n| n == self.bus.workflows("@broker/health").name())
             {
                 return Err("missing health stream".into());
             }
-            for name in names {
-                let info = bus.inspect(&name)?;
-                if replicas == 3 {
-                    crate::process::aligned(&info)?;
-                } else if replicas != 1 || info["config"]["num_replicas"] != 1 {
-                    return Err("unexpected replication factor".into());
+            let inspect = |probes: &mut tokio::task::JoinSet<Result<()>>, name: String| {
+                let bus = self.bus.clone();
+                probes.spawn_blocking(move || {
+                    let info = bus.inspect(&name)?;
+                    if replicas == 3 {
+                        crate::process::aligned(&info)?;
+                    } else if replicas != 1 || info["config"]["num_replicas"] != 1 {
+                        return Err("unexpected replication factor".into());
+                    }
+                    Ok(())
+                });
+            };
+            let mut names = names.into_iter();
+            let mut probes = tokio::task::JoinSet::new();
+            for name in names.by_ref().take(8) {
+                inspect(&mut probes, name);
+            }
+            while let Some(result) = probes.join_next().await {
+                result??;
+                if let Some(name) = names.next() {
+                    inspect(&mut probes, name);
                 }
             }
-            Ok(())
-        })
-        .await
-        .is_ok_and(|result| result.is_ok())
+            Ok::<_, crate::Error>(())
+        };
+        check.await.is_ok() && self.bus.epoch() == epoch
     }
 
     pub fn request(&self) {
@@ -411,11 +450,12 @@ impl Brokers {
 
     pub fn stop(&self) {
         self.stop.send_replace(true);
-        self.reports.clear();
-        self.rollouts.publish(None);
         for broker in self.admitted.values() {
+            let _status = broker.status.write();
             broker.bus.pause();
         }
+        self.reports.clear();
+        self.rollouts.publish(None);
     }
 
     pub fn start(
@@ -561,6 +601,9 @@ impl Brokers {
                                 _=done.changed()=>break,
                                 changed=latest.changed()=>if changed.is_err(){break},
                                 _=tokio::time::sleep(Duration::from_secs(1))=>{}
+                            }
+                            if *done.borrow() {
+                                break;
                             }
                             let Some(work) = latest.borrow_and_update().clone() else {
                                 continue;
@@ -796,32 +839,42 @@ impl Agent {
                 if plan.phase != Phase::Absent {
                     broker.requested.store(false, Ordering::Release);
                 }
-                {
-                    let source = plan.serving_source();
-                    let protected_source = (plan.phase == Phase::Expanding).then_some(plan.source);
-                    let plan = source.as_ref().unwrap_or(&plan);
-                    let mut status = broker.status.write();
-                    status.phase = plan.phase;
-                    status.generation = plan.generation;
-                    status.hosts.clone_from(&plan.hosts);
-                    status.voters.clone_from(&members.voters);
-                    status.changing_voters = !members.voters_outgoing.is_empty();
-                    status.protected_source = protected_source;
-                    status.learners.clone_from(&members.learners);
-                    status.leader = (c.leader() != 0).then(|| c.leader());
-                    status.error.clone_from(&broker.observed.read().error);
+                let mut status = broker.status.write();
+                if *service.stop.borrow() {
+                    return Ok(());
                 }
-                let next = Some(Work {
-                    plan,
-                    peers: peers.clone(),
-                });
-                self.workers[&id].send_if_modified(|w| {
-                    if *w == next {
-                        false
-                    } else {
-                        *w = next;
-                        true
+                let source = plan.serving_source();
+                let active = source.as_ref().unwrap_or(&plan);
+                status.phase = active.phase;
+                status.generation = active.generation;
+                status.hosts.clone_from(&active.hosts);
+                status.voters.clone_from(&members.voters);
+                status.changing_voters = !members.voters_outgoing.is_empty();
+                status.protected_source = (plan.phase == Phase::Expanding).then_some(plan.source);
+                status.learners.clone_from(&members.learners);
+                status.leader = (c.leader() != 0).then(|| c.leader());
+                status.error.clone_from(&broker.observed.read().error);
+                self.workers[&id].send_if_modified(|current| {
+                    if current
+                        .as_ref()
+                        .is_some_and(|work| work.plan == plan && work.peers == peers)
+                    {
+                        return false;
                     }
+                    let active = source.as_ref().unwrap_or(&plan);
+                    let route = RouteTarget::for_placement(active, &peers, admitted);
+                    // Fence here, independently of how long the executor takes to see this work.
+                    let link_epoch = match current {
+                        Some(previous) if previous.route == route => previous.link_epoch,
+                        _ => broker.bus.fence(),
+                    };
+                    *current = Some(Work {
+                        plan,
+                        peers: peers.clone(),
+                        route,
+                        link_epoch,
+                    });
+                    true
                 });
             }
         }
@@ -913,6 +966,8 @@ mod tests {
         let mut work = Work {
             plan: Placement::default(),
             peers: [(1, ip), (2, ip), (4, ip)].into(),
+            route: None,
+            link_epoch: 0,
         };
         assert_eq!(work.action(1, ip), Action::Withdraw);
         assert_eq!(work.action(3, ip), Action::Fence);
@@ -933,6 +988,36 @@ mod tests {
         assert_eq!(work.action(1, ip), Action::Repair);
         work.peers.clear();
         assert_eq!(work.action(1, ip), Action::Fence);
+    }
+
+    #[test]
+    fn broker_routes_follow_the_serving_generation_and_current_admission() {
+        let ip = "127.0.0.1".parse().unwrap();
+        let peers = [(1, ip)].into();
+        let mut plan = Placement {
+            source: 1,
+            hosts: vec![1],
+            generation: 1,
+            phase: Phase::Serving,
+            ..Placement::default()
+        };
+        let original = RouteTarget::for_placement(&plan, &peers, true);
+        plan.phase = Phase::Expanding;
+        plan.generation += 1;
+        plan.hosts = vec![1, 2, 3];
+        plan.source_token = Some("old".into());
+        let preflight = plan.serving_source().unwrap();
+        assert_eq!(
+            RouteTarget::for_placement(&preflight, &peers, true),
+            original
+        );
+        assert_eq!(RouteTarget::for_placement(&preflight, &peers, false), None);
+        plan.source_token = None;
+        assert_eq!(RouteTarget::for_placement(&plan, &peers, true), None);
+        plan.phase = Phase::Serving;
+        let migrated = RouteTarget::for_placement(&plan, &peers, true).unwrap();
+        assert_eq!(migrated.addresses, original.as_ref().unwrap().addresses);
+        assert_ne!(Some(migrated), original);
     }
 
     #[test]

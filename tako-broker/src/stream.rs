@@ -16,10 +16,37 @@ use std::{
 pub struct Bus {
     #[cfg(feature = "server")]
     pub(crate) projects: Arc<OnceLock<crate::projects::Projects>>,
-    links: Arc<RwLock<Option<[Connection; 3]>>>,
+    links: Arc<RwLock<Links>>,
     #[cfg(feature = "local")]
     local: Option<Arc<crate::local::Local>>,
 }
+#[derive(Default)]
+struct Links {
+    epoch: u64,
+    clients: Option<[Connection; 3]>,
+}
+
+impl Links {
+    fn install(&mut self, epoch: u64, clients: Option<[Connection; 3]>) -> Result<()> {
+        if self.epoch != epoch {
+            return Err("broker placement changed during connection".into());
+        }
+        self.clients = clients;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_fence_rejects_a_connection_completed_by_an_older_worker() {
+    let bus = Bus::default();
+    let old = bus.epoch();
+    let current = bus.fence();
+    assert!(bus.links.write().install(old, None).is_err());
+    assert!(bus.links.write().install(current, None).is_ok());
+    bus.pause();
+    assert!(bus.links.write().install(current, None).is_err());
+}
+
 #[derive(Clone)]
 struct Connection {
     client: Client,
@@ -129,6 +156,23 @@ impl Bus {
     }
 
     pub fn connect(&self, servers: Vec<String>, token: String, replicas: usize) -> Result<()> {
+        self.connect_for(self.epoch(), servers, token, replicas)
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.links.read().epoch
+    }
+
+    pub(crate) fn connect_for(
+        &self,
+        epoch: u64,
+        servers: Vec<String>,
+        token: String,
+        replicas: usize,
+    ) -> Result<()> {
+        if self.epoch() != epoch {
+            return Err("broker placement changed before connection".into());
+        }
         if ![1, 3].contains(&replicas) || servers.is_empty() {
             return Err("invalid JetStream placement".into());
         }
@@ -160,14 +204,19 @@ impl Bus {
         for link in &links {
             link.api("INFO", json!({}))?;
         }
-        *self.links.write() = Some(links);
-        Ok(())
+        self.links.write().install(epoch, Some(links))
     }
     pub fn pause(&self) {
-        *self.links.write() = None;
+        self.fence();
+    }
+    pub(crate) fn fence(&self) -> u64 {
+        let mut links = self.links.write();
+        links.clients = None;
+        links.epoch += 1;
+        links.epoch
     }
     pub fn online(&self) -> bool {
-        self.links.read().as_ref().is_some_and(|links| {
+        self.links.read().clients.as_ref().is_some_and(|links| {
             links
                 .iter()
                 .all(|c| c.client.connection_state() == async_nats::connection::State::Connected)
@@ -182,6 +231,7 @@ impl Bus {
         }
         self.links
             .read()
+            .clients
             .as_ref()
             .map(|links| links[kind as usize].clone())
             .ok_or_else(|| "network broker unavailable".into())
