@@ -64,44 +64,31 @@ fn host_maintenance_accepts_explicit_ssh_settings() {
 
 #[test]
 fn servers_remove_parses() {
-    let cli = Cli::try_parse_from(["tako", "network", "server", "remove", "prod"]).unwrap();
-    let Commands::Network(commands::network::NetworkCommands::Server(
-        server::ServerCommands::Remove {
-            name,
-            uninstall,
-            yes,
-            ..
-        },
-    )) = cli.command.expect("command")
-    else {
-        panic!("expected Servers::Remove");
-    };
-    assert_eq!(name.as_deref(), Some("prod"));
-    assert!(!uninstall && !yes);
-
-    let cli = Cli::try_parse_from([
-        "tako",
-        "network",
-        "server",
-        "rm",
-        "prod",
-        "--uninstall",
-        "-y",
-    ])
-    .unwrap();
-    let Commands::Network(commands::network::NetworkCommands::Server(
-        server::ServerCommands::Remove {
-            name,
-            uninstall,
-            yes,
-            ..
-        },
-    )) = cli.command.expect("command")
-    else {
-        panic!("expected Servers::Remove");
-    };
-    assert_eq!(name.as_deref(), Some("prod"));
-    assert!(uninstall && yes);
+    for (command, flags, account, confirmed) in [
+        ("remove", &[][..], "root", false),
+        ("rm", &["--ssh-user", "admin", "-y"][..], "admin", true),
+    ] {
+        let cli = Cli::try_parse_from(
+            ["tako", "network", "server", command, "prod"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+        .unwrap();
+        let Commands::Network(commands::network::NetworkCommands::Server(
+            server::ServerCommands::Remove {
+                name,
+                ssh_user,
+                yes,
+                ..
+            },
+        )) = cli.command.expect("command")
+        else {
+            panic!("expected server remove");
+        };
+        assert_eq!(name.as_deref(), Some("prod"));
+        assert_eq!(ssh_user, account);
+        assert_eq!(yes, confirmed);
+    }
 }
 
 #[test]
@@ -117,26 +104,19 @@ fn servers_remove_without_name_parses_for_selector() {
 }
 
 #[test]
-fn servers_revoke_is_membership_only_and_uninstall_is_gone() {
-    let cli = Cli::try_parse_from(["tako", "network", "server", "revoke", "prod"]).unwrap();
-    let Commands::Network(commands::network::NetworkCommands::Server(
-        server::ServerCommands::Revoke { name, .. },
-    )) = cli.command.expect("command")
-    else {
-        panic!("expected Servers::Revoke");
-    };
-    assert_eq!(name.as_deref(), Some("prod"));
-
-    for args in [
-        ["tako", "network", "server", "delete", "prod"],
-        ["tako", "network", "server", "uninstall", "prod"],
-    ] {
-        assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+fn server_removal_has_one_behavior() {
+    for command in ["revoke", "delete", "uninstall"] {
+        assert!(Cli::try_parse_from(["tako", "network", "server", command, "prod"]).is_err());
+    }
+    for flag in ["--uninstall", "--wipe"] {
+        assert!(
+            Cli::try_parse_from(["tako", "network", "server", "remove", "prod", flag]).is_err()
+        );
     }
 }
 
 #[test]
-fn servers_help_lists_remove_with_its_alias_and_revoke_without_any() {
+fn servers_help_lists_remove_and_warns_about_data_loss() {
     let mut cmd = Cli::command();
     let servers = cmd
         .find_subcommand_mut("network")
@@ -154,7 +134,13 @@ fn servers_help_lists_remove_with_its_alias_and_revoke_without_any() {
     };
 
     assert!(line("remove").contains("[alias: rm]"), "{}", line("remove"));
-    assert!(!line("revoke").contains("alias"), "{}", line("revoke"));
+    assert!(help.contains("delete all its local data"), "{help}");
+    assert!(
+        !help
+            .lines()
+            .any(|line| line.trim_start().starts_with("revoke ")),
+        "{help}"
+    );
 }
 
 #[test]
@@ -231,14 +217,6 @@ fn servers_upgrade_parses_with_name() {
 #[test]
 fn every_command_accepts_a_network() {
     for args in [
-        vec![
-            "network",
-            "server",
-            "revoke",
-            "edge",
-            "--network",
-            "staging",
-        ],
         vec![
             "network",
             "server",

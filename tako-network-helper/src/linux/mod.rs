@@ -69,7 +69,10 @@ fn dispatch(args: &[&str]) -> Result<()> {
     match args {
         ["--serve"] => ipc::serve()?,
         ["--setup", opts @ ..] => install::setup(opts)?,
-        ["--reset"] => host::reset()?,
+        ["--reset"] => {
+            host::reset()?;
+            install::uninstall_ssh()?;
+        }
         ["--pairing-file", path, args @ ..] => install::pairing_file(path, args)?,
         ["--enroll"] => install::enroll()?,
         ["--native-address", preferred] => println!("{}", host::native_address(preferred)?),

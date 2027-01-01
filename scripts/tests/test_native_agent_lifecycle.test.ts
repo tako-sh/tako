@@ -93,6 +93,20 @@ describe("NativeAgentLifecycleTests", () => {
       `tako\n${root}/opt/tako\n${root}/run/tako/tako.sock\n`,
     );
     writeFile(join(root, "usr/local/bin/tako-agent"), "agent\n");
+    writeFile(join(root, "etc/tako-console/identity"), "test identity");
+    writeFile(join(root, "etc/tako/postgres-ha/node.json"), "{}");
+    writeFile(join(root, "etc/tako/updates.json"), "{}");
+    writeFile(join(root, "etc/tako/other.conf"), "administrator file");
+    for (const unit of [
+      "tako-network.socket",
+      "tako-network.service",
+      "tako-network.target",
+      "tako-network@.service",
+      "tako-console-report.service",
+      "tako-console-report.timer",
+    ]) {
+      writeFile(join(root, "etc/systemd/system", unit), "unit");
+    }
     writeFile(join(root, "etc/systemd/system/tako-network-agent.service"), "agent\n");
     writeFile(join(root, "etc/systemd/user/roka-runtime.service"), "runtime\n");
     let script = MAINTENANCE.replaceAll("exec systemctl", "systemctl");
@@ -160,34 +174,33 @@ ${script}`,
     }
   });
 
-  test("reset and implode clean detached apps before runtime and data", () => {
-    for (const action of ["reset", "implode"]) {
-      const { root, result } = maintenance({ action });
-      try {
-        expectOk(result, result.stderr);
-        const calls = result.stdout.split("\n").filter(Boolean);
-        const cleanup = calls.find((line) => line.endsWith("runtime-ctl reset"));
-        expect(cleanup).toBeDefined();
-        expect(cleanup!.startsWith("runuser -u tako -- env ")).toBe(true);
-        const stop = calls.find((line) =>
-          line.endsWith(
-            "systemctl --user stop roka-runtime.service roka-runtime-network.service roka-runtime-anchor.service",
-          ),
-        );
-        expect(stop).toBeDefined();
-        expect(cleanup).toContain(`XDG_RUNTIME_DIR=${root}/run/user/990`);
-        expect(cleanup).toContain(`DBUS_SESSION_BUS_ADDRESS=unix:path=${root}/run/user/990/bus`);
-        const steps = [
-          "systemctl stop tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service",
-          "systemctl start user@990.service",
-          cleanup!,
-          stop!,
-          `rm -rf -- ${root}/opt/tako`,
-        ];
-        expect(calls.filter((line) => steps.includes(line))).toEqual(steps);
-      } finally {
-        removeTemp(root);
-      }
+  test("removal cleans detached apps before runtime and data", () => {
+    const { root, result } = maintenance({ action: "implode" });
+    try {
+      expectOk(result, result.stderr);
+      const calls = result.stdout.split("\n").filter(Boolean);
+      const cleanup = calls.find((line) => line.endsWith("runtime-ctl reset"));
+      expect(cleanup).toBeDefined();
+      expect(cleanup!.startsWith("runuser -u tako -- env ")).toBe(true);
+      const stop = calls.find((line) =>
+        line.endsWith(
+          "systemctl --user stop roka-runtime.service roka-runtime-network.service roka-runtime-anchor.service",
+        ),
+      );
+      expect(stop).toBeDefined();
+      expect(cleanup).toContain(`XDG_RUNTIME_DIR=${root}/run/user/990`);
+      expect(cleanup).toContain(`DBUS_SESSION_BUS_ADDRESS=unix:path=${root}/run/user/990/bus`);
+      const steps = [
+        "systemctl stop tako-updater.timer",
+        "systemctl stop tako-proxy.socket tako-proxy.service tako-agent.service",
+        "systemctl start user@990.service",
+        cleanup!,
+        stop!,
+        `rm -rf -- ${root}/opt/tako`,
+      ];
+      expect(calls.filter((line) => steps.includes(line))).toEqual(steps);
+    } finally {
+      removeTemp(root);
     }
   });
 
@@ -204,12 +217,12 @@ ${script}`,
   });
 
   test("only explicit removal unlinks the release index", () => {
-    for (const action of ["restart", "reload", "reset", "implode"]) {
+    for (const action of ["restart", "reload", "implode"]) {
       const { root, result } = maintenance({ action, withIndex: true });
       try {
         expectOk(result, result.stderr);
         const probe = join(root, "probe");
-        expect(statSync(probe).nlink).toBe(action === "reset" || action === "implode" ? 1 : 2);
+        expect(statSync(probe).nlink).toBe(action === "implode" ? 1 : 2);
         expect(bytes(probe).length).toBeGreaterThan(0);
       } finally {
         removeTemp(root);
@@ -229,34 +242,45 @@ ${script}`,
       expect(calls.indexOf("systemctl disable --now tako-network-agent.service")).toBeLessThan(
         calls.indexOf(`rm -rf -- ${root}/opt/tako`),
       );
-      expect(existsSync(join(root, "etc/systemd/system/tako-network-agent.service"))).toBe(false);
+      expect(existsSync(join(root, "etc/tako/other.conf"))).toBe(true);
+      expect(calls).toContain("systemctl disable --now tako-console-report.timer");
+      expect(calls).toContain("systemctl disable --now tako-network.socket");
+      for (const path of [
+        "etc/systemd/system/tako-network-agent.service",
+        "etc/systemd/system/tako-network.socket",
+        "etc/systemd/system/tako-network.service",
+        "etc/systemd/system/tako-network.target",
+        "etc/systemd/system/tako-network@.service",
+        "etc/systemd/system/tako-console-report.timer",
+        "etc/systemd/system/tako-console-report.service",
+        "etc/tako-console/identity",
+        "etc/tako/postgres-ha",
+        "etc/tako/updates.json",
+        "usr/local/bin/tako-agent",
+        "usr/local/libexec/tako/install-settings",
+      ]) {
+        expect(existsSync(join(root, path))).toBe(false);
+      }
       expect(existsSync(join(root, "opt/tako"))).toBe(false);
     } finally {
       removeTemp(root);
     }
   });
 
-  test("reset withdraws agent and deletes data but keeps tako installed", () => {
+  test("the removed reset action cannot change host state", () => {
     const { root, result } = maintenance({ action: "reset" });
     try {
-      expectOk(result, result.stderr);
-      const calls = result.stdout.split("\n").filter(Boolean);
-      expect(calls.indexOf("systemctl disable --now tako-network-agent.service")).toBeLessThan(
-        calls.indexOf(`rm -rf -- ${root}/opt/tako`),
-      );
-      expect(calls).not.toContain("systemctl daemon-reload");
-      expect(existsSync(join(root, "opt/tako"))).toBe(false);
-      expect(existsSync(join(root, "etc/systemd/system/tako-network-agent.service"))).toBe(true);
-      expect(existsSync(join(root, "usr/local/bin/tako-agent"))).toBe(true);
-      expect(existsSync(join(root, "usr/local/libexec/tako/install-settings"))).toBe(true);
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).toBe("");
+      expect(existsSync(join(root, "opt/tako"))).toBe(true);
     } finally {
       removeTemp(root);
     }
   });
 
-  test("reset removes owned link even without a node config", () => {
+  test("removal withdraws the owned link even without a node config", () => {
     const { root, result } = maintenance({
-      action: "reset",
+      action: "implode",
       resetState: '{"networks":{"owned":{}}}',
     });
     try {
@@ -268,14 +292,14 @@ ${script}`,
     }
   });
 
-  test("reset stops before deleting data when link ownership check fails", () => {
+  test("removal stops before deleting data when link ownership check fails", () => {
     const { root, result } = maintenance({
-      action: "reset",
+      action: "implode",
       resetState: '{"networks":{"foreign":{}}}',
     });
     try {
       expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain("retry reset");
+      expect(result.stderr).toContain("retry removal");
       expect(existsSync(join(root, "opt/tako"))).toBe(true);
     } finally {
       removeTemp(root);

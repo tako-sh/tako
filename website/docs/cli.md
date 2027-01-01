@@ -26,7 +26,7 @@ Use `tako <command> --help` or the connected MCP tool's schema for the exact arg
 
 Project commands that honor `-f`: `agents`, `mcp`, `init`, `dev`, `run`, `logs`, `deploy`, `release`, `delete`, `secret`, `credential`, `storage`, `db`, `kv`, `generate`, and project-context `scale`, `status`, and `doctor`.
 
-Preview changes with `--dry-run` on `agents`, `deploy`, `scale`, `delete`, `connect`, `disconnect`, `ssh`, `secret sync`, `secret clear`, `db create/backup/restore/import/export/delete`, `kv create/backup/restore/import/export/delete`, and `workflow retry/cancel`. Network membership commands also support previews, including server add, revoke, remove, drain, and resume. Read-only commands still report their results.
+Preview changes with `--dry-run` on `agents`, `deploy`, `scale`, `delete`, `connect`, `disconnect`, `ssh`, `secret sync`, `secret clear`, `db create/backup/restore/import/export/delete`, `kv create/backup/restore/import/export/delete`, and `workflow retry/cancel`. Network membership commands also support previews, including server add, remove, drain, and resume. Read-only commands still report their results.
 
 The selected project file sets each environment's network in `[envs.<env>].network`. Its parent directory is the project root and contains local `.tako/` state. Project files in the same directory have independent network settings but share secret drafts. Unpublished drafts cannot move to another project or network. See [alternate configurations](/secrets/#use-an-alternate-configuration).
 
@@ -322,7 +322,6 @@ tako network export [network] --output <file>
 tako network list [--json]
 tako network rename <alias-or-id> <new-alias>
 tako network status [network] --json
-tako network server revoke <server> [--network <alias-or-id>]
 tako network server drain <server> [--network <alias-or-id>] [--timeout <seconds>]
 tako network server resume <server> [--network <alias-or-id>]
 tako connect [network]
@@ -361,9 +360,8 @@ tako network server ls
 tako status
 tako network server reload <name> [--network <alias-or-id>] [--force]
 tako network server upgrade [name] [--network <alias-or-id>] [--allow-breaking]
-tako network server revoke [name] [--network <alias-or-id>] [-y|--yes]
-tako network server remove [name] [--network <alias-or-id>] [--uninstall] [-y|--yes]
-tako network server rm [name] [--network <alias-or-id>] [--uninstall] [-y|--yes]
+tako network server remove [name] [--network <alias-or-id>] [--ssh-user <user>] [-y|--yes]
+tako network server rm [name] [--network <alias-or-id>] [--ssh-user <user>] [-y|--yes]
 ```
 
 Run the [server installer](/servers/#server-setup) on the Linux machine first. `network server add` prompts for the one-time pairing token and verifies the host pin before presenting it. Automation supplies the token with `--token-stdin`. Select a network by alias or ID, omit it for the only local network, or select one interactively. SSH maintenance commands accept `--ssh-host`, `--ssh-port`, and `--ssh-key`.
@@ -372,11 +370,13 @@ Run the [server installer](/servers/#server-setup) on the Linux machine first. `
 
 Inside a project (the current directory's `tako.toml`, or `-f`), `status` also shows its resources without reading or showing any value. Under each server, `Databases` lists the Tako-hosted databases and KV stores homed there and which of the project's app environments bind them. After the servers, an `App` block lists each environment: its configured network and target servers, the number of app secrets (`tako secret list` shows their names), which provider credentials are set, its storage bindings and whether S3 credentials exist, and each database and KV store binding with its server. A deploy client sees the databases, KV stores, and servers and a note that secrets need a full client. `--json` adds `databases` (`name`, `bound_by`) to each server and a top-level `project` object, `null` outside a project: `{"app", "environments": [{"name", "network", "access": "local"|"full"|"deploy"|"unknown", "servers", "secrets": <count>|null, "credentials": [<name>]|null, "storages": [{"binding", "resource", "credentials": true|false|null}], "databases": [{"binding", "database", "server"}], "kv": [{"binding", "database", "server"}], "note"}]}`. `null` means this device can't see that value.
 
-Maintenance commands accept the exact selector shown by `network server list --json`, `<alias>/<server>`, which names its own network by this machine's alias. Two servers with the same name in one network get `<alias>/<server>/<device-id>`. A bare server name resolves in `--network`, or in the only network; with several networks, pass `--network`. `upgrade` without a name upgrades every server in that network. Without a name, `revoke` and `remove` prompt with that network's servers, or with every `<alias>/<server>` when the machine has several networks and no `--network`; see [Server maintenance](/servers/#server-maintenance). `network server reload` performs a zero-downtime service reload by default. Its `--force` flag restarts the agent. `network server upgrade` restores and restarts the previous binary if the upgrade fails. `network server revoke` revokes the server's network membership without deleting app data; clients it approved keep theirs. `network server remove` (alias `rm`) takes the server out of the network for good over maintenance SSH: it lists the apps on the server, publishes the revocation, then deletes every app, its releases, volumes, databases, and backups on the server, and the server's network identity and state. Tako stays installed, so running its installer can issue a fresh token for enrollment; `--uninstall` also removes the service, binaries, and service files. Revocation failure stops before deletion; cleanup failure after revocation reports removal as incomplete and names the helper to finish it over SSH. Offline peers enforce the revocation when they reconnect. You cannot remove or revoke the last server. Non-interactive runs require `--yes`. `--dry-run` performs neither revocation nor deletion. `--json` reports `{"network", "server", "apps", "uninstalled"}`; `apps` is `null` when the server could not list them.
+Maintenance commands accept the exact selector shown by `network server list --json`, `<alias>/<server>`, which names its own network by this machine's alias. Two servers with the same name in one network get `<alias>/<server>/<device-id>`. A bare server name resolves in `--network`, or in the only network; with several networks, pass `--network`. `upgrade` without a name upgrades every server in that network. Without a name, `remove` prompts with that network's servers, or with every `<alias>/<server>` when the machine has several networks and no `--network`; see [Server maintenance](/servers/#server-maintenance). `network server reload` performs a zero-downtime service reload by default. Its `--force` flag restarts the agent. `network server upgrade` restores and restarts the previous binary if the upgrade fails.
 
-After either command revokes membership, the network retains the old server's [remote image references](/storage/) for at least 30 days. Deploy to the replacement before removing the old server.
+**`network server remove` (alias `rm`) uninstalls Tako Server and permanently wipes the server's local apps, releases, volumes, databases, backups and network identity.** It requires administrator SSH access as `root` or the account specified by `--ssh-user`. The CLI records the network revocation before wiping the host. See [Remove a server](/servers/#remove-a-server) for migration and recovery. The network keeps the old [remote image references](/storage/#network-storage) for at least 30 days from the signed revocation.
 
-Before `remove` or `revoke`, the CLI checks that a majority of control voters will remain reachable and agree on membership. A learner has no vote. To remove the original server in a two-server network, add a third server first. Wait for three voters and, if you use a broker, for replication to finish. The CLI protects the original copy during migration. Remove one server at a time and check `tako broker status` before the next removal. `--yes` skips confirmation only.
+Non-interactive removal requires `--yes`. Use `--dry-run` to preview without revoking membership or deleting data. The JSON result includes `network`, `server`, `apps`, and `uninstalled`. If the CLI cannot list the apps, `apps` is `null`. A preview includes `dry_run: true` and describes the planned result.
+
+Before `remove`, the CLI checks that a majority of control voters will remain reachable and agree on membership. A learner has no vote. To remove the original server in a two-server network, add a third server first. Wait for three voters and, if you use a broker, for replication to finish. The CLI protects the original copy during migration. Remove one server at a time and check `tako broker status` before the next removal. `--yes` skips confirmation only.
 
 ## Secrets
 

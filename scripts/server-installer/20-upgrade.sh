@@ -27,7 +27,7 @@ set -eu
 
 action="${1:-}"
 case "$action" in
-  reset|implode|restart|reload)
+  implode|restart|reload)
     [ "$#" -eq 1 ] || { echo "error: expected one maintenance action" >&2; exit 1; }
     ;;
   configure)
@@ -64,10 +64,8 @@ case "$action" in
     systemctl enable --now tako-agent.service tako-proxy.socket tako-proxy.service tako-updater.timer
     exit 0
     ;;
-  reset|implode)
-    # reset leaves the network and deletes every app, its data and the server's
-    # network identity, keeping the installed packages so the machine can be
-    # added to a network again; implode also removes Tako.
+  implode)
+    # Network membership is revoked by the CLI before local teardown.
     {
       IFS= read -r tako_user
       IFS= read -r tako_home
@@ -91,11 +89,16 @@ case "$action" in
         systemctl disable --now tako-pairing-complete.path tako-pairing.service
         systemctl stop tako-pairing-complete.service tako-pairing.socket
       fi
+      systemctl stop tako-updater.timer
       for mode in tako-updater tako-updater-approved tako-updater-automatic; do
         case "$(systemctl show --property=ActiveState --value "$mode.service")" in
           activating|active) echo 'error: wait for the in-progress update to finish' >&2; exit 1 ;;
         esac
       done
+      if [ -f /etc/systemd/system/tako-console-report.timer ]; then
+        systemctl disable --now tako-console-report.timer
+        systemctl stop tako-console-report.service
+      fi
       if [ -f /etc/systemd/system/tako-postgres-ha.service ]; then
         systemctl disable --now tako-postgres-full.timer tako-postgres-incr.timer
         systemctl stop tako-postgres-backup@full.service tako-postgres-backup@incr.service tako-postgres-ha.service
@@ -103,8 +106,8 @@ case "$action" in
           /etc/systemd/system/tako-postgres-ha.service /etc/systemd/system/tako-postgres-backup@.service \
           /etc/systemd/system/tako-agent.service.d/postgres.conf
       fi
-      systemctl stop tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service
-      systemctl stop tako-provision.socket
+      systemctl stop tako-proxy.socket tako-proxy.service tako-agent.service
+      systemctl stop tako-provision.socket 'tako-provision@*.service'
       systemctl disable tako-updater.timer tako-proxy.socket tako-proxy.service tako-agent.service 2>/dev/null || true
       if [ -f /etc/systemd/user/roka-runtime.service ]; then
         systemctl stop tako-runtime-ready.service
@@ -120,60 +123,69 @@ case "$action" in
         runtime_as_user systemctl --user start roka-runtime.service
         runtime_as_user /usr/local/bin/roka-runtime runtime-ctl reset
         runtime_as_user systemctl --user stop roka-runtime.service roka-runtime-network.service roka-runtime-anchor.service
-        if [ "$action" = implode ]; then
-          rm -f "/etc/systemd/system/user@$tako_uid.service.d/60-tako-runtime.conf" \
-            /etc/systemd/user/roka-runtime.service /etc/systemd/user/roka-runtime-network.service \
-            /etc/systemd/user/roka-runtime-anchor.service
-          runtime_as_user systemctl --user daemon-reload
-          if [ -f /usr/local/libexec/tako/runtime-apparmor-owner ]; then
-            apparmor_parser -R /etc/apparmor.d/tako-runtime
-            rm -f /etc/apparmor.d/tako-runtime
-          fi
-          linger_owner=/usr/local/libexec/tako/runtime-linger-owner
-          if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then
-            loginctl disable-linger "$tako_user"
-            rm -f "$linger_owner"
-          fi
+        rm -f "/etc/systemd/system/user@$tako_uid.service.d/60-tako-runtime.conf" \
+          /etc/systemd/user/roka-runtime.service /etc/systemd/user/roka-runtime-network.service \
+          /etc/systemd/user/roka-runtime-anchor.service
+        runtime_as_user systemctl --user daemon-reload
+        if [ -f /usr/local/libexec/tako/runtime-apparmor-owner ]; then
+          apparmor_parser -R /etc/apparmor.d/tako-runtime
+          rm -f /etc/apparmor.d/tako-runtime
+        fi
+        linger_owner=/usr/local/libexec/tako/runtime-linger-owner
+        if [ -f "$linger_owner" ] && [ "$(cat "$linger_owner")" = "$tako_user" ]; then
+          loginctl disable-linger "$tako_user"
+          rm -f "$linger_owner"
         fi
       fi
       if [ -f /etc/systemd/system/tako-network-agent.service ]; then
         systemctl disable --now tako-network-agent.service
-        systemctl stop tako-dns.socket || true
+        systemctl stop tako-dns.socket
+      fi
+      if [ -f /etc/systemd/system/tako-network.socket ]; then
+        systemctl disable --now tako-network.socket
+        systemctl stop tako-network.service tako-network.target 'tako-network@*.service'
       fi
     fi
     # An isolated link still owns its UDP port after the agent stops. Remove
     # only networks recorded by the root helper, even if node data is missing.
-    if [ -e /var/lib/tako-network/state.json ]; then
+    if [ -e /var/lib/tako-network/state.json ] || [ -f /etc/ssh/sshd_config.d/00-tako-network.conf ]; then
       /usr/local/libexec/tako/tako-network --reset || {
-        echo 'error: unable to remove Tako-owned host networking. Correct the host state and retry reset.' >&2
+        echo 'error: unable to remove Tako-owned host networking. Correct the host state and retry removal.' >&2
         exit 1
       }
     fi
-    if [ "$action" = implode ]; then
-      rm -f /etc/systemd/system/tako-agent.service \
-        /etc/systemd/system/tako-proxy.service /etc/systemd/system/tako-proxy.socket \
-        /etc/systemd/system/tako-dns.socket /etc/systemd/system/tako-pairing.socket \
-        /etc/systemd/system/tako-provision.socket /etc/systemd/system/tako-provision@.service \
-        /etc/systemd/system/tako-updater*.service /etc/systemd/system/tako-updater.timer \
-        /etc/systemd/system/tako-runtime-restart.service /etc/polkit-1/rules.d/50-tako.rules \
-        /etc/systemd/system/tako-network-agent.service \
-        /etc/systemd/system/tako-runtime-ready.service \
-        /etc/systemd/system/tako-pairing.service \
-        /etc/systemd/system/tako-pairing-complete.path \
-        /etc/systemd/system/tako-pairing-complete.service
-      rm -f /etc/systemd/system/tako-runtime-ready.service.d/recovery.conf
-      if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
+    if command -v systemctl >/dev/null 2>&1; then
+      if systemctl is-active --quiet ssh; then systemctl reload ssh; fi
+      if systemctl is-active --quiet sshd; then systemctl reload sshd; fi
     fi
+    rm -f /etc/systemd/system/tako-console-report.timer /etc/systemd/system/tako-console-report.service \
+      /etc/systemd/system/tako-network.socket /etc/systemd/system/tako-network.service \
+      /etc/systemd/system/tako-network.target /etc/systemd/system/tako-network@.service \
+      /etc/systemd/system/tako-agent.service \
+      /etc/systemd/system/tako-proxy.service /etc/systemd/system/tako-proxy.socket \
+      /etc/systemd/system/tako-dns.socket /etc/systemd/system/tako-pairing.socket \
+      /etc/systemd/system/tako-provision.socket /etc/systemd/system/tako-provision@.service \
+      /etc/systemd/system/tako-updater*.service /etc/systemd/system/tako-updater.timer \
+      /etc/systemd/system/tako-runtime-restart.service /etc/polkit-1/rules.d/50-tako.rules \
+      /etc/systemd/system/tako-network-agent.service \
+      /etc/systemd/system/tako-runtime-ready.service \
+      /etc/systemd/system/tako-pairing.service \
+      /etc/systemd/system/tako-pairing-complete.path \
+      /etc/systemd/system/tako-pairing-complete.service
+    rm -f /etc/systemd/system/tako-runtime-ready.service.d/recovery.conf
+    if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
     rm -rf -- "$tako_home"
     rm -f -- "$tako_socket"
     rmdir -- "$(dirname "$tako_socket")" 2>/dev/null || true
-    [ "$action" = implode ] || exit 0
     rm -f /usr/local/bin/tako-agent /usr/local/bin/tako-proxy /usr/local/bin/tako-image-worker \
       /usr/local/bin/tako-runtime /usr/local/bin/tako-server-service \
       /usr/local/bin/roka /usr/local/bin/roka-runtime /usr/local/bin/roka-run
     rm -f /usr/local/libexec/roka/umoci /usr/local/libexec/roka/userns/unshare /usr/local/libexec/roka/userns/bwrap
     rmdir /usr/local/libexec/roka/userns /usr/local/libexec/roka 2>/dev/null || true
-    rm -f /etc/tako/isolation.conf
+    rm -rf /etc/tako/postgres-ha
+    rm -f /etc/tako/updates.json /etc/tako/isolation.conf /etc/tako-console/identity \
+      /var/lib/tako-network/state.json /var/lib/tako-network/lock /etc/ssh/tako-network/authorized_keys
+    rmdir /etc/tako /etc/tako-console /var/lib/tako-network /etc/ssh/tako-network /etc/wireguard/tako 2>/dev/null || true
     rm -rf /usr/local/libexec/tako /var/lib/tako-updater /var/lib/tako-rollout
     exit 0
     ;;

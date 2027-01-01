@@ -366,7 +366,7 @@ fn json_missing_targets_and_unconfirmed_removals_never_report_success() {
     let temp = TempDir::new().unwrap();
     let cwd = temp.path();
     for args in [
-        &["--json", "network", "server", "revoke", "absent", "--yes"][..],
+        &["--json", "network", "server", "remove", "absent", "--yes"][..],
         &["--json", "network", "server", "upgrade"],
         &["--json", "uninstall"],
     ] {

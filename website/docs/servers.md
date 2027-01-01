@@ -105,23 +105,17 @@ Use the provider’s web console or root SSH to run `sudo /usr/local/libexec/tak
 tako network server reload production/edge
 tako network server reload production/edge --force
 tako network server upgrade production/edge
-tako network server remove production/edge
-tako network server remove production/edge --uninstall --yes
 tako network server reload edge --network production
 tako network server upgrade --network production
 ```
 
-Drain and resume use the enrolled full client's signed HTTPS access. For reload, upgrade, and removal, configure maintenance SSH access to the `tako` service account. Use `--ssh-host`, `--ssh-port`, and `--ssh-key` at maintenance time if the advertised host, port, and your ordinary SSH credentials do not apply. Previously saved local profiles are honored. Give the account the intended operator public key, for example by setting `TAKO_SSH_PUBKEY` explicitly on the installer. The embedded SSH client supports Ed25519 and NIST ECDSA file and agent keys, including encrypted key files. An enrolled host has a pinned Ed25519 host key. The SSH server must support the hybrid `mlkem768x25519-sha256` key exchange.
+Drain and resume use the enrolled full client's signed HTTPS access. For reload and upgrade, configure maintenance SSH access to the `tako` service account. [Removal](#remove-a-server) requires an administrator. Use `--ssh-host`, `--ssh-port`, and `--ssh-key` at maintenance time if the advertised host, port, and your ordinary SSH credentials do not apply. Previously saved local profiles are honored. Give the account the intended operator public key, for example by setting `TAKO_SSH_PUBKEY` explicitly on the installer. The embedded SSH client supports Ed25519 and NIST ECDSA file and agent keys, including encrypted key files. An enrolled host has a pinned Ed25519 host key. The SSH server must support the hybrid `mlkem768x25519-sha256` key exchange.
 
 Use the exact selector shown by `tako network server list --json`, or a bare server name. The selector has the form `<alias>/<server>`, where the alias is this machine's name for the network. Aliases are unique on a machine, so networks that share a name still get distinct selectors. Duplicate server names within a network also append `/<device-id>`. A bare name resolves in `--network`, or in the only network; with several networks, pass `--network`. Interactive server pickers list every `<alias>/<server>`. `tako network server upgrade` without a name upgrades every server in that network. Ambiguous short names are rejected. App placement in `[envs.<env>].servers` uses enrolled server names or device IDs within that environment's network; do not put maintenance selectors there.
 
 Tako uses fixed TCP ports 9847 for SQL and 9848 for KV on the private WireGuard network. Keep both ports closed to the public internet.
 
 `reload` starts a replacement HTTP proxy with the same listening sockets. The old proxy drains after the replacement is ready. If startup fails, the old process continues to serve. Use `--force` to restart the management agent.
-
-`network server revoke <selector>` revokes the server's network membership after confirmation. Enforcement on offline peers remains pending until they reconnect. It does not uninstall the service or delete app data.
-
-When moving an app, deploy it on the replacement and verify it there before removing the old server. Both `revoke` and `remove` keep the old identity's [remote image references](/storage/) for at least 30 days after revocation. This grace period covers image layers only. `remove` wipes the server's local data immediately.
 
 ### Signed updates
 
@@ -164,10 +158,18 @@ roka-runtime runtime-ctl list | jq '.[] | select(.running) | {name, id, runtime,
 
 ### Remove a server
 
-`network server remove <selector>` takes a server out of its network and wipes it, to retire it or move it to another network. Using the maintenance SSH connection, it lists the server's apps, publishes a revocation of its membership, then deletes every app with its releases, volumes, databases, and backups, and the server's network identity and state. Stopping the network agent withdraws its peers and network SSH keys. Tako stays installed, so rerunning the installer produces a fresh token for another enrollment. `--uninstall` also removes the service, binaries, and service files. If revocation cannot be confirmed, removal fails and leaves the server intact. Offline peers enforce the revocation when they reconnect. If cleanup fails after revocation, removal reports it as incomplete and names the helper to finish it over SSH. The network's last server cannot be removed or revoked: without a server, the network has nowhere to deploy and no server to [recover client access](/networks/#recover-access) from. Add another server first.
+**Removing a server permanently deletes its local apps, releases, volumes, databases, backups and network identity. It also uninstalls Tako Server and its runtime.** To pause traffic temporarily, use `tako network server drain`.
 
-Final cleanup requires administrator access. If the service account cannot finish removal, run the exact command printed by the CLI from an administrator session. Install custom builds as administrator. The updater uses the official release channel only.
+Move workloads and verify their data on the replacement first. Remove one server at a time. The remaining servers must confirm quorum. You cannot remove the last server because the network needs a server to [recover client access](/networks/#recover-access).
 
+```bash
+tako network server remove production/edge --dry-run
+tako network server remove production/edge
+```
+
+Removal connects over SSH as `root` by default. Use `--ssh-user <user>` for an administrator who can run the removal helper with non-interactive sudo. The CLI checks SSH access and quorum, records the membership revocation, then wipes the machine's Tako installation over the same connection. If SSH fails before revocation, membership stays intact. If the wipe fails after revocation, the CLI reports incomplete removal and prints the command to finish it on the host. Offline peers apply the revocation when they reconnect.
+
+The network keeps the old server's [remote image references](/storage/#network-storage) for at least 30 days from the signed revocation. Deploying to a replacement gives it its own references. This grace period does not preserve local data.
 
 ## Map an app to servers
 

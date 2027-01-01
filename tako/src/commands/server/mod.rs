@@ -36,25 +36,15 @@ pub enum ServerCommands {
         resume: bool,
     },
 
-    /// Revoke a server's network membership, keeping its apps and data
-    Revoke {
-        /// Server name or network/server selector (omit to choose interactively)
-        name: Option<String>,
-
-        /// Skip the confirmation prompt
-        #[arg(short = 'y', long = "yes")]
-        yes: bool,
-    },
-
-    /// Remove a server from its network and delete every app and its data there
+    /// Remove a server from the network, delete all its local data and uninstall Tako
     #[command(visible_alias = "rm")]
     Remove {
         /// Server name or network/server selector (omit to choose interactively)
         name: Option<String>,
 
-        /// Also uninstall tako-server and its service files
-        #[arg(long)]
-        uninstall: bool,
+        /// Administrator account for uninstalling Tako over SSH
+        #[arg(long, default_value = "root", value_name = "USER", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        ssh_user: String,
 
         /// Skip confirmation prompts
         #[arg(short = 'y', long = "yes")]
@@ -133,25 +123,17 @@ async fn run_async(ctx: &Ctx, cmd: ServerCommands) -> Result<(), Box<dyn std::er
             )
             .await
         }
-        ServerCommands::Revoke { name, yes } => {
-            crud::revoke_server(ctx, name.as_deref(), crate::network::network_flag(), yes).await
-        }
         ServerCommands::Remove {
             name,
-            uninstall,
+            ssh_user,
             yes,
             ssh,
         } => {
-            let removal = if uninstall {
-                remove::Removal::Uninstall
-            } else {
-                remove::Removal::Reset
-            };
             remove::remove_server(
                 ctx.ui,
                 name.as_deref(),
                 crate::network::network_flag(),
-                removal,
+                &ssh_user,
                 yes,
                 &ssh,
             )
@@ -178,16 +160,16 @@ async fn run_async(ctx: &Ctx, cmd: ServerCommands) -> Result<(), Box<dyn std::er
     }
 }
 
-/// Workstation overrides for the host's authorized tako SSH account.
+/// Workstation overrides for maintenance SSH connections.
 #[derive(Default, clap::Args)]
 pub struct MaintenanceSsh {
-    /// Reach the tako SSH account at this host (defaults to the saved host or server IP)
+    /// Connect to this SSH host (defaults to the saved host or server IP)
     #[arg(long, value_name = "HOST")]
     ssh_host: Option<String>,
     /// SSH port (defaults to the enrolled port)
     #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
     ssh_port: Option<u16>,
-    /// SSH private key authorized for the tako account (defaults to the saved key or local SSH identities)
+    /// SSH private key for maintenance (defaults to the saved key or local SSH identities)
     #[arg(long, value_name = "PATH")]
     ssh_key: Option<std::path::PathBuf>,
 }

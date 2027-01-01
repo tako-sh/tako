@@ -26,7 +26,7 @@ Tako stores release data under `tako/<network-id>/images/` and encrypted databas
 
 Use a provider with strongly consistent reads and listings. Each server checks its retained releases daily. Pending deployments, rollback archives and offline servers keep their image references. Tako deletes a layer or its reconstruction metadata only after the last reference is gone.
 
-Both `tako network server remove` and `tako network server revoke` start a 30-day grace period for the retired server's remote image references. After that, a surviving server with current membership information drops those references on its next successful sweep. Deploy to the replacement server to give it its own references. Reusing a server name does not transfer releases.
+When you [remove a server](/servers/#remove-a-server), its remote image references stay in the bucket for at least 30 days from the signed revocation. After that, a surviving server with current membership information drops those references on its next successful sweep. Deploy to the replacement server to give it its own references. Reusing a server name does not transfer releases.
 
 Image cleanup leaves database backups and application files alone. If bucket versioning is on, set a lifecycle policy for noncurrent versions to reclaim their storage.
 

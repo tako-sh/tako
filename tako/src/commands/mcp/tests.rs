@@ -300,6 +300,13 @@ fn dev_tools_expose_environment_selection() {
 fn dev_start_is_finite_and_dry_run_is_exposed_only_where_supported() {
     let catalog = catalog::catalog();
     assert!(!catalog.contains_key("tako_preview"));
+    assert!(!catalog.contains_key("tako_network_server_revoke"));
+    let remove = &catalog["tako_network_server_remove"].tool;
+    assert_eq!(
+        remove.annotations.as_ref().unwrap().destructive_hint,
+        Some(true)
+    );
+    assert!(remove.input_schema["properties"].get("uninstall").is_none());
     assert_eq!(
         catalog["tako_dev"].arguments(&Default::default()).unwrap(),
         ["dev", "--background"]
@@ -310,7 +317,6 @@ fn dev_start_is_finite_and_dry_run_is_exposed_only_where_supported() {
         "tako_secret_sync",
         "tako_secret_clear",
         "tako_network_server_remove",
-        "tako_network_server_revoke",
         "tako_workflow_retry",
     ] {
         assert!(

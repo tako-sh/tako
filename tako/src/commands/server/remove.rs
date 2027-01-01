@@ -5,30 +5,13 @@ use crate::output;
 use futures_util::{StreamExt, stream};
 use std::collections::BTreeSet;
 
-/// What `tako network server remove` leaves on the machine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Removal {
-    /// Delete every app, its data, and the server's network identity, keeping
-    /// Tako installed so the machine can be added to a network again.
-    Reset,
-    /// Also remove Tako Server, its helpers, and its service files.
-    Uninstall,
-}
-
-impl Removal {
-    fn helper_action(self) -> &'static str {
-        match self {
-            Self::Reset => "reset",
-            Self::Uninstall => "implode",
-        }
-    }
-}
+const UNINSTALL: &str = "/usr/local/bin/tako-server-service implode";
 
 pub(super) async fn remove_server(
     ui: Ui,
     name: Option<&str>,
     network: Option<&str>,
-    removal: Removal,
+    ssh_user: &str,
     assume_yes: bool,
     options: &super::MaintenanceSsh,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -82,15 +65,13 @@ pub(super) async fn remove_server(
         "network": network,
         "server": server_name,
         "apps": apps.as_ref().ok(),
-        "uninstalled": removal == Removal::Uninstall,
+        "uninstalled": true,
     });
 
     if ui.mode.dry_run {
         output::dry_run_skip(&format!("Revoke network membership for {server_name}"));
         output::dry_run_skip(&format!("Delete every app and its data on {server_name}"));
-        if removal == Removal::Uninstall {
-            output::dry_run_skip(&format!("Remove Tako Server from {server_name}"));
-        }
+        output::dry_run_skip(&format!("Uninstall Tako Server from {server_name}"));
         if ui.mode.json {
             let mut summary = summary;
             summary["dry_run"] = true.into();
@@ -100,7 +81,7 @@ pub(super) async fn remove_server(
     }
 
     output::warning(&format!(
-        "This permanently deletes every app and its data on {}",
+        "This permanently deletes every app and its data on {} and uninstalls Tako Server",
         output::strong(&server_name),
     ));
     ui.blank_line();
@@ -109,12 +90,7 @@ pub(super) async fn remove_server(
         "  Data:      /opt/tako/ (releases, volumes, databases, backups, network identity)",
     );
     output::muted(&format!("  Network:   revoke membership in {network}"));
-    if removal == Removal::Uninstall {
-        output::muted(
-            "  Services:  tako-agent, tako-proxy, Roka runtime, network services and updater",
-        );
-        output::muted("  Binaries:  Tako Server releases and host helpers");
-    }
+    output::muted("  Uninstall: Tako Server, Roka, service files and host helpers");
     ui.blank_line();
 
     if !assume_yes {
@@ -128,16 +104,10 @@ pub(super) async fn remove_server(
             )
             .into());
         }
-        let question = match removal {
-            Removal::Reset => format!(
-                "Remove {} and delete its apps?",
-                output::strong(&server_name)
-            ),
-            Removal::Uninstall => format!(
-                "Remove {}, delete its apps, and uninstall Tako?",
-                output::strong(&server_name)
-            ),
-        };
+        let question = format!(
+            "Remove {}, delete its data and uninstall Tako Server?",
+            output::strong(&server_name)
+        );
         if !output::confirm(&question, false)? {
             output::operation_cancelled();
             return Ok(());
@@ -146,9 +116,18 @@ pub(super) async fn remove_server(
 
     remove_remote_with(
         target,
-        removal,
         async {
-            let ssh = crate::ssh::SshClient::connect_to(&server).await?;
+            // Keep the enrolled host pin. The service account deliberately
+            // cannot uninstall the machine that it runs on.
+            let mut config = crate::ssh::SshConfig::from_entry(&server);
+            config.user = ssh_user.to_owned();
+            let mut ssh = crate::ssh::SshClient::new(config);
+            ssh.connect().await?;
+            ssh.exec_checked(&format!(
+                r#"test -x /usr/local/bin/tako-server-service && {{ [ "$(id -u)" = 0 ] || sudo -n -l {UNINSTALL} >/dev/null; }}"#
+            )).await.map_err(|error| format!(
+                "Cannot confirm uninstall access for {ssh_user} on {server_name}. Check --ssh-user and the installed helper. Membership is unchanged. {error}"
+            ))?;
             ensure_quorum(&servers, target).await?;
             Ok(ssh)
         },
@@ -171,18 +150,10 @@ pub(super) async fn remove_server(
         // server can leave this one the last after all.
         last_server_now,
         async |ssh| {
-            let (loading, done) = match removal {
-                Removal::Reset => (
-                    format!("Deleting apps and data on {server_name}"),
-                    format!("Deleted apps and data on {server_name}"),
-                ),
-                Removal::Uninstall => (
-                    format!("Removing Tako Server from {server_name}"),
-                    format!("Removed Tako Server from {server_name}"),
-                ),
-            };
+            let loading = format!("Deleting data and uninstalling Tako Server on {server_name}");
+            let done = format!("Removed Tako Server from {server_name}");
             output::with_spinner_async(&loading, &done, async {
-                ssh.exec_checked(&build_helper_command(removal)).await
+                ssh.exec_checked(&crate::ssh::SshClient::run_as_root(UNINSTALL)).await
             })
             .await?;
             Ok(())
@@ -198,26 +169,20 @@ pub(super) async fn remove_server(
         }
     });
     output::hint("Offline peers enforce the revocation when they reconnect.");
-    if removal == Removal::Reset {
-        output::hint(&format!(
-            "Tako stays installed. Run {} to add the machine to a network again.",
-            output::strong("tako network server add")
-        ));
-    }
     if ui.mode.json {
         ui.json_result(summary)?;
     }
     Ok(())
 }
 
-pub(super) fn enrolled_target(server: &ServerEntry) -> Result<&NativeTarget, &'static str> {
+fn enrolled_target(server: &ServerEntry) -> Result<&NativeTarget, &'static str> {
     server
         .native
         .as_ref()
         .ok_or("Server is not enrolled in a network")
 }
 
-pub(super) fn is_last_server(servers: &ServerInventory, target: &NativeTarget) -> bool {
+fn is_last_server(servers: &ServerInventory, target: &NativeTarget) -> bool {
     !servers.servers.values().any(|entry| {
         entry.native.as_ref().is_some_and(|other| {
             other.network.id == target.network.id && other.server_id != target.server_id
@@ -271,10 +236,7 @@ fn check_survivors(target: u64, reports: &[(u64, ControlView)]) -> Result<(), &'
 
 // Even networks without JetStream have a control log. Ask the survivors
 // directly so revocation still works when the departing server is offline.
-pub(super) async fn ensure_quorum(
-    servers: &ServerInventory,
-    target: &NativeTarget,
-) -> Result<(), String> {
+async fn ensure_quorum(servers: &ServerInventory, target: &NativeTarget) -> Result<(), String> {
     let id = tako_broker::node_id(&target.server_id.to_string()).map_err(|e| e.to_string())?;
     let peers = servers
         .servers
@@ -300,12 +262,12 @@ pub(super) async fn ensure_quorum(
         .collect::<Vec<_>>()
         .await;
     check_survivors(id, &reports)
-        .map_err(|reason| format!("Cannot revoke {}. {reason}", target.server_name))
+        .map_err(|reason| format!("Cannot remove {}. {reason}", target.server_name))
 }
 
 /// Why `target` is, or may be, its network's last server according to freshly
 /// refreshed membership, or `None` when another effective server remains.
-pub(super) fn last_server_now(target: &NativeTarget) -> Option<String> {
+fn last_server_now(target: &NativeTarget) -> Option<String> {
     match other_server_remains(target) {
         Ok(true) => None,
         Ok(false) => Some(format!(
@@ -320,9 +282,7 @@ pub(super) fn last_server_now(target: &NativeTarget) -> Option<String> {
 }
 
 /// Whether freshly refreshed membership has an effective server besides `target`.
-pub(super) fn other_server_remains(
-    target: &NativeTarget,
-) -> Result<bool, Box<dyn std::error::Error>> {
+fn other_server_remains(target: &NativeTarget) -> Result<bool, Box<dyn std::error::Error>> {
     tokio::task::block_in_place(|| {
         let profile = crate::network::client::refresh(&target.network)?;
         let now = crate::network::now()?;
@@ -353,7 +313,6 @@ async fn server_apps(server: &ServerEntry) -> Result<Vec<String>, String> {
 /// server, unless `keep_data` gives a reason to stop before deleting anything.
 async fn remove_remote_with<C>(
     target: &NativeTarget,
-    removal: Removal,
     connect: impl std::future::Future<Output = Result<C, Box<dyn std::error::Error>>>,
     revoke: impl FnOnce(&NativeTarget) -> Result<(), Box<dyn std::error::Error>>,
     keep_data: impl FnOnce(&NativeTarget) -> Option<String>,
@@ -365,25 +324,16 @@ async fn remove_remote_with<C>(
     })?;
     if let Some(reason) = keep_data(target) {
         return Err(format!(
-            "Removal stopped: {} is revoked, but its apps and data were kept because it {reason}. To delete them, run `sudo /usr/local/bin/tako-server-service {}` on the server over SSH.",
-            target.server_name,
-            removal.helper_action()
+            "Removal stopped: {} is revoked, but its apps and data were kept because it {reason}. To finish, run `sudo {UNINSTALL}` on the server over SSH.",
+            target.server_name
         )
         .into());
     }
     remove(connection).await.map_err(|error| {
         format!(
-            "Removal incomplete: network membership is revoked, but cleanup on the server failed. Finish it over SSH with `sudo /usr/local/bin/tako-server-service {}`: {error}",
-            removal.helper_action()
+            "Removal incomplete: network membership is revoked, but cleanup on the server failed. Finish it over SSH with `sudo {UNINSTALL}`. {error}"
         ).into()
     })
-}
-
-fn build_helper_command(removal: Removal) -> String {
-    crate::ssh::SshClient::run_as_root(&format!(
-        "/usr/local/bin/tako-server-service {}",
-        removal.helper_action()
-    ))
 }
 
 #[cfg(test)]

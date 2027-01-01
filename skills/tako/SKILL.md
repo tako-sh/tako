@@ -216,11 +216,11 @@ drafts cannot move to another app/network. Use a separate worktree for a differe
 For maintenance, copy the exact `<alias>/<server>` selector from
 `network server list --json`; duplicate server names in one network add the device
 ID. A bare server name needs `--network` when the machine has several networks.
-`network server revoke` revokes only membership and keeps the server's apps and data.
-To retire a server or move it to another network, `network server remove <server>`
-revokes it, then deletes every app, its data and backups on it, and its network
-identity, keeping Tako installed for the installer to issue a fresh pairing token; `--uninstall` also
-removes Tako. It refuses to remove or revoke the network's last server; add another server first.
+`network server remove <server>` permanently revokes membership, deletes the host's local
+apps, volumes, databases and backups, and uninstalls Tako Server. Preview with `--dry-run`,
+confirm the target and verify any replacement first. Removal requires administrator SSH
+access (`root` by default, or `--ssh-user`), quorum and a surviving server. Remove one
+server at a time. For a temporary traffic stop use `network server drain`.
 
 Recover a missing local draft key with `secret key import`. Import validates
 the local ciphertext before installing the key. Database backups cover app

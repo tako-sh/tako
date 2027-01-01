@@ -93,7 +93,6 @@ async fn native_removal_requires_publication_with_ssh_still_connected() {
         let connected = Cell::new(false);
         let result = remove_remote_with(
             enrolled_target(&server).unwrap(),
-            Removal::Reset,
             async {
                 events.borrow_mut().push("connect");
                 connected.set(true);
@@ -141,7 +140,6 @@ async fn native_removal_requires_publication_with_ssh_still_connected() {
 async fn unavailable_ssh_does_not_revoke_or_delete_the_server() {
     let error = remove_remote_with(
         enrolled_target(&native_server()).unwrap(),
-        Removal::Reset,
         async { Err::<(), _>("SSH unavailable".into()) },
         |_| panic!("must establish SSH before revoking"),
         |_| panic!("must not check before revoking"),
@@ -157,7 +155,6 @@ async fn remote_cleanup_failure_reports_revoked_membership_and_how_to_finish() {
     let revoked = Cell::new(false);
     let error = remove_remote_with(
         enrolled_target(&native_server()).unwrap(),
-        Removal::Reset,
         async { Ok(()) },
         |_| {
             revoked.set(true);
@@ -175,7 +172,7 @@ async fn remote_cleanup_failure_reports_revoked_membership_and_how_to_finish() {
     assert!(error.contains("Removal incomplete"), "{error}");
     assert!(error.contains("network membership is revoked"), "{error}");
     assert!(
-        error.contains("sudo /usr/local/bin/tako-server-service reset"),
+        error.contains("sudo /usr/local/bin/tako-server-service implode"),
         "{error}"
     );
     assert!(error.contains("remote helper failed"), "{error}");
@@ -187,7 +184,6 @@ async fn becoming_the_last_server_after_revocation_keeps_its_data() {
     let revoked = Cell::new(false);
     let error = remove_remote_with(
         enrolled_target(&native_server()).unwrap(),
-        Removal::Reset,
         async { Ok(()) },
         |_| {
             revoked.set(true);
@@ -210,7 +206,7 @@ async fn becoming_the_last_server_after_revocation_keeps_its_data() {
     assert!(error.contains("apps and data were kept"), "{error}");
     assert!(error.contains("last server in network fleet"), "{error}");
     assert!(
-        error.contains("sudo /usr/local/bin/tako-server-service reset"),
+        error.contains("sudo /usr/local/bin/tako-server-service implode"),
         "{error}"
     );
 }
@@ -218,18 +214,6 @@ async fn becoming_the_last_server_after_revocation_keeps_its_data() {
 #[test]
 fn unenrolled_server_cannot_be_selected_for_removal() {
     assert!(enrolled_target(&ServerEntry::default()).is_err());
-}
-
-#[test]
-fn removal_runs_the_approved_helper_action() {
-    assert_eq!(
-        build_helper_command(Removal::Reset),
-        crate::ssh::SshClient::run_as_root("/usr/local/bin/tako-server-service reset")
-    );
-    assert_eq!(
-        build_helper_command(Removal::Uninstall),
-        crate::ssh::SshClient::run_as_root("/usr/local/bin/tako-server-service implode")
-    );
 }
 
 #[test]

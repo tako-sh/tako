@@ -89,7 +89,7 @@ fn ssh_policy_inspects_nested_includes_and_preserves_distribution_links() {
     let target = tmp.path().join("crypto");
     let link = parts.join("crypto.conf");
     symlink(&target, &link).unwrap();
-    let install = || ssh_policy(tmp.path(), &dir, |_| true);
+    let install = || ssh_policy(Policy::Install, tmp.path(), &dir, |_| true);
     for directive in [
         "AuthorizedKeysCommand /usr/custom %u",
         "AuthorizedKeysCommand=\"/etc/keys\"",
@@ -128,7 +128,7 @@ fn ssh_policy_migrates_generated_files_but_rolls_back_on_invalid_configuration()
     let policy = parts.join(POLICY_FILE);
     let original = "AuthorizedKeysFile .ssh/authorized_keys\n";
     fs::write(&config, original).unwrap();
-    let install = |ok| ssh_policy(tmp.path(), &dir, |_| ok);
+    let install = |ok| ssh_policy(Policy::Install, tmp.path(), &dir, |_| ok);
     assert!(
         install(false)
             .unwrap_err()
@@ -157,6 +157,37 @@ fn ssh_policy_migrates_generated_files_but_rolls_back_on_invalid_configuration()
     symlink(&linked, &config).unwrap();
     assert!(install(true).is_err());
     assert!(config.is_symlink());
+}
+
+#[test]
+fn removal_restores_the_host_ssh_config_and_leaves_admin_changes_alone() {
+    let tmp = tempdir().unwrap();
+    let dir = Directory::fixture(tmp.path());
+    let parts = tmp.path().join("sshd_config.d");
+    fs::create_dir(&parts).unwrap();
+    let config = tmp.path().join("sshd_config");
+    let policy = parts.join(POLICY_FILE);
+    let original = "Port 22\n";
+    fs::write(&config, original).unwrap();
+    ssh_policy(Policy::Install, tmp.path(), &dir, |_| true).unwrap();
+    let edited = format!("{}LogLevel INFO\n", fs::read_to_string(&config).unwrap());
+    fs::write(&config, &edited).unwrap();
+    let remove = |valid| ssh_policy(Policy::Remove, tmp.path(), &dir, |_| valid);
+    assert!(remove(false).is_err());
+    assert_eq!(fs::read_to_string(&config).unwrap(), edited);
+    assert_eq!(fs::read_to_string(&policy).unwrap(), POLICY);
+    fs::write(&policy, "admin policy").unwrap();
+    assert!(remove(true).is_err());
+    assert_eq!(fs::read_to_string(&policy).unwrap(), "admin policy");
+    assert_eq!(fs::read_to_string(&config).unwrap(), edited);
+    fs::write(&policy, POLICY).unwrap();
+    remove(true).unwrap();
+    remove(true).unwrap();
+    assert!(!policy.exists());
+    assert_eq!(
+        fs::read_to_string(config).unwrap(),
+        "Port 22\nLogLevel INFO\n"
+    );
 }
 
 #[test]
@@ -189,15 +220,16 @@ fn real_sshd_preserves_match_specific_key_files() {
     )
     .unwrap();
     fs::write(parts.join("admin.conf"),"Match User tako Address 203.0.113.0/24\n AuthorizedKeysFile /etc/admin-keys/remote\nMatch User tako Host secure.example\n AuthorizedKeysFile /etc/admin-keys/host\nMatch User root\n AuthorizedKeysFile /etc/admin-keys/root\nMatch all\n").unwrap();
-    ssh_policy(tmp.path(), &dir, |path| {
+    let original = fs::read(&config).unwrap();
+    let valid = |path: &Path| {
         Command::new(sshd)
             .args(["-t", "-f"])
             .arg(path)
             .status()
             .unwrap()
             .success()
-    })
-    .unwrap();
+    };
+    ssh_policy(Policy::Install, tmp.path(), &dir, valid).unwrap();
     for (user, host, addr, file) in [
         ("tako", "localhost", "203.0.113.1", "/etc/admin-keys/remote"),
         (
@@ -226,6 +258,9 @@ fn real_sshd_preserves_match_specific_key_files() {
         assert!(text.contains(&format!("authorizedkeyscommand {command}\n")));
         assert!(text.contains(&format!("authorizedkeysfile {file}\n")));
     }
+    ssh_policy(Policy::Remove, tmp.path(), &dir, valid).unwrap();
+    assert_eq!(fs::read(config).unwrap(), original);
+    assert!(!parts.join(POLICY_FILE).exists());
 }
 
 #[test]

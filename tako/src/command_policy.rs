@@ -180,9 +180,6 @@ static POLICIES: &[CommandPolicy] = &[
     networked(&["network", "server", "drain"]).dry_run(),
     networked(&["network", "server", "resume"]).dry_run(),
     networked(&["network", "server", "add"]).dry_run(),
-    networked(&["network", "server", "revoke"])
-        .dry_run()
-        .generic_json(),
     networked(&["network", "server", "remove"]).dry_run(),
     networked(&["network", "server", "list"])
         .dry_run()
@@ -380,7 +377,7 @@ mod tests {
         ] {
             assert!(!for_path(path).unwrap().emits_generic_json(), "{path:?}");
         }
-        for command in ["upgrade", "reload", "revoke"] {
+        for command in ["upgrade", "reload"] {
             assert!(
                 for_path(&["network", "server", command])
                     .unwrap()

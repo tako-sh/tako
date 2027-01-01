@@ -64,7 +64,22 @@ pub fn setup(args: &[&str]) -> Result<()> {
         true,
     )?
     .set_owner_mode(user.uid, user.gid, 0o700)?;
+    configure_ssh(Policy::Install, validation_key)
+}
+
+pub fn uninstall_ssh() -> Result<()> {
+    root()?;
+    configure_ssh(Policy::Remove, None)
+}
+
+enum Policy {
+    Install,
+    Remove,
+}
+
+fn configure_ssh(action: Policy, validation_key: Option<&str>) -> Result<()> {
     ssh_policy(
+        action,
         Path::new("/etc/ssh"),
         &Directory::root("/etc/ssh")?,
         |config| {
@@ -218,6 +233,7 @@ fn inspect(ssh: &Path, policy: &Path, content: &str, seen: &mut BTreeSet<PathBuf
 }
 
 fn ssh_policy(
+    action: Policy,
     ssh: &Path,
     config_dir: &Directory,
     validate: impl FnOnce(&Path) -> bool,
@@ -228,6 +244,9 @@ fn ssh_policy(
     let uid = Uid::effective().as_raw();
     let policy_dir = config_dir.child(Path::new("sshd_config.d"), &[uid], false)?;
     let existing = read_config(&policy, false)?;
+    if matches!(action, Policy::Remove) && existing.is_none() {
+        return Ok(());
+    }
     let mode = if let Some((old, mode)) = &existing {
         require(
             old == POLICY,
@@ -238,17 +257,30 @@ fn ssh_policy(
         0o644
     };
     let (original, config_mode) = read_config(&path, false)?.ok_or("missing sshd_config")?;
-    inspect(ssh, &policy, &original, &mut BTreeSet::from([path.clone()]))?;
     let include = format!("Include {}\n", policy.display());
-    let updated = if original.starts_with(&include) {
-        original.clone()
-    } else {
-        include + &original
+    let updated = match action {
+        Policy::Install => {
+            inspect(ssh, &policy, &original, &mut BTreeSet::from([path.clone()]))?;
+            format!(
+                "{include}{}",
+                original.strip_prefix(&include).unwrap_or(&original)
+            )
+        }
+        // Only undo the directive that setup prepends. Preserve all other
+        // host configuration, including later administrator changes.
+        Policy::Remove => original
+            .strip_prefix(&include)
+            .unwrap_or(&original)
+            .to_owned(),
     };
     let save_config =
         |contents: &str| config_dir.replace("sshd_config", contents.as_bytes(), config_mode);
     let save_policy = |contents: &str| policy_dir.replace(POLICY_FILE, contents.as_bytes(), mode);
-    if save_policy(POLICY).is_err() || save_config(&updated).is_err() || !validate(&path) {
+    let change = match action {
+        Policy::Install => save_policy(POLICY).and_then(|_| save_config(&updated)),
+        Policy::Remove => save_config(&updated).and_then(|_| policy_dir.remove(POLICY_FILE)),
+    };
+    if change.is_err() || !validate(&path) {
         let restored = save_config(&original);
         let restored_policy = match existing {
             Some((old, _)) => save_policy(&old),

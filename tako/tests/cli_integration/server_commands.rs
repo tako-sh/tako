@@ -233,7 +233,7 @@ fn bare_server_names_resolve_in_the_selected_network() {
             &fixture.tako_home,
         )
     };
-    let bare = run(&["--ci", "--dry-run", "network", "server", "revoke", "edge"]);
+    let bare = run(&["--ci", "--dry-run", "network", "server", "remove", "edge"]);
     assert!(bare.status.success(), "{}", stderr_str(&bare));
     assert!(
         stderr_str(&bare).contains("fleet/edge"),
@@ -245,7 +245,7 @@ fn bare_server_names_resolve_in_the_selected_network() {
         "--dry-run",
         "network",
         "server",
-        "revoke",
+        "remove",
         "edge",
         "--network",
         "fleet",
@@ -256,7 +256,7 @@ fn bare_server_names_resolve_in_the_selected_network() {
         "--dry-run",
         "network",
         "server",
-        "revoke",
+        "remove",
         "edge",
         "--network",
         "missing",
@@ -288,56 +288,6 @@ fn servers_list_reads_enrolled_names_and_endpoints() {
 }
 
 #[test]
-fn server_revoke_requires_selection_and_preserves_membership_when_cancelled() {
-    // Two servers, so the prompt is reached; the last one needs --yes.
-    let fixture = super::native_management::Fixture::with_servers(&["edge", "backup"]);
-    let before = fs::read(&fixture.profile_path).unwrap();
-    let missing = run_tako_with_env(
-        &["network", "server", "revoke"],
-        fixture.directory.path(),
-        &fixture.home,
-        &fixture.tako_home,
-    );
-    assert!(!missing.status.success());
-    assert!(stderr_str(&missing).contains("interactive"));
-    let cancelled = run_tako_with_env(
-        &["network", "server", "revoke", "fleet/edge"],
-        fixture.directory.path(),
-        &fixture.home,
-        &fixture.tako_home,
-    );
-    assert!(cancelled.status.success(), "{}", stderr_str(&cancelled));
-    assert!(stderr_str(&cancelled).contains("Operation cancelled"));
-    assert_eq!(fs::read(&fixture.profile_path).unwrap(), before);
-}
-
-#[test]
-fn server_revoke_refuses_the_last_server_even_with_yes() {
-    let fixture = super::native_management::Fixture::with_servers(&["edge"]);
-    let before = fs::read(&fixture.profile_path).unwrap();
-    for args in [
-        &["network", "server", "revoke", "fleet/edge"][..],
-        &["network", "server", "revoke", "fleet/edge", "--yes"][..],
-        &["--dry-run", "network", "server", "revoke", "fleet/edge"][..],
-    ] {
-        let last = run_tako_with_env(
-            args,
-            fixture.directory.path(),
-            &fixture.home,
-            &fixture.tako_home,
-        );
-        assert!(!last.status.success());
-        let message = stderr_str(&last);
-        assert!(
-            message.contains("last server in network fleet")
-                && message.contains("Add another server"),
-            "{message}"
-        );
-    }
-    assert_eq!(fs::read(&fixture.profile_path).unwrap(), before);
-}
-
-#[test]
 fn server_remove_refuses_the_last_server_and_dry_run_preserves_membership() {
     let fixture = super::native_management::Fixture::with_servers(&["edge"]);
     let before = fs::read(&fixture.profile_path).unwrap();
@@ -356,6 +306,7 @@ fn server_remove_refuses_the_last_server_and_dry_run_preserves_membership() {
     assert!(!unknown.status.success());
     assert!(stderr_str(&unknown).contains("not found"));
     for args in [
+        &["network", "server", "remove", "fleet/edge", "--yes"][..],
         &["--dry-run", "network", "server", "remove", "fleet/edge"][..],
         &[
             "--dry-run",
@@ -364,7 +315,6 @@ fn server_remove_refuses_the_last_server_and_dry_run_preserves_membership() {
             "server",
             "remove",
             "fleet/edge",
-            "--uninstall",
             "--yes",
         ][..],
     ] {
@@ -381,6 +331,20 @@ fn server_remove_refuses_the_last_server_and_dry_run_preserves_membership() {
 
     let two = super::native_management::Fixture::with_servers(&["edge", "backup"]);
     let before_two = fs::read(&two.profile_path).unwrap();
+    let unconfirmed = run_tako_with_env(
+        &["--ci", "network", "server", "remove", "fleet/edge"],
+        two.directory.path(),
+        &two.home,
+        &two.tako_home,
+    );
+    assert!(!unconfirmed.status.success());
+    assert!(
+        stderr_str(&unconfirmed).contains("--yes"),
+        "{}",
+        stderr_str(&unconfirmed)
+    );
+    assert_eq!(fs::read(&two.profile_path).unwrap(), before_two);
+
     let dry = run_tako_with_env(
         &[
             "--dry-run",
@@ -389,7 +353,6 @@ fn server_remove_refuses_the_last_server_and_dry_run_preserves_membership() {
             "server",
             "remove",
             "fleet/edge",
-            "--uninstall",
             "--yes",
         ],
         two.directory.path(),
@@ -414,6 +377,6 @@ fn server_remove_refuses_the_last_server_and_dry_run_preserves_membership() {
         "{}",
         stderr_str(&preview)
     );
-    assert!(!stderr_str(&preview).contains("Remove tako-server"));
+    assert!(stderr_str(&preview).contains("Uninstall Tako Server from fleet/edge"));
     assert_eq!(fs::read(&two.profile_path).unwrap(), before_two);
 }
