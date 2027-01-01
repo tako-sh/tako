@@ -905,7 +905,7 @@ mod tests {
         let attempt = tempfile::tempdir().unwrap();
         let staging = tempfile::tempdir().unwrap();
         let build = serde_json::json!({"services": {
-            "web": {"build": {"dockerfile_inline": "FROM scratch\nCOPY --link marker /marker\n"}},
+            "web": {"build": {"dockerfile_inline": "FROM scratch\nRUN --device=example.org/gpu true\n"}},
             "api": {"build": {"dockerfile_inline": "FROM scratch\nONBUILD FROM scratch\n"}},
         }});
         let error = package_native_compose(

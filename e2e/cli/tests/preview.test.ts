@@ -165,11 +165,10 @@ test.skipIf(process.platform !== "linux")(
     try {
       f.options.env.TAKO_BUILDER = "native";
       writeFileSync(join(f.home, "unshare"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-      writeFileSync(join(f.cwd, "Dockerfile"), "FROM scratch\nCOPY --link marker /marker\n");
-      writeFileSync(join(f.cwd, "marker"), "fixture");
+      writeFileSync(join(f.cwd, "Dockerfile"), "FROM scratch\nRUN --device=example.org/gpu true\n");
       const result = Bun.spawnSync([tako, "preview"], f.options);
       expect(result.exitCode).not.toBe(0);
-      expect(result.stderr.toString()).toContain("--link");
+      expect(result.stderr.toString()).toContain("--device");
       expect(f.calls().join("\n")).not.toMatch(/buildx|image load/);
     } finally {
       f.remove();

@@ -77,7 +77,7 @@ With `TAKO_CLIENT_IDENTITY` set, the command acts as that client and keeps its k
 
 ## Build images
 
-Run `tako deploy --env production` on your build machine or CI runner. Leave `TAKO_BUILDER` unset for automatic selection. Tako uses Roka's native builder on Linux when it can create user and mount namespaces with `unshare` and run the target architecture. Other hosts use Docker Buildx. If a build needs an unsupported feature such as `COPY --link` or Compose `build.shm_size`, Tako retries with Docker before publishing. A failed `RUN` command, missing input, or registry error stops the build.
+Run `tako deploy --env production` on your build machine or CI runner. Leave `TAKO_BUILDER` unset for automatic selection. Tako uses Roka's native builder on Linux when it can create user and mount namespaces with `unshare` and run the target architecture. Other hosts use Docker Buildx. If a build needs an unsupported feature such as `RUN --device` or Compose `build.shm_size`, Tako retries with Docker before publishing. A failed `RUN` command, missing input, or registry error stops the build.
 
 To require a specific builder, set `TAKO_BUILDER=native` or `TAKO_BUILDER=docker`. Forced native builds fail if the host or build needs Docker. Other values are rejected.
 
