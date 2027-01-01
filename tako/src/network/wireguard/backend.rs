@@ -195,7 +195,7 @@ fn helper() -> Result<Option<String>> {
             let config = Configuration::parse(configuration)?;
             renewal::validate(credentials, &config, network)?;
             dns::validate(network, interface, names, &config)?;
-            dns::preflight()?;
+            dns::preflight(network)?;
             if active_interface(&name_path, interface)?.is_some() {
                 return Err("The network interface is already active".into());
             }

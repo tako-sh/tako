@@ -67,6 +67,7 @@ mod tests {
             ("api.shop.tako.test", DNS_TYPE_A, 1, 0),
             ("api.shop.test", 255, 1, 0),
             ("app.test", DNS_TYPE_AAAA, 0, 0),
+            ("api.shop.production.tako", DNS_TYPE_A, 0, 5),
             ("example.com", DNS_TYPE_A, 0, 5),
         ] {
             client.send(&build_query(host, kind)).await.unwrap();

@@ -1,16 +1,19 @@
 //! Split DNS for services and scoped hosts entries for short server names.
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{Read, Seek, Write};
-#[cfg(target_os = "macos")]
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use super::{Configuration, Result, ServerName, network};
 
-#[cfg(target_os = "macos")]
-const RESOLVER_HEADER: &str = "# Managed by Tako: ";
+fn resolver(network: &str) -> Result<minato::SplitDns> {
+    Ok(minato::SplitDns::new(
+        tako_network::services::PRIVATE_DOMAIN,
+        "Tako",
+        network,
+    )?)
+}
 
 pub(super) fn validate(
     network: &str,
@@ -39,27 +42,12 @@ pub(super) fn validate(
     Ok(())
 }
 
-pub(super) fn preflight() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    super::run_tool("resolvectl", &["status"])
-        .map_err(|_| "Private DNS requires an active systemd-resolved service and resolvectl. Use `tako ssh` for SSH without changing system networking.")?;
-    #[cfg(target_os = "linux")]
-    {
-        let resolver = fs::read_to_string("/etc/resolv.conf")?;
-        let uses_stub = resolver.lines().any(|line| {
-            let words: Vec<_> = line.split_whitespace().collect();
-            words.first() == Some(&"nameserver")
-                && matches!(words.get(1), Some(&"127.0.0.53" | &"127.0.0.54"))
-        });
-        let uses_nss = fs::read_to_string("/etc/nsswitch.conf")
-            .unwrap_or_default()
-            .lines()
-            .any(nss_uses_resolved);
-        if !uses_stub && !uses_nss {
-            return Err("The system resolver does not use systemd-resolved. Enable its DNS stub or nss-resolve before connecting, or use `tako ssh`.".into());
-        }
-    }
-    Ok(())
+pub(super) fn preflight(network: &str) -> Result<()> {
+    resolver(network)?.preflight().map_err(|error| {
+        format!(
+            "Private DNS is unavailable: {error:#}. Use `tako ssh` for SSH without changing system networking."
+        ).into()
+    })
 }
 
 pub(super) fn install(
@@ -71,58 +59,12 @@ pub(super) fn install(
 ) -> Result<()> {
     let state = super::runtime_directory()?.join(format!("{logical}.dns"));
     network::write_bytes(&state, network.as_bytes(), true)?;
-    let domain = tako_network::services::PRIVATE_DOMAIN;
-    #[cfg(target_os = "linux")]
-    {
-        let addresses: Vec<_> = config
-            .peers
-            .iter()
-            .map(|peer| peer.address.to_string())
-            .collect();
-        let mut args = vec!["dns", actual];
-        args.extend(addresses.iter().map(String::as_str));
-        super::run_tool("resolvectl", &args)?;
-        // Route-only: bare server names come from the hosts block.
-        let route = format!("~{domain}");
-        super::run_tool("resolvectl", &["domain", actual, &route])?;
-        super::run_tool("resolvectl", &["default-route", actual, "no"])?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = actual;
-        let directory = fs::canonicalize("/etc")?.join("resolver");
-        match fs::create_dir(&directory) {
-            Ok(()) => fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))?,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        let metadata = fs::symlink_metadata(&directory)?;
-        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err("The resolver directory is not owned exclusively by root".into());
-        }
-        let path = directory.join(domain);
-        let header = format!("{RESOLVER_HEADER}{network}\n");
-        // One network owns `.tako`; a stale file from another network is replaced.
-        if let Some(previous) = read_resolver(&path)?
-            && !previous.starts_with(RESOLVER_HEADER)
-        {
-            return Err("The .tako resolver file is managed outside Tako".into());
-        }
-        let mut contents = header;
-        for peer in &config.peers {
-            contents.push_str(&format!("nameserver {}\n", peer.address));
-        }
-        contents.push_str(&format!("domain {domain}\ntimeout 2\n"));
-        // Resolver configuration is public and must be readable by system DNS
-        // clients. The directory and file remain writable only by root.
-        let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
-        temporary.write_all(contents.as_bytes())?;
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(path)?;
-    }
+    let servers: Vec<_> = config
+        .peers
+        .iter()
+        .map(|peer| peer.address.into())
+        .collect();
+    resolver(network)?.apply(actual, &servers)?;
     update_hosts(Path::new("/etc/hosts"), network, names)?;
     Ok(())
 }
@@ -140,62 +82,12 @@ pub(super) fn cleanup(logical: &str) -> Result<()> {
     if super::super::interface_name(&id) != logical {
         return Err("Saved resolver network does not match the tunnel".into());
     }
-    #[cfg(target_os = "macos")]
-    {
-        let path = fs::canonicalize("/etc")?
-            .join("resolver")
-            .join(tako_network::services::PRIVATE_DOMAIN);
-        match read_resolver(&path)? {
-            Some(contents) if contents.starts_with(&format!("{RESOLVER_HEADER}{network}\n")) => {
-                fs::remove_file(path)?;
-            }
-            // Another connected network now owns `.tako`; leave its file alone.
-            Some(contents) if contents.starts_with(RESOLVER_HEADER) => {}
-            Some(_) => return Err("The .tako resolver file was modified outside Tako".into()),
-            None => {}
-        }
-    }
+    // A resolver conflict must not leave short names pointing at a stopped
+    // tunnel. Keep the state for a retry if either cleanup fails.
+    let dns = resolver(network)?.cleanup();
     update_hosts(Path::new("/etc/hosts"), network, &[])?;
+    dns?;
     super::remove_name(&state)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn nss_uses_resolved(line: &str) -> bool {
-    line.split('#')
-        .next()
-        .unwrap_or("")
-        .trim_start()
-        .strip_prefix("hosts:")
-        .is_some_and(|hosts| hosts.split_whitespace().any(|word| word == "resolve"))
-}
-
-#[cfg(target_os = "macos")]
-fn read_resolver(path: &Path) -> Result<Option<String>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.uid() != 0
-        || metadata.nlink() != 1
-        || metadata.mode() & 0o022 != 0
-    {
-        return Err(
-            "The network resolver file must be owned by root and not writable by others".into(),
-        );
-    }
-    let mut contents = String::new();
-    file.take(65537).read_to_string(&mut contents)?;
-    if contents.len() > 65536 {
-        return Err("The network resolver file exceeds 64 KiB".into());
-    }
-    Ok(Some(contents))
 }
 
 fn update_hosts(path: &Path, network: &str, names: &[ServerName]) -> Result<()> {
@@ -287,14 +179,24 @@ fn hosts_contents(previous: &str, network: &str, names: &[ServerName]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::wireguard;
+
     #[test]
-    fn disabled_nss_resolver_does_not_pass_preflight() {
-        assert!(nss_uses_resolved(
-            "  hosts: files resolve [!UNAVAIL=return] dns"
-        ));
-        assert!(!nss_uses_resolved("hosts: files dns # resolve disabled"));
-        assert!(!nss_uses_resolved("# hosts: files resolve"));
+    fn resolver_names_are_bound_to_this_tunnel_and_its_peers() {
+        let fixture = network::tests::fixture();
+        let id = &fixture.profile.snapshot().network.id;
+        let network = id.to_string();
+        let logical = wireguard::interface_name(id);
+        let text = wireguard::configuration(&fixture.profile, &fixture.keys).unwrap();
+        let config = Configuration::parse(&text).unwrap();
+        let mut names = wireguard::server_names(&fixture.profile).unwrap();
+        resolver(&network).unwrap();
+        validate(&network, &logical, &names, &config).unwrap();
+        assert!(validate(&network, "other", &names, &config).is_err());
+        names[0].address = std::net::Ipv6Addr::LOCALHOST;
+        assert!(validate(&network, &logical, &names, &config).is_err());
     }
+
     #[test]
     fn hosts_are_scoped_idempotent_and_removed_without_losing_other_entries() {
         let original = "127.0.0.1 localhost\n# user's entries\n192.0.2.1 existing\n";
