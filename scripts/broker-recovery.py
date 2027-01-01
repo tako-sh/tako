@@ -17,6 +17,9 @@ import time
 
 ACCOUNTS = {"WF": "workflow", "CH": "replay"}
 HEALTH = "WF_" + hashlib.sha256(b"@broker/health").hexdigest()
+# Bus::namespace("@projects") maps deployments to the random scopes hashed
+# into stream names. It is the only KV stream in a history snapshot.
+PROJECTS = "KV_T" + hashlib.sha256(b"@projects").hexdigest()
 RECOVERY = "tako_recovery_id"
 
 
@@ -34,8 +37,8 @@ class Broker:
         check(not path.stat().st_mode & 0o077, "Broker configuration must be private")
         config = path.read_text()
         self.url = "nats://" + re.search(r'^listen: "([^"]+)"', config, re.M)[1]
-        self.passwords = dict(re.findall(r'user: (workflow|replay), password: "([a-f0-9]{64})"', config))
-        check(set(self.passwords) == set(ACCOUNTS.values()), "Missing broker accounts")
+        self.passwords = dict(re.findall(r'user: (workflow|replay|kv), password: "([a-f0-9]{64})"', config))
+        check(set(self.passwords) == {*ACCOUNTS.values(), "kv"}, "Missing broker accounts")
         cluster = re.search(r'^ name: "([^"]+)"', config, re.M)
         self.cluster = cluster[1] if cluster else None
         if self.cluster:
@@ -59,30 +62,50 @@ class Broker:
                 check(re.fullmatch(prefix + "_[0-9a-f]{64}", name), "Unexpected stream")
                 if name != HEALTH:
                     result[name] = user
+        # The NATS CLI hides KV streams unless --all is supplied.
+        names = self.cli("kv", "stream", "ls", "--all", "--names", "--json", read=True)
+        if PROJECTS in (names or []):
+            result[PROJECTS] = "kv"
         return result
+
+    def project_revision(self):
+        return self.cli("kv", "stream", "info", PROJECTS, "--json", read=True)["state"]["last_seq"]
 
 
 def validate(broker, root, name, user):
-    check(user in ACCOUNTS.values() and re.fullmatch(r"(WF|CH)_[0-9a-f]{64}", name)
-          and ACCOUNTS[name[:2]] == user, "Invalid snapshot manifest")
+    if user == "kv":
+        check(name == PROJECTS, "Unexpected KV stream in history snapshot")
+        subject = f"$KV.{name[3:]}.>"
+    else:
+        check(re.fullmatch(r"(WF|CH)_[0-9a-f]{64}", name) and name != HEALTH
+              and ACCOUNTS[name[:2]] == user, "Invalid snapshot manifest")
+        subject = f"tako.{name[:2].lower()}.{name[3:]}.>"
     folder = root / name
     broker.cli(user, "backup", "validate", folder, "--no-progress")
     backup = json.loads((folder / "backup.json").read_text())
     config = backup["config"]
-    check(config["name"] == name and config["storage"] == "file"
+    check(config["name"] == name and config["subjects"] == [subject] and config["storage"] == "file"
           and config["discard"] == "new" and config["retention"] == "limits",
           "Invalid stream configuration")
+    if user == "kv":
+        check(config["max_msgs_per_subject"] == 1 and config.get("allow_msg_ttl")
+              and backup["state"]["messages"] > 0, "Invalid project catalog")
     return backup
 
 
 def snapshot(broker, root, network):
     streams = broker.streams()
-    check(streams, "No workflow or replay streams found")
+    check(streams.keys() - {PROJECTS}, "No workflow or replay streams found")
+    check(PROJECTS in streams, "Missing project catalog")
+    revision = broker.project_revision()
     for name, user in streams.items():
         broker.cli(user, "backup", "stream", name, root / name, "--check",
                    "--consumers", "--no-progress")
-        validate(broker, root, name, user)
-    check(broker.streams() == streams, "Streams changed during backup. Retry the snapshot.")
+        plan = validate(broker, root, name, user)
+        if name == PROJECTS:
+            check(plan["state"]["last_seq"] == revision, "Project catalog changed. Retry the snapshot.")
+    check(broker.streams() == streams and broker.project_revision() == revision,
+          "Streams or project catalog changed during backup. Retry the snapshot.")
     manifest = {"network": network, "streams": streams, "source": broker.identity}
     (root / "manifest.json").write_text(json.dumps(manifest))
     restic(root, "backup", "--tag", "tako-broker-" + network, ".")
@@ -96,11 +119,14 @@ def restore(broker, root, network, snapshot_id):
     check(manifest["network"] == network, "Wrong workspace snapshot")
     check(manifest["source"] != broker.identity, "Fence the old broker and issue new credentials")
     streams = manifest["streams"]
-    check(streams, "No streams in snapshot")
+    check(streams.get(PROJECTS) == "kv", "Snapshot lacks the project catalog. Take a new backup.")
+    check(len(streams) > 1, "No workflow or replay streams in snapshot")
     # Validate every archive before restoring even the first one.
     plans = {name: validate(broker, root, name, user) for name, user in streams.items()}
     replicas = 3 if broker.cluster else 1
-    for name, user in streams.items():
+    # Do not expose any project mapping until both kinds of history have converged.
+    for name in sorted(streams, key=lambda name: name == PROJECTS):
+        user = streams[name]
         plan = plans[name]
         config = plan["config"]
         config["num_replicas"] = replicas

@@ -254,8 +254,15 @@ pub(super) async fn restore(
     remote: Arc<dyn ObjectStore>,
     claim: &mut Claim,
 ) -> Result<serde_json::Value, String> {
-    let snapshot = install(state, stored, remote, claim, false).await?;
+    let snapshot = install(state, stored, remote, claim, Install::InPlace).await?;
     finish(state, stored, snapshot).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Install {
+    InPlace,
+    PrepareMove,
+    AfterBrokerLoss,
 }
 
 pub(super) async fn install(
@@ -263,7 +270,7 @@ pub(super) async fn install(
     stored: &StoredDatabase,
     remote: Arc<dyn ObjectStore>,
     claim: &mut Claim,
-    preparing: bool,
+    mode: Install,
 ) -> Result<DatabaseSnapshot, String> {
     if claim.holder.owner.suffix.is_empty() {
         return Err(format!("No confirmed backup of {}.", stored.name));
@@ -308,19 +315,23 @@ pub(super) async fn install(
     };
     // A move restores on an isolated target while the source is still
     // writable. The target confirms the exact archive by CAS after install.
-    if !preparing {
+    if mode != Install::PrepareMove {
         let mut next = Holder::active(claim.holder.owner.clone());
         next.previous = claim.holder.previous.clone();
         claim.switch(remote.as_ref(), next).await?;
     }
     let kv = state.databases.kv.clone();
     let name = stored.name.clone();
+    let generation = stored.generation.clone();
     tokio::task::spawn_blocking(move || {
         let _work = work;
         let _fence = fence;
         if let Some(guard) = guard {
             tako_db::postgres::restore(guard.path(), &dump, &stage)?;
             guard.mark_changed();
+        } else if mode == Install::AfterBrokerLoss {
+            kv.restore_missing_namespace(&StoreId::parse(&name)?, &generation, &dump)
+                .map_err(|e| e.to_string())?;
         } else {
             kv.import(&StoreId::parse(&name)?, &dump)
                 .map_err(|e| e.to_string())?;

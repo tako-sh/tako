@@ -27,6 +27,15 @@ describe("tako --help", () => {
     expect(screen).toContain("--description <DESCRIPTION>");
   });
 
+  test("only KV restore offers offline broker recovery", async () => {
+    const kv = await run(["kv", "restore", "--help"]);
+    const db = await run(["db", "restore", "--help"]);
+    expect(kv.exitCode).toBe(0);
+    expect(db.exitCode).toBe(0);
+    expect(kv.screen).toContain("--after-broker-loss");
+    expect(db.screen).not.toContain("--after-broker-loss");
+  });
+
   test("subcommand help works", async () => {
     const { screen, exitCode } = await run(["init", "--help"]);
 

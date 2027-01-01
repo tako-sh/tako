@@ -31,6 +31,28 @@ struct Pointer {
     cleanup: Option<String>,
     imported: bool,
     fenced: bool,
+    // Only an interrupted cold restore may resume from an empty pointer.
+    // An ordinary delete leaves a tombstone, never permission to restore.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<Recovery>,
+}
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Recovery {
+    Staging,
+    Retired,
+}
+impl Pointer {
+    fn vacant(generation: &str) -> Self {
+        Self {
+            generation: generation.into(),
+            bucket: String::new(),
+            cleanup: None,
+            imported: false,
+            fenced: false,
+            recovery: None,
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct Grant {
@@ -159,15 +181,18 @@ impl Network {
     }
     fn read(&self, home: &str, id: &StoreId) -> Result<(u64, Pointer)> {
         let row = self.pointer(home, id)?;
-        if row.1.bucket.is_empty() {
+        if row.1.bucket.is_empty() || row.1.recovery.is_some() {
             return Err(StoreError::Closed);
         }
         Ok(row)
     }
     fn publish(&self, id: &StoreId, seq: u64, p: &Pointer) -> Result<u64> {
+        self.publish_at(&self.home, id, seq, p)
+    }
+    fn publish_at(&self, home: &str, id: &StoreId, seq: u64, p: &Pointer) -> Result<u64> {
         self.catalog()
             .append(
-                &address(&self.home, id),
+                &address(home, id),
                 serde_json::to_vec(p).map_err(storage)?,
                 Some(seq),
                 None,
@@ -184,7 +209,7 @@ impl Network {
         id: &StoreId,
         generation: Option<&str>,
     ) -> Result<Option<(u64, Pointer)>> {
-        let (mut seq, mut p) = match self.pointer(&self.home, id) {
+        let (seq, p) = match self.pointer(&self.home, id) {
             Ok(row) => row,
             Err(StoreError::Closed) => return Ok(None),
             Err(e) => return Err(e),
@@ -192,6 +217,9 @@ impl Network {
         if generation.is_some_and(|expected| p.generation != expected) {
             return Err(storage("namespace generation changed"));
         }
+        self.cleanup(id, seq, p).map(Some)
+    }
+    fn cleanup(&self, id: &StoreId, mut seq: u64, mut p: Pointer) -> Result<(u64, Pointer)> {
         if let Some(bucket) = p.cleanup.clone() {
             if bucket == p.bucket {
                 return Err(storage("refusing to delete live namespace"));
@@ -202,7 +230,7 @@ impl Network {
             p.cleanup = None;
             seq = self.publish(id, seq, &p)?;
         }
-        Ok(Some((seq, p)))
+        Ok((seq, p))
     }
     pub fn primary(&self, id: &StoreId) -> Result<Option<String>> {
         let (_, p) = self.read(&self.home, id)?;
@@ -212,6 +240,7 @@ impl Network {
         self.catalog().ensure().map_err(storage)?;
         self.reconcile(id)?;
         let seq = match self.pointer(&self.home, id) {
+            Ok((_, p)) if p.recovery.is_some() => return Err(StoreError::Closed),
             Ok((seq, p)) if p.bucket.is_empty() => seq,
             Ok((_, p)) if p.generation == generation => return Ok(()),
             Ok(_) => return Err(storage("namespace already exists")),
@@ -219,13 +248,8 @@ impl Network {
             Err(e) => return Err(e),
         };
         let bucket = generate_token();
-        let mut p = Pointer {
-            generation: generation.into(),
-            bucket: String::new(),
-            cleanup: Some(bucket.clone()),
-            imported: false,
-            fenced: false,
-        };
+        let mut p = Pointer::vacant(generation);
+        p.cleanup = Some(bucket.clone());
         let stage = self.publish(id, seq, &p)?;
         self.stream(&bucket).ensure().map_err(storage)?;
         p.bucket = bucket;
@@ -253,14 +277,45 @@ impl Network {
             return Err(storage(e));
         }
         p.fenced = true;
-        self.catalog()
-            .append(
-                &address(home, id),
-                serde_json::to_vec(&p).map_err(storage)?,
-                Some(seq),
-                None,
-            )
-            .map_err(storage)?;
+        self.publish_at(home, id, seq, &p)?;
+        Ok(())
+    }
+    // The administrator has revoked the old authority and isolated its broker.
+    // Reserve its missing address so a retry cannot create another writer.
+    pub fn fence_after_broker_loss(
+        &self,
+        home: &str,
+        id: &StoreId,
+        generation: &str,
+    ) -> Result<()> {
+        tako_core::validate_database_generation(generation).map_err(StoreError::Invalid)?;
+        let (_, current) = self.read(&self.home, id)?;
+        if home.is_empty()
+            || home == self.home
+            || current.generation != generation
+            || !current.imported
+            || current.fenced
+        {
+            return Err(StoreError::Closed);
+        }
+        match self.pointer(home, id) {
+            Ok((_, p))
+                if p.recovery == Some(Recovery::Retired)
+                    && p.generation == generation
+                    && p.fenced
+                    && p.bucket.is_empty()
+                    && p.cleanup.is_none() =>
+            {
+                return Ok(());
+            }
+            Ok(_) => return Err(storage("previous KV namespace already has a catalog entry")),
+            Err(StoreError::Closed) => {}
+            Err(error) => return Err(error),
+        }
+        let mut retired = Pointer::vacant(generation);
+        retired.recovery = Some(Recovery::Retired);
+        retired.fenced = true;
+        self.publish_at(home, id, 0, &retired)?;
         Ok(())
     }
     // A move can pass through several revoked destinations. Reclaim only
@@ -303,6 +358,10 @@ impl Network {
             return Ok(());
         };
         if p.bucket.is_empty() {
+            if p.recovery == Some(Recovery::Staging) {
+                p.recovery = None;
+                self.publish(id, seq, &p)?;
+            }
             return Ok(());
         }
         p.cleanup = Some(std::mem::take(&mut p.bucket));
@@ -461,20 +520,58 @@ impl Network {
     }
     pub fn import(&self, id: &StoreId, path: &Path) -> Result<Stats> {
         self.reconcile(id)?;
-        let result = self.install(id, path);
+        let (seq, p) = self.read(&self.home, id)?;
+        if p.fenced {
+            return Err(StoreError::Closed);
+        }
+        self.install(id, path, seq, p)
+    }
+
+    pub fn restore_missing_namespace(
+        &self,
+        id: &StoreId,
+        generation: &str,
+        path: &Path,
+    ) -> Result<Stats> {
+        tako_core::validate_database_generation(generation).map_err(StoreError::Invalid)?;
+        self.catalog().ensure().map_err(storage)?;
+        let (seq, p) = match self.pointer(&self.home, id) {
+            Err(StoreError::Closed) => {
+                let mut p = Pointer::vacant(generation);
+                p.recovery = Some(Recovery::Staging);
+                (0, p)
+            }
+            Ok((seq, p))
+                if p.recovery == Some(Recovery::Staging)
+                    && p.generation == generation
+                    && p.bucket.is_empty()
+                    && !p.fenced =>
+            {
+                self.cleanup(id, seq, p)?
+            }
+            Ok(_) => return Err(storage("KV namespace already has a catalog entry")),
+            Err(error) => return Err(error),
+        };
+        self.install(id, path, seq, p)
+    }
+
+    fn install(&self, id: &StoreId, path: &Path, seq: u64, p: Pointer) -> Result<Stats> {
+        let reader = export::Reader::open(path)?;
+        reader.check()?;
+        let result = self.populate(id, reader, seq, p);
         if let Err(error) = self.reconcile(id) {
             tracing::warn!(%error,"KV cleanup will retry during housekeeping");
         }
         result
     }
 
-    fn install(&self, id: &StoreId, path: &Path) -> Result<Stats> {
-        let reader = export::Reader::open(path)?;
-        reader.check()?;
-        let (seq, mut p) = self.read(&self.home, id)?;
-        if p.fenced {
-            return Err(StoreError::Closed);
-        }
+    fn populate(
+        &self,
+        id: &StoreId,
+        reader: export::Reader,
+        seq: u64,
+        mut p: Pointer,
+    ) -> Result<Stats> {
         let bucket = generate_token();
         p.cleanup = Some(bucket.clone());
         let stage = self.publish(id, seq, &p)?;
@@ -498,7 +595,9 @@ impl Network {
             stats.bytes += weight(&key, json.len());
             stats.expires += u64::from(expires != 0);
         }
-        p.cleanup = Some(std::mem::replace(&mut p.bucket, bucket));
+        p.cleanup = (!p.bucket.is_empty()).then_some(p.bucket);
+        p.bucket = bucket;
+        p.recovery = None;
         p.imported = true;
         self.publish(id, stage, &p)?;
         Ok(stats)
@@ -509,6 +608,93 @@ impl Network {
 mod tests {
     use super::*;
     use tako_broker::testing::Cluster;
+
+    #[test]
+    #[ignore = "requires nats-server in PATH"]
+    fn cold_move_fences_only_a_missing_revoked_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cluster = Cluster::new(dir.path(), 53, 1);
+        cluster.start();
+        let bus = cluster.connect(0);
+        let old = Network::new(bus.clone(), "old".into(), crate::system_clock());
+        let new = Network::new(bus.clone(), "new".into(), crate::system_clock());
+        let id = StoreId::parse("sessions").unwrap();
+        let generation = "a".repeat(32);
+        let fence = |home| new.fence_after_broker_loss(home, &id, &generation);
+        let file = dir.path().join("dump");
+        let mut writer = export::Writer::create(&file).unwrap();
+        writer.insert("k", 0, b"1").unwrap();
+        writer.finish(0).unwrap();
+        new.create(&id, &generation).unwrap();
+        assert!(fence("old").is_err());
+        new.import(&id, &file).unwrap();
+        assert!(new.fence("old", &id, &generation).is_err());
+        assert!(fence("new").is_err());
+        assert!(
+            new.fence_after_broker_loss("old", &id, &"b".repeat(32))
+                .is_err()
+        );
+        fence("old").unwrap();
+        fence("old").unwrap();
+        assert!(
+            old.restore_missing_namespace(&id, &generation, &file)
+                .is_err()
+        );
+        assert!(old.create(&id, &generation).is_err());
+        let other = Network::new(bus.clone(), "other".into(), crate::system_clock());
+        other.create(&id, &generation).unwrap();
+        assert!(fence("other").is_err());
+        other.delete(&id, Some(&generation)).unwrap();
+        assert!(fence("other").is_err());
+        let corrupt = Network::new(bus.clone(), "corrupt".into(), crate::system_clock());
+        corrupt
+            .catalog()
+            .append(&address("corrupt", &id), b"bad".to_vec(), Some(0), None)
+            .unwrap();
+        assert!(fence("corrupt").is_err());
+        assert!(
+            corrupt
+                .restore_missing_namespace(&id, &generation, &file)
+                .is_err()
+        );
+        bus.pause();
+        assert!(fence("missing").is_err());
+        assert!(
+            old.restore_missing_namespace(&id, &generation, &file)
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires nats-server in PATH"]
+    fn cold_restore_retries_only_its_own_staging_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cluster = Cluster::new(dir.path(), 54, 1);
+        cluster.start();
+        let n = Network::new(cluster.connect(0), "home".into(), crate::system_clock());
+        let id = StoreId::parse("sessions").unwrap();
+        let generation = "a".repeat(32);
+        let file = dir.path().join("backup");
+        export::Writer::create(&file).unwrap().finish(0).unwrap();
+        n.catalog().ensure().unwrap();
+        let mut stage = Pointer::vacant(&generation);
+        let bucket = generate_token();
+        stage.recovery = Some(Recovery::Staging);
+        stage.cleanup = Some(bucket.clone());
+        n.publish(&id, 0, &stage).unwrap();
+        n.stream(&bucket).ensure().unwrap();
+        assert!(n.primary(&id).is_err());
+        assert!(n.import(&id, &file).is_err());
+        assert!(n.create(&id, &generation).is_err());
+        assert!(
+            n.restore_missing_namespace(&id, &"b".repeat(32), &file)
+                .is_err()
+        );
+        n.restore_missing_namespace(&id, &generation, &file)
+            .unwrap();
+        assert!(n.primary(&id).unwrap().is_some());
+        assert!(n.stream(&bucket).info(false).unwrap().is_none());
+    }
 
     #[test]
     #[ignore = "requires nats-server in PATH"]

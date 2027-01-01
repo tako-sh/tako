@@ -25,7 +25,8 @@ fi
 cargo test --locked -p tako-broker --lib
 cargo test --locked -p tako-broker --lib -- --ignored
 cargo test --locked -p tako-broker --features testing --test expand -- --ignored
-cargo test --locked -p tako-kv --lib network_namespace -- --ignored
+cargo test --locked -p tako-kv --lib -- --ignored
+cargo test --locked -p tako-server --lib tests::kv:: -- --ignored
 cargo test --locked -p tako-workflows --lib jetstream_ -- --ignored
 cargo test --locked -p tako-channels --lib --test broker -- --ignored
 cargo test --locked -p tako-server --lib native_channels::tests::jetstream_registration -- --ignored

@@ -351,3 +351,53 @@ async fn network_namespace_grants_ttl_and_recovery() {
     assert!(host.admin(&id, get(key)).is_err());
     network.stop();
 }
+
+#[test]
+#[ignore = "requires nats-server in PATH"]
+fn cold_restore_publishes_only_a_valid_missing_namespace() {
+    use tako_broker::testing::Cluster;
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("backup");
+    let id = StoreId::parse("sessions").unwrap();
+    let generation = "a".repeat(32);
+    let attach = |bus| {
+        let host = KvHost::new(HostConfig::default());
+        host.attach_broker(bus, "home".into());
+        host.register(id.clone(), dir.path().join("store")).unwrap();
+        host
+    };
+    {
+        let mut original = Cluster::new(&dir.path().join("old"), 51, 1);
+        original.start();
+        let source = attach(original.connect(0));
+        source.create_namespace(&id, &generation).unwrap();
+        source.admin(&id, put("key", "42")).unwrap();
+        source.checkpoint(&id, &archive).unwrap()();
+    }
+    let mut fresh = Cluster::new(&dir.path().join("new"), 52, 1);
+    fresh.start();
+    let host = attach(fresh.connect(0));
+    assert!(host.primary_bucket(&id).is_err());
+    assert!(host.import(&id, &archive).is_err());
+    assert!(
+        host.restore_missing_namespace(&id, "invalid", &archive)
+            .is_err()
+    );
+    let broken = dir.path().join("broken");
+    std::fs::write(&broken, "invalid archive").unwrap();
+    assert!(
+        host.restore_missing_namespace(&id, &generation, &broken)
+            .is_err()
+    );
+    assert!(host.admin(&id, get("key")).is_err());
+    let recover = || host.restore_missing_namespace(&id, &generation, &archive);
+    assert_eq!(recover().unwrap().keys, 1);
+    assert_eq!(host.admin(&id, get("key")).unwrap(), "42");
+    host.admin(&id, put("key", "43")).unwrap();
+    assert!(recover().is_err());
+    assert_eq!(host.admin(&id, get("key")).unwrap(), "43");
+    host.fence_namespace("home", &id, &generation).unwrap();
+    assert!(recover().is_err());
+    host.delete_namespace(&id).unwrap();
+    assert!(recover().is_err());
+}

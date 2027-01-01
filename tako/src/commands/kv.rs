@@ -85,6 +85,9 @@ pub enum KvCommands {
         /// Recover onto another server, which becomes the store's server
         #[arg(long)]
         server: Option<String>,
+        /// Rebuild a missing namespace only after isolating the lost broker and stopping all writers
+        #[arg(long)]
+        after_broker_loss: bool,
         /// Skip confirmation prompt
         #[arg(short = 'y', long = "yes")]
         yes: bool,
@@ -200,8 +203,21 @@ async fn run_async(ctx: &Ctx, args: KvArgs) -> Result<(), Box<dyn std::error::Er
         }
         KvCommands::Backup { name } => db::backup_now(&ctx, &name, DatabaseEngine::Kv).await,
         KvCommands::Backups { name } => db::backups(&ctx, &name, DatabaseEngine::Kv).await,
-        KvCommands::Restore { name, server, yes } => {
-            db::restore(&ctx, &name, server.as_deref(), yes, DatabaseEngine::Kv).await
+        KvCommands::Restore {
+            name,
+            server,
+            after_broker_loss,
+            yes,
+        } => {
+            db::restore(
+                &ctx,
+                &name,
+                server.as_deref(),
+                yes,
+                DatabaseEngine::Kv,
+                after_broker_loss,
+            )
+            .await
         }
         KvCommands::Import { name, file, yes } => {
             ctx.require_admin()?;

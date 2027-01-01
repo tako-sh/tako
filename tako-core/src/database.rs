@@ -91,6 +91,12 @@ pub enum DatabaseRestoreTarget {
         source: String,
         generation: String,
     },
+    /// Explicit offline KV recovery after the old broker has been isolated.
+    /// A move also requires confirmed revocation of the original home.
+    AfterBrokerLoss {
+        generation: String,
+        source: Option<String>,
+    },
 }
 
 /// What a hosted database is.

@@ -13,7 +13,8 @@ use std::time::Duration;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath};
 use serde::{Deserialize, Serialize};
 use tako_core::{
-    DatabaseBackupStatus, DatabaseEngine, DatabaseSnapshot, SnapshotReason, StorageBinding,
+    DatabaseBackupStatus, DatabaseEngine, DatabaseRestoreTarget, DatabaseSnapshot, SnapshotReason,
+    StorageBinding,
 };
 use tako_db::DatabaseId;
 use tako_kv::StoreId;
@@ -1002,14 +1003,21 @@ async fn fence_namespace(
     state: &ServerState,
     stored: &StoredDatabase,
     home: String,
+    after_broker_loss: bool,
 ) -> Result<(), String> {
     let kv = state.databases.kv.clone();
     let id = StoreId::parse(&stored.name)?;
     let generation = stored.generation.clone();
-    tokio::task::spawn_blocking(move || kv.fence_namespace(&home, &id, &generation))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        if after_broker_loss {
+            kv.fence_after_broker_loss(&home, &id, &generation)
+        } else {
+            kv.fence_namespace(&home, &id, &generation)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 /// While recovery is in progress only the installer may use this copy.
@@ -1094,16 +1102,29 @@ pub(crate) async fn retire_revoked_copies(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveStep {
+    Prepare,
+    Activate,
+    PrepareAfterLoss,
+    ActivateAfterLoss,
+}
+
 /// Prepare the actual database, including pg_restore or the broker import,
 /// before the old writer is touched. Promotion needs only the holder CAS.
-pub(super) async fn move_copy(
+async fn move_copy(
     state: &ServerState,
     id: &str,
     generation: &str,
     source: &str,
     key: Option<&str>,
-    activate: bool,
+    step: MoveStep,
 ) -> Result<serde_json::Value, String> {
+    let activate = matches!(step, MoveStep::Activate | MoveStep::ActivateAfterLoss);
+    let after_broker_loss = matches!(
+        step,
+        MoveStep::PrepareAfterLoss | MoveStep::ActivateAfterLoss
+    );
     tako_core::validate_database_name(id)?;
     let lock = state.databases.lock(id);
     let _operation = lock.lock().await;
@@ -1118,6 +1139,13 @@ pub(super) async fn move_copy(
         || fenced(&state.databases, id)?
     {
         return Err("Invalid database move destination or generation.".into());
+    }
+    if after_broker_loss
+        && (stored.engine != DatabaseEngine::Kv
+            || !state.databases.kv.uses_broker()
+            || !source_revoked(state, source))
+    {
+        return Err("KV recovery after broker loss requires a revoked source server.".into());
     }
     if let Some(key) = key
         && super::decode_backup_key(key)?
@@ -1170,7 +1198,7 @@ pub(super) async fn move_copy(
             // Recovery after explicit revocation still uses the verified copy
             // and closes the old broker namespace before changing ownership.
             if stored.engine == DatabaseEngine::Kv {
-                fence_namespace(state, &stored, source.to_owned()).await?;
+                fence_namespace(state, &stored, source.to_owned(), after_broker_loss).await?;
             }
             claim.reserve(remote.as_ref(), Some(&own)).await?;
         }
@@ -1198,7 +1226,14 @@ pub(super) async fn move_copy(
     if !info.bindings.is_empty() || !info.remote_grants.is_empty() {
         return Err("Cannot stage a move over a bound database.".into());
     }
-    let snapshot = archive::install(state, &stored, remote.clone(), &mut claim, true).await?;
+    let snapshot = archive::install(
+        state,
+        &stored,
+        remote.clone(),
+        &mut claim,
+        archive::Install::PrepareMove,
+    )
+    .await?;
     mark_unrestored(state, &stored, true, false).await?;
     let receipt = PreparedCopy {
         source: source.to_owned(),
@@ -1216,7 +1251,13 @@ pub(super) async fn move_copy(
         // Publish only after the replacement has its own durable receipt.
         // The CAS rejects a concurrent activation or a second replacement.
         if !claim.holder.pending && stored.engine == DatabaseEngine::Kv {
-            fence_namespace(state, &stored, claim.holder.owner.server.clone()).await?;
+            fence_namespace(
+                state,
+                &stored,
+                claim.holder.owner.server.clone(),
+                after_broker_loss,
+            )
+            .await?;
         }
         claim.switch(remote.as_ref(), next).await?;
         return Ok(serde_json::json!({"needs_fence": false}));
@@ -1292,7 +1333,7 @@ pub(super) async fn fence_for_move(
                 .await
                 .map_err(|e| format!("disable previous database: {e:#}"))?;
         }
-        DatabaseEngine::Kv => fence_namespace(state, &stored, own).await?,
+        DatabaseEngine::Kv => fence_namespace(state, &stored, own, false).await?,
     }
     claim.reserve(remote.as_ref(), Some(target)).await
 }
@@ -1302,22 +1343,51 @@ pub(super) async fn fence_for_move(
 pub(crate) async fn restore(
     state: &ServerState,
     id: &str,
-    key_override: Option<String>,
+    target: DatabaseRestoreTarget,
+    key_override: Option<&str>,
 ) -> Result<serde_json::Value, String> {
+    use DatabaseRestoreTarget::*;
+    let lost_generation = match &target {
+        Latest => None,
+        AfterBrokerLoss {
+            generation,
+            source: None,
+        } => Some(generation),
+        PrepareMove { source, generation }
+        | ActivateMove { source, generation }
+        | AfterBrokerLoss {
+            generation,
+            source: Some(source),
+        } => {
+            let run = |step| move_copy(state, id, generation, source, key_override, step);
+            return match target {
+                PrepareMove { .. } => run(MoveStep::Prepare).await,
+                ActivateMove { .. } => run(MoveStep::Activate).await,
+                _ => {
+                    // Both phases verify revocation. Never ask a lost broker
+                    // to participate or relax the ordinary handoff protocol.
+                    run(MoveStep::PrepareAfterLoss).await?;
+                    run(MoveStep::ActivateAfterLoss).await
+                }
+            };
+        }
+    };
     state.hosted_database(id)?;
-    if let Some(key) = &key_override {
-        super::decode_backup_key(key)?;
-    }
     let lock = state.databases.lock(id);
     let _operation = lock.lock().await;
     // Read under the lock: a delete and create, or a change of backups, may
     // have finished while this waited for it.
     let stored = state.hosted_database(id)?;
+    if let Some(key) = key_override
+        && super::decode_backup_key(key)?
+            != super::decode_backup_key(&stored.secrets.backup_key_base64)?
+    {
+        return Err("The restore key differs from the database's encryption key.".into());
+    }
     let backup = require_backup(state, &stored).await?;
     if fenced(&state.databases, id)? {
         return Err("this copy was fenced for a move. Remove it before recovering here".into());
     }
-    let original = primary(state, &stored).await?;
     let remote = store(&backup)?;
     let mut claim = Claim::read(remote.as_ref(), &stored).await?;
     let source = claim.holder.clone();
@@ -1335,17 +1405,42 @@ pub(crate) async fn restore(
             "Fence the current database owner {owner} before restoring to a different server."
         ));
     }
+    if let Some(generation) = lost_generation {
+        // A missing catalog cannot supply a primary for the normal rollback
+        // check. Keep ownership unchanged and publish only to a vacant address.
+        if stored.engine != DatabaseEngine::Kv
+            || !state.databases.kv.uses_broker()
+            || &stored.generation != generation
+            || Some(owner) != state.databases.server_id().as_ref()
+            || source.prepared_for.is_some()
+            || recovering(&state.databases, id)?
+        {
+            return Err(
+                "Recovery requires the active KV backup owner and matching generation.".into(),
+            );
+        }
+        state
+            .databases
+            .brokers
+            .primary()
+            .ensure()
+            .await
+            .map_err(|e| e.to_string())?;
+        let snapshot = archive::install(
+            state,
+            &stored,
+            remote,
+            &mut claim,
+            archive::Install::AfterBrokerLoss,
+        )
+        .await?;
+        return archive::finish(state, &stored, snapshot).await;
+    }
+    let original = primary(state, &stored).await?;
     claim
         .reserve(remote.as_ref(), state.databases.server_id().as_deref())
         .await?;
-    let restored = restore_from(
-        state,
-        &stored,
-        remote.clone(),
-        &mut claim,
-        key_override.as_deref(),
-    )
-    .await;
+    let restored = archive::restore(state, &stored, remote.clone(), &mut claim).await;
     if let Err(error) = &restored {
         // If the filesystem could not undo an exchange, the live primary
         // may already be on the new history. Never point it at the old one.
@@ -1361,22 +1456,6 @@ pub(crate) async fn restore(
         }
     }
     restored
-}
-
-async fn restore_from(
-    state: &ServerState,
-    stored: &StoredDatabase,
-    remote: Arc<dyn ObjectStore>,
-    claim: &mut Claim,
-    key_override: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    let key = super::decode_backup_key(&stored.secrets.backup_key_base64)?;
-    if let Some(value) = key_override
-        && super::decode_backup_key(value)? != key
-    {
-        return Err("The restore key differs from the database's encryption key.".into());
-    }
-    archive::restore(state, stored, remote, claim).await
 }
 
 /// Install an import under the existing database lock.

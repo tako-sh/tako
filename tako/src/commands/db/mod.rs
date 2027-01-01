@@ -666,7 +666,15 @@ async fn run_async(ctx: &Ctx, args: DbArgs) -> Result<(), Box<dyn std::error::Er
         }
         DbCommands::Restore { name, server, yes } => {
             let ctx = Context::load(ctx, network).await?;
-            restore(&ctx, &name, server.as_deref(), yes, DatabaseEngine::Sql).await
+            restore(
+                &ctx,
+                &name,
+                server.as_deref(),
+                yes,
+                DatabaseEngine::Sql,
+                false,
+            )
+            .await
         }
         DbCommands::Import { name, file, yes } => {
             let ctx = Context::load(ctx, network).await?;
@@ -1142,6 +1150,7 @@ pub(crate) async fn restore(
     server: Option<&str>,
     yes: bool,
     engine: DatabaseEngine,
+    after_broker_loss: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     ctx.require_admin()?;
     let command = command_name(engine);
@@ -1151,6 +1160,14 @@ pub(crate) async fn restore(
     let home = ctx.home(&record.server).ok();
     let requested = server.map(|server| ctx.home(server)).transpose()?;
     let (target, moving) = restore_target(name, home.as_ref(), requested, command)?;
+    if after_broker_loss && moving && home.is_some() {
+        return Err("Revoke the original KV server and refresh membership before recovering on another server after broker loss.".into());
+    }
+    if after_broker_loss {
+        output::warning(
+            "Keep all apps offline and the old broker isolated until recovery is complete. Redeploy apps to restore their grants.",
+        );
+    }
     let home_name = home
         .as_ref()
         .map_or("its removed server", |home| home.name.as_str());
@@ -1167,11 +1184,11 @@ pub(crate) async fn restore(
         yes,
     )?;
     if ctx.ui.mode.dry_run {
-        return dry_run(
-            ctx.ui,
-            &format!("Restore {name} on {}", target.name),
-            serde_json::json!({"database": name, "server": target.name}),
-        );
+        let mut plan = serde_json::json!({"database": name, "server": target.name});
+        if after_broker_loss {
+            plan["after_broker_loss"] = true.into();
+        }
+        return dry_run(ctx.ui, &format!("Restore {name} on {}", target.name), plan);
     }
     let backup_key = ctx.backup_key(&record)?;
     if moving {
@@ -1238,6 +1255,10 @@ pub(crate) async fn restore(
                 .await?;
             }
         }
+    }
+    // Offline recovery verifies revocation and runs both phases on the
+    // destination. Never contact the original writer on that path.
+    if moving && !after_broker_loss {
         #[derive(serde::Deserialize)]
         struct Preparation {
             needs_fence: bool,
@@ -1277,7 +1298,12 @@ pub(crate) async fn restore(
             &target,
             Command::RestoreDatabase {
                 name: name.to_owned(),
-                target: if moving {
+                target: if after_broker_loss {
+                    DatabaseRestoreTarget::AfterBrokerLoss {
+                        generation: record.generation.clone(),
+                        source: moving.then(|| record.server.clone()),
+                    }
+                } else if moving {
                     DatabaseRestoreTarget::ActivateMove {
                         source: record.server.clone(),
                         generation: record.generation.clone(),
@@ -1300,6 +1326,13 @@ pub(crate) async fn restore(
                     "Could not confirm the restore of {name} on {}. The server may still be restoring it. Check its status before retrying. {error}",
                     target.name
                 ).into());
+            }
+            if after_broker_loss {
+                return Err(format!(
+                    "{error}\nKeep apps offline and the old broker isolated. Check {name} on {} before retrying.",
+                    target.name
+                )
+                .into());
             }
             if moving {
                 return Err(format!(

@@ -15,8 +15,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use parking_lot::{Mutex, RwLock};
 use tako_core::{
     DatabaseBinding, DatabaseConnection, DatabaseEngine, DatabaseInfo, DatabaseQueryResult,
-    DatabaseRestoreTarget, KvConnection, Response, StorageBinding, StorageProvider,
-    WORKFLOWS_BINDING,
+    KvConnection, Response, StorageBinding, StorageProvider, WORKFLOWS_BINDING,
 };
 use tako_db::{Binding, DatabaseHost, DatabaseId, Home, HostConfig};
 
@@ -1035,39 +1034,9 @@ impl ServerState {
             Command::ListDatabaseSnapshots { name } => backups::list_command(self, &name).await,
             Command::RestoreDatabase {
                 name,
-                target: DatabaseRestoreTarget::Latest,
+                target,
                 backup_key_base64,
-            } => backups::restore(self, &name, backup_key_base64).await,
-            Command::RestoreDatabase {
-                name,
-                target: DatabaseRestoreTarget::PrepareMove { source, generation },
-                backup_key_base64,
-            } => {
-                backups::move_copy(
-                    self,
-                    &name,
-                    &generation,
-                    &source,
-                    backup_key_base64.as_deref(),
-                    false,
-                )
-                .await
-            }
-            Command::RestoreDatabase {
-                name,
-                target: DatabaseRestoreTarget::ActivateMove { source, generation },
-                backup_key_base64,
-            } => {
-                backups::move_copy(
-                    self,
-                    &name,
-                    &generation,
-                    &source,
-                    backup_key_base64.as_deref(),
-                    true,
-                )
-                .await
-            }
+            } => backups::restore(self, &name, target, backup_key_base64.as_deref()).await,
             Command::QueryDatabase { name, sql } => self.query_database(&name, sql).await,
             // KV errors keep their codes (a full store, an invalid request).
             Command::QueryKv { name, request } => return self.query_kv(&name, request).await,

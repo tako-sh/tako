@@ -65,6 +65,8 @@ Apps retain separate Unix users. Tako grants shared-directory access through the
 
 ## Recover on a fresh server
 
+If the entire broker was lost, [recover broker history](#recover-broker-history) before deploying apps and follow the [KV recovery procedure for total broker loss](/kv/#recover-after-total-broker-loss).
+
 1. Enroll the replacement server in the network. Restore access to the app's backup configuration and storage credentials.
 2. Recover each hosted database with `tako db restore <name> --server <new-server>`, and each KV store with `tako kv restore <name> --server <new-server>`. Each keeps its name and points its network record at the new server. Restore requires a confirmed backup. If the broker still has quorum, deployed apps with valid grants may still have access to the namespace. Avoid deleting the record while recovering the administrative server.
 3. Deploy the app to the replacement server.
@@ -84,7 +86,7 @@ Standalone container releases mount private app data at `/tako/data` by default 
 
 ## Recover broker history
 
-Use [scripts/broker-recovery.py](https://github.com/tako-sh/tako/blob/next/scripts/broker-recovery.py) on one broker host. It snapshots each workflow and durable channel stream through the NATS backup API. It validates every archive before publishing one encrypted restic snapshot. KV has its own restoration path. The tool excludes KV grants, Raft membership, device credentials, live presence and ephemeral events.
+Use [scripts/broker-recovery.py](https://github.com/tako-sh/tako/blob/next/scripts/broker-recovery.py) on one broker host. It snapshots each workflow and durable channel stream and the project catalog that maps each deployment to its history. It validates every NATS archive before publishing one encrypted restic snapshot. The tool excludes KV stores and grants, Raft membership, device credentials, live presence and ephemeral events.
 
 Run as the service account with Python 3, restic and the installed NATS client. Put the restic password file and repository credentials outside the data directory. Keep a separate copy of the password. Use a private, encrypted temporary filesystem with space for the uncompressed history. Set `config` to the current generation’s private `server.conf` under the network directory, and `network` to its 32-character network ID.
 
@@ -97,7 +99,9 @@ python3 scripts/broker-recovery.py backup --network "$network" --config "$config
 restic snapshots --tag "tako-broker-$network"
 ```
 
-Schedule backup on one replica. Monitor exits and test a restore before relying on it. Streams have independent snapshot times. A disaster can lose changes after each snapshot. Reconcile external effects with idempotency keys before restarting workers.
+Schedule backup on one replica. Retry if the project catalog or stream list changes during backup. Take a new backup if your previous snapshots lack the project catalog. Restore rejects those snapshots because it cannot reconnect the streams to their deployments.
+
+Monitor exits and test a restore before relying on it. Streams have independent snapshot times. A disaster can lose changes after each snapshot. Reconcile external effects with idempotency keys before restarting workers.
 
 For total data loss, first fence the original cluster and stop all writers, workers and channel clients. Recover workspace membership separately. Bring up an empty broker for the same network with fresh credentials. Keep applications offline throughout recovery. Use the **destination** configuration and an explicit snapshot ID.
 
@@ -106,4 +110,4 @@ python3 scripts/broker-recovery.py restore --offline --network "$network" \
   --config "$destination_config" --snapshot "$snapshot_id"
 ```
 
-The restore verifies the repository data, checks each stream’s message count and sequence range, and waits for the new replicas. Old channel cursors expire so clients reload authoritative state. A partial restore leaves the destination offline. Retry against a fresh empty broker. Restore databases and KV separately, then verify application state before resuming traffic.
+The restore verifies the repository data, checks each stream’s message count and sequence range, and waits for the new replicas. It restores the project catalog last. Old channel cursors expire so clients reload authoritative state. If a restore stops partway through, keep applications offline and retry against a fresh empty broker. Restore databases separately and [rebuild missing KV stores](/kv/#recover-after-total-broker-loss) with `tako kv restore <name> --after-broker-loss`. Verify a known workflow run through its project and check application state before resuming traffic.

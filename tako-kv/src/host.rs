@@ -293,6 +293,22 @@ impl KvHost {
         let _guard = self.inner.lifecycle.lock();
         Ok(network.fence(home, id, generation)?)
     }
+    /// The caller must have confirmed broker loss and revocation of `home`.
+    /// Ordinary moves must fence a live namespace with `fence_namespace`.
+    pub fn fence_after_broker_loss(
+        &self,
+        home: &str,
+        id: &StoreId,
+        generation: &str,
+    ) -> Result<(), HostError> {
+        let network = self
+            .inner
+            .network
+            .get()
+            .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
+        let _guard = self.inner.lifecycle.lock();
+        Ok(network.fence_after_broker_loss(home, id, generation)?)
+    }
     pub fn delete_namespace(&self, id: &StoreId) -> Result<(), HostError> {
         if let Some(n) = self.inner.network.get() {
             let _guard = self.inner.lifecycle.lock();
@@ -635,6 +651,24 @@ impl KvHost {
             return Ok(n.import(id, path)?);
         }
         Ok(store.import(path)?)
+    }
+
+    /// Recover a registered namespace after the original broker was isolated.
+    /// The caller verifies the archive's generation and owner before this call.
+    pub fn restore_missing_namespace(
+        &self,
+        id: &StoreId,
+        generation: &str,
+        path: &Path,
+    ) -> Result<Stats, HostError> {
+        let _guard = self.inner.lifecycle.lock();
+        let network = self
+            .inner
+            .network
+            .get()
+            .filter(|_| self.is_registered(id))
+            .ok_or_else(|| HostError::UnknownStore(id.clone()))?;
+        Ok(network.restore_missing_namespace(id, generation, path)?)
     }
 
     /// Create a store with the same encryption key as its backup archive.

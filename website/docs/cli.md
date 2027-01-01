@@ -486,7 +486,7 @@ Running `create` again returns the existing broker. Create separate KV namespace
 
 Tako admits new servers automatically. When two learners catch up, the control group promotes them together. The original broker keeps serving until both new JetStream peers answer requests. Writes then pause while Tako snapshots the original broker, restores the streams and checks that both replicas have caught up. Keep the original server online and allow disk space for the snapshot and restored copy. Check for `phase: serving` and three entries in `hosts` before taking a host offline. Extra servers can run workloads without hosting replicas. Permanent replacement of a failed voter is currently a manual recovery operation.
 
-There is no public broker endpoint. The server installer pins the NATS tools, and the servers communicate over WireGuard. Keep clocks synchronized across the network. Replication cannot recover a deleted namespace or a lost quorum. Configure [KV backups](/kv/#backups) separately. Workflow and replay history currently have no off-network backup.
+There is no public broker endpoint. The server installer pins the NATS tools, and the servers communicate over WireGuard. Keep clocks synchronized across the network. Replication cannot recover a deleted namespace or a lost quorum. Configure [KV backups](/kv/#backups) and [backups of workflow and replay history](/backups/#recover-broker-history) separately.
 
 ## KV Stores
 
@@ -500,7 +500,7 @@ tako kv put <name> <key> <json|-> [--ttl <duration>]
 tako kv delete-key <name> <key>
 tako kv backup <name>
 tako kv backups <name>
-tako kv restore <name> [--server <server>] [-y|--yes]
+tako kv restore <name> [--server <server>] [--after-broker-loss] [-y|--yes]
 tako kv import <name> <file> [-y|--yes]
 tako kv export <name> <file>
 tako kv delete <name> [--server <server>] [-y|--yes]
@@ -513,7 +513,7 @@ A KV store belongs to a network, which `tako kv` selects like `tako db`. Databas
 
 `get` prints a key's JSON value as stored, and exits with an error when the key is not set or has expired. `put` sets a key to a JSON value; text must be quoted as a JSON string (`'"hello"'`), and `-` reads the value from stdin. `--ttl` takes whole seconds or a number followed by `s`, `m`, `h`, or `d`; without it the key stays until deleted. `delete-key` removes one key, and succeeds when the key is not set.
 
-`backup` updates the encrypted snapshot. `backups` shows the latest confirmed backup. `restore` recovers only that backup and discards later writes. Backups go to `[kv.<name>].backup` or the deploying environment's `backup.storage`. `export` saves live keys and their expiry times to a portable redb file. `import` accepts only a Tako KV export and replaces every key.
+`backup` updates the encrypted snapshot. `backups` shows the latest confirmed backup. `restore` recovers only that backup and discards later writes. Use `--after-broker-loss` only for [offline recovery of a missing namespace](/kv/#recover-after-total-broker-loss). Backups go to `[kv.<name>].backup` or the deploying environment's `backup.storage`. `export` saves live keys and their expiry times to a portable redb file. `import` accepts only a Tako KV export and replaces every key.
 
 `delete` removes the store, every key in it, its backup, its network record, and its `tako.toml` bindings and `[kv.<name>]` table; it refuses while apps on the store's server bind it, revokes grants to app environments on other servers, and asks for confirmation unless `--yes` is passed. After the administrative server is revoked, a remaining server must confirm deletion of the broker namespace before the name is released. Remote backup files may remain in object storage. `delete --server` removes only the copy a `restore --server` move left on another server.
 

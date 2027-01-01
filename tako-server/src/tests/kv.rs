@@ -443,6 +443,115 @@ async fn live_namespace_move_only_serves_the_prepared_copy_after_fencing() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires nats-server in PATH"]
+async fn recover_kv_after_broker_loss_on_original_and_replacement_servers() {
+    let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let old = state(&dirs[0]);
+    let new = state(&dirs[1]);
+    let (revoked, source) = crate::native_proxy::tests::with_revoked_peer(dirs[1].path());
+    // Independent brokers model total loss. The only shared data is the
+    // confirmed encrypted backup, including its generation and holder.
+    for (node, dir, home, ip) in [
+        (&old, &dirs[0], source.clone(), "127.73.88.1"),
+        (&new, &dirs[1], "replacement".to_owned(), "127.73.89.1"),
+    ] {
+        let ip = ip.parse().unwrap();
+        node.open_databases(Some(home.clone())).await.unwrap();
+        let brokers = &node.databases.brokers;
+        brokers
+            .start(
+                dir.path().join("broker"),
+                "recovery".into(),
+                1,
+                ip,
+                true,
+                Arc::new(move || tako_broker::PeerMap::from([(1, ip)]).into()),
+            )
+            .unwrap();
+        brokers.primary().ensure().await.unwrap();
+        node.databases
+            .kv
+            .attach_broker(brokers.primary().bus.clone(), home);
+    }
+    let name = "sessions";
+    let engine = DatabaseEngine::Kv;
+    let create = |recovery| Command::CreateDatabase {
+        name: name.into(),
+        engine,
+        generation: GENERATION.into(),
+        backup_key_base64: BASE64.encode([7u8; 32]),
+        backup: Some(backup("kv-broker-loss")),
+        recovery,
+    };
+    let restore = |target| Command::RestoreDatabase {
+        name: name.into(),
+        target,
+        backup_key_base64: Some(BASE64.encode([7u8; 32])),
+    };
+    let cold = |source| {
+        restore(DatabaseRestoreTarget::AfterBrokerLoss {
+            generation: GENERATION.into(),
+            source,
+        })
+    };
+    ok(
+        &old,
+        Command::ReserveDatabase {
+            name: name.into(),
+            engine,
+            generation: GENERATION.into(),
+            vacant_revision: 0,
+        },
+    )
+    .await;
+    ok(&old, create(false)).await;
+    put(&old, name, "key", "1", None).await;
+    ok(
+        &old,
+        Command::SnapshotDatabase {
+            name: name.into(),
+            reason: tako_core::SnapshotReason::Manual,
+            app: None,
+        },
+    )
+    .await;
+    put(&old, name, "key", "2", None).await;
+    error(&old, cold(None)).await;
+    assert_eq!(get(&old, name, "key").await, json!("2"));
+    let catalog = old.databases.brokers.primary().bus.namespace("@catalog");
+    tokio::task::spawn_blocking(move || catalog.delete())
+        .await
+        .unwrap()
+        .unwrap();
+    error(&old, restore(DatabaseRestoreTarget::Latest)).await;
+    error(
+        &old,
+        restore(DatabaseRestoreTarget::AfterBrokerLoss {
+            generation: "a".repeat(32),
+            source: None,
+        }),
+    )
+    .await;
+    ok(&old, cold(None)).await;
+    assert_eq!(get(&old, name, "key").await, json!("1"));
+    old.databases.brokers.stop();
+
+    ok(&new, create(true)).await;
+    let recover = || cold(Some(source.clone()));
+    assert!(error(&new, recover()).await.contains("revoked"));
+    new.start_databases(Some(("replacement".into(), revoked)))
+        .await
+        .unwrap();
+    ok(&new, recover()).await;
+    assert_eq!(get(&new, name, "key").await, json!("1"));
+    put(&new, name, "key", "3", None).await;
+    ok(&new, recover()).await;
+    assert_eq!(get(&new, name, "key").await, json!("3"));
+    new.stop_databases().await;
+}
+
 #[tokio::test]
 async fn kv_stores_are_snapshotted_restored_exported_and_imported() {
     let temp = TempDir::new().unwrap();

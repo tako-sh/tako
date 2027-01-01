@@ -177,6 +177,16 @@ tako kv backups auth-sessions --json
 
 Tako imports the confirmed backup into a private destination namespace before closing the original namespace. The old namespace then rejects writes, including writes with cached credentials. If the server is lost, isolate it and revoke its network membership, then run `tako kv restore auth-sessions --server <new-server>` to [recover the store on another server](/databases/#recover-on-another-server). Redeploy every app that binds the store. Remove the old copy with `tako kv delete auth-sessions --server <old-server>` once its server is reachable.
 
+### Recover after total broker loss
+
+Use `--after-broker-loss` only when the broker catalog is gone. For a temporary outage, restore quorum and use the normal restore command.
+
+1. Stop all apps and writers. Isolate the old broker so it cannot serve again. Bring up an empty broker for the same network with fresh credentials and [recover broker history](/backups/#recover-broker-history) first if you backed it up.
+2. If the administrative server still has the store record, run `tako kv restore auth-sessions --after-broker-loss`. To replace that server, revoke its network membership, wait for the replacement to confirm revocation, then run `tako kv restore auth-sessions --after-broker-loss --server <new-server>`.
+3. Check a known key with `tako kv get`. Redeploy every app that binds the store to recreate grants before resuming traffic.
+
+Recovery requires a confirmed backup for the same store generation. It refuses to overwrite a live namespace or reuse a deleted one. If the broker failed during a move, keep the apps offline and resolve the pending handoff before retrying.
+
 ### Import and export
 
 ```bash
