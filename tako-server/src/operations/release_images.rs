@@ -328,9 +328,13 @@ impl crate::ServerState {
     ) -> Result<(), String> {
         let lock = self.get_deploy_lock(app).await;
         let _guard = lock.lock().await;
-        if let Some(current) = self.project_manager.get_project(app)
-            && current.version() != version
-        {
+        let committed = self.committed_release_version(app)?;
+        let current = committed.or_else(|| {
+            self.project_manager
+                .get_project(app)
+                .map(|app| app.version())
+        });
+        if current.is_some_and(|current| current != version) {
             return Err("Cannot finalize a release that is not active".into());
         }
         self.finalize_release_locked(app, version).await
@@ -352,18 +356,7 @@ impl crate::ServerState {
             return Err("Cannot finalize a release without a retained archive".into());
         }
 
-        let current_link = paths.app_root.join("current");
-        let temp_link = paths
-            .app_root
-            .join(format!(".current-{}", nanoid::nanoid!(8)));
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&paths.release_path, &temp_link)
-            .map_err(|e| format!("create current symlink {}: {e}", temp_link.display()))?;
-        #[cfg(not(unix))]
-        return Err("release finalization requires Unix symlinks".to_string());
-
-        std::fs::rename(&temp_link, &current_link)
-            .map_err(|e| format!("update current symlink {}: {e}", current_link.display()))?;
+        update_current_link(&paths)?;
         if let Err(error) = clear_pending_marker(&paths.archive_root) {
             tracing::warn!(app, %error, "Could not clear release preparation marker; periodic cleanup will retry");
         }
@@ -522,13 +515,30 @@ impl crate::ServerState {
         }
         let app_root = app_root(&self.runtime.data_dir, app_name);
         let releases_root = app_root.join("releases");
-        let current = match std::fs::read_link(app_root.join("current")) {
+        let mut current = match std::fs::read_link(app_root.join("current")) {
             Ok(path) => Some(path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("inspect current release: {error}")),
         };
-        let active = if let Some(app) = self.project_manager.get_project(app_name) {
-            let paths = self.release_paths(app_name, &app.version())?;
+        let committed = self.committed_release_version(app_name)?;
+        let repair_current = committed.is_some();
+        let version = committed.or_else(|| {
+            self.project_manager
+                .get_project(app_name)
+                .map(|app| app.version())
+        });
+        let active = if let Some(version) = version {
+            let paths = self.release_paths(app_name, &version)?;
+            // The CLI may disappear after activation commits. Rebuild its
+            // filesystem projection while holding the same deployment lock.
+            if repair_current
+                && current.as_ref() != Some(&paths.release_path)
+                && paths.release_path.is_dir()
+                && paths.archive_root.join("image-release").is_file()
+            {
+                update_current_link(&paths)?;
+                current = Some(paths.release_path.clone());
+            }
             // A nonempty marker belongs to a rollback that may be waiting
             // for other servers, even if this server already runs the version.
             if current.as_ref() == Some(&paths.release_path)
@@ -585,20 +595,10 @@ impl crate::ServerState {
             .map_err(|error| error.to_string())
     }
 
-    fn durable_active_release_versions(
-        &self,
-        app: &str,
-    ) -> Result<std::collections::BTreeSet<String>, String> {
-        let apps = self
-            .state_store
-            .load_apps()
-            .map_err(|error| format!("Failed to read persisted app state: {error}"))?;
-        Ok(apps
-            .into_iter()
-            .filter(|persisted| persisted.config.deployment_id() == app)
-            .filter(|persisted| !persisted.config.version.is_empty())
-            .map(|persisted| persisted.config.version)
-            .collect())
+    fn committed_release_version(&self, app: &str) -> Result<Option<String>, String> {
+        self.state_store
+            .committed_release_version(app)
+            .map_err(|error| format!("Failed to read persisted app state: {error}"))
     }
 
     fn is_release_active(&self, app: &str, version: &str) -> Result<bool, String> {
@@ -609,8 +609,8 @@ impl crate::ServerState {
         {
             return Ok(true);
         }
-        if self.durable_active_release_versions(app)?.contains(version) {
-            return Ok(true);
+        if let Some(committed) = self.committed_release_version(app)? {
+            return Ok(committed == version);
         }
         Ok(
             current_release_version(&app_root(&self.runtime.data_dir, app)).as_deref()
@@ -632,7 +632,7 @@ impl crate::ServerState {
             };
             paths.insert(target);
         }
-        for version in self.durable_active_release_versions(app)? {
+        if let Some(version) = self.committed_release_version(app)? {
             paths.insert(app_release_root(&self.runtime.data_dir, app, &version));
         }
         let Some(app) = self.project_manager.get_project(app) else {
@@ -756,6 +756,26 @@ fn image_marker_time(root: &Path) -> Option<SystemTime> {
         return None;
     }
     info.modified().ok()
+}
+
+fn update_current_link(paths: &ReleasePaths) -> Result<(), String> {
+    let current = paths.app_root.join("current");
+    if std::fs::read_link(&current).is_ok_and(|target| target == paths.release_path) {
+        return Ok(());
+    }
+    let temporary = paths
+        .app_root
+        .join(format!(".current-{}", nanoid::nanoid!(8)));
+    std::os::unix::fs::symlink(&paths.release_path, &temporary)
+        .map_err(|error| format!("create current symlink {}: {error}", temporary.display()))?;
+    if let Err(error) = std::fs::rename(&temporary, &current) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!(
+            "update current symlink {}: {error}",
+            current.display()
+        ));
+    }
+    Ok(())
 }
 
 fn clear_pending_marker(archive_root: &Path) -> Result<(), String> {

@@ -113,7 +113,7 @@ The CLI sends the build to each selected server using the signed deployment conn
 
 A server retains a small release index, the active runtime image and any persistent volumes. Cold imports download and verify the referenced objects. A bucket outage blocks deployments, cold imports and backups. Running containers and already loaded images remain available.
 
-Raft carries release metadata. New servers still need a deployment. No peer image port, external registry account or Tako Platform subscription is required. Local release pruning leaves shared bucket objects intact. There is currently no automatic garbage collection of completed image objects.
+New servers need a deployment. Tako uses the network bucket without a peer image port or an external registry account. [Automatic image cleanup](/storage/#network-storage) preserves layers used by other releases.
 
 ### Generated images
 

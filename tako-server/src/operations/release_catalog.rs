@@ -1,5 +1,5 @@
-//! Publish a bounded inventory after durable changes. Only the local server
-//! knows what is actually installed. A report never triggers a deployment.
+//! Rebuild the local inventory from committed deployments and retained archives.
+//! Peers cache these reports for unreachable servers.
 use super::release_images::{MAX_RELEASE_RETENTION_COUNT, release_entries};
 use crate::release::{ReleaseManifestMetadata, app_root, directory_modified_unix_secs};
 use crate::state_store::{StateStore, StateStoreError};

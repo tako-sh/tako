@@ -193,9 +193,9 @@ from the application's dependency files. The server reports it in
 `list_releases { app }` returns `{ app, releases, replicas }` for the exact
 project/environment permitted by the caller's grant. Only `releases` describes
 the responding server's local archives. A server without a local deployment can
-return an empty local list alongside committed reports from its peers. Each
+return an empty local list alongside cached reports from its peers. Each
 `replicas` entry has `server` (16 hex digits of the network device ID),
-`revision` (the last committed Raft index for this owner), and `releases`.
+`revision` (the reporting server's monotonic snapshot number), and `releases`.
 A reported item holds `release` (including that owner's `current` flag),
 `manifest_sha256` of the archived app.json, an optional `git_commit` (the
 checkout used for deployment), an optional `artifact` and an optional
@@ -206,19 +206,18 @@ The artifact has a `kind`. A `local` artifact identifies an image configuration
 by its `sha256:` digest on that server. A `registry` artifact gives a pullable
 `reference` pinned by manifest or index digest. A `compose` artifact maps
 `services` to local or registry images and fits in 8 KiB. Services without
-immutable references are omitted from the map. The replicated catalog
-shares identical build metadata across owners. Deployment time,
-active status, ordering and secrets digest belong to each copy.
+immutable references are omitted from the map. The local committed deployment
+determines the active version. Maintenance repairs a stale `current` symlink
+if the client disconnects before finalization.
 
-Servers rebuild the inventory after a local commit, pruning, deletion or
-restart. Each report covers the ten newest retained versions of one deployment
-plus an older active version, with up to 768 UTF-8 bytes each of description
-and commit message. A server proposes only its own inventory. The leader
-authenticates the reporting peer and checks its base revision before
-proposing a change. An empty replacement
-withdraws a deployment and advances the owner's revision. The catalog is
-bounded at 4 MiB, with a 256 KiB limit per update. Local deployment success
-does not wait for a control quorum. Reports can lag until quorum returns.
+A server publishes only its own inventory to admitted peers, on change and
+every 15 seconds. For each deployment it includes up to ten retained versions
+and the active version, with up to 768 UTF-8 bytes each of description and
+commit message. A 32-bit persistent boot counter and a 32-bit sequence order
+snapshots across restarts. Each owner has a 4 MiB budget. Absence in a
+complete snapshot withdraws that deployment. In a partial snapshot, absence
+means unknown. Peers keep the latest snapshot in memory and discard it on
+revocation. This exchange runs independently of Raft and JetStream.
 
 The CLI prefers a live response, even an empty one. On connection failure or
 timeout, it selects the highest observed revision from the same network for
@@ -708,7 +707,7 @@ Each server runs a raft-rs controller. The original server initializes the group
 
 The agent reconciles the latest committed placement against local membership, broker readiness and routing state after a change and on a timer. A broker report carries a logical broker ID and the remaining difference. `Needed` requests a missing placement. `Ready(revision)` confirms the source completed work for that placement revision. Only the current source can advance it. Reconciliation stops sending the report when the difference disappears. Losing a notification, restarting an agent or receiving an old report requires no event replay outside Raft.
 
-The system journal on each server records local outcomes with `fields.audit` and the applied `raft_index`. These entries are diagnostic and have no role in recovery. A release report describes local installation state. Seeing another server's release in the catalog never authorizes installation or removal.
+The system journal records local outcomes with `fields.audit`. Control operations include the applied `raft_index`. These entries are diagnostic and have no role in recovery. A release report never authorizes installation or removal. A broker client connection and its readiness belong to the admitted serving generation. A placement change or lost admission invalidates any pending connection for the previous generation.
 
 JetStream runs separately on the selected servers. Private NATS clients use port 9852 and routes use 9853. Each server uses one broker connection for all deployments. JetStream uses file storage with `sync_interval: always`, local encryption keys and explicit replication of one or three. Streams discard new writes on capacity exhaustion. Reads use `STREAM.MSG.GET` through the stream leader. Direct follower reads are disabled. KV, workflow and replay accounts have 6, 8 and 2 GiB of logical storage. JetStream charges each replica, so account limits scale with replication while each server retains a 16 GiB ceiling. New streams reserve 8 MiB. The workflow account reserves the health stream from the first server so expansion needs no additional quota. KV grows on a maximum-bytes rejection up to 512 MiB per stream. Workflow checkpoint preflight can grow a reservation to 2 GiB per stream. Other write errors never trigger an automatic republish.
 

@@ -139,7 +139,7 @@ Native invitations offer two access levels. A **full** client, the default, can 
 
 Native clients contact servers directly. [Platform devices](#delegate-cli-access-with-tako-platform) also contact Console to renew delegated access. Each server persists membership, revocations, and shared records such as encrypted secrets and database locations in its local redb state. Servers pull updates with signed requests over pinned HTTPS, so a server that was down can catch up from a reachable peer. A join and membership changes refresh the local client cache. `network sync` pulls the network state without publishing worktree drafts. `deploy` and `secret sync` also publish that worktree's changes for the selected environment. No background client connection is required.
 
-Servers also replicate release history through the network's Raft group, even before you create a broker. Each server reports up to ten recent releases per project and environment, plus the active release if it is older. Changes appear once a majority of voters confirms the report. A deployment can finish while reports are delayed. Use `tako release list --env production` to check which servers are live and which are showing their last report. Raft shares build metadata and image references. Servers share [retained image layers](/deployment/#retained-image-layers).
+Servers share their release history directly, even before you create a broker. Each server reports up to ten recent releases per project and environment, plus the active release if it is older. Reports update on change and refresh every 15 seconds. Use `tako release list --env production` to distinguish live results from cached reports. An offline server's history can be unavailable if its peers have restarted or its report exceeded 4 MiB. Only the live server can confirm a rollback.
 
 For a machine that keeps no state between runs, such as a CI runner, create a client identity instead of an invitation:
 
@@ -352,7 +352,7 @@ To see what one server did, run this on that server.
 journalctl -u tako-agent.service -o cat --since today | grep '"audit":'
 ```
 
-The default log includes broker actions and retries, release inventory refreshes, database reservations and rolling update turns. Use `raft_index` to match entries to the state that server had applied. Repeated identical broker retries are quiet until the outcome changes. Journal retention follows the host's settings. Recovery works with an empty journal.
+The default log includes broker actions and retries, database reservations and rolling update turns. Use `raft_index` to match entries to the state that server had applied. Repeated identical broker retries are quiet until the outcome changes. Journal retention follows the host's settings. Recovery works with an empty journal.
 
 ## Understand replay and maintenance limits
 

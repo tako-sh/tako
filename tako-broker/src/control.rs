@@ -1,11 +1,7 @@
 //! Low-volume desired state. Each durable update replaces one redb record
 //! containing the applied snapshot, election state and uncommitted suffix.
 //! A process must stop on a storage error before delivering any messages.
-use crate::{
-    PeerMap, Result,
-    catalog::{Catalog, Update},
-    rollout,
-};
+use crate::{PeerMap, Result, rollout};
 use protobuf::Message as Proto;
 use raft::eraftpb::{
     ConfChangeSingle, ConfChangeType, ConfChangeV2, ConfState, Entry, EntryType, HardState,
@@ -35,16 +31,11 @@ enum Change {
         broker: BrokerId,
         placement: Placement,
     },
-    Report {
-        server: u64,
-        update: Update,
-    },
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     placements: Placements,
-    releases: Catalog,
     databases: crate::database::Claims,
     rollout: rollout::State,
 }
@@ -94,6 +85,8 @@ pub enum Phase {
 struct Durable {
     network: String,
     id: u64,
+    // Local boot ordering for advisory reports. This never enters a Raft snapshot.
+    report_epoch: u32,
     hard: Vec<u8>,
     #[serde(with = "crate::binary")]
     snapshot: Vec<u8>,
@@ -106,6 +99,7 @@ pub struct Controller {
     node: RawNode<MemStorage>,
     state: State,
     applied: u64,
+    report_epoch: u32,
 }
 
 impl Controller {
@@ -139,10 +133,15 @@ impl Controller {
         let storage = MemStorage::new();
         let mut applied = 0;
         let mut state = State::default();
+        let mut report_epoch = 1;
         if let Some(d) = prior {
             if d.network != network || d.id != id {
                 return Err("broker state belongs to another server".into());
             }
+            report_epoch = d
+                .report_epoch
+                .checked_add(1)
+                .ok_or("release report epochs exhausted")?;
             let snap = Snapshot::parse_from_bytes(&d.snapshot)?;
             applied = snap.get_metadata().index;
             state = serde_json::from_slice(snap.get_data())?;
@@ -193,6 +192,7 @@ impl Controller {
             node,
             applied,
             state,
+            report_epoch,
         };
         me.persist()?;
         if !initialized {
@@ -248,25 +248,8 @@ impl Controller {
         Ok(())
     }
 
-    pub(crate) fn releases(&self) -> &Catalog {
-        &self.state.releases
-    }
-
-    pub(crate) fn report(&mut self, server: u64, update: Update) -> Result<()> {
-        if !self.idle() {
-            return Ok(());
-        }
-        let members = self.members()?;
-        if !members.voters.contains(&server) && !members.learners.contains(&server) {
-            return Ok(());
-        }
-        if update.check(self.releases(), server)? {
-            self.node.propose(
-                vec![],
-                serde_json::to_vec(&Change::Report { server, update })?,
-            )?;
-        }
-        Ok(())
+    pub(crate) fn report_epoch(&self) -> u32 {
+        self.report_epoch
     }
 
     pub(crate) fn rollout_view(&self, peers: &PeerMap) -> Result<rollout::View> {
@@ -544,9 +527,6 @@ impl Controller {
                             placement.raft_index = e.index;
                             self.state.placements.insert(broker, placement);
                         }
-                        Change::Report { server, update } => {
-                            update.apply(&mut self.state.releases, server, e.index);
-                        }
                     },
                     EntryType::EntryConfChangeV2 => {
                         let change = ConfChangeV2::parse_from_bytes(&e.data)?;
@@ -554,7 +534,6 @@ impl Controller {
                         for member in change.get_changes() {
                             if member.get_change_type() == ConfChangeType::RemoveNode {
                                 self.state.rollout.removed(member.node_id, e.index);
-                                self.state.releases.remove(&member.node_id);
                                 // Never expire a create on a timeout. A committed
                                 // removal permanently retires this identity.
                                 self.state
@@ -598,6 +577,7 @@ impl Controller {
         let d = Durable {
             network: self.network.clone(),
             id: self.node.raft.id,
+            report_epoch: self.report_epoch,
             hard: state.hard_state.write_to_bytes()?,
             snapshot: snap.write_to_bytes()?,
             suffix: entries

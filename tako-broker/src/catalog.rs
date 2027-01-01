@@ -1,109 +1,48 @@
-//! Server-owned deployment reports. Only the authenticated owner can replace
-//! its observations. A committed report never instructs a peer to run code.
-use crate::Result;
+//! Last-reported deployment history, exchanged directly between admitted peers.
+//! An observation never instructs a peer to run code.
+use crate::{PeerMap, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use tako_core::{RELEASE_HISTORY_LIMIT, SharedRelease};
+use tako_core::{RELEASE_HISTORY_LIMIT, ReleaseReplica, SharedRelease};
 
 pub type Inventory = BTreeMap<String, Vec<SharedRelease>>;
 
-// Leave space in the control transport for placements, membership and framing.
-// A deployment updates independently of the size of a server's other projects.
-pub(crate) const MAX_CATALOG: usize = 4 * 1024 * 1024;
-const MAX_UPDATE: usize = 256 * 1024;
-
-// A version label alone cannot identify an artifact. Two architectures can
-// share a version, yet have different manifests or registry digests. Match
-// immutable metadata exactly and keep deployment-specific fields on the copy.
-#[derive(Clone, Serialize, Deserialize)]
-struct Build {
-    metadata: SharedRelease,
-    copies: BTreeMap<u64, CopyState>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct CopyState {
-    position: u8,
-    current: bool,
-    deployed_at_unix_secs: Option<i64>,
-    secrets_digest: Option<String>,
-}
-
-impl Build {
-    fn on(&self, server: u64) -> Option<(u8, SharedRelease)> {
-        let copy = self.copies.get(&server)?;
-        let mut release = self.metadata.clone();
-        release.release.current = copy.current;
-        release.release.deployed_at_unix_secs = copy.deployed_at_unix_secs;
-        release.secrets_digest.clone_from(&copy.secrets_digest);
-        Some((copy.position, release))
-    }
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub(crate) struct Catalog {
-    // Keep a revision even after the owner's final withdrawal. An old
-    // in-flight report cannot resurrect a deletion.
-    revisions: BTreeMap<u64, u64>,
-    apps: BTreeMap<String, Vec<Build>>,
-}
-
-impl Catalog {
-    fn releases(&self, server: u64, app: &str) -> Vec<SharedRelease> {
-        let mut copies = self
-            .apps
-            .get(app)
-            .into_iter()
-            .flatten()
-            .filter_map(|build| build.on(server))
-            .collect::<Vec<_>>();
-        copies.sort_unstable_by_key(|(position, _)| *position);
-        copies.into_iter().map(|(_, release)| release).collect()
-    }
-
-    fn inventory(&self, server: u64) -> Inventory {
-        self.apps
-            .keys()
-            .filter_map(|app| {
-                let releases = self.releases(server, app);
-                (!releases.is_empty()).then(|| (app.clone(), releases))
-            })
-            .collect()
-    }
-
-    pub(crate) fn remove(&mut self, server: &u64) {
-        if self.revisions.remove(server).is_none() {
-            return;
-        }
-        self.apps.retain(|_, builds| {
-            builds.retain_mut(|build| {
-                build.copies.remove(server);
-                !build.copies.is_empty()
-            });
-            !builds.is_empty()
-        });
-    }
-}
-
-// Keep remote reports normalized in memory too. Only the local owner needs
-// a complete inventory for the periodic comparison with installed releases.
-#[derive(Default)]
-struct View {
-    catalog: Catalog,
-    peers: crate::PeerMap,
-    local: Inventory,
-}
+// Bound each owner independently. Reserve room for the frame and envelope.
+pub(crate) const MAX_REPORT: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Update {
-    pub base: u64,
-    pub app: String,
-    pub releases: Vec<SharedRelease>,
+pub(crate) struct Snapshot {
+    pub revision: u64,
+    complete: bool,
+    apps: Inventory,
+}
+
+impl Snapshot {
+    pub(crate) fn valid(&self) -> bool {
+        self.revision != 0
+            && self
+                .apps
+                .iter()
+                .all(|(app, releases)| !releases.is_empty() && valid(app, releases))
+    }
+
+    fn replica(&self, app: &str, owner: u64) -> Option<ReleaseReplica> {
+        let releases = match self.apps.get(app) {
+            Some(releases) => releases.clone(),
+            None if self.complete => Vec::new(),
+            None => return None,
+        };
+        Some(ReleaseReplica {
+            server: format!("{owner:016x}"),
+            revision: self.revision,
+            releases,
+        })
+    }
 }
 
 fn digest(s: &str) -> bool {
@@ -139,142 +78,109 @@ fn valid(app: &str, releases: &[SharedRelease]) -> bool {
         })
 }
 
-impl Update {
-    pub(crate) fn apply(self, catalog: &mut Catalog, server: u64, index: u64) {
-        if self.base != catalog.revisions.get(&server).copied().unwrap_or_default() {
-            return;
-        }
-        catalog.revisions.insert(server, index);
-        let builds = catalog.apps.entry(self.app.clone()).or_default();
-        for build in builds.iter_mut() {
-            build.copies.remove(&server);
-        }
-        for (position, mut metadata) in self.releases.into_iter().enumerate() {
-            let copy = CopyState {
-                position: position as u8,
-                current: std::mem::take(&mut metadata.release.current),
-                deployed_at_unix_secs: metadata.release.deployed_at_unix_secs.take(),
-                secrets_digest: metadata.secrets_digest.take(),
-            };
-            if let Some(build) = builds.iter_mut().find(|b| b.metadata == metadata) {
-                build.copies.insert(server, copy);
-            } else {
-                builds.push(Build {
-                    metadata,
-                    copies: [(server, copy)].into(),
-                });
-            }
-        }
-        builds.retain(|build| !build.copies.is_empty());
-        if builds.is_empty() {
-            catalog.apps.remove(&self.app);
-        }
-    }
-
-    pub(crate) fn check(&self, catalog: &Catalog, server: u64) -> Result<bool> {
-        if server == 0
-            || !valid(&self.app, &self.releases)
-            || serde_json::to_vec(self)?.len() > MAX_UPDATE
-        {
-            return Err("invalid or oversized deployment report".into());
-        }
-        if catalog.revisions.get(&server).copied().unwrap_or_default() != self.base
-            || catalog.releases(server, &self.app) == self.releases
-        {
-            return Ok(false);
-        }
-        let mut after = catalog.clone();
-        self.clone().apply(&mut after, server, u64::MAX);
-        if serde_json::to_vec(&after)?.len() > MAX_CATALOG {
-            return Err("release catalog capacity exceeded".into());
-        }
-        Ok(true)
-    }
+#[derive(Default)]
+struct View {
+    peers: PeerMap,
+    owner: u64,
+    pending: Option<(bool, Inventory)>,
+    local: Option<Arc<Snapshot>>,
+    remote: BTreeMap<u64, Snapshot>,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Reports {
-    // None means we have not loaded a complete inventory yet. Read errors
-    // must never be presented as the removal of every application.
-    local: Arc<RwLock<Option<Inventory>>>,
-    // Expose only durable, applied entries belonging to current server peers.
-    visible: Arc<RwLock<View>>,
-}
+pub(crate) struct Reports(Arc<RwLock<View>>);
 
 impl Reports {
     pub(crate) fn set(&self, inventory: Inventory) -> Result<()> {
-        for (app, releases) in &inventory {
-            if releases.is_empty()
-                || !valid(app, releases)
-                || serde_json::to_vec(releases)?.len() > MAX_UPDATE - 1024
-            {
-                return Err("invalid or oversized local release inventory".into());
+        let mut size = 128;
+        let mut complete = true;
+        let mut bounded = Inventory::new();
+        for (app, releases) in inventory {
+            if releases.is_empty() || !valid(&app, &releases) {
+                return Err("invalid local release inventory".into());
             }
+            let bytes = app.len() + serde_json::to_vec(&releases)?.len() + 4;
+            if bytes > MAX_REPORT - size {
+                complete = false;
+                continue;
+            }
+            size += bytes;
+            bounded.insert(app, releases);
         }
-        *self.local.write() = Some(inventory);
+        let mut view = self.0.write();
+        let previous = view
+            .pending
+            .as_ref()
+            .map(|(complete, apps)| (*complete, apps))
+            .or_else(|| {
+                view.local
+                    .as_ref()
+                    .map(|report| (report.complete, &report.apps))
+            });
+        if previous != Some((complete, &bounded)) {
+            view.pending = Some((complete, bounded));
+        }
         Ok(())
     }
 
-    pub(crate) fn pending(&self, server: u64) -> Option<Update> {
-        let view = self.visible.read();
-        let current = &view.local;
-        let local = self.local.read();
-        let local = local.as_ref()?;
-        let base = view
-            .catalog
-            .revisions
-            .get(&server)
-            .copied()
-            .unwrap_or_default();
-        // Withdraw deletions first so reclaimed space is immediately reusable.
-        if let Some(app) = current.keys().find(|a| !local.contains_key(*a)) {
-            return Some(Update {
-                base,
-                app: app.clone(),
-                releases: vec![],
-            });
+    pub(crate) fn local(&self, epoch: u32) -> Result<Option<Arc<Snapshot>>> {
+        let mut view = self.0.write();
+        if let Some((complete, apps)) = view.pending.take() {
+            let base = u64::from(epoch) << 32;
+            let revision = view
+                .local
+                .as_ref()
+                .map_or(base, |report| report.revision)
+                .checked_add(1)
+                .filter(|revision| revision >> 32 == u64::from(epoch))
+                .ok_or("release report revisions exhausted")?;
+            view.local = Some(Arc::new(Snapshot {
+                revision,
+                complete,
+                apps,
+            }));
         }
-        let (app, releases) = local.iter().find(|(a, v)| current.get(*a) != Some(*v))?;
-        Some(Update {
-            base,
-            app: app.clone(),
-            releases: releases.clone(),
-        })
+        Ok(view.local.clone())
     }
 
-    pub(crate) fn refresh(&self, committed: &Catalog, peers: &crate::PeerMap, local: u64) {
-        let mut visible = self.visible.write();
-        if visible.peers != *peers {
-            visible.peers.clone_from(peers);
+    pub(crate) fn membership(&self, owner: u64, peers: &PeerMap, revoked: &BTreeSet<u64>) {
+        let mut view = self.0.write();
+        view.owner = owner;
+        if view.peers != *peers {
+            view.peers.clone_from(peers);
         }
-        if visible.catalog.revisions == committed.revisions {
-            return;
+        for id in revoked {
+            view.remote.remove(id);
         }
-        if visible.catalog.revisions.get(&local) != committed.revisions.get(&local) {
-            visible.local = committed.inventory(local);
-            if let Some(&revision) = committed.revisions.get(&local) {
-                tracing::info!(target: "tako::audit", audit = "releases", server = local,
-                    raft_index = revision, deployments = visible.local.len(),
-                    "Refreshed the committed local release inventory");
-            }
+    }
+
+    pub(crate) fn observe(&self, owner: u64, report: Snapshot) {
+        let mut view = self.0.write();
+        if view.peers.contains_key(&owner)
+            && view
+                .remote
+                .get(&owner)
+                .is_none_or(|old| old.revision < report.revision)
+        {
+            view.remote.insert(owner, report);
         }
-        visible.catalog.clone_from(committed);
     }
 
     pub(crate) fn clear(&self) {
-        *self.visible.write() = View::default();
+        *self.0.write() = View::default();
     }
 
-    pub(crate) fn deployment(&self, app: &str) -> Vec<tako_core::ReleaseReplica> {
-        let view = self.visible.read();
-        view.catalog
-            .revisions
-            .iter()
-            .filter(|(server, _)| view.peers.contains_key(*server))
-            .map(|(&server, &revision)| tako_core::ReleaseReplica {
-                server: format!("{server:016x}"),
-                revision,
-                releases: view.catalog.releases(server, app),
+    pub(crate) fn deployment(&self, app: &str) -> Vec<ReleaseReplica> {
+        let view = self.0.read();
+        view.peers
+            .keys()
+            .filter_map(|&owner| {
+                let snapshot = if view.owner == owner {
+                    view.local.as_deref()
+                } else {
+                    view.remote.get(&owner)
+                }?;
+                snapshot.replica(app, owner)
             })
             .collect()
     }
@@ -283,7 +189,6 @@ impl Reports {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::Controller;
     use tako_core::ReleaseInfo;
 
     const APP: &str = "shop/production";
@@ -307,59 +212,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_builds_preserve_per_server_state_and_reclaim_the_last_reference() {
-        let mut catalog = Catalog::default();
-        let mut first = release("v1");
-        first.release.description = Some("one shared description".into());
-        first.artifact = Some(tako_core::ReleaseArtifact::Registry {
-            reference: format!("registry.example.com/shop@sha256:{}", "c".repeat(64)),
-        });
-        let mut retained = first.clone();
-        retained.release.current = false;
-        retained.release.deployed_at_unix_secs = Some(90);
-        retained.secrets_digest = Some("d".repeat(64));
-        let other = release("v2");
-        let report = |base, releases| Update {
-            base,
-            app: APP.into(),
-            releases,
-        };
-        report(0, vec![first.clone()]).apply(&mut catalog, 1, 17);
-        report(0, vec![other.clone(), retained.clone()]).apply(&mut catalog, 2, 18);
-        let saved = serde_json::to_string(&catalog).unwrap();
-        assert_eq!(saved.matches("one shared description").count(), 1);
-        let mut catalog: Catalog = serde_json::from_str(&saved).unwrap();
-        assert_eq!(catalog.releases(1, APP), [first.clone()]);
-        assert_eq!(catalog.releases(2, APP), [other.clone(), retained.clone()]);
-        assert!(
-            !report(18, vec![other, retained.clone()])
-                .check(&catalog, 2)
-                .unwrap()
-        );
-
-        // A per-platform build may have the same label and a different image.
-        let mut variant = first.clone();
-        variant.artifact = Some(tako_core::ReleaseArtifact::Local {
-            digest: format!("sha256:{}", "f".repeat(64)),
-        });
-        report(0, vec![variant.clone()]).apply(&mut catalog, 4, 19);
-        assert_eq!(catalog.releases(4, APP), [variant]);
-        catalog.remove(&4);
-        let mut variant = first;
-        variant.manifest_sha256 = "e".repeat(64);
-        report(0, vec![variant.clone()]).apply(&mut catalog, 3, 20);
-        assert_eq!(catalog.apps[APP].len(), 3);
-        assert_eq!(catalog.releases(3, APP), [variant]);
-        report(17, vec![]).apply(&mut catalog, 1, 21);
-        assert_eq!(catalog.releases(2, APP)[1], retained);
-        catalog.remove(&2);
-        assert_eq!(catalog.apps[APP].len(), 1);
-        catalog.remove(&3);
-        assert!(catalog.apps.is_empty());
-        assert_eq!(catalog.revisions, [(1, 21)].into());
-    }
-
-    #[test]
     fn ten_retained_versions_do_not_displace_an_older_active_release() {
         let mut versions = vec![release("running")];
         for i in 0..RELEASE_HISTORY_LIMIT {
@@ -373,139 +225,103 @@ mod tests {
     }
 
     #[test]
-    fn only_committed_releases_are_visible_and_deletions_survive_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let open = || Controller::open(&dir.path().join("raft"), "network", 1, true).unwrap();
-        let local = Reports::default();
-        let mut c = open();
-        c.ready().unwrap();
-        local
+    fn newer_withdrawals_survive_delayed_reports_and_membership_outages() {
+        let reports = Reports::default();
+        let old = Snapshot {
+            revision: 1,
+            complete: true,
+            apps: [(APP.into(), vec![release("v1")])].into(),
+        };
+        reports.observe(1, old.clone());
+        let peers = [(1, "127.0.0.1".parse().unwrap())].into();
+        reports.membership(2, &peers, &Default::default());
+        assert!(reports.deployment(APP).is_empty());
+        reports.observe(1, old.clone());
+        reports.observe(
+            1,
+            Snapshot {
+                revision: 2,
+                complete: true,
+                apps: Inventory::new(),
+            },
+        );
+        reports.observe(1, old);
+        assert!(reports.deployment(APP)[0].releases.is_empty());
+        reports.membership(2, &Default::default(), &Default::default());
+        assert!(reports.deployment(APP).is_empty());
+        reports.membership(2, &peers, &Default::default());
+        assert_eq!(reports.deployment(APP)[0].revision, 2);
+        reports.membership(2, &Default::default(), &[1].into());
+        reports.membership(2, &peers, &Default::default());
+        assert!(reports.deployment(APP).is_empty());
+    }
+
+    #[test]
+    fn oversized_project_does_not_block_other_updates_or_claim_the_project_was_deleted() {
+        let reports = Reports::default();
+        let mut huge = release("v1");
+        huge.release.description = Some("x".repeat(MAX_REPORT));
+        reports
+            .set(
+                [
+                    ("archive/production".into(), vec![huge]),
+                    (APP.into(), vec![release("v2")]),
+                ]
+                .into(),
+            )
+            .unwrap();
+        let snapshot = reports.local(1).unwrap().unwrap();
+        assert!(snapshot.replica("archive/production", 1).is_none());
+        assert_eq!(snapshot.replica(APP, 1).unwrap().releases, [release("v2")]);
+        let mut bad = release("v3");
+        bad.secrets_digest = Some("raw-value".into());
+        assert!(reports.set([(APP.into(), vec![bad])].into()).is_err());
+        assert_eq!(
+            reports.local(1).unwrap().unwrap().revision,
+            snapshot.revision
+        );
+    }
+
+    #[test]
+    fn a_reopened_owner_supersedes_any_previous_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || {
+            crate::control::Controller::open(&root.path().join("control"), "network", 1, true)
+                .unwrap()
+        };
+        let previous = open();
+        let epoch = previous.report_epoch();
+        let owner = Reports::default();
+        owner
             .set([(APP.into(), vec![release("v1")])].into())
             .unwrap();
-        let first = local.pending(1).unwrap();
-        let mut peer_request = raft::eraftpb::Message {
-            from: 2,
-            to: 1,
-            ..Default::default()
-        };
-        peer_request.set_msg_type(raft::eraftpb::MessageType::MsgPropose);
-        assert!(c.receive(peer_request).is_err());
-        c.report(2, first.clone()).unwrap();
-        c.ready().unwrap();
-        assert!(c.releases().revisions.is_empty());
-        c.report(1, first.clone()).unwrap();
-        assert!(c.releases().revisions.is_empty());
-        c.ready().unwrap();
-        assert_eq!(c.releases().releases(1, APP), first.releases);
-        let peers = [(1, "127.0.0.1".parse().unwrap())].into();
-        local.refresh(c.releases(), &peers, 1);
-        assert!(local.pending(1).is_none());
-        assert_eq!(local.deployment(APP)[0].releases, first.releases);
-        assert!(local.deployment("shop/staging")[0].releases.is_empty());
-        local.refresh(c.releases(), &Default::default(), 1);
-        assert!(local.deployment(APP).is_empty());
-
-        drop(c);
-        let mut c = open();
-        c.ready().unwrap();
-        // The empty state before scanning the local store is not a deletion.
-        assert!(Reports::default().pending(1).is_none());
-        local.refresh(c.releases(), &peers, 1);
-        local.set(Inventory::new()).unwrap();
-        let delete = local.pending(1).unwrap();
-        c.report(1, delete).unwrap();
-        c.ready().unwrap();
-        let revision = c.releases().revisions[&1];
-        drop(c);
-        let mut c = open();
-        c.ready().unwrap();
-        c.report(1, first).unwrap();
-        c.ready().unwrap();
-        assert!(c.releases().apps.is_empty());
-        assert_eq!(c.releases().revisions[&1], revision);
-    }
-
-    #[test]
-    fn invalid_or_overlarge_inputs_do_not_erase_valid_inventory() {
-        let local = Reports::default();
-        let original = release("v1");
-        local
-            .set([(APP.into(), vec![original.clone()])].into())
+        owner.local(epoch).unwrap();
+        owner
+            .set([(APP.into(), vec![release("v2")])].into())
             .unwrap();
-        let mut bad = release("v1");
-        bad.secrets_digest = Some("raw-value".into());
-        assert!(local.set([(APP.into(), vec![bad])].into()).is_err());
-        let mut mutable = release("v1");
-        mutable.artifact = Some(tako_core::ReleaseArtifact::Registry {
-            reference: "registry.example.com/shop:latest".into(),
-        });
-        assert!(local.set([(APP.into(), vec![mutable])].into()).is_err());
-        let mut huge = release("v1");
-        huge.release.description = Some("x".repeat(MAX_UPDATE));
-        assert!(local.set([(APP.into(), vec![huge])].into()).is_err());
-        for releases in [vec![release("../v2")], vec![release("v1"), release("v2")]] {
-            assert!(local.set([(APP.into(), releases)].into()).is_err());
-        }
-        assert_eq!(local.pending(1).unwrap().releases, [original]);
-    }
+        let old = owner.local(epoch).unwrap().unwrap();
+        drop(previous);
 
-    #[test]
-    fn joining_server_loads_compacted_history_and_placement_together() {
-        let dir = tempfile::tempdir().unwrap();
-        let open = |id: u64| {
-            Controller::open(&dir.path().join(id.to_string()), "network", id, id == 1).unwrap()
-        };
-        let mut first = open(1u64);
-        first.ready().unwrap();
-        first.create(crate::control::PRIMARY).unwrap();
-        first.ready().unwrap();
-        for i in 0..140 {
-            let base = first
-                .releases()
-                .revisions
-                .get(&1)
-                .copied()
-                .unwrap_or_default();
-            first
-                .report(
-                    1,
-                    Update {
-                        base,
-                        app: APP.into(),
-                        releases: vec![release(&format!("v{i}"))],
-                    },
-                )
-                .unwrap();
-            first.ready().unwrap();
-        }
-        let mut second = open(2);
-        for _ in 0..40 {
-            first.tick();
-            first.reconcile(&[1, 2], &Default::default()).unwrap();
-            for m in first.ready().unwrap() {
-                if m.to == 2 {
-                    let snap = m.has_snapshot();
-                    second.receive(m).unwrap();
-                    if snap {
-                        first.report_snapshot(2, true);
-                    }
-                }
-            }
-            for m in second.ready().unwrap() {
-                if m.to == 1 {
-                    first.receive(m).unwrap();
-                }
-            }
-        }
-        drop(second);
-        let restored = open(2);
-        assert_eq!(restored.releases().releases(1, APP), [release("v139")]);
-        assert_eq!(restored.placement(crate::control::PRIMARY).hosts, [1]);
+        let restarted = open();
+        let owner = Reports::default();
+        owner.set(Inventory::new()).unwrap();
+        let new = owner.local(restarted.report_epoch()).unwrap().unwrap();
+        assert!(new.revision > old.revision);
+
+        let observer = Reports::default();
+        observer.membership(
+            2,
+            &[(1, "127.0.0.1".parse().unwrap())].into(),
+            &Default::default(),
+        );
+        observer.observe(1, (*new).clone());
+        observer.observe(1, (*old).clone());
+        assert!(observer.deployment(APP)[0].releases.is_empty());
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn servers_replicate_rollouts_and_withdrawals_without_running_jetstream() {
+    async fn servers_share_release_reports_and_withdrawals_without_a_control_quorum() {
         use crate::{Brokers, PeerMap};
         use std::time::Duration;
         let root = tempfile::tempdir().unwrap();
@@ -522,7 +338,7 @@ mod tests {
                 "test".into(),
                 id,
                 members[&id],
-                id == 1,
+                false,
                 Arc::new(move || (*members).clone().into()),
             )
             .unwrap();
@@ -542,7 +358,7 @@ mod tests {
                     }
                 })
                 .await
-                .expect("timed out waiting for committed release");
+                .expect("timed out waiting for release report");
             }
         };
         for (i, version) in ["v1", "v2", "v1"].into_iter().enumerate() {

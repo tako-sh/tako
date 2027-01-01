@@ -1799,7 +1799,7 @@ impl SharedRelease {
     }
 }
 
-/// Last committed observations from one authenticated network server.
+/// Last reported releases from one authenticated network server.
 /// Server is the exact 16-digit device ID prefix used for Raft membership.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

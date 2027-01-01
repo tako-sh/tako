@@ -146,12 +146,14 @@ async fn release_upload_lifecycle_extracts_and_finalizes_release() {
         std::fs::read(archive_path.join("app.json")).unwrap()
     );
 
-    state.project_manager.register_project(ProjectConfig {
+    let config = ProjectConfig {
         name: "my-app".into(),
         environment: "production".into(),
         version: "v2".into(),
         ..Default::default()
-    });
+    };
+    state.state_store.upsert_app(&config, &[]).unwrap();
+    state.project_manager.register_project(config);
     let Response::Ok { data } = state.list_releases("my-app/production").await else {
         panic!("expected release history");
     };
@@ -342,6 +344,57 @@ async fn periodic_cleanup_finds_interrupted_first_deployments() {
     state.compact_inactive_releases(false).await;
     assert!(root.join("releases/pending/app.json").is_file());
     assert!(root.join("archives/pending/image-release").is_file());
+}
+
+#[tokio::test]
+async fn committed_release_is_listed_and_finalized_after_the_client_disappears() {
+    let temp = TempDir::new().unwrap();
+    let state = ServerState::new(
+        temp.path().into(),
+        Arc::new(CertManager::new(CertManagerConfig {
+            cert_dir: temp.path().join("certs"),
+            ..Default::default()
+        })),
+        None,
+        empty_challenge_tokens(),
+    )
+    .unwrap();
+    let app = "my-app/production";
+    let root = temp.path().join("apps").join(app);
+    let upload = temp.path().join("upload");
+    write_test_release_images(&upload);
+    let old = state
+        .store_uploaded_release_images(app, "v1", &upload)
+        .unwrap();
+    let mut config = ProjectConfig {
+        name: "my-app".into(),
+        environment: "production".into(),
+        version: "v1".into(),
+        ..Default::default()
+    };
+    state.state_store.upsert_app(&config, &[]).unwrap();
+    assert!(state.finalize_release(app, "v1").await.is_ok());
+
+    let next = state
+        .store_uploaded_release_images(app, "v2", &upload)
+        .unwrap();
+    config.version = "v2".into();
+    state.state_store.upsert_app(&config, &[]).unwrap();
+    let link = root.join("current");
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(&old.path));
+    assert!(!state.finalize_release(app, "v1").await.is_ok());
+    let Response::Ok { data } = state.list_releases(app).await else {
+        panic!("expected committed release history without a running project");
+    };
+    let history: tako_core::ListReleasesResponse = serde_json::from_value(data).unwrap();
+    assert_eq!(
+        history.releases.iter().find(|r| r.current).unwrap().version,
+        "v2"
+    );
+
+    state.compact_app_releases(app).await.unwrap();
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(&next.path));
+    assert!(!root.join("archives/v2/pending").exists());
 }
 
 #[tokio::test]

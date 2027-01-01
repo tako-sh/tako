@@ -1,8 +1,8 @@
 use crate::app_command::{ReleaseKind, load_release_manifest};
 use crate::release::{
-    app_release_root, current_release_version, directory_modified_unix_secs,
-    ensure_app_runtime_data_dirs, inject_app_data_dir_env, prepare_release_runtime,
-    read_release_manifest_metadata, validate_deploy_routes, validate_release_path_for_app,
+    app_release_root, directory_modified_unix_secs, ensure_app_runtime_data_dirs,
+    inject_app_data_dir_env, prepare_release_runtime, read_release_manifest_metadata,
+    validate_deploy_routes, validate_release_path_for_app,
 };
 use crate::socket::Response;
 use std::collections::HashMap;
@@ -333,8 +333,14 @@ impl crate::ServerState {
 
     pub(crate) async fn list_releases(&self, app_name: &str) -> Response {
         let replicas = self.databases.brokers.release_replicas(app_name);
-        if self.project_manager.get_project(app_name).is_none() {
-            // A peer can serve a committed report even if it has never
+        let current_version = match self.state_store.committed_release_version(app_name) {
+            Ok(version) => version,
+            Err(error) => {
+                return Response::error(format!("Failed to read committed release: {error}"));
+            }
+        };
+        if current_version.is_none() && self.project_manager.get_project(app_name).is_none() {
+            // A peer can serve a cached report even if it has never
             // hosted this deployment. Never advertise a remote archive as local.
             if replicas.is_empty() {
                 return Response::error(format!("App not found: {}", app_name));
@@ -348,7 +354,6 @@ impl crate::ServerState {
 
         let app_root = self.runtime.data_dir.join("apps").join(app_name);
         let releases_root = app_root.join("releases");
-        let current_version = current_release_version(&app_root);
 
         let mut releases = Vec::new();
         let entries = match super::release_images::release_entries(&releases_root) {

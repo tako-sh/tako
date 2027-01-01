@@ -53,6 +53,21 @@ pub(crate) fn load_persisted_releases_read_only(
 }
 
 impl StateStore {
+    pub(crate) fn committed_release_version(
+        &self,
+        app: &str,
+    ) -> Result<Option<String>, StateStoreError> {
+        let key = tako_core::split_project_deployment_id(app).unwrap_or((app, ""));
+        let tx = self.db.begin_read()?;
+        tx.open_table(APPS)?
+            .get(key)?
+            .map(|value| {
+                serde_json::from_slice::<AppRecord>(value.value()).map(|record| record.version)
+            })
+            .transpose()
+            .map_err(Into::into)
+    }
+
     pub fn upsert_app(
         &self,
         config: &ProjectConfig,

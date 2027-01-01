@@ -43,8 +43,7 @@ impl From<PeerMap> for Membership {
 }
 pub type Members = Arc<dyn Fn() -> Membership + Send + Sync>;
 const CONTROL: u16 = 9851;
-// A compacted catalog can be larger than an individual entry. Reserve
-// enough room for base64, the control membership and placement credentials.
+// Compacted control snapshots include base64 and placement credentials.
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_ORDINARY: usize = 512 * 1024;
 
@@ -213,13 +212,11 @@ impl Brokers {
 #[derive(Serialize, Deserialize)]
 enum Frame {
     Raft(#[serde(with = "crate::binary")] Vec<u8>),
-    Report(crate::catalog::Update),
+    Report(crate::catalog::Snapshot),
     Reserve(crate::database::Reservation),
     Rollout(crate::rollout::Report),
     Broker(BrokerId, Difference),
 }
-// A report is only a difference from committed state. Both ends recompute it
-// against their current snapshot. Lost, delayed and duplicate reports are safe.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 enum Difference {
     Needed,
@@ -658,6 +655,8 @@ impl Agent {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut rounds = 0;
         let mut votes = crate::rollout::Votes::default();
+        let mut report_task: Option<tokio::task::JoinHandle<()>> = None;
+        let mut sent_report: Option<(u64, PeerMap, std::time::Instant)> = None;
         loop {
             let mut reconcile = false;
             let mut incoming_report = None;
@@ -754,25 +753,31 @@ impl Agent {
             {
                 tracing::warn!(%error, "Rejected database reservation");
             }
-            if c.is_leader()
-                && let Some((from, update)) = incoming_report
-                && peers.contains_key(&from)
-                && let Err(error) = c.report(from, update)
-            {
-                tracing::warn!(%error, "Rejected deployment report");
+            if reconcile || incoming_report.is_some() {
+                service.reports.membership(self.id, &peers, &revoked);
+            }
+            if let Some((from, report)) = incoming_report {
+                service.reports.observe(from, report);
             }
             if reconcile
                 && admitted
-                && c.leader() != 0
-                && let Some(update) = service.reports.pending(self.id)
+                && let Some(report) = service.reports.local(c.report_epoch())?
+                && report_task.as_ref().is_none_or(|task| task.is_finished())
+                && sent_report
+                    .as_ref()
+                    .is_none_or(|(revision, targets, when)| {
+                        *revision != report.revision
+                            || *targets != peers
+                            || when.elapsed() >= Duration::from_secs(15)
+                    })
             {
-                if c.is_leader() {
-                    if let Err(error) = c.report(self.id, update) {
-                        tracing::warn!(%error, "Rejected local deployment report");
-                    }
-                } else {
-                    outbound.push((c.leader(), Frame::Report(update), false));
-                }
+                let targets = peers
+                    .iter()
+                    .filter(|(id, _)| **id != self.id)
+                    .map(|(_, ip)| *ip)
+                    .collect();
+                sent_report = Some((report.revision, peers.clone(), std::time::Instant::now()));
+                report_task = Some(tokio::spawn(broadcast_report(self.ip, targets, report)));
             }
             if reconcile
                 && admitted
@@ -805,7 +810,6 @@ impl Agent {
                     .directory
                     .resolve(c.databases(), self.id, c.applied());
             }
-            service.reports.refresh(c.releases(), &peers, self.id);
             if reconcile {
                 service.rollouts.publish(if admitted {
                     Some(c.rollout_view(&peers)?)
@@ -884,6 +888,35 @@ impl Agent {
 
 async fn send(src: IpAddr, dst: IpAddr, frame: &Frame) -> Result<()> {
     let bytes = serde_json::to_vec(frame)?;
+    send_bytes(src, dst, &bytes).await
+}
+
+async fn broadcast_report(
+    src: IpAddr,
+    targets: Vec<IpAddr>,
+    report: Arc<crate::catalog::Snapshot>,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(&Frame::Report((*report).clone())) else {
+        return;
+    };
+    let bytes = Arc::new(bytes);
+    let mut sends = tokio::task::JoinSet::new();
+    for dst in targets {
+        if sends.len() == 8 {
+            let _ = sends.join_next().await;
+        }
+        let bytes = bytes.clone();
+        sends.spawn(async move {
+            let _ = timeout(Duration::from_secs(2), send_bytes(src, dst, &bytes)).await;
+        });
+    }
+    while sends.join_next().await.is_some() {}
+}
+
+async fn send_bytes(src: IpAddr, dst: IpAddr, bytes: &[u8]) -> Result<()> {
     if bytes.len() > MAX_FRAME {
         return Err("control message too large".into());
     }
@@ -895,7 +928,7 @@ async fn send(src: IpAddr, dst: IpAddr, frame: &Frame) -> Result<()> {
     socket.bind(SocketAddr::new(src, 0))?;
     let mut conn = socket.connect(SocketAddr::new(dst, CONTROL)).await?;
     conn.write_u32(bytes.len() as u32).await?;
-    conn.write_all(&bytes).await?;
+    conn.write_all(bytes).await?;
     if conn.read_u8().await? != 1 {
         return Err("peer did not accept control message".into());
     }
@@ -931,8 +964,13 @@ async fn listen(ip: IpAddr, members: Members, tx: mpsc::Sender<Event>) -> Result
                 let mut data = vec![0; len];
                 stream.read_exact(&mut data).await?;
                 let frame = serde_json::from_slice(&data)?;
-                if len > MAX_ORDINARY && !matches!(frame, Frame::Raft(_)) {
-                    return Err("control request too large".into());
+                match &frame {
+                    Frame::Raft(_) => {}
+                    Frame::Report(report)
+                        if len <= crate::catalog::MAX_REPORT && report.valid() => {}
+                    Frame::Report(_) => return Err("invalid deployment report".into()),
+                    _ if len > MAX_ORDINARY => return Err("control request too large".into()),
+                    _ => {}
                 }
                 tx.send(Event::Incoming(from, frame, reservation)).await?;
                 stream.write_u8(1).await?;
