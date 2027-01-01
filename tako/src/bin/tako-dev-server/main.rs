@@ -132,7 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let local_dns = if let Some(ip) = &args.dns_ip {
         let dns = local_dns::start(LOCAL_DNS_LISTEN_ADDR, ip.parse()?).await?;
-        tracing::info!(listen = %dns.listen_addr(), "local DNS server listening");
+        tracing::info!(listen = %dns, "local DNS server listening");
         Some(dns)
     } else {
         None
@@ -211,7 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         routes,
         events,
         local_dns.is_some(),
-        local_dns.as_ref().map_or(0, local_dns::LocalDns::port),
+        local_dns.as_ref().map_or(0, std::net::SocketAddr::port),
         listen_port,
         listen_addr,
         args.dns_ip.unwrap_or_else(|| "127.0.0.1".to_string()),

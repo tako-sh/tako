@@ -1,119 +1,56 @@
-use std::collections::HashMap;
-use std::process::{Child, Command, Stdio};
+use std::collections::BTreeSet;
 
-/// Manages mDNS publisher processes for LAN mode.
-///
-/// Each registered app gets a `.local` mDNS entry so phones/tablets can
-/// find it by hostname on the local Wi-Fi network.
 pub(crate) struct MdnsPublisher {
-    /// Maps app hostnames → spawned publisher process.
-    publishers: HashMap<String, Child>,
-    lan_ip: String,
+    mdns: minato::Mdns,
+    published: BTreeSet<String>,
 }
 
 impl MdnsPublisher {
-    pub(crate) fn new(lan_ip: String) -> Self {
-        Self {
-            publishers: HashMap::new(),
-            lan_ip,
-        }
+    pub(crate) fn new(ip: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            mdns: minato::Mdns::new(ip.parse()?, 443)?,
+            published: BTreeSet::new(),
+        })
     }
 
-    /// Publish a `.local` mDNS entry for the given hostname.
-    ///
-    /// Returns silently without publishing if the hostname is a wildcard
-    /// (e.g. `*.app.test`), since mDNS (Bonjour/Avahi) cannot advertise
-    /// wildcard names — each subdomain must be a concrete record.
-    pub(crate) fn publish(&mut self, hostname: &str) {
-        let Some(local_hostname) = to_mdns_hostname(hostname) else {
-            return;
-        };
-        if self.publishers.contains_key(&local_hostname) {
-            return;
-        }
-        if let Some(child) = spawn_mdns_publisher(&local_hostname, &self.lan_ip) {
-            tracing::debug!(hostname = %local_hostname, ip = %self.lan_ip, "mDNS published");
-            self.publishers.insert(local_hostname, child);
-        }
-    }
-
-    /// Unpublish a specific hostname (kills its publisher process).
-    pub(crate) fn unpublish(&mut self, hostname: &str) {
-        let Some(local_hostname) = to_mdns_hostname(hostname) else {
-            return;
-        };
-        if let Some(mut child) = self.publishers.remove(&local_hostname) {
-            let _ = child.kill();
-            let _ = child.wait();
-            tracing::debug!(hostname = %local_hostname, "mDNS unpublished");
-        }
-    }
-
-    /// Stop all publisher processes and clear state.
-    pub(crate) fn cleanup_all(&mut self) {
-        for (hostname, mut child) in self.publishers.drain() {
-            let _ = child.kill();
-            let _ = child.wait();
-            tracing::debug!(hostname = %hostname, "mDNS unpublished");
+    // Paths and the two development suffixes can all map to a single LAN name.
+    // Only withdraw it after its last route disappears.
+    pub(crate) fn sync<'a>(&mut self, hosts: impl Iterator<Item = &'a String>) {
+        let desired: BTreeSet<_> = hosts
+            .filter_map(|route| {
+                let (host, _) = crate::route_pattern::split_route_pattern(route);
+                mdns_name(host).map(str::to_ascii_lowercase)
+            })
+            .collect();
+        self.published.retain(|name| {
+            if desired.contains(name) {
+                return true;
+            }
+            if let Err(error) = self.mdns.unpublish(name) {
+                tracing::warn!(name, %error, "could not withdraw mDNS name");
+                return true;
+            }
+            false
+        });
+        for name in desired {
+            if !self.published.contains(&name) {
+                match self.mdns.publish(&name) {
+                    Ok(()) => {
+                        self.published.insert(name);
+                    }
+                    Err(error) => tracing::warn!(name, %error, "could not publish mDNS name"),
+                }
+            }
         }
     }
 }
 
-impl Drop for MdnsPublisher {
-    fn drop(&mut self) {
-        self.cleanup_all();
-    }
-}
-
-/// Convert a `.test` or `.tako.test` hostname to a `.local` hostname for mDNS.
-///
-/// Returns `None` for wildcard hostnames (`*.foo.test`) because mDNS cannot
-/// advertise wildcards — each concrete subdomain needs its own record.
-/// Returns `None` for external hostnames because Tako does not own their LAN
-/// DNS shape.
-pub(crate) fn to_mdns_hostname(hostname: &str) -> Option<String> {
-    if hostname.starts_with("*.") {
+fn mdns_name(host: &str) -> Option<&str> {
+    if host.starts_with("*.") {
         return None;
     }
-    // Check the more specific suffix first — `.tako.test` ends with `.test`,
-    // so stripping `.test` would leave a trailing `.tako`.
-    let base = hostname
-        .strip_suffix(".tako.test")
-        .or_else(|| hostname.strip_suffix(".test"))?;
-    Some(format!("{base}.local"))
-}
-
-/// Spawn a platform-appropriate mDNS publisher process.
-fn spawn_mdns_publisher(local_hostname: &str, ip: &str) -> Option<Child> {
-    #[cfg(target_os = "macos")]
-    {
-        // dns-sd -P <name> _http._tcp local 443 <hostname> <ip>
-        let name = local_hostname
-            .strip_suffix(".local")
-            .unwrap_or(local_hostname);
-        Command::new("dns-sd")
-            .args(["-P", name, "_http._tcp", "local", "443", local_hostname, ip])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        Command::new("avahi-publish-address")
-            .args(["-R", local_hostname, ip])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (local_hostname, ip);
-        None
-    }
+    host.strip_suffix(".tako.test")
+        .or_else(|| host.strip_suffix(".test"))
 }
 
 /// Detect the LAN IP by UDP-connecting to a public DNS address.
@@ -134,37 +71,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn to_mdns_hostname_strips_tako_test_suffix() {
-        assert_eq!(
-            to_mdns_hostname("myapp.tako.test").as_deref(),
-            Some("myapp.local")
-        );
+    fn mdns_name_strips_tako_test_suffix() {
+        assert_eq!(mdns_name("myapp.tako.test"), Some("myapp"));
     }
 
     #[test]
-    fn to_mdns_hostname_strips_test_suffix() {
-        assert_eq!(
-            to_mdns_hostname("myapp.test").as_deref(),
-            Some("myapp.local")
-        );
+    fn mdns_name_strips_test_suffix() {
+        assert_eq!(mdns_name("myapp.test"), Some("myapp"));
     }
 
     #[test]
-    fn to_mdns_hostname_rejects_bare_name() {
-        assert_eq!(to_mdns_hostname("myapp"), None);
+    fn mdns_name_rejects_bare_name() {
+        assert_eq!(mdns_name("myapp"), None);
     }
 
     #[test]
-    fn to_mdns_hostname_rejects_external_hostname() {
-        assert_eq!(to_mdns_hostname("tunnel.example.com"), None);
+    fn mdns_name_rejects_external_hostname() {
+        assert_eq!(mdns_name("tunnel.example.com"), None);
     }
 
     #[test]
-    fn to_mdns_hostname_rejects_wildcards() {
-        // mDNS cannot advertise wildcard hostnames, so the publisher must
-        // refuse to emit them rather than spawning `dns-sd -P '*.myapp'`.
-        assert_eq!(to_mdns_hostname("*.myapp.test"), None);
-        assert_eq!(to_mdns_hostname("*.myapp.tako.test"), None);
+    fn mdns_name_rejects_wildcards() {
+        assert_eq!(mdns_name("*.myapp.test"), None);
+        assert_eq!(mdns_name("*.myapp.tako.test"), None);
+    }
+
+    #[test]
+    fn shared_names_follow_the_last_routed_path() {
+        let mut publisher = MdnsPublisher::new("127.0.0.1").unwrap();
+        let hosts = [
+            "api.tako.test/a",
+            "api.test/b",
+            "*.shop.test",
+            "example.org",
+        ]
+        .map(String::from);
+        publisher.sync(hosts.iter());
+        assert_eq!(publisher.published, BTreeSet::from(["api".into()]));
+        publisher.sync(hosts[1..].iter());
+        assert_eq!(publisher.published, BTreeSet::from(["api".into()]));
+        publisher.sync(hosts[2..].iter());
+        assert!(publisher.published.is_empty());
     }
 
     #[test]

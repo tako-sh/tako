@@ -12,7 +12,6 @@ use crate::process::{
     push_scoped_log, push_user_action, spawn_and_monitor_app,
 };
 use crate::protocol::{self, Response};
-use crate::route_pattern::split_route_pattern;
 use crate::state::{self, RuntimeApp};
 use crate::{advertised_https_port, app_short_host, default_hosts};
 
@@ -354,14 +353,7 @@ pub(super) async fn register_app(
         if let Some(server) = local_object_storage {
             s.routes.set_local_storage(&route_id, server);
         }
-        if let Some(ref mut mdns) = s.mdns {
-            for host in &old_hosts {
-                mdns.unpublish(split_route_pattern(host).0);
-            }
-            for host in &hosts {
-                mdns.publish(split_route_pattern(host).0);
-            }
-        }
+        s.sync_mdns();
         let host = hosts
             .first()
             .cloned()
@@ -529,11 +521,7 @@ pub(super) async fn unregister_app(state: &Arc<Mutex<State>>, config_path: Strin
         }
 
         let app_name = if let Some(mut app) = s.apps.remove(&config_path) {
-            if let Some(ref mut mdns) = s.mdns {
-                for host in &app.hosts {
-                    mdns.unpublish(split_route_pattern(host).0);
-                }
-            }
+            s.sync_mdns();
             if let Some(tunnel) = app.tunnel.take() {
                 tunnel.abort_handle.abort();
                 s.events.broadcast(Response::Event {

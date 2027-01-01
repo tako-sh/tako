@@ -73,7 +73,6 @@ openssl.workspace = true
 pingora-core.workspace = true
 pingora-proxy.workspace = true
 pingora-http.workspace = true
-hickory-proto = "0.26.1"
 
 # HTTP client for proxying
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
@@ -140,8 +139,8 @@ redb = "5"
 tako-db = { path = "../tako-db" }
 tako-kv = { path = "../tako-kv" }
 
-# QR code generation for LAN mode CA cert URL
-qrcode = { version = "0.15", default-features = false }
+# Local DNS, mDNS and certificate QR codes
+minato = { git = "https://github.com/tako-sh/minato", rev = "e0b53d0dc33afecd8ee9224b449378d2d849ff65" }
 
 # macOS: inspect trust settings and evaluate trust via Security.framework
 # so local HTTPS checks match browser trust behavior without shelling out.

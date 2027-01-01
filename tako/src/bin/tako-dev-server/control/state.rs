@@ -56,6 +56,12 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn sync_mdns(&mut self) {
+        if let Some(mdns) = &mut self.mdns {
+            mdns.sync(self.apps.values().flat_map(|app| &app.hosts));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         shutdown_tx: watch::Sender<bool>,

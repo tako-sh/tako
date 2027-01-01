@@ -1,47 +1,5 @@
 use super::shared::{RESET, ansi_rgb, muted, split_route_pattern};
 
-/// Render a URL as a terminal-friendly QR code using Unicode block characters.
-/// Each row of the QR code uses upper/lower half-block characters to pack two
-/// rows of modules into one terminal line, giving a compact square appearance.
-fn format_qr_code(url: &str) -> Vec<String> {
-    use qrcode::QrCode;
-
-    let code = match QrCode::new(url.as_bytes()) {
-        Ok(c) => c,
-        Err(_) => return vec![format!("(QR code generation failed for {url})")],
-    };
-
-    let matrix = code.to_colors();
-    let width = code.width();
-    let height = matrix.len() / width;
-
-    // Two module rows per terminal line via upper/lower half-blocks.
-    let mut lines = Vec::new();
-
-    let mut y = 0;
-    while y < height {
-        let mut line = String::new();
-        for x in 0..width {
-            let top = matrix[y * width + x];
-            let bottom = if y + 1 < height {
-                matrix[(y + 1) * width + x]
-            } else {
-                qrcode::Color::Light
-            };
-            match (top, bottom) {
-                (qrcode::Color::Dark, qrcode::Color::Dark) => line.push('█'),
-                (qrcode::Color::Dark, qrcode::Color::Light) => line.push('▀'),
-                (qrcode::Color::Light, qrcode::Color::Dark) => line.push('▄'),
-                (qrcode::Color::Light, qrcode::Color::Light) => line.push(' '),
-            }
-        }
-        lines.push(line);
-        y += 2;
-    }
-
-    lines
-}
-
 /// Convert a `.test` / `.tako.test` route to its `.local` LAN equivalent.
 pub(in crate::commands::dev) fn to_local_route(route: &str) -> Option<String> {
     let (host, path) = split_route_pattern(route);
@@ -111,8 +69,9 @@ pub(in crate::commands::dev) fn format_lan_block(hosts: &[String], ca_url: &str)
     }
 
     out.push(String::new());
-    for line in format_qr_code(ca_url) {
-        out.push(format!("  {line}"));
+    match minato::certificate_qr(ca_url) {
+        Ok(qr) => out.extend(qr.lines().map(|line| format!("  {line}"))),
+        Err(_) => out.push(format!("  {ca_url}")),
     }
     out.push(format!(
         "  {}",

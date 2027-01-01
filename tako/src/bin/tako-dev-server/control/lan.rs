@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use crate::process::push_scoped_log;
 use crate::protocol::{self, Response};
-use crate::route_pattern::split_route_pattern;
 use crate::state;
 
 use super::state::State;
@@ -54,14 +53,14 @@ pub(super) async fn handle_toggle_lan(state: &Arc<Mutex<State>>, enabled: bool) 
 
         let mut s = state.lock().unwrap();
 
-        // Start mDNS publisher and publish all registered app hostnames
-        let mut mdns = crate::lan::MdnsPublisher::new(lan_ip.clone());
-        for app in s.apps.values() {
-            for host in &app.hosts {
-                mdns.publish(split_route_pattern(host).0);
+        s.mdns = match crate::lan::MdnsPublisher::new(&lan_ip) {
+            Ok(mdns) => Some(mdns),
+            Err(error) => {
+                tracing::warn!(%error, "LAN sharing is active but mDNS is unavailable");
+                None
             }
-        }
-        s.mdns = Some(mdns);
+        };
+        s.sync_mdns();
         s.lan_enabled = true;
         s.lan_ip = Some(lan_ip.clone());
         s.events.broadcast(Response::Event {
@@ -80,9 +79,6 @@ pub(super) async fn handle_toggle_lan(state: &Arc<Mutex<State>>, enabled: bool) 
         let _ = send_dev_proxy_command(r#"{"command":"disable_lan"}"#).await;
 
         let mut s = state.lock().unwrap();
-        if let Some(ref mut mdns) = s.mdns {
-            mdns.cleanup_all();
-        }
         s.mdns = None;
         s.lan_enabled = false;
         s.lan_ip = None;
