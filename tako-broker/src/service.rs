@@ -155,6 +155,17 @@ impl Brokers {
     }
 
     pub async fn confirm(&self, decision: crate::Decision) -> Result<()> {
+        if let crate::Decision::Retire(target) = decision {
+            for broker in self.admitted.values() {
+                let status = broker.status();
+                if status.phase == Phase::Serving
+                    && status.hosts.contains(&target)
+                    && !broker.replicas_ready(&status, Some(target)).await
+                {
+                    return Err("surviving JetStream replicas are not current".into());
+                }
+            }
+        }
         self.writer.confirm(decision).await
     }
 
@@ -363,7 +374,6 @@ impl Broker {
     /// Each stream elects its own leader. Verify the entire inventory before
     /// allowing a planned interruption, including the last replica's catch-up.
     pub async fn ready_for_rollout(&self) -> bool {
-        let epoch = self.bus.epoch();
         let status = self.status();
         if status.error.is_some() {
             return false;
@@ -374,7 +384,15 @@ impl Broker {
         if !status.online || status.phase != Phase::Serving {
             return false;
         }
+        self.replicas_ready(&status, None).await
+    }
+
+    async fn replicas_ready(&self, status: &Status, removing: Option<u64>) -> bool {
+        let epoch = self.bus.epoch();
         let replicas = status.hosts.len();
+        if removing.is_some() && replicas != 3 {
+            return false;
+        }
         let check = async {
             let bus = self.bus.clone();
             let names = tokio::task::spawn_blocking(move || bus.stream_names()).await??;
@@ -387,10 +405,11 @@ impl Broker {
             }
             let inspect = |probes: &mut tokio::task::JoinSet<Result<()>>, name: String| {
                 let bus = self.bus.clone();
+                let hosts = status.hosts.clone();
                 probes.spawn_blocking(move || {
                     let info = bus.inspect(&name)?;
                     if replicas == 3 {
-                        crate::process::aligned(&info)?;
+                        crate::process::require_replicas(&info, &hosts, removing)?;
                     } else if replicas != 1 || info["config"]["num_replicas"] != 1 {
                         return Err("unexpected replication factor".into());
                     }
@@ -410,7 +429,7 @@ impl Broker {
             }
             Ok::<_, crate::Error>(())
         };
-        check.await.is_ok() && self.bus.epoch() == epoch
+        check.await.is_ok() && self.bus.epoch() == epoch && self.status.read().hosts == status.hosts
     }
 
     pub fn request(&self) {

@@ -257,13 +257,26 @@ impl Controller {
                             .get(**id)
                             .is_some_and(|p| p.recent_active && p.matched >= self.applied))
             };
-            if !members.voters_outgoing.is_empty()
+            // A granted update may take a voter offline at any point. A lost
+            // owner can itself be retired, but never spend two voters at once.
+            let turn = self.state.rollout.owner();
+            if turn.is_some_and(|owner| {
+                owner != target
+                    || self.node.raft.prs().get(owner).is_some_and(|progress| {
+                        progress.recent_active || owner == self.node.raft.id
+                    })
+            }) || !members.voters_outgoing.is_empty()
                 || !(members.voters.contains(&target) || members.learners.contains(&target))
                 || members.voters.iter().filter(surviving).count() <= members.voters.len() / 2
                 || self.state.placements.values().any(|p| {
+                    // After the voter change, JetStream still has to copy
+                    // every stream. Only the failed replacement itself can
+                    // be exchanged while the two original replicas repair.
                     (p.phase == Phase::Expanding && p.source == target)
                         || (p.hosts.contains(&target)
-                            && p.hosts.iter().filter(surviving).count() <= p.hosts.len() / 2)
+                            && (p.hosts.iter().filter(surviving).count() <= p.hosts.len() / 2
+                                || (!p.retiring.is_empty()
+                                    && (p.phase == Phase::Expanding || p.source != target))))
                 })
             {
                 return Ok(());
@@ -307,7 +320,8 @@ impl Controller {
 
     pub(crate) fn rollout_view(&self, peers: &PeerMap) -> Result<rollout::View> {
         let conf = self.members()?;
-        let stable = self.leader() != 0
+        let stable = self.decisions().retiring.is_none()
+            && self.leader() != 0
             && !self.node.raft.has_pending_conf()
             && conf.voters_outgoing.is_empty()
             && conf.learners_next.is_empty()
@@ -920,6 +934,82 @@ mod tests {
             tick(&mut nodes);
         }
         assert_eq!(nodes[&1].databases()["shop"].server, 1);
+    }
+
+    #[test]
+    fn rollout_and_removal_cannot_spend_two_voters() {
+        use rollout::{Action, Attempt, Release, Votes};
+        let dir = tempfile::tempdir().unwrap();
+        let mut nodes: Nodes = (1..=3)
+            .map(|id| {
+                (
+                    id,
+                    Controller::open(&dir.path().join(id.to_string()), "turn", id, id == 1)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let peers: PeerMap = (1..=3)
+            .map(|i| (i, format!("127.0.0.{i}").parse().unwrap()))
+            .collect();
+        for _ in 0..70 {
+            tick(&mut nodes);
+        }
+        let mut votes = Votes::default();
+        let attempt = Attempt {
+            nonce: [1; 16],
+            archive: [2; 32],
+            release: Release {
+                version: [1, 0, 1],
+                manifest: [3; 32],
+            },
+        };
+        let leader = nodes[&1].leader();
+        let mut report = |nodes: &mut Nodes, id: u64, action| {
+            let vote = nodes[&id].rollout_view(&peers).unwrap().report(action);
+            nodes
+                .get_mut(&leader)
+                .unwrap()
+                .rollout_report(&mut votes, &peers, id, vote)
+                .unwrap();
+            for _ in 0..12 {
+                tick(nodes);
+            }
+        };
+        report(&mut nodes, 1, Action::Request(attempt));
+        for id in 1..=3 {
+            report(&mut nodes, id, Action::Healthy);
+        }
+        let view = nodes[&1].rollout_view(&peers).unwrap();
+        assert!(view.turn().unwrap().granted);
+        let vote = crate::Decision::Retire(3);
+        nodes
+            .get_mut(&leader)
+            .unwrap()
+            .decide(1, vote.clone())
+            .unwrap();
+        for _ in 0..12 {
+            tick(&mut nodes);
+        }
+        assert!(!nodes[&leader].decisions().confirmed(&vote).unwrap());
+        report(&mut nodes, 1, Action::Finish(rollout::Outcome::Cancelled));
+        nodes
+            .get_mut(&leader)
+            .unwrap()
+            .decide(1, vote.clone())
+            .unwrap();
+        for _ in 0..12 {
+            tick(&mut nodes);
+        }
+        assert!(nodes[&leader].decisions().confirmed(&vote).unwrap());
+        report(&mut nodes, 1, Action::Request(attempt));
+        assert!(
+            nodes[&leader]
+                .rollout_view(&peers)
+                .unwrap()
+                .turn()
+                .is_none()
+        );
     }
 
     #[test]

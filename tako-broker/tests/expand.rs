@@ -379,6 +379,8 @@ async fn replace_revoked_voter_and_rebuild_the_third_replica() {
     stream.append("commit", vec![42], Some(0), None).unwrap();
     three.stop();
     members.write().peers.remove(&3);
+    // A replacement can vote before its JetStream process even starts.
+    let blocked = std::net::TcpListener::bind("127.74.1.4:9852").unwrap();
     let four = start(4);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(one.primary().status().voters.contains(&3));
@@ -387,6 +389,16 @@ async fn replace_revoked_voter_and_rebuild_the_third_replica() {
     one.confirm(tako_broker::Decision::Retire(3)).await.unwrap();
     assert!(two.confirm(tako_broker::Decision::Retire(1)).await.is_err());
     members.write().revoked.insert(3);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while two.primary().status().hosts != [1, 2, 4] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(two.confirm(tako_broker::Decision::Retire(1)).await.is_err());
+    assert!(!two.rollouts.subscribe().borrow().unwrap().stable);
+    drop(blocked);
     ready(four.clone(), 4).await;
     assert_eq!(four.primary().status().hosts, [1, 2, 4]);
     four.confirm(tako_broker::Decision::Retire(1))

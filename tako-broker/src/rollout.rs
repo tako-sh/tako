@@ -181,6 +181,10 @@ pub(crate) fn membership(peers: &PeerMap) -> [u8; 32] {
 }
 
 impl State {
+    pub(crate) fn owner(&self) -> Option<u64> {
+        self.active.map(|turn| turn.owner)
+    }
+
     pub(crate) fn view(self, local: u64, term: u64, peers: &PeerMap, stable: bool) -> View {
         View {
             local,

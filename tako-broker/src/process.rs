@@ -386,35 +386,7 @@ impl Executor {
             local.connect(vec![url(self.ip, self.ports.client)], p.token.clone(), 3)?;
             for name in local.stream_names()? {
                 let info = local.inspect(&name)?;
-                aligned(&info)?;
-                let expected = p
-                    .hosts
-                    .iter()
-                    .copied()
-                    .map(server_name)
-                    .collect::<std::collections::BTreeSet<_>>();
-                let cluster = &info["cluster"];
-                let mut actual = std::collections::BTreeSet::new();
-                actual.insert(
-                    cluster["leader"]
-                        .as_str()
-                        .ok_or("missing stream leader")?
-                        .to_string(),
-                );
-                for follower in cluster["replicas"]
-                    .as_array()
-                    .ok_or("missing stream replicas")?
-                {
-                    actual.insert(
-                        follower["name"]
-                            .as_str()
-                            .ok_or("missing stream peer")?
-                            .to_string(),
-                    );
-                }
-                if actual != expected {
-                    return Err("waiting for replacement replicas".into());
-                }
+                require_replicas(&info, &p.hosts, None)?;
             }
             return Ok(Some(p.revision));
         }
@@ -542,17 +514,41 @@ impl Executor {
     }
 }
 
+/// Only actual current copies count. A new control voter might not even
+/// have started NATS, and each stream elects its own leader.
+pub(crate) fn require_replicas(info: &Value, hosts: &[u64], removing: Option<u64>) -> Result<()> {
+    let cluster = &info["cluster"];
+    let leader = cluster["leader"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("missing stream leader")?;
+    let followers = cluster["replicas"]
+        .as_array()
+        .ok_or("missing stream replicas")?;
+    if info["config"]["num_replicas"] != 3
+        || hosts.len() != 3
+        || !hosts.iter().all(|&host| {
+            let name = server_name(host);
+            Some(host) == removing
+                || name == leader
+                || followers.iter().any(|r| r["name"] == name && current(r))
+        })
+    {
+        return Err("waiting for JetStream replicas to catch up".into());
+    }
+    Ok(())
+}
+
+fn current(r: &Value) -> bool {
+    r["current"] == true && r["offline"] != true && r["lag"].as_u64().unwrap_or_default() == 0
+}
+
 pub(crate) fn aligned(info: &Value) -> Result<()> {
     if info["cluster"]["leader"].as_str().is_none_or(str::is_empty)
         || info["config"]["num_replicas"] != 3
-        || !info["cluster"]["replicas"].as_array().is_some_and(|rs| {
-            rs.len() == 2
-                && rs.iter().all(|r| {
-                    r["current"] == true
-                        && r["offline"] != true
-                        && r["lag"].as_u64().unwrap_or_default() == 0
-                })
-        })
+        || !info["cluster"]["replicas"]
+            .as_array()
+            .is_some_and(|rs| rs.len() == 2 && rs.iter().all(current))
     {
         return Err("waiting for JetStream replicas to catch up".into());
     }
